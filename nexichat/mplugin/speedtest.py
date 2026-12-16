@@ -19,9 +19,15 @@ Kaise kaam karta hai?
 """
 
 import asyncio
-import speedtest
 from pyrogram import filters, Client
 from pyrogram.types import Message
+from nexichat.mplugin.helpers.cowner import is_owner
+
+async def _speedtest_owner_filter(_, client, message):
+    if not message.from_user:
+        return False
+    bot_me = client.me or (await client.get_me())
+    return await is_owner(bot_me.id, message.from_user.id)
 
 server_result_template = (
     "✯ sᴩᴇᴇᴅᴛᴇsᴛ ʀᴇsᴜʟᴛs ✯\n\n"
@@ -37,6 +43,10 @@ server_result_template = (
 )
 
 def run_speedtest():
+    try:
+        import speedtest
+    except ImportError as exc:
+        raise RuntimeError("`speedtest-cli` package installed nahi hai (`pip install speedtest-cli`).") from exc
     test = speedtest.Speedtest()
     test.get_best_server()
     test.download()
@@ -50,11 +60,11 @@ def run_speedtest():
     results["share"] = share_link
     return results
 
-@Client.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]))
+@Client.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]) & filters.create(_speedtest_owner_filter))
 async def speedtest_function(client, message: Message):
     m = await message.reply_text("ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅ...")
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, run_speedtest)
 
         output = server_result_template.format(

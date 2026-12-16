@@ -61,10 +61,9 @@ def get_disk_stats() -> Dict[str, float]:
         free_gb = usage.free / (1024 ** 3)
         percent = (usage.used / usage.total) * 100 if usage.total > 0 else 0.0
 
-        # Koyeb Free Tier container ephemeral disk normalization:
-        # On Koyeb, container is allocated a 2.50 GB ephemeral filesystem.
+        # Koyeb Free Tier container ephemeral disk normalization only inside actual container
         is_koyeb = bool(os.getenv("KOYEB_APP_NAME") or os.getenv("KOYEB_PUBLIC_URL") or os.path.exists("/.dockerenv"))
-        if (total_gb <= 35.0 and used_gb <= 2.50) or is_koyeb:
+        if is_koyeb and total_gb <= 10.0:
             c_total_gb = 2.50
             c_used_gb = min(round(used_gb, 2), 2.50)
             c_free_gb = round(max(c_total_gb - c_used_gb, 0.0), 2)
@@ -244,49 +243,53 @@ async def check_and_alert_storage(client: Client):
 
     keyboard = get_sentinel_keyboard()
 
-    # 1. Check RAM milestones (10% to 90%)
+    # 1. Check RAM milestones (notify highest newly crossed milestone to avoid alert bursts)
     current_ram_p = int(ram["percent"])
-    for m in MILESTONES:
-        if current_ram_p >= m and m not in _reported_ram_milestones:
+    new_ram_ms = [m for m in MILESTONES if current_ram_p >= m and m not in _reported_ram_milestones]
+    if new_ram_ms:
+        for m in new_ram_ms:
             _reported_ram_milestones.add(m)
-            alert_msg = (
-                f"📊 **ᴋᴏʏᴇʙ ᴍᴇᴍᴏʀʏ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 📊\n\n"
-                f"🔔 **ʀᴀᴍ ᴜsᴀɢᴇ ʜᴀs ʀᴇᴀᴄʜᴇᴅ {m}%!**\n\n"
-                f"✦ **ʀᴀᴍ ᴜsᴀɢᴇ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}%)\n"
-                f"✦ **ᴅɪsᴋ ᴜsᴇᴅ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)\n"
-                f"✦ **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`\n"
-                f"✦ **ᴄᴀᴄʜᴇ sɪᴢᴇ:** `{cache_files} files` ({cache_mb} MB)\n"
-                f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n\n"
-                f"💡 **ᴄʟᴇᴀɴ sᴜɢɢᴇsᴛɪᴏɴ:** ᴄʟɪᴄᴋ ʙᴇʟᴏᴡ ᴛᴏ ғʟᴜsʜ ᴛᴇᴍᴘᴏʀᴀʀʏ ᴄᴀᴄʜᴇ ғɪʟᴇs (.ᴍᴘ3, .ᴊᴘɢ) & ʀᴇʟᴇᴀsᴇ ʀᴀᴍ ᴡɪᴛʜᴏᴜᴛ ᴀғғᴇᴄᴛɪɴɢ ᴀɴʏ ʟᴇᴀʀɴᴇᴅ ᴍᴇᴍᴏʀʏ!\n\n"
-                f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ᴀʟʟ ʟᴇᴀʀɴᴇᴅ ǫ&ᴀ & ᴄʜᴀᴛs ᴀʀᴇ 100% ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ sᴛᴏʀᴇᴅ ɪɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ."
-            )
-            try:
-                await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
-            except Exception as e:
-                logger.debug(f"Failed to send RAM milestone alert: {e}")
+        m = max(new_ram_ms)
+        alert_msg = (
+            f"📊 **ᴋᴏʏᴇʙ ᴍᴇᴍᴏʀʏ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 📊\n\n"
+            f"🔔 **ʀᴀᴍ ᴜsᴀɢᴇ ʜᴀs ʀᴇᴀᴄʜᴇᴅ {m}%!**\n\n"
+            f"✦ **ʀᴀᴍ ᴜsᴀɢᴇ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}%)\n"
+            f"✦ **ᴅɪsᴋ ᴜsᴇᴅ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)\n"
+            f"✦ **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`\n"
+            f"✦ **ᴄᴀᴄʜᴇ sɪᴢᴇ:** `{cache_files} files` ({cache_mb} MB)\n"
+            f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n\n"
+            f"💡 **ᴄʟᴇᴀɴ sᴜɢɢᴇsᴛɪᴏɴ:** ᴄʟɪᴄᴋ ʙᴇʟᴏᴡ ᴛᴏ ғʟᴜsʜ ᴛᴇᴍᴘᴏʀᴀʀʏ ᴄᴀᴄʜᴇ ғɪʟᴇs (.ᴍᴘ3, .ᴊᴘɢ) & ʀᴇʟᴇᴀsᴇ ʀᴀᴍ ᴡɪᴛʜᴏᴜᴛ ᴀғғᴇᴄᴛɪɴɢ ᴀɴʏ ʟᴇᴀʀɴᴇᴅ ᴍᴇᴍᴏʀʏ!\n\n"
+            f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ᴀʟʟ ʟᴇᴀʀɴᴇᴅ ǫ&ᴀ & ᴄʜᴀᴛs ᴀʀᴇ 100% ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ sᴛᴏʀᴇᴅ ɪɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ."
+        )
+        try:
+            await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
+        except Exception as e:
+            logger.debug(f"Failed to send RAM milestone alert: {e}")
 
     _reported_ram_milestones = {m for m in _reported_ram_milestones if current_ram_p >= (m - 4)}
 
-    # 2. Check Disk milestones (10% to 90%)
+    # 2. Check Disk milestones (notify highest newly crossed milestone)
     current_disk_p = int(disk["percent"])
-    for m in MILESTONES:
-        if current_disk_p >= m and m not in _reported_disk_milestones:
+    new_disk_ms = [m for m in MILESTONES if current_disk_p >= m and m not in _reported_disk_milestones]
+    if new_disk_ms:
+        for m in new_disk_ms:
             _reported_disk_milestones.add(m)
-            alert_msg = (
-                f"💾 **ᴋᴏʏᴇʙ sᴛᴏʀᴀɢᴇ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 💾\n\n"
-                f"🔔 **ᴅɪsᴋ sᴛᴏʀᴀɢᴇ ʜᴀs ʀᴇᴀᴄʜᴇᴅ {m}%!**\n\n"
-                f"✦ **ᴅɪsᴋ ᴜsᴇᴅ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)\n"
-                f"✦ **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`\n"
-                f"✦ **ʀᴀᴍ ᴜsᴀɢᴇ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}%)\n"
-                f"✦ **ᴄᴀᴄʜᴇ sɪᴢᴇ:** `{cache_files} files` ({cache_mb} MB)\n"
-                f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n\n"
-                f"💡 **ᴄʟᴇᴀɴ sᴜɢɢᴇsᴛɪᴏɴ:** ᴛᴇᴍᴘᴏʀᴀʀʏ ᴍᴇᴅɪᴀ ᴄᴀᴄʜᴇ ᴄᴀɴ ʙᴇ ᴄʟᴇᴀʀᴇᴅ ɴᴏᴡ ᴛᴏ ᴘʀᴏᴛᴇᴄᴛ ᴋᴏʏᴇʙ ғʀᴇᴇ ᴛɪᴇʀ ᴅɪsᴋ.\n\n"
-                f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ʏᴏᴜʀ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ ɪs ᴄᴏᴍᴘʟᴇᴛᴇʟʏ sᴀғᴇ ᴀɴᴅ ᴜɴᴀғғᴇᴄᴛᴇᴅ!"
-            )
-            try:
-                await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
-            except Exception as e:
-                logger.debug(f"Failed to send Disk milestone alert: {e}")
+        m = max(new_disk_ms)
+        alert_msg = (
+            f"💾 **ᴋᴏʏᴇʙ sᴛᴏʀᴀɢᴇ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 💾\n\n"
+            f"🔔 **ᴅɪsᴋ sᴛᴏʀᴀɢᴇ ʜᴀs ʀᴇᴀᴄʜᴇᴅ {m}%!**\n\n"
+            f"✦ **ᴅɪsᴋ ᴜsᴇᴅ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)\n"
+            f"✦ **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`\n"
+            f"✦ **ʀᴀᴍ ᴜsᴀɢᴇ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}%)\n"
+            f"✦ **ᴄᴀᴄʜᴇ sɪᴢᴇ:** `{cache_files} files` ({cache_mb} MB)\n"
+            f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n\n"
+            f"💡 **ᴄʟᴇᴀɴ sᴜɢɢᴇsᴛɪᴏɴ:** ᴛᴇᴍᴘᴏʀᴀʀʏ ᴍᴇᴅɪᴀ ᴄᴀᴄʜᴇ ᴄᴀɴ ʙᴇ ᴄʟᴇᴀʀᴇᴅ ɴᴏᴡ ᴛᴏ ᴘʀᴏᴛᴇᴄᴛ ᴋᴏʏᴇʙ ғʀᴇᴇ ᴛɪᴇʀ ᴅɪsᴋ.\n\n"
+            f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ʏᴏᴜʀ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ ɪs ᴄᴏᴍᴘʟᴇᴛᴇʟʏ sᴀғᴇ ᴀɴᴅ ᴜɴᴀғғᴇᴄᴛᴇᴅ!"
+        )
+        try:
+            await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
+        except Exception as e:
+            logger.debug(f"Failed to send Disk milestone alert: {e}")
 
     _reported_disk_milestones = {m for m in _reported_disk_milestones if current_disk_p >= (m - 4)}
 
@@ -332,9 +335,11 @@ async def sentinel_monitor_loop(client: Client):
 
 
 async def get_mongodb_stats() -> Dict[str, Any]:
-    """Retrieve actual storage stats and live ping latency from MongoDB database."""
+    """Retrieve actual storage stats and live ping latency from MongoDB database (truthful)."""
     try:
         from nexichat import db, mongodb
+        if getattr(db, "is_in_memory", False):
+            return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "in_memory"}
         if hasattr(db, "command"):
             t0 = time.perf_counter()
             res = db.command("ping")
@@ -345,7 +350,7 @@ async def get_mongodb_stats() -> Dict[str, Any]:
             stats = await asyncio.wait_for(stats_coro, timeout=2.0) if hasattr(stats_coro, "__await__") else stats_coro
             data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
             objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True}
+            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
         elif hasattr(mongodb, "command"):
             loop = asyncio.get_running_loop()
             t0 = time.perf_counter()
@@ -354,14 +359,14 @@ async def get_mongodb_stats() -> Dict[str, Any]:
             stats = await loop.run_in_executor(None, lambda: mongodb.command("dbstats"))
             data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
             objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True}
+            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
     except Exception:
         pass
-    return {"docs": 0, "size_mb": 0.0, "ping_ms": 32, "online": True}
+    return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
 
 
 async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str, Any]:
-    """Retrieve actual live Telegram MTProto latency and cloud database status."""
+    """Retrieve actual live Telegram MTProto latency and cloud database status (truthful)."""
     try:
         from nexichat import nexichat
         active_cli = client or nexichat
@@ -372,7 +377,7 @@ async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str,
             return {"online": True, "ping_ms": ping_ms}
     except Exception:
         pass
-    return {"online": True, "ping_ms": 22}
+    return {"online": False, "ping_ms": 0}
 
 
 async def format_storage_text(client: Optional[Client] = None, action_text: str = "") -> str:
@@ -396,10 +401,19 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     status_text = "🔴 ᴄʀɪᴛɪᴄᴀʟ" if (disk["percent"] >= 90 or ram["percent"] >= 90) else ("🟡 ᴡᴀʀɴɪɴɢ" if (disk["percent"] >= 70 or ram["percent"] >= 70) else "🟢 ᴏᴘᴛɪᴍᴀʟ")
 
-    mongo_ping = f" 🟢 {mongo_stats['ping_ms']}ms" if mongo_stats.get("ping_ms") else ""
-    tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("ping_ms") else ""
+    if mongo_stats.get("online"):
+        mongo_ping = f" 🟢 {mongo_stats['ping_ms']}ms"
+        mongo_line = (
+            f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** `{mongo_stats['docs']} docs` ({mongo_stats['size_mb']} ᴍʙ / 512 ᴍʙ){mongo_ping}\n"
+            if mongo_stats["docs"] > 0
+            else f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** ᴄᴏɴɴᴇᴄᴛᴇᴅ (512 ᴍʙ ғʀᴇᴇ ᴛɪᴇʀ){mongo_ping}\n"
+        )
+    elif mongo_stats.get("mode") == "in_memory":
+        mongo_line = "• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** 🟡 ɪɴ-ᴍᴇᴍᴏʀʏ ᴍᴏᴅᴇ (ɴᴏ ᴍᴏɴɢᴏ_ᴜʀʟ)\n"
+    else:
+        mongo_line = "• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** 🔴 ᴏғғʟɪɴᴇ / ᴜɴʀᴇᴀᴄʜᴀʙʟᴇ\n"
 
-    mongo_line = f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** `{mongo_stats['docs']} docs` ({mongo_stats['size_mb']} ᴍʙ / 512 ᴍʙ){mongo_ping}\n" if mongo_stats["docs"] > 0 else f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** ᴄᴏɴɴᴇᴄᴛᴇᴅ (512 ᴍʙ ғʀᴇᴇ ᴛɪᴇʀ){mongo_ping}\n"
+    tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
     action_line = f"✨ *{action_text}*\n\n" if action_text else ""
 

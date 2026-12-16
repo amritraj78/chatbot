@@ -173,6 +173,7 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
     Rate-limited to 1 alert per error type every 60 seconds to prevent message flood.
     """
     import time
+    from html import escape
     from datetime import datetime
     import config
 
@@ -189,15 +190,17 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
     alert_text = (
         f"🚨 <b>VIP DIAGNOSTIC SENTINEL: RUNTIME ALERT</b> 🚨\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"✦ <b>Context:</b> <code>{context}</code>\n"
-        f"✦ <b>Exception:</b> <code>{type(ex).__name__}</code>\n"
-        f"✦ <b>Detail:</b> <code>{str(ex)[:300]}</code>\n"
+        f"✦ <b>Context:</b> <code>{escape(str(context))}</code>\n"
+        f"✦ <b>Exception:</b> <code>{escape(type(ex).__name__)}</code>\n"
+        f"✦ <b>Detail:</b> <code>{escape(str(ex)[:300])}</code>\n"
         f"✦ <b>Timestamp:</b> <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>Self-healing active: Bot continued operations without crashing.</i>"
     )
     try:
-        await client.send_message(int(owner_id), alert_text)
+        from pyrogram.enums import ParseMode
+        kwargs = {"parse_mode": ParseMode.HTML} if hasattr(ParseMode, "HTML") else {}
+        await client.send_message(int(owner_id), alert_text, **kwargs)
         return True
     except Exception as e:
         logger.debug(f"Unable to send exception alert to owner {owner_id}: {e}")
@@ -206,12 +209,25 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
 
 def get_system_health_report() -> Dict[str, Any]:
     """Return lightweight health metrics for system status and monitoring."""
-    import psutil
     import time
     from nexichat import boot
 
-    proc = psutil.Process(os.getpid())
-    ram_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
+    ram_mb = 0.0
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        ram_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
+    except Exception:
+        try:
+            if os.path.exists("/proc/self/status"):
+                with open("/proc/self/status", "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            ram_mb = round(int(line.split()[1]) / 1024, 2)
+                            break
+        except Exception:
+            pass
+
     uptime_sec = int(time.time() - boot)
     days, rem = divmod(uptime_sec, 86400)
     hours, rem = divmod(rem, 3600)

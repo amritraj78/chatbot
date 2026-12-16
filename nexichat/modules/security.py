@@ -22,7 +22,12 @@ import re
 import asyncio
 import logging
 from pyrogram import Client, filters
-from pyrogram.enums import ChatType, ChatMemberStatus
+from pyrogram.enums import ChatType, ChatMemberStatus, MessageEntityType
+try:
+    from pyrogram import StopPropagation
+except ImportError:
+    class StopPropagation(Exception):
+        pass
 from pyrogram.types import (
     Message,
     CallbackQuery,
@@ -197,6 +202,22 @@ async def antispam_cmd(client: Client, message: Message):
     return await message.reply_text("ℹ️ **Usage:** `/antispam on` or `/antispam off`")
 
 
+async def _delete_later(msg: Message, delay: int = 5) -> None:
+    try:
+        await asyncio.sleep(delay)
+        await msg.delete()
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _count_mentions(message: Message, raw_text: str) -> int:
+    count = len(re.findall(r"(?<!\S)@[A-Za-z0-9_]{3,}", raw_text))
+    for ent in getattr(message, "entities", None) or []:
+        if getattr(ent, "type", None) == getattr(MessageEntityType, "TEXT_MENTION", "text_mention"):
+            count += 1
+    return count
+
+
 # High-priority security listener
 @nexichat.on_message(
     (filters.group & ~filters.bot),
@@ -220,32 +241,51 @@ async def auto_security_guard(client: Client, message: Message):
     # 1. Anti-Link Filter
     if await is_antilink_enabled(chat_id):
         if LINK_REGEX.search(raw_text):
+            deleted = False
             try:
                 await message.delete()
+                deleted = True
                 mention_str = message.from_user.mention if message.from_user else "User"
                 warn = await client.send_message(
                     chat_id,
                     f"⚠️ {mention_str}! Is group me unauthorized links allowed nahi hain ji! 🌸"
                 )
-                await asyncio.sleep(5)
-                await warn.delete()
-                return
+                asyncio.create_task(_delete_later(warn, 5))
             except Exception as e:
                 logger.debug(f"Anti-link action notice: {e}")
+            if deleted:
+                try:
+                    res = message.stop_propagation()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except StopPropagation:
+                    raise
+                except Exception:
+                    pass
+                return
 
     # 2. Anti-Spam Filter (mass mentions >= 5)
     if await is_antispam_enabled(chat_id):
-        mention_count = len(re.findall(r"@\w+", raw_text))
-        if mention_count >= 5:
+        if _count_mentions(message, raw_text) >= 5:
+            deleted = False
             try:
                 await message.delete()
+                deleted = True
                 mention_str = message.from_user.mention if message.from_user else "User"
                 warn = await client.send_message(
                     chat_id,
                     f"⚠️ {mention_str}! Mass spamming allowed nahi hai ji! 😴"
                 )
-                await asyncio.sleep(5)
-                await warn.delete()
-                return
+                asyncio.create_task(_delete_later(warn, 5))
             except Exception as e:
                 logger.debug(f"Anti-spam action notice: {e}")
+            if deleted:
+                try:
+                    res = message.stop_propagation()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except StopPropagation:
+                    raise
+                except Exception:
+                    pass
+                return

@@ -20,37 +20,43 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+from typing import Optional
 from nexichat import mongodb
 
 sudoersdb = mongodb.sudoers
 
-async def get_sudoers() -> list:
-    sudoers = sudoersdb.find_one({"sudo": "sudo"})
+
+def _sudo_query(bot_id: Optional[int] = None) -> dict:
+    return {"sudo": "sudo"} if bot_id is None else {"sudo": f"clone_{bot_id}"}
+
+
+async def get_sudoers(bot_id: Optional[int] = None) -> list:
+    sudoers = sudoersdb.find_one(_sudo_query(bot_id))
     if hasattr(sudoers, "__await__"):
         sudoers = await sudoers
     if not sudoers:
         return []
-    return sudoers.get("sudoers", [])
+    return list(sudoers.get("sudoers", []))
 
 
-async def add_sudo(user_id: int) -> bool:
-    sudoers = await get_sudoers()
+async def add_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
+    sudoers = await get_sudoers(bot_id=bot_id)
     if user_id not in sudoers:
         sudoers.append(user_id)
     res = sudoersdb.update_one(
-        {"sudo": "sudo"}, {"$set": {"sudoers": sudoers}}, upsert=True
+        _sudo_query(bot_id), {"$set": {"sudoers": sudoers}}, upsert=True
     )
     if hasattr(res, "__await__"):
         await res
     return True
 
 
-async def remove_sudo(user_id: int) -> bool:
-    sudoers = await get_sudoers()
+async def remove_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
+    sudoers = await get_sudoers(bot_id=bot_id)
     if user_id in sudoers:
         sudoers.remove(user_id)
     res = sudoersdb.update_one(
-        {"sudo": "sudo"}, {"$set": {"sudoers": sudoers}}, upsert=True
+        _sudo_query(bot_id), {"$set": {"sudoers": sudoers}}, upsert=True
     )
     if hasattr(res, "__await__"):
         await res

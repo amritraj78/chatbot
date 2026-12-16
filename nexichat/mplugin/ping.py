@@ -69,9 +69,13 @@ async def bot_sys_stats():
 
 @Client.on_message(filters.command("ping"))
 async def ping(client: Client, message: Message):
-    bot_me = client.me or (await client.get_me())
-    bot_id = bot_me.id
     start = datetime.now()
+    try:
+        bot_me = await client.get_me()
+    except Exception:
+        bot_me = getattr(client, "me", None)
+    ms = round((datetime.now() - start).total_seconds() * 1000, 2)
+    bot_id = getattr(bot_me, "id", 0)
     UP, CPU, RAM, DISK = await bot_sys_stats()
     is_photo = False
     try:
@@ -82,8 +86,6 @@ async def ping(client: Client, message: Message):
         is_photo = True
     except Exception:
         resp_msg = await message.reply_text("ᴘɪɴɢɪɴɢ...")
-
-    ms = round((datetime.now() - start).total_seconds() * 1000, 2)
     caption_text = (
         f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
         f"ᴠ2.0\n\n"

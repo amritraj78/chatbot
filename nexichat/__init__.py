@@ -21,22 +21,6 @@ Is file ka kya kaam hai?
 
 import asyncio
 try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-import logging
-import time
-import config
-
-try:
-    from Abg import patch
-except ImportError:
-    pass
-from pyrogram import Client, filters
-from pyrogram.enums import ParseMode
-try:
     import uvloop
     uvloop.install()
 except Exception:
@@ -49,6 +33,18 @@ try:
 except RuntimeError:
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
+
+import logging
+import re
+import time
+import config
+
+try:
+    from Abg import patch
+except ImportError:
+    pass
+from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 
 import gc
 from logging.handlers import RotatingFileHandler
@@ -120,11 +116,28 @@ class InMemoryCollection:
     def _matches(self, doc, filt):
         for k, v in filt.items():
             if isinstance(v, dict):
-                val = doc.get(k, 0)
-                if "$gt" in v and not (val > v["$gt"]):
-                    return False
-                if "$lt" in v and not (val < v["$lt"]):
-                    return False
+                val = doc.get(k)
+                if "$gt" in v:
+                    if not isinstance(val, (int, float)) or not (val > v["$gt"]):
+                        return False
+                if "$lt" in v:
+                    if not isinstance(val, (int, float)) or not (val < v["$lt"]):
+                        return False
+                if "$gte" in v:
+                    if not isinstance(val, (int, float)) or not (val >= v["$gte"]):
+                        return False
+                if "$lte" in v:
+                    if not isinstance(val, (int, float)) or not (val <= v["$lte"]):
+                        return False
+                if "$in" in v:
+                    if val not in v["$in"]:
+                        return False
+                if "$regex" in v:
+                    if not isinstance(val, str):
+                        return False
+                    flags = re.IGNORECASE if "i" in str(v.get("$options", "")) else 0
+                    if not re.search(v["$regex"], val, flags):
+                        return False
             elif doc.get(k) != v:
                 return False
         return True
@@ -133,29 +146,66 @@ class InMemoryCollection:
         filt = filt or {}
         for d in self._data:
             if self._matches(d, filt):
-                return AwaitableDict(d)
+                return AwaitableDict(dict(d))
         return AwaitableNone()
 
     def find(self, filt=None):
         filt = filt or {}
-        matched = [d for d in self._data if self._matches(d, filt)]
+        matched = [dict(d) for d in self._data if self._matches(d, filt)]
         return InMemoryCursor(matched)
 
     def insert_one(self, doc):
         self._data.append(dict(doc))
         return AwaitableResult(True)
 
+    def _apply_update(self, doc, update):
+        if "$set" in update:
+            doc.update(update["$set"])
+        if "$inc" in update:
+            for k, delta in update["$inc"].items():
+                doc[k] = (doc.get(k, 0) or 0) + delta
+        if "$addToSet" in update:
+            for k, val in update["$addToSet"].items():
+                cur = doc.get(k)
+                if not isinstance(cur, list):
+                    cur = []
+                items = val.get("$each", [val]) if isinstance(val, dict) and "$each" in val else [val]
+                for item in items:
+                    if item not in cur:
+                        cur.append(item)
+                doc[k] = cur
+        if "$push" in update:
+            for k, val in update["$push"].items():
+                cur = doc.get(k)
+                if not isinstance(cur, list):
+                    cur = []
+                if isinstance(val, dict) and "$each" in val:
+                    cur.extend(val["$each"])
+                    sl = val.get("$slice")
+                    if isinstance(sl, int) and sl < 0:
+                        cur = cur[sl:]
+                else:
+                    cur.append(val)
+                doc[k] = cur
+
     def update_one(self, filt, update, upsert=False):
-        set_vals = update.get("$set", {})
+        # Handle plain replacement or operator dicts
+        is_ops = any(k.startswith("$") for k in update)
         found = False
         for d in self._data:
             if self._matches(d, filt):
-                d.update(set_vals)
+                if is_ops:
+                    self._apply_update(d, update)
+                else:
+                    d.update(update)
                 found = True
                 break
         if not found and upsert:
             new_doc = dict(filt)
-            new_doc.update(set_vals)
+            if is_ops:
+                self._apply_update(new_doc, update)
+            else:
+                new_doc.update(update)
             self._data.append(new_doc)
         return AwaitableResult(True)
 
@@ -178,10 +228,14 @@ class InMemoryCollection:
         return AwaitableResult(True)
 
 class InMemoryDatabase:
+    is_in_memory = True
+
     def __init__(self):
         self._cols = {}
 
     def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         if name not in self._cols:
             self._cols[name] = InMemoryCollection()
         return self._cols[name]
@@ -207,21 +261,22 @@ if config.MONGO_URL and "unittest" not in sys.modules and not os.getenv("TESTING
 
         from pymongo import MongoClient
         from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
-        _mongo_async = MongoCli(config.MONGO_URL)
+        mongo = MongoClient(config.MONGO_URL, serverSelectionTimeoutMS=4000)
+        mongo.admin.command("ping")
+        _mongo_async = MongoCli(config.MONGO_URL, serverSelectionTimeoutMS=4000)
         db = _mongo_async.Anonymous
-        mongo = MongoClient(config.MONGO_URL)
         mongodb = mongo.VIP
         LOGGER.info("Connected to MongoDB Atlas.")
     except Exception as e:
         LOGGER.warning(f"MongoDB connection failed: {e}. Falling back to in-memory store.")
         db = InMemoryDatabase()
-        mongodb = InMemoryDatabase()
-        mongo = mongodb
+        mongodb = db
+        mongo = db
 else:
     LOGGER.info("No MONGO_URL provided. Running with In-Memory database.")
     db = InMemoryDatabase()
-    mongodb = InMemoryDatabase()
-    mongo = mongodb
+    mongodb = db
+    mongo = db
 
 OWNER = config.OWNER_ID
 _boot_ = time.time()
@@ -258,13 +313,15 @@ cloneownerdb = db.clone_owners
 async def load_clone_owners():
     try:
         async for entry in cloneownerdb.find():
-            bot_id = entry["bot_id"]
-            user_id = entry["user_id"]
-            CLONE_OWNERS[bot_id] = user_id
+            bot_id = entry.get("bot_id")
+            user_id = entry.get("user_id")
+            if bot_id is not None and user_id is not None:
+                CLONE_OWNERS[bot_id] = user_id
     except Exception as e:
         LOGGER.warning(f"Failed to load clone owners: {e}")
 
 async def save_clonebot_owner(bot_id, user_id):
+    CLONE_OWNERS[bot_id] = user_id
     await cloneownerdb.update_one(
         {"bot_id": bot_id},
         {"$set": {"user_id": user_id}},

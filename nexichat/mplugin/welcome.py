@@ -111,7 +111,8 @@ async def new_member_welcome(client: Client, message: Message):
                 f"ɪ ᴀᴍ **{bot_name}**, ʏᴏᴜʀ sᴍᴀʀᴛ **ᴄʟᴏɴᴇᴅ ᴀɪ ɢɪʀʟғʀɪᴇɴᴅ & ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴ ʙᴏᴛ**! ✨\n\n"
                 f"• **ᴄᴏᴍᴍᴀɴᴅs:** `/help`, `/chatbot on`, `/reactions on`"
             )
-            return await message.reply_text(text, reply_markup=btn)
+            await message.reply_text(text, reply_markup=btn)
+            continue
 
         await add_served_cuser(bot_info.id, member.id)
         btn = InlineKeyboardMarkup([
@@ -142,7 +143,7 @@ async def new_member_welcome(client: Client, message: Message):
         if user_photo:
             try:
                 await message.reply_photo(photo=user_photo, caption=text, reply_markup=btn)
-                return
+                continue
             except Exception:
                 pass
 
@@ -160,7 +161,7 @@ async def member_left_goodbye(client: Client, message: Message):
         return
 
     left_user = message.left_chat_member
-    if left_user:
+    if left_user and not left_user.is_bot:
         try:
             await message.reply_text(f"🥺 **Alvida {left_user.mention}!** Apna khayal rakhna aur jaldi wapas aana ji! 🌸👋")
         except Exception:

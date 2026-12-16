@@ -21,10 +21,10 @@ Kaise kaam karta hai?
 """
 
 import asyncio
-import speedtest
 from pyrogram import filters
 from pyrogram.types import Message
-from nexichat import nexichat
+from config import OWNER_ID
+from nexichat import nexichat, SUDOERS
 
 server_result_template = (
     "✯ sᴩᴇᴇᴅᴛᴇsᴛ ʀᴇsᴜʟᴛs ✯\n\n"
@@ -40,6 +40,10 @@ server_result_template = (
 )
 
 def run_speedtest():
+    try:
+        import speedtest
+    except ImportError as exc:
+        raise RuntimeError("`speedtest-cli` package installed nahi hai (`pip install speedtest-cli`).") from exc
     test = speedtest.Speedtest()
     test.get_best_server()
     test.download()
@@ -53,11 +57,11 @@ def run_speedtest():
     results["share"] = share_link
     return results
 
-@nexichat.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]))
+@nexichat.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def speedtest_function(client, message: Message):
     m = await message.reply_text("ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅ...")
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, run_speedtest)
 
         output = server_result_template.format(

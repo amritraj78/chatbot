@@ -241,11 +241,55 @@ async def log_sticker_to_telegram(client: Optional[Client], sticker_file_id: str
     await send_to_telegram_db(client, text, sticker_file_id=sticker_file_id)
 
 
+def _strip_header_md(val: str) -> str:
+    """Strip only leading closing bold markers left after splitting '**Field:** value'."""
+    s = val.strip()
+    if s.startswith("**"):
+        s = s[2:].strip()
+    return s
+
+
+def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
+    """Parse structured fields (including multiline values) from logged Telegram DB messages."""
+    parsed = {}
+    current_key = None
+    lines = text.split("\n")
+    for line in lines:
+        line_s = line.strip()
+        if line_s.startswith("━") or line_s.startswith("✦"):
+            current_key = None
+            continue
+        matched_key = None
+        for fname in field_names:
+            # Matches e.g. '❓ **Question:** foo' or 'Question: foo' or 'Q: foo'
+            lower_s = line_s.lower()
+            token = f"{fname.lower()}:"
+            if token in lower_s and (
+                lower_s.startswith(token)
+                or f"**{token}" in lower_s
+                or f" {token}" in lower_s
+            ):
+                matched_key = fname.lower()
+                val = _strip_header_md(line_s.split(":", 1)[1])
+                parsed[matched_key] = val
+                break
+        if matched_key:
+            current_key = matched_key
+        elif current_key and line_s:
+            # Ignore trailing metadata lines
+            if any(m in line_s.lower() for m in ["learned by:", "date:", "bot:"]):
+                current_key = None
+            else:
+                parsed[current_key] = (parsed[current_key] + "\n" + line_s).strip()
+    return parsed
+
+
 async def sync_database_from_telegram(client: Client):
     """
     Synchronizes memories from Telegram Database group & channel into RAM:
     Restores Q&A cache, word replies, stickers, and served users/chats.
-    Guarantees persistence and collective intelligence across all cloned and main bots!
+    Note: Telegram Bot API forbids bot accounts from calling get_chat_history;
+    if an active ID Clone userbot is running, it is used automatically.
     """
     if not client:
         return
@@ -253,6 +297,25 @@ async def sync_database_from_telegram(client: Client):
     from nexichat.database.chatbot import save_qa_pair, save_chat_reply, save_sticker
     from nexichat.database.users import add_served_user
     from nexichat.database.chats import add_served_chat
+
+    # Telegram forbids bot accounts from calling messages.getHistory (BOT_METHOD_INVALID).
+    # Keep test mocks working (MagicMock.me.is_bot is not a bool instance).
+    sync_client = client
+    me = getattr(client, "me", None)
+    if me is not None and isinstance(getattr(me, "is_bot", None), bool) and me.is_bot:
+        userbot_fallback = None
+        try:
+            from nexichat.modules.clone import USER_CLONES
+            for uc in USER_CLONES.values():
+                if getattr(uc, "is_connected", False):
+                    userbot_fallback = uc
+                    break
+        except Exception:
+            pass
+        if userbot_fallback is None:
+            logger.debug("Telegram Cloud DB history sync skipped: Bot accounts cannot call get_chat_history without an active userbot session.")
+            return
+        sync_client = userbot_fallback
 
     qa_count = 0
     replies_count = 0
@@ -269,7 +332,7 @@ async def sync_database_from_telegram(client: Client):
             else:
                 chat_target = target_clean
 
-            async for msg in client.get_chat_history(chat_target, limit=200):
+            async for msg in sync_client.get_chat_history(chat_target, limit=200):
                 # 1. Stickers
                 if msg.sticker:
                     await save_sticker(msg.sticker.file_id, client=None)
@@ -281,59 +344,37 @@ async def sync_database_from_telegram(client: Client):
 
                     # Standard #QA_LEARNED format
                     if "#qa_learned" in text_lower:
-                        q_match = None
-                        a_match = None
-                        for line in msg.text.split("\n"):
-                            line_s = line.strip()
-                            if "question:" in line_s.lower():
-                                q_match = line_s.split(":", 1)[1].replace("**", "").strip()
-                            elif "answer:" in line_s.lower():
-                                a_match = line_s.split(":", 1)[1].replace("**", "").strip()
+                        fields = _parse_multiline_fields(msg.text, ["question", "answer"])
+                        q_match = fields.get("question")
+                        a_match = fields.get("answer")
                         if q_match and a_match:
                             await save_qa_pair(q_match, a_match, client=None)
                             qa_count += 1
 
                     # Standard #REPLY_LEARNED format
                     elif "#reply_learned" in text_lower:
-                        w_match = None
-                        t_match = "text"
-                        c_match = None
-                        for line in msg.text.split("\n"):
-                            line_s = line.strip()
-                            if "trigger:" in line_s.lower():
-                                w_match = line_s.split(":", 1)[1].replace("**", "").strip()
-                            elif "type:" in line_s.lower():
-                                t_match = line_s.split(":", 1)[1].replace("**", "").strip()
-                            elif "content:" in line_s.lower():
-                                c_match = line_s.split(":", 1)[1].replace("**", "").strip()
+                        fields = _parse_multiline_fields(msg.text, ["trigger", "type", "content"])
+                        w_match = fields.get("trigger")
+                        t_match = fields.get("type") or "text"
+                        c_match = fields.get("content")
                         if w_match and c_match:
                             await save_chat_reply(w_match, t_match, c_match, client=None)
                             replies_count += 1
 
                     # Manual training pair format (e.g. Q: ... A: ... or Question: ... Answer: ...)
                     elif ("q:" in text_lower or "question:" in text_lower) and ("a:" in text_lower or "answer:" in text_lower):
-                        q_match = None
-                        a_match = None
-                        for line in msg.text.split("\n"):
-                            line_s = line.strip()
-                            if line_s.lower().startswith(("q:", "question:")):
-                                q_match = line_s.split(":", 1)[1].strip()
-                            elif line_s.lower().startswith(("a:", "answer:")):
-                                a_match = line_s.split(":", 1)[1].strip()
+                        fields = _parse_multiline_fields(msg.text, ["q", "question", "a", "answer"])
+                        q_match = fields.get("question") or fields.get("q")
+                        a_match = fields.get("answer") or fields.get("a")
                         if q_match and a_match:
                             await save_qa_pair(q_match, a_match, client=None)
                             qa_count += 1
 
                     # Manual trigger format (Trigger: ... Reply: ...)
                     elif "trigger:" in text_lower and "reply:" in text_lower:
-                        w_match = None
-                        c_match = None
-                        for line in msg.text.split("\n"):
-                            line_s = line.strip()
-                            if line_s.lower().startswith("trigger:"):
-                                w_match = line_s.split(":", 1)[1].strip()
-                            elif line_s.lower().startswith("reply:"):
-                                c_match = line_s.split(":", 1)[1].strip()
+                        fields = _parse_multiline_fields(msg.text, ["trigger", "reply"])
+                        w_match = fields.get("trigger")
+                        c_match = fields.get("reply")
                         if w_match and c_match:
                             await save_chat_reply(w_match, "text", c_match, client=None)
                             replies_count += 1

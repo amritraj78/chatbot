@@ -19,7 +19,16 @@ import random
 import asyncio
 import logging
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+def _dice_max(emoji: str) -> int:
+    if emoji == "🎰":
+        return 64
+    if emoji in ("🏀", "⚽"):
+        return 5
+    return 6
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, ChatType
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
@@ -178,10 +187,11 @@ async def interactive_dice_match(client: Client, message: Message):
     try:
         user_val = message.dice.value if message.dice else None
         
+        max_val = _dice_max(emoji)
         if user_val is None:
             user_dice_msg = await message.reply_dice(emoji=emoji)
             await asyncio.sleep(2.0)
-            user_val = user_dice_msg.dice.value if user_dice_msg.dice else random.randint(1, 6)
+            user_val = user_dice_msg.dice.value if user_dice_msg.dice else random.randint(1, max_val)
         
         await asyncio.sleep(0.8)
         status = await message.reply_text(f"🌸 **Meri baari! Dekhte hain mera kya aata hai...** {emoji}✨")
@@ -189,7 +199,7 @@ async def interactive_dice_match(client: Client, message: Message):
         
         bot_dice_msg = await client.send_dice(chat_id, emoji=emoji)
         await asyncio.sleep(2.2)
-        bot_val = bot_dice_msg.dice.value if bot_dice_msg.dice else random.randint(1, 6)
+        bot_val = bot_dice_msg.dice.value if bot_dice_msg.dice else random.randint(1, _dice_max(emoji))
         
         if user_val > bot_val:
             verdict = f"🎉 **Waah {user_name}! Aap jeet gaye!** 💖\nMera luck thoda kharab tha aaj, hehe! 🙈"
@@ -206,8 +216,9 @@ async def interactive_dice_match(client: Client, message: Message):
         )
     except Exception as e:
         logger.debug(f"Dice match fallback: {e}")
-        u_score = random.randint(1, 6)
-        b_score = random.randint(1, 6)
+        max_val = _dice_max(emoji)
+        u_score = random.randint(1, max_val)
+        b_score = random.randint(1, max_val)
         outcome = "Aap jeet gaye! 🎉" if u_score > b_score else ("Main jeet gayi! 🙈" if b_score > u_score else "Tie ho gaya! 🤝")
         await message.reply_text(
             f"🎲 **Dice Rolled!**\n\n"
@@ -238,7 +249,7 @@ async def couple_command(client: Client, message: Message):
     except Exception:
         pass
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(_IST).strftime("%Y-%m-%d")
     chat_id = message.chat.id
 
     members = []

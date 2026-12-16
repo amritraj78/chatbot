@@ -59,7 +59,7 @@ from nexichat.database.chatbot import (
     get_user_nickname,
     format_api_usage_dashboard
 )
-from nexichat.modules.helpers.media_gen import generate_ai_image
+from nexichat.modules.helpers.media_gen import generate_ai_image, generate_voice_file
 from nexichat.database.chats import add_served_chat
 from nexichat.database.users import add_served_user
 from nexichat.modules.helpers.ai import (
@@ -363,6 +363,7 @@ async def ask_ai_command(client: Client, message: Message):
 
     query = " ".join(message.command[1:]) if len(message.command) > 1 else (message.reply_to_message.text or message.reply_to_message.caption)
     user_name = message.from_user.first_name if message.from_user else "Friend"
+    user_id = message.from_user.id if message.from_user else None
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -370,7 +371,7 @@ async def ask_ai_command(client: Client, message: Message):
         pass
     status_msg = await message.reply_text("✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
 
-    response = await generate_conversational_response(query, user_name, is_question_mode=True, client=client)
+    response = await generate_conversational_response(query, user_name, is_question_mode=True, client=client, user_id=user_id)
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -461,7 +462,7 @@ async def draw_command(client: Client, message: Message):
         pass
     status_msg = await message.reply_text("🎨 **ɢᴇɴᴇʀᴀᴛɪɴɢ ʏᴏᴜʀ ᴀɪ ᴀʀᴛ...** ✨\n*Please wait 5-10 seconds...* ⏳")
 
-    img_path = generate_ai_image(prompt)
+    img_path = await asyncio.to_thread(generate_ai_image, prompt)
     if not img_path or not os.path.exists(img_path):
         return await status_msg.edit_text("❌ Image generate nahi ho payi ji, please dusra prompt try karein!")
 
@@ -483,6 +484,43 @@ async def draw_command(client: Client, message: Message):
         if img_path and os.path.exists(img_path):
             try:
                 os.remove(img_path)
+            except Exception:
+                pass
+
+
+@nexichat.on_message(filters.command(["voice", "tts", "speak"]))
+async def voice_command(client: Client, message: Message):
+    """Generate a sweet girl voice note (.mp3) from text."""
+    if len(message.command) < 2 and not (message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption)):
+        return await message.reply_text(
+            "🎤 **Usage:** `/voice <your text>` or reply to a message with `/voice`\n\n"
+            "**Example:** `/voice Namaste ji, kaise ho aap?`"
+        )
+
+    text = " ".join(message.command[1:]) if len(message.command) > 1 else (message.reply_to_message.text or message.reply_to_message.caption)
+    try:
+        await client.send_chat_action(message.chat.id, ChatAction.RECORD_AUDIO)
+    except Exception:
+        pass
+    status_msg = await message.reply_text("🎤 **ʀᴇᴄᴏʀᴅɪɴɢ ᴠᴏɪᴄᴇ ɴᴏᴛᴇ...** 🌸")
+
+    voice_path = await asyncio.to_thread(generate_voice_file, text)
+    if not voice_path or not os.path.exists(voice_path):
+        return await status_msg.edit_text("❌ Voice note generate nahi ho paya ji, please thodi der baad try karein!")
+
+    try:
+        await message.reply_voice(
+            voice=voice_path,
+            caption=f"🎤 *Anshika Voice Note* 🌸",
+        )
+        await status_msg.delete()
+    except Exception as e:
+        logger.error(f"Failed to send voice note: {e}")
+        await status_msg.edit_text("❌ Voice note send nahi ho saka ji!")
+    finally:
+        if voice_path and os.path.exists(voice_path):
+            try:
+                os.remove(voice_path)
             except Exception:
                 pass
 
@@ -616,30 +654,31 @@ async def auto_chatbot_listener(client: Client, message: Message):
     else:
         await add_served_chat(chat_id, client=client, chat=message.chat)
 
-    # Clean expired blocks and stale message counts to eliminate memory leaks
-    _blocklist = {uid: t for uid, t in _blocklist.items() if t > current_time}
+    # Clean expired blocks and stale message counts per (chat_id, user_id)
+    flood_key = (chat_id, user_id)
+    _blocklist = {k: t for k, t in _blocklist.items() if t > current_time}
     if len(_message_counts) > 200:
         _message_counts = {
-            uid: data for uid, data in _message_counts.items()
+            k: data for k, data in _message_counts.items()
             if (current_time - data["last_time"]).total_seconds() < 20
         }
-    if user_id in _blocklist:
+    if flood_key in _blocklist:
         return
 
     # Anti-spam flood check: Max 15 in private chats, 7 in groups per 10s
     flood_threshold = 15 if message.chat.type == ChatType.PRIVATE else 7
-    if user_id not in _message_counts:
-        _message_counts[user_id] = {"count": 1, "last_time": current_time}
+    if flood_key not in _message_counts:
+        _message_counts[flood_key] = {"count": 1, "last_time": current_time}
     else:
-        diff = (current_time - _message_counts[user_id]["last_time"]).total_seconds()
+        diff = (current_time - _message_counts[flood_key]["last_time"]).total_seconds()
         if diff <= 10:
-            _message_counts[user_id]["count"] += 1
+            _message_counts[flood_key]["count"] += 1
         else:
-            _message_counts[user_id] = {"count": 1, "last_time": current_time}
+            _message_counts[flood_key] = {"count": 1, "last_time": current_time}
 
-        if _message_counts[user_id]["count"] >= flood_threshold:
-            _blocklist[user_id] = current_time + timedelta(seconds=8)
-            _message_counts.pop(user_id, None)
+        if _message_counts[flood_key]["count"] >= flood_threshold:
+            _blocklist[flood_key] = current_time + timedelta(seconds=8)
+            _message_counts.pop(flood_key, None)
             await message.reply_text(
                 f"⚠️ Arey {message.from_user.mention}! Thoda sa aaram se na please! 🙈\n"
                 "Anshika thak jayegi! Thoda ruk ke baat karo na! 🌸✨",
@@ -688,12 +727,11 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
 
     # ========================================================
-    # 1. HANDLE STICKERS (Sticker ka reply sticker se)
+    # 1. HANDLE STICKERS (Sticker ka reply sticker se, per-bot file_id scope)
     # ========================================================
     if message.sticker:
-        # Learn sticker in RAM, MongoDB, and Telegram DB!
-        await save_sticker(message.sticker.file_id, client=client)
-        reply_stk = get_random_sticker(fallback=message.sticker.file_id)
+        reply_stk = get_random_sticker(fallback=message.sticker.file_id, bot_id=bot_id, exclude_file_id=message.sticker.file_id)
+        await save_sticker(message.sticker.file_id, client=client, bot_id=bot_id)
         await asyncio.sleep(random.uniform(2.0, 3.5))
         await mark_as_read(client, message)
         if reply_stk:
@@ -715,8 +753,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # 2. HANDLE VOICE NOTES & AUDIO (Reply with Text Message)
     # ========================================================
     if message.voice or message.audio:
-        await asyncio.sleep(random.uniform(2.5, 4.0))
-        await mark_as_read(client, message)
         await send_natural_chat_reply(client, message, get_voice_reply())
         return
 
@@ -724,8 +760,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # 3. HANDLE PHOTOS
     # ========================================================
     if message.photo:
-        await asyncio.sleep(random.uniform(2.5, 4.0))
-        await mark_as_read(client, message)
         if message.caption and len(message.caption.strip()) > 1:
             caption_reply = await generate_conversational_response(message.caption.strip(), user_name, is_question_mode=True, client=client, user_id=user_id)
             await send_natural_chat_reply(client, message, caption_reply)
@@ -737,8 +771,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # 4. HANDLE VIDEOS
     # ========================================================
     if message.video:
-        await asyncio.sleep(random.uniform(3.0, 4.5))
-        await mark_as_read(client, message)
         await send_natural_chat_reply(client, message, get_video_reply())
         return
 
@@ -746,8 +778,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # 5. HANDLE ANIMATIONS / GIFS
     # ========================================================
     if message.animation:
-        await asyncio.sleep(random.uniform(2.0, 3.5))
-        await mark_as_read(client, message)
         await send_natural_chat_reply(client, message, get_animation_reply())
         return
 

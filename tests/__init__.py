@@ -9,7 +9,7 @@ MOCK_MODULES = [
     "pyrogram.errors.exceptions.bad_request_400",
     "uvloop", "Abg", "flask", "speedtest", "psutil",
     "requests", "requests.adapters",
-    "urllib3", "urllib3.util", "urllib3.util.retry"
+    "urllib3", "urllib3.util", "urllib3.util.retry",
 ]
 
 for mod_name in MOCK_MODULES:
@@ -18,6 +18,29 @@ for mod_name in MOCK_MODULES:
         m.on_message = MagicMock(return_value=lambda f: f)
         m.on_callback_query = MagicMock(return_value=lambda f: f)
         sys.modules[mod_name] = m
+
+if "instagram_private_api" not in sys.modules:
+    ig_mod = MagicMock()
+    class _IgBaseClient:
+        def __init__(self, *args, **kwargs):
+            pass
+    class _IgClientError(Exception):
+        pass
+    class _IgClientLoginRequiredError(_IgClientError):
+        pass
+    class _IgClientCookieExpiredError(_IgClientError):
+        pass
+    class _IgClientCheckpointRequiredError(_IgClientError):
+        pass
+    class _IgClientChallengeRequiredError(_IgClientError):
+        pass
+    ig_mod.Client = _IgBaseClient
+    ig_mod.ClientError = _IgClientError
+    ig_mod.ClientLoginRequiredError = _IgClientLoginRequiredError
+    ig_mod.ClientCookieExpiredError = _IgClientCookieExpiredError
+    ig_mod.ClientCheckpointRequiredError = _IgClientCheckpointRequiredError
+    ig_mod.ClientChallengeRequiredError = _IgClientChallengeRequiredError
+    sys.modules["instagram_private_api"] = ig_mod
 
 # Configure pyrogram enums mock defaults
 pyro_enums = sys.modules["pyrogram.enums"]
@@ -39,7 +62,40 @@ if not hasattr(pyro_enums, "ChatMemberStatus") or isinstance(pyro_enums.ChatMemb
 if not hasattr(pyro_enums, "ChatAction") or isinstance(pyro_enums.ChatAction, MagicMock):
     class MockChatAction:
         TYPING = "typing"
+        RECORD_AUDIO = "record_audio"
+        UPLOAD_PHOTO = "upload_photo"
+        CHOOSE_STICKER = "choose_sticker"
     pyro_enums.ChatAction = MockChatAction
+
+pyro_mod = sys.modules["pyrogram"]
+if isinstance(getattr(pyro_mod, "StopPropagation", None), MagicMock):
+    class _StopPropagation(Exception):
+        pass
+    pyro_mod.StopPropagation = _StopPropagation
+if isinstance(getattr(pyro_mod, "ContinuePropagation", None), MagicMock):
+    class _ContinuePropagation(Exception):
+        pass
+    pyro_mod.ContinuePropagation = _ContinuePropagation
+
+pyro_errors = sys.modules["pyrogram.errors"]
+if isinstance(pyro_errors, MagicMock):
+    class _PyroRPCError(Exception):
+        pass
+    class _PyroFloodWait(_PyroRPCError):
+        def __init__(self, value=1):
+            self.value = value
+            super().__init__(f"FloodWait {value}")
+    for _err_name in (
+        "ChatAdminRequired", "UserNotParticipant", "ChatWriteForbidden",
+        "PeerIdInvalid", "UserIsBlocked", "InputUserDeactivated",
+        "MessageNotModified", "ChatForwardsRestricted", "Forbidden", "BadRequest",
+    ):
+        if isinstance(getattr(pyro_errors, _err_name, None), MagicMock):
+            setattr(pyro_errors, _err_name, type(_err_name, (_PyroRPCError,), {}))
+    if isinstance(getattr(pyro_errors, "RPCError", None), MagicMock):
+        pyro_errors.RPCError = _PyroRPCError
+    if isinstance(getattr(pyro_errors, "FloodWait", None), MagicMock):
+        pyro_errors.FloodWait = _PyroFloodWait
 
 if not hasattr(pyro_enums, "MessageEntityType") or isinstance(pyro_enums.MessageEntityType, MagicMock):
     class MockMessageEntityType:

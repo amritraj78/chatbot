@@ -236,7 +236,10 @@ class TestInstagramBot(unittest.TestCase):
                 ]
             }
         }
-        mock_client.get_inbox_threads.side_effect = [empty_inbox, own_msg_inbox, own_msg_inbox]
+        inbox_calls = [empty_inbox]
+        mock_client.get_inbox_threads.side_effect = (
+            lambda *args, **kwargs: inbox_calls.pop(0) if inbox_calls else own_msg_inbox
+        )
         mock_client.send_direct_text = MagicMock()
         userbot.client = mock_client
 
@@ -248,6 +251,7 @@ class TestInstagramBot(unittest.TestCase):
             await worker_task
 
         self.loop.run_until_complete(run_test())
+        mock_client.send_direct_text.assert_not_called()
 
     @patch("nexichat.core.instagram_bot.config")
     def test_start_instagram_bot_when_disabled(self, mock_config):

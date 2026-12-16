@@ -88,22 +88,22 @@ async def anony_boot():
         except Exception:
             LOGGER.info(f"@{nexichat.username} Started. (Tip: Send /start from owner account {OWNER_ID} to enable private alerts).")
 
-        asyncio.create_task(restart_bots())
-        asyncio.create_task(restart_user_clones())
-        await load_clone_owners()
-
     except Exception as ex:
         diag = explain_telegram_login_error(ex)
         LOGGER.error(diag)
         return
 
-    # 4. Load All Command Modules Dynamically
+    # 4. Load All Command Modules Dynamically before restarting clones
     for all_module in ALL_MODULES:
         try:
             importlib.import_module("nexichat.modules." + all_module)
             LOGGER.info(f"📦 Successfully imported : {all_module}")
         except Exception as err:
             LOGGER.error(f"❌ Failed to load module '{all_module}': {err}", exc_info=True)
+
+    await load_clone_owners()
+    asyncio.create_task(restart_bots())
+    asyncio.create_task(restart_user_clones())
 
     # 5. Restore & Sync Database from Telegram Cloud & Initialize DB Indexes
     try:

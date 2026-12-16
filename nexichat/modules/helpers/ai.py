@@ -358,15 +358,7 @@ GIRL_KNOWLEDGE_BASE = [
             "Hindu hoon ji main! Ap batao na apke baare mein? ✨",
         ]
     ),
-    # Today's festival / "aaj kya hai"
-    (
-        r"\b(aaj\s+kya\s+hai|aaj\s+konsa\s+din|aaj\s+konsa\s+festival|aaj\s+konsa\s+tyohar|aaj\s+kya\s+h|today\s+which\s+festival|kya\s+hai\s+aaj)\b",
-        [
-            "Arey aaj toh Diwali hai ji! 🪔✨ Happy Diwali apko aur apki family ko! Diyas jalaye apne?",
-            "Arey aaj Deepawali hai na ji! 🪔 Happy Diwali! Kitni sweets khayi apne aaj? Hehe 🌸",
-            "Aaj toh roshniyon ka tyohar Diwali hai ji! 🪔✨ Happy Diwali! Apka kya plan hai aaj?",
-        ]
-    ),
+    # Today's festival / "aaj kya hai" handled dynamically by _get_today_festival_reply()
     # Happy Diwali greetings
     (
         r"\b(happy\s+diwali|diwali\s+ki\s+badhai|subh\s+diwali|deepawali\s+mubarak|shubh\s+deepawali|diwali\s+mubarak)\b",
@@ -641,7 +633,20 @@ GIRL_FALLBACK_REPLIES = [
 
 
 
-# In-memory user preferences
+def _get_today_festival_reply() -> str:
+    """Return an accurate IST date/festival response for 'aaj kya hai' queries."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(ist)
+    today_key = now_ist.strftime("%Y-%m-%d")
+    fest = INDIAN_FESTIVALS_MAP.get(today_key)
+    if fest:
+        return f"Arey aaj toh {fest} hai ji! Apka kya plan hai aaj? 🌸"
+    day_name = now_ist.strftime("%A")
+    date_pretty = now_ist.strftime("%d %B %Y")
+    return f"Arey aaj toh {day_name} ({date_pretty}) hai ji, normal day! Ap batao kya chal raha?"
+
+
+# In-memory user preferences (synced fallback alongside database/chatbot.py)
 _user_nicknames: Dict[int, str] = {}
 
 
@@ -650,7 +655,15 @@ def set_user_nickname(user_id: int, nickname: str) -> None:
 
 
 def get_user_nickname(user_id: int, default: str = "Friend") -> str:
-    return _user_nicknames.get(user_id, default)
+    if user_id in _user_nicknames:
+        return _user_nicknames[user_id]
+    try:
+        from nexichat.database.chatbot import _nicknames_cache
+        if user_id in _nicknames_cache:
+            return _nicknames_cache[user_id]
+    except Exception:
+        pass
+    return default
 
 
 async def fetch_safone_ai(prompt: str, user_name: str = "Friend") -> Optional[str]:
@@ -765,7 +778,15 @@ async def query_pollinations_free_ai(
     try:
         result = await loop.run_in_executor(None, _fetch)
         if result and len(result) > 2 and not is_abusive(result):
-            cleaned = clean_modern_girl_reply(result)
+            low = result.lstrip().lower()
+            if low.startswith("<!doctype") or low.startswith("<html") or low.startswith("{"):
+                return None
+            cleaned = clean_modern_girl_reply(
+                result,
+                max_words=180 if is_question else 15,
+                single_line=not is_question,
+                apply_emoji_moderation=False,
+            )
             if cleaned:
                 return cleaned
     except Exception as e:
@@ -774,8 +795,13 @@ async def query_pollinations_free_ai(
     return None
 
 
-def clean_modern_girl_reply(text: str) -> str:
-    """Sanitize AI output to guarantee ultra-short sweet modern Indian girl tone, no Priya, no bot disclaimers."""
+def clean_modern_girl_reply(
+    text: str,
+    max_words: int = 15,
+    single_line: bool = True,
+    apply_emoji_moderation: bool = True,
+) -> str:
+    """Sanitize AI output to guarantee sweet modern Indian girl tone, no Priya, no bot disclaimers."""
     if not text:
         return "Hii! Aur sunao kya chal raha hai apka?"
     t = re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.DOTALL).strip()
@@ -812,44 +838,50 @@ def clean_modern_girl_reply(text: str) -> str:
     if re.search(r"(?i)\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", t):
         return "Bas badhiya ji! Ap sunao kya chal raha hai?"
 
-    # Enforce 'ap' instead of 'tum' or 'tu' for sweet respectful tone
-    t = re.sub(r"\btum\b", "ap", t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhe\b", "apko", t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhara\b", "apka", t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhari\b", "apki", t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhare\b", "apke", t, flags=re.IGNORECASE)
+    # Enforce 'ap' instead of 'tum' or 'tu' for sweet respectful tone while preserving capitalization
+    def _cap_replace(repl: str):
+        return lambda m: repl.capitalize() if m.group(0)[0].isupper() else repl
+
+    t = re.sub(r"\btum\b", _cap_replace("ap"), t, flags=re.IGNORECASE)
+    t = re.sub(r"\btumhe\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
+    t = re.sub(r"\btumhara\b", _cap_replace("apka"), t, flags=re.IGNORECASE)
+    t = re.sub(r"\btumhari\b", _cap_replace("apki"), t, flags=re.IGNORECASE)
+    t = re.sub(r"\btumhare\b", _cap_replace("apke"), t, flags=re.IGNORECASE)
     t = re.sub(r"\btu bata na\b", "ap batao na", t, flags=re.IGNORECASE)
     t = re.sub(r"\btu sunao\b", "ap sunao", t, flags=re.IGNORECASE)
 
     # Strip formal commas after common greetings
     t = re.sub(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", r"\1 ", t, flags=re.IGNORECASE)
 
-    # Take first non-empty line
-    lines = [line.strip() for line in t.split("\n") if line.strip()]
-    if lines:
-        t = lines[0]
-    
-    # Enforce minimum 3 words (rejects 1-word fragments like "Main", "Bas", "Hn")
+    if single_line:
+        lines = [line.strip() for line in t.split("\n") if line.strip()]
+        if lines:
+            t = lines[0]
+
     words = t.split()
-    if len(words) < 3:
+    if len(words) < 3 and max_words <= 25:
         return random.choice(GIRL_FALLBACK_REPLIES)
 
-    # Enforce strict modern girl brevity (max 15 words)
-    if len(words) > 15:
-        sentences = re.split(r"(?<=[.!?])\s+", t)
-        if sentences and len(sentences[0].split()) <= 15:
-            t = sentences[0]
+    if len(words) > max_words:
+        if single_line:
+            sentences = re.split(r"(?<=[.!?])\s+", t)
+            if sentences and len(sentences[0].split()) <= max_words:
+                t = sentences[0]
+            else:
+                t = " ".join(words[: max(1, max_words - 2)])
         else:
-            t = " ".join(words[:13])
+            t = " ".join(words[:max_words])
 
-    # Strip trailing periods / commas for natural mobile texting
-    t = re.sub(r"\.+$", "", t).strip()
-    t = re.sub(r",+$", "", t).strip()
+    if single_line:
+        t = re.sub(r"\.+$", "", t).strip()
+        t = re.sub(r",+$", "", t).strip()
     t = re.sub(r"!{2,}", "!", t)
 
-    if not t.strip() or len(t.strip().split()) < 3:
+    if not t.strip() or (single_line and len(t.strip().split()) < 3):
         return random.choice(GIRL_FALLBACK_REPLIES)
-    return moderate_emojis(t.strip())
+
+    cleaned = t.strip()
+    return moderate_emojis(cleaned) if (apply_emoji_moderation and single_line) else cleaned
 
 
 async def query_multi_provider_ai(
@@ -862,19 +894,14 @@ async def query_multi_provider_ai(
     """
     High-Speed Free AI Waterfall:
     Uses Pollinations Open-Access Text AI with modern Indian girl persona.
-    Zero Wikipedia or DuckDuckGo search dumps for natural conversation.
     """
-    pollinations_res = await query_pollinations_free_ai(
+    return await query_pollinations_free_ai(
         prompt,
         user_name,
         is_question=is_question,
         context_history=context_history,
         vivid_context=vivid_context
     )
-    if pollinations_res:
-        return clean_modern_girl_reply(pollinations_res)
-
-    return None
 
 
 async def query_groq_api(
@@ -882,11 +909,12 @@ async def query_groq_api(
     user_name: str = "Friend",
     context_history: Optional[List[Dict[str, str]]] = None,
     vivid_context: Optional[str] = None,
-    client: Optional[Any] = None
+    client: Optional[Any] = None,
+    is_question_mode: bool = False,
+    rate_limit_tracker: Optional[Dict[str, bool]] = None,
 ) -> Optional[str]:
     """
-    Ultra-Fast Groq AI Engine (0.3s speed) with automatic multi-key failover.
-    Iterates through config.GROQ_API_KEYS. If key 1 hits 429/quota, fails over to key 2 immediately.
+    Ultra-Fast Groq AI Engine with automatic multi-key and model failover.
     """
     keys = getattr(config, "GROQ_API_KEYS", [])
     if not keys:
@@ -896,8 +924,10 @@ async def query_groq_api(
     if not keys:
         return None
 
-    models = ["qwen/qwen3.8-27b"]
+    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b", "qwen/qwen3.8-27b"]
     system_prompt = get_base_system_prompt(vivid_context)
+    if is_question_mode:
+        system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
@@ -924,14 +954,14 @@ async def query_groq_api(
                 "model": model,
                 "messages": messages,
                 "temperature": 0.75,
-                "max_tokens": 75
+                "max_tokens": 250 if is_question_mode else 85
             }
             def _fetch(m_payload=dict(payload), m_headers=headers):
                 return _ai_session.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     json=m_payload,
                     headers=m_headers,
-                    timeout=5
+                    timeout=6
                 )
             try:
                 resp = await loop.run_in_executor(None, _fetch)
@@ -942,10 +972,17 @@ async def query_groq_api(
                         msg_obj = choices[0].get("message", {})
                         content = (msg_obj.get("content") or "").strip()
                         if content and len(content) > 1 and not is_abusive(content):
-                            cleaned = clean_modern_girl_reply(content)
+                            cleaned = clean_modern_girl_reply(
+                                content,
+                                max_words=180 if is_question_mode else 15,
+                                single_line=not is_question_mode,
+                                apply_emoji_moderation=False,
+                            )
                             if cleaned:
                                 return cleaned
                 elif resp.status_code == 429:
+                    if rate_limit_tracker is not None:
+                        rate_limit_tracker["hit"] = True
                     retry_after = 60.0
                     try:
                         ra = resp.headers.get("retry-after")
@@ -962,12 +999,12 @@ async def query_groq_api(
                         reason=f"Rate limit reached (HTTP 429, cooling down {int(retry_after)}s)",
                         client=client
                     ))
-                    break  # Fail over to next key
+                    break
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Groq API key #{idx + 1} unauthorized (HTTP {resp.status_code}), cooling down for 24h...")
                     break
-                elif resp.status_code == 404:
+                elif resp.status_code in [400, 404]:
                     continue
                 else:
                     logger.debug(f"Groq API ({model}) returned {resp.status_code}")
@@ -982,11 +1019,12 @@ async def query_gemini_api(
     user_name: str = "Friend",
     context_history: Optional[List[Dict[str, str]]] = None,
     vivid_context: Optional[str] = None,
-    client: Optional[Any] = None
+    client: Optional[Any] = None,
+    is_question_mode: bool = False,
+    rate_limit_tracker: Optional[Dict[str, bool]] = None,
 ) -> Optional[str]:
     """
-    Google Gemini API with automatic multi-key failover.
-    Iterates through config.GEMINI_API_KEYS. If key 1 hits 429/quota, fails over to key 2 immediately.
+    Google Gemini API with automatic multi-key failover and thinkingBudget=0 optimization.
     """
     keys = getattr(config, "GEMINI_API_KEYS", [])
     if not keys:
@@ -996,8 +1034,10 @@ async def query_gemini_api(
     if not keys:
         return None
 
-    gemini_models = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    gemini_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
     system_instruction_text = get_base_system_prompt(vivid_context)
+    if is_question_mode:
+        system_instruction_text += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
     contents = []
     if context_history:
@@ -1020,16 +1060,10 @@ async def query_gemini_api(
     else:
         contents.append({"role": "user", "parts": [{"text": prompt.strip()}]})
 
-    payload = {
-        "system_instruction": {
-            "parts": [{"text": system_instruction_text}]
-        },
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.75,
-            "maxOutputTokens": 60,
-            "topP": 0.9
-        }
+    base_gen_cfg = {
+        "temperature": 0.75,
+        "maxOutputTokens": 250 if is_question_mode else 100,
+        "topP": 0.9,
     }
 
     loop = asyncio.get_running_loop()
@@ -1038,15 +1072,31 @@ async def query_gemini_api(
             continue
         for model in gemini_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            def _fetch(m_url=url):
+            gen_cfg = dict(base_gen_cfg)
+            if "2.0" not in model:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload = {
+                "system_instruction": {"parts": [{"text": system_instruction_text}]},
+                "contents": contents,
+                "generationConfig": gen_cfg,
+            }
+
+            def _fetch(m_url=url, m_payload=payload):
                 return _ai_session.post(
                     m_url,
-                    json=payload,
+                    json=m_payload,
                     headers={"Content-Type": "application/json"},
                     timeout=6
                 )
             try:
                 resp = await loop.run_in_executor(None, _fetch)
+                if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                    # Fallback if a specific Gemini model rejects thinkingConfig
+                    no_think_payload = dict(payload, generationConfig=dict(base_gen_cfg))
+                    resp = await loop.run_in_executor(None, lambda m_url=url, mp=no_think_payload: _ai_session.post(
+                        m_url, json=mp, headers={"Content-Type": "application/json"}, timeout=6
+                    ))
+
                 if resp.status_code == 200:
                     data = resp.json()
                     candidates = data.get("candidates", [])
@@ -1055,10 +1105,17 @@ async def query_gemini_api(
                         if parts:
                             text = parts[0].get("text", "")
                             if text and len(text.strip()) > 1 and not is_abusive(text):
-                                cleaned = clean_modern_girl_reply(text)
+                                cleaned = clean_modern_girl_reply(
+                                    text,
+                                    max_words=180 if is_question_mode else 15,
+                                    single_line=not is_question_mode,
+                                    apply_emoji_moderation=False,
+                                )
                                 if cleaned:
                                     return cleaned
                 elif resp.status_code == 429:
+                    if rate_limit_tracker is not None:
+                        rate_limit_tracker["hit"] = True
                     set_key_cooldown(api_key, 60.0)
                     logger.warning(f"Gemini API key #{idx + 1} quota reached (429), cooling down for 60s...")
                     next_target = f"Gemini Key #{idx + 2}" if (idx + 1 < len(keys)) else "Offline Learned Database"
@@ -1068,11 +1125,11 @@ async def query_gemini_api(
                         reason="Rate limit reached (HTTP 429, cooling down 60s)",
                         client=client
                     ))
-                    break  # Fail over to next key
+                    break
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Gemini API key #{idx + 1} unauthorized (HTTP {resp.status_code}), skipping for 24h...")
-                    break  # Skip to next key immediately
+                    break
                 elif resp.status_code == 404:
                     continue
                 else:
@@ -1088,16 +1145,20 @@ async def query_nvidia_api(
     user_name: str = "Friend",
     context_history: Optional[List[Dict[str, str]]] = None,
     vivid_context: Optional[str] = None,
-    client: Optional[Any] = None
+    client: Optional[Any] = None,
+    is_question_mode: bool = False,
+    rate_limit_tracker: Optional[Dict[str, bool]] = None,
 ) -> Optional[str]:
     """
-    NVIDIA NIM API failover integration using nemotron reasoning model.
+    NVIDIA NIM API failover integration.
     """
     api_key = getattr(config, "NVIDIA_API_KEY", None)
     if not api_key or is_key_cooling_down(api_key):
         return None
 
     system_prompt = get_base_system_prompt(vivid_context)
+    if is_question_mode:
+        system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
@@ -1126,7 +1187,7 @@ async def query_nvidia_api(
             "model": model,
             "messages": messages,
             "temperature": 0.75,
-            "max_tokens": 100
+            "max_tokens": 250 if is_question_mode else 100
         }
         def _fetch(m_payload=dict(payload)):
             return _ai_session.post(
@@ -1144,10 +1205,17 @@ async def query_nvidia_api(
                     msg = choices[0].get("message", {})
                     content = msg.get("content")
                     if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
-                        cleaned = clean_modern_girl_reply(str(content))
+                        cleaned = clean_modern_girl_reply(
+                            str(content),
+                            max_words=180 if is_question_mode else 15,
+                            single_line=not is_question_mode,
+                            apply_emoji_moderation=False,
+                        )
                         if cleaned:
                             return cleaned
             elif resp.status_code == 429:
+                if rate_limit_tracker is not None:
+                    rate_limit_tracker["hit"] = True
                 set_key_cooldown(api_key, 60.0)
                 logger.warning("NVIDIA NIM API quota reached (429), cooling down for 60s...")
                 asyncio.create_task(notify_owner_api_switch(
@@ -1360,6 +1428,16 @@ async def notify_owner_api_exhausted(client: Optional[Any] = None) -> None:
         logger.debug(f"Failed to alert owner about API quota: {e}")
 
 
+def _is_cacheable_qa(query_clean: str) -> bool:
+    """Only cache non-personal general Q&A queries so private DM context doesn't pollute global DB."""
+    if not query_clean or len(query_clean.split()) < 3:
+        return False
+    personal_markers = (
+        r"\b(mera|meri|mere|my|mine|i|me|main|mai|mujhe|mujhko|apna|apne|apni|kal|aaj|parso|kyu|kyun)\b"
+    )
+    return not bool(re.search(personal_markers, query_clean, re.IGNORECASE))
+
+
 async def generate_conversational_response(
     user_text: str,
     user_name: str = "Friend",
@@ -1370,20 +1448,36 @@ async def generate_conversational_response(
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
     1. Multi-turn dialogue context integration
-    2. Language detection (Hindi, English, Hinglish)
+    2. Language detection (Hindi, English, Hinglish, Telugu)
     3. Anti-abuse filter -> Polite refusal
-    4. Q&A Memory Cache (Learned from Telegram DB & previous conversations)
-    5. Math calculation solver
-    6. Ultra-fast Groq LPU AI (Qwen/Llama)
-    7. Google Gemini API (if key configured)
-    8. Free Open-Access Text AI (Pollinations Free AI - 100% free)
-    9. Core Anshika Knowledge Base & Fallbacks (Zero voice notes, zero search dumps)
+    4. Math calculation solver & Dynamic IST festival replies
+    5. Core Anshika Knowledge Base (zero-cost fast path for greetings/identity)
+    6. Groq / Gemini / NVIDIA / Free Open-Access AI (with thinkingBudget=0)
+    7. Q&A Memory Cache & DB fallback
     """
     cleaned = user_text.strip().lower()
     lang = detect_language(user_text)
 
+    if user_id and (not user_name or user_name == "Friend"):
+        try:
+            from nexichat.database.chatbot import get_user_nickname as db_get_nick
+            db_nick = await db_get_nick(user_id)
+            if db_nick:
+                user_name = db_nick
+            else:
+                local_nick = get_user_nickname(user_id, "")
+                if local_nick:
+                    user_name = local_nick
+        except Exception:
+            pass
+
     async def _finalize(reply_str: str) -> str:
-        reply_str = clean_modern_girl_reply(reply_str)
+        reply_str = clean_modern_girl_reply(
+            reply_str,
+            max_words=180 if is_question_mode else 25,
+            single_line=not is_question_mode,
+            apply_emoji_moderation=True,
+        )
         if user_id:
             try:
                 await save_dm_message(user_id, "user", user_text, user_name=user_name)
@@ -1413,24 +1507,35 @@ async def generate_conversational_response(
     if is_abusive(cleaned):
         return get_abuse_refusal()
 
-    # 2. Math calculation
-    math_match = re.fullmatch(r"(\d+)\s*([\+\-\*\/])\s*(\d+)", cleaned)
+    # 2. Math calculation (supports ints, decimals, negative numbers)
+    math_match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([\+\-\*\/])\s*(-?\d+(?:\.\d+)?)\s*", cleaned)
     if math_match:
         try:
-            n1 = int(math_match.group(1))
+            n1 = float(math_match.group(1))
             op = math_match.group(2)
-            n2 = int(math_match.group(3))
-            if op == '+': ans = n1 + n2
-            elif op == '-': ans = n1 - n2
-            elif op == '*': ans = n1 * n2
-            elif op == '/': ans = "Zero se divide nahi kar sakte ji! 🙈" if n2 == 0 else round(n1 / n2, 2)
-            res = f"Haanji! Maine hisab laga liya: `{n1} {op} {n2} = {ans}` hota hai ji! 🔢✨"
-            await save_qa_pair(cleaned, res, client=client)
+            n2 = float(math_match.group(3))
+            n1_disp = int(n1) if n1.is_integer() else n1
+            n2_disp = int(n2) if n2.is_integer() else n2
+            if op == '+':
+                ans = n1 + n2
+            elif op == '-':
+                ans = n1 - n2
+            elif op == '*':
+                ans = n1 * n2
+            elif op == '/':
+                ans = "Zero se divide nahi kar sakte ji! 🙈" if n2 == 0 else round(n1 / n2, 2)
+            if isinstance(ans, float) and ans.is_integer():
+                ans = int(ans)
+            res = f"Haanji! Maine hisab laga liya: `{n1_disp} {op} {n2_disp} = {ans}` hota hai ji! 🔢✨"
             return await _finalize(res)
         except Exception:
             pass
 
-    # 3. Userbot / ID Clone check: Real girl persona, NEVER reveal owner/bot identity!
+    # 3. Dynamic IST date / today's festival check
+    if re.search(r"\b(aaj\s+kya\s+hai|aaj\s+konsa\s+din|aaj\s+konsa\s+festival|aaj\s+konsa\s+tyohar|aaj\s+kya\s+h|today\s+which\s+festival|kya\s+hai\s+aaj)\b", cleaned):
+        return await _finalize(_get_today_festival_reply())
+
+    # 4. Userbot / ID Clone check: Real girl persona, NEVER reveal owner/bot identity!
     is_userbot = bool(client and hasattr(client, "me") and client.me and not client.me.is_bot)
     if is_userbot:
         if re.search(r"\b(owner|creator|boss|admin|kisne banaya|who made you|developer)\b", cleaned):
@@ -1443,26 +1548,30 @@ async def generate_conversational_response(
 
         if re.search(r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|identity|what is your name)\b", cleaned):
             userbot_id_replies = [
-                "Mera naam Anshika hai! Main Chamoli, Uttarakhand se hoon aur Class 12 mein padhti hoon... apka kya naam hai? 😊🌸",
-                "Hii! Main Anshika hoon, Uttarakhand se! Bas thodi der padhai se break liya tha... ap batao kaise ho? ✨",
-                "Anshika bolte hain mujhe! Class 12 ki student hoon Chamoli se... ap kahan se ho? 🏔️😊",
+                "Mera naam Anshika hai! Main Chamoli se hoon, apka kya naam hai? 😊🌸",
+                "Hii! Main Anshika hoon, Uttarakhand se! Ap batao kaise ho? ✨",
+                "Anshika bolte hain mujhe! Class 12 student hoon, ap kahan se ho? 🏔️😊",
             ]
             return await _finalize(random.choice(userbot_id_replies))
 
         if re.search(r"\b(insta|instagram|snap|snapchat|social\s*media)\b", cleaned):
             userbot_social_replies = [
-                "Hehe main abhi kisi ko insta ya snap nahi deti, pehle ache dost toh bano! 🙈🌸",
-                "Social media thoda private rakhti hoon ji, filhal yahi Telegram pe baat karte hain na! ✨",
+                "Hehe main abhi insta ya snap nahi deti, pehle ache dost toh bano! 🙈🌸",
+                "Social media thoda private rakhti hoon ji, yahi Telegram pe baat karo na! ✨",
             ]
             return await _finalize(random.choice(userbot_social_replies))
 
-    # 4. Fetch vivid memory context & persistent DM dialogue history
+    # 5. Fast local Knowledge Base match for simple greetings/identity (saves API quota & latency)
+    if not is_question_mode and len(cleaned.split()) <= 8:
+        for pattern, responses in GIRL_KNOWLEDGE_BASE:
+            if re.search(pattern, cleaned, re.IGNORECASE):
+                reply = random.choice(responses)
+                return await _finalize(reply.format(user=user_name))
+
+    # 6. Fetch vivid memory context & persistent DM dialogue history
     vivid_context = await format_vivid_user_context(user_id, user_name) if user_id else ""
     user_context = await get_dm_history(user_id, limit=12) if user_id else []
 
-    # =========================================================================
-    # 6. LIVE API WATERFALL & DATABASE FALLBACK
-    # =========================================================================
     mode = await get_chatbot_mode()
 
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
@@ -1482,8 +1591,8 @@ async def generate_conversational_response(
             pass
 
     # If mode is 'auto' or 'api', query live external APIs with SMART DYNAMIC QUOTA ROUTING
+    rate_limit_tracker = {"hit": False}
     if mode != "database":
-        # Check remaining quotas dynamically
         try:
             stats = await get_api_usage_stats()
             groq_left = stats.get("groq_left_pct", 0.0)
@@ -1491,16 +1600,14 @@ async def generate_conversational_response(
         except Exception:
             groq_left, gemini_left = 50.0, 50.0
 
-        has_groq = bool(getattr(config, "GROQ_API_KEYS", None) or getattr(config, "GROQ_API_KEY", None))
-        has_gemini = bool(getattr(config, "GEMINI_API_KEYS", None) or getattr(config, "GEMINI_API_KEY", None))
-
         groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
         gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+        has_groq = any(bool(k) for k in groq_keys)
+        has_gemini = any(bool(k) for k in gemini_keys)
 
         groq_avail = has_groq and any(k and not is_key_cooling_down(k) for k in groq_keys)
         gemini_avail = has_gemini and any(k and not is_key_cooling_down(k) for k in gemini_keys)
 
-        # Smart Quota Balancing: Route to provider with higher remaining % or available status
         if gemini_avail and (not groq_avail or gemini_left >= groq_left):
             smart_order = ["gemini", "groq"]
         elif groq_avail:
@@ -1510,51 +1617,69 @@ async def generate_conversational_response(
 
         for prov in smart_order:
             if prov == "gemini" and has_gemini:
-                gemini_resp = await query_gemini_api(user_text, user_name=user_name, context_history=user_context, vivid_context=vivid_context, client=client)
+                gemini_resp = await query_gemini_api(
+                    user_text, user_name=user_name, context_history=user_context,
+                    vivid_context=vivid_context, client=client,
+                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+                )
                 if gemini_resp:
                     await track_api_call("gemini", success=True, client=client)
-                    await save_qa_pair(cleaned, gemini_resp, client=client)
+                    if is_question_mode and _is_cacheable_qa(cleaned):
+                        await save_qa_pair(cleaned, gemini_resp, client=client)
                     return await _finalize(gemini_resp)
             elif prov == "groq" and has_groq:
-                groq_resp = await query_groq_api(user_text, user_name=user_name, context_history=user_context, vivid_context=vivid_context, client=client)
+                groq_resp = await query_groq_api(
+                    user_text, user_name=user_name, context_history=user_context,
+                    vivid_context=vivid_context, client=client,
+                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+                )
                 if groq_resp:
                     await track_api_call("groq", success=True, client=client)
-                    await save_qa_pair(cleaned, groq_resp, client=client)
+                    if is_question_mode and _is_cacheable_qa(cleaned):
+                        await save_qa_pair(cleaned, groq_resp, client=client)
                     return await _finalize(groq_resp)
 
-        # 5.3 PRIORITY 3: NVIDIA NIM AI (nemotron model)
+        # NVIDIA NIM AI
         if getattr(config, "NVIDIA_API_KEY", None):
-            nvidia_resp = await query_nvidia_api(user_text, user_name=user_name, context_history=user_context, vivid_context=vivid_context, client=client)
+            nvidia_resp = await query_nvidia_api(
+                user_text, user_name=user_name, context_history=user_context,
+                vivid_context=vivid_context, client=client,
+                is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+            )
             if nvidia_resp:
                 await track_api_call("nvidia", success=True, client=client)
-                await save_qa_pair(cleaned, nvidia_resp, client=client)
+                if is_question_mode and _is_cacheable_qa(cleaned):
+                    await save_qa_pair(cleaned, nvidia_resp, client=client)
                 return await _finalize(nvidia_resp)
 
-        # 5.4 PRIORITY 4: High-Speed Concurrent Free AI Waterfall (Pollinations)
-        fast_ai_resp = await query_multi_provider_ai(user_text, user_name, is_question=is_question_mode, context_history=user_context, vivid_context=vivid_context)
+        # High-Speed Free AI Waterfall (Pollinations)
+        fast_ai_resp = await query_multi_provider_ai(
+            user_text, user_name, is_question=is_question_mode,
+            context_history=user_context, vivid_context=vivid_context
+        )
         if fast_ai_resp:
             await track_api_call("waterfall_free", success=True, client=client)
-            await save_qa_pair(cleaned, fast_ai_resp, client=client)
+            if is_question_mode and _is_cacheable_qa(cleaned):
+                await save_qa_pair(cleaned, fast_ai_resp, client=client)
             return await _finalize(fast_ai_resp)
 
     # =========================================================================
-    # 7. AUTOMATIC DATABASE FALLBACK (WHEN ALL LIVE APIS ARE EXHAUSTED IN AUTO MODE)
+    # 7. AUTOMATIC DATABASE FALLBACK (IN AUTO MODE)
     # =========================================================================
     if mode == "auto":
-        asyncio.create_task(notify_owner_api_switch(
-            "All Live AI APIs (Groq/Gemini/NVIDIA)",
-            "Telegram Cloud & MongoDB Database",
-            reason="All AI API Quotas Exhausted (HTTP 429)",
-            client=client
-        ))
+        if rate_limit_tracker["hit"]:
+            asyncio.create_task(notify_owner_api_switch(
+                "All Live AI APIs (Groq/Gemini/NVIDIA)",
+                "Telegram Cloud & MongoDB Database",
+                reason="All AI API Quotas Exhausted (HTTP 429)",
+                client=client
+            ))
         await track_db_fallback_call()
 
-        # 6.1 Learned Q&A Memory Cache (Sync from Telegram Database, strictly vetted)
         cached_answer = await get_qa_answer(cleaned)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
-        # 6.2 Telegram Database Saved Word-Reply Fallback (strictly vetted)
         try:
             learned = await get_chat_reply(cleaned)
             if learned and learned.get("content"):
@@ -1564,27 +1689,27 @@ async def generate_conversational_response(
         except Exception:
             pass
 
-    # 6.3 Core greetings / Identity knowledge base
+    # 8. Core greetings / Identity knowledge base fallback (also covers question mode)
     for pattern, responses in GIRL_KNOWLEDGE_BASE:
         if re.search(pattern, cleaned, re.IGNORECASE):
             reply = random.choice(responses)
             return await _finalize(reply.format(user=user_name))
 
-    # 6.4 Sentiment & Mood Detection
+    # 9. Sentiment & Mood Detection
     sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai)\b", cleaned)
     if sad_match:
         sad_replies = [
-            f"Arey {user_name}! 🥺 Aise udaas mat ho na please! Sab theek ho jayega, smile karo na! 🌸💖",
-            f"Aww {user_name}, dil chhota mat karo yrr! Chalo baatein karo mere sath, mood achha ho jayega ✨🥰",
-            f"Udaas hone ki zaroorat nahi hai {user_name}! Mai hu na baat karne ke liye, kya hua batao? 🙈🌸",
+            f"Arey {user_name}! Aise udaas mat ho na, sab theek ho jayega 🌸",
+            f"Aww {user_name}, dil chhota mat karo! Baat karo mere sath ✨",
+            f"Udaas mat ho {user_name}! Mai hu na baat karne ke liye 🙈",
         ]
         return await _finalize(random.choice(sad_replies))
 
     happy_match = re.search(r"\b(pass\s+ho\s+gaya|party|khush\s+hoon|celebration|jeet\s+gaya|mazedar|good\s+news)\b", cleaned)
     if happy_match:
         happy_replies = [
-            f"Yaaayyy! 🥳🎉 Bohot bohot badhai ho {user_name}! Main bohot khush hoon aapke liye! Party kab de rahe ho fir? Hehe! 💃✨",
-            f"Waah waah! Kya baat hai {user_name}! Aise hi hamesha khush aur kamyab raho ji! Dher saara pyaar meri taraf se! 🌸💖",
+            f"Yayyy! Bohot badhai ho {user_name}! Party kab de rahe ho? 🎉",
+            f"Waah! Kya baat hai {user_name}! Hamesha aise hi khush raho 🌸",
         ]
         return await _finalize(random.choice(happy_replies))
 

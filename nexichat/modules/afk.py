@@ -76,6 +76,15 @@ async def afk_command(client: Client, message: Message):
     await message.reply_text(text)
 
 
+def _extract_utf16_slice(text: str, offset: int, length: int) -> str:
+    """Slice Telegram entity bounds accurately using UTF-16 code units (handles emojis before @mentions)."""
+    try:
+        raw = text.encode("utf-16-le")
+        return raw[offset * 2 : (offset + length) * 2].decode("utf-16-le", errors="ignore")
+    except Exception:
+        return text[offset : offset + length]
+
+
 @nexichat.on_message(filters.incoming & (filters.group | filters.private), group=1)
 async def afk_listener(client: Client, message: Message):
     """
@@ -84,7 +93,7 @@ async def afk_listener(client: Client, message: Message):
     """
     global _afk_notified
     user = message.from_user
-    if not user:
+    if not user or getattr(user, "is_bot", False):
         return
 
     # Periodic cleanup of _afk_notified cache to prevent memory leaks
@@ -94,7 +103,7 @@ async def afk_listener(client: Client, message: Message):
 
     # 1. Check if the sender was AFK
     user_afk = await get_user_afk(user.id)
-    if user_afk and not (message.text and message.text.startswith(("/afk", "!afk"))):
+    if user_afk and not (message.text and message.text.lower().startswith(("/afk", "!afk"))):
         await remove_user_afk(user.id)
         elapsed = time.time() - user_afk.get("time", time.time())
         duration_str = format_duration(elapsed)
@@ -136,12 +145,16 @@ async def afk_listener(client: Client, message: Message):
 
     # 3. Check if someone was mentioned via @username or text mention
     if message.entities:
+        seen_unames = set()
         for ent in message.entities:
             target_user = None
             if ent.type == MessageEntityType.TEXT_MENTION and ent.user:
                 target_user = ent.user
             elif ent.type == MessageEntityType.MENTION and message.text:
-                uname = message.text[ent.offset : ent.offset + ent.length].lstrip("@")
+                uname = _extract_utf16_slice(message.text, ent.offset, ent.length).lstrip("@").lower()
+                if not uname or uname in seen_unames:
+                    continue
+                seen_unames.add(uname)
                 try:
                     target_user = await client.get_users(uname)
                 except Exception:

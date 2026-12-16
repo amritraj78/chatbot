@@ -18,6 +18,11 @@ Is file ka kya kaam hai?
 """
 
 from pyrogram import Client
+try:
+    from pyrogram import ContinuePropagation
+except ImportError:
+    class ContinuePropagation(Exception):
+        pass
 from pyrogram.enums import ChatType, ChatMemberStatus
 from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -93,6 +98,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         if hasattr(query, "continue_propagation"):
             try:
                 query.continue_propagation()
+            except ContinuePropagation:
+                raise
             except Exception:
                 pass
         return
@@ -202,7 +209,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
 
         text, btn = await format_mode_dashboard()
         try:
-            await query.message.edit_text(text, reply_markup=btn)
+            await query.message.edit_text(text, reply_markup=btn, disable_web_page_preview=True)
         except Exception:
             pass
 
@@ -217,7 +224,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
 
         text, btn = await format_mode_dashboard()
         try:
-            await query.message.edit_text(text, reply_markup=btn)
+            await query.message.edit_text(text, reply_markup=btn, disable_web_page_preview=True)
         except Exception:
             pass
 

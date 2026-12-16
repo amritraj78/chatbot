@@ -79,11 +79,13 @@ async def userdel(client, message: Message):
             user = await app.get_users(user)
         except Exception as e:
             return await message.reply_text(f"❌ **User not found:** `{e}`")
+        if user.id == int(OWNER_ID):
+            return await message.reply_text("❌ **Cannot remove the Bot Owner from sudoers.**")
         if user.id not in SUDOERS:
             return await message.reply_text("ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
         removed = await remove_sudo(user.id)
         if removed:
-            SUDOERS.remove(user.id)
+            SUDOERS.discard(user.id)
             await message.reply_text("ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
             return
         await message.reply_text("sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ")
@@ -91,11 +93,13 @@ async def userdel(client, message: Message):
     if not message.reply_to_message.from_user:
         return await message.reply_text("❌ **Cannot get user information from this message.**")
     user_id = message.reply_to_message.from_user.id
+    if user_id == int(OWNER_ID):
+        return await message.reply_text("❌ **Cannot remove the Bot Owner from sudoers.**")
     if user_id not in SUDOERS:
         return await message.reply_text("ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
     removed = await remove_sudo(user_id)
     if removed:
-        SUDOERS.remove(user_id)
+        SUDOERS.discard(user_id)
         await message.reply_text("ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
         return
     await message.reply_text("sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
@@ -127,7 +131,4 @@ async def sudoers_list(client, message: Message):
             except Exception:
                 continue
 
-    if not text:
-        await message.reply_text("ɴᴏ sᴜᴅᴏ ᴜsᴇʀs ғᴏᴜɴᴅ.")
-    else:
-        await message.reply_text(text)
+    await message.reply_text(text)

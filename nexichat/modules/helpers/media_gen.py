@@ -23,6 +23,7 @@ import uuid
 import urllib.parse
 import logging
 import requests
+from xml.sax.saxutils import escape as _xml_escape
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from typing import Optional
@@ -111,8 +112,8 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
     }
 
-    # Wrap in gentle speech SSML for natural cadence
-    ssml_text = f'<speak><prosody rate="95%" pitch="+2%">{cleaned}</prosody></speak>'
+    # Wrap in gentle speech SSML with escaped XML text for natural cadence
+    ssml_text = f'<speak><prosody rate="95%" pitch="+2%">{_xml_escape(cleaned)}</prosody></speak>'
 
     for polly_voice in [voice, "Aditi", "Raveena"]:
         for payload_text in [ssml_text, cleaned]:
@@ -165,6 +166,11 @@ def generate_ai_image(prompt: str) -> Optional[str]:
 
     try:
         response = _media_session.get(url, timeout=25)
+        raw_headers = getattr(response, "headers", None)
+        content_type = raw_headers.get("content-type", "") if isinstance(raw_headers, dict) else ""
+        if isinstance(content_type, str) and any(bad in content_type.lower() for bad in ("text/html", "application/json", "text/plain")):
+            logger.warning(f"AI image endpoint returned non-image content-type: {content_type}")
+            return None
         if response.status_code == 200 and len(response.content) > 2000:
             file_name = f"image_{uuid.uuid4().hex[:8]}.jpg"
             file_path = os.path.join(CACHE_DIR, file_name)

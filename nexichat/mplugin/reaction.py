@@ -35,6 +35,7 @@ from nexichat.database.reactions import (
 )
 from nexichat.database.clonestats import add_served_cchat, add_served_cuser
 from nexichat.mplugin.helpers.cowner import is_owner
+from nexichat.modules.helpers.reaction_utils import parse_reaction_emojis, detect_contextual_reaction
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -158,7 +159,7 @@ async def set_reactions_cmd(client: Client, message: Message):
         )
 
     raw_args = message.text.split(None, 1)[1]
-    extracted = [e.strip() for e in re.findall(r'[^\s,]+', raw_args) if e.strip()]
+    extracted = parse_reaction_emojis(raw_args)
 
     if not extracted:
         return await message.reply_text("❌ **No valid emojis found. Please provide valid Telegram reaction emojis.**")
@@ -230,19 +231,8 @@ async def clone_auto_react_handler(client: Client, message: Message):
         if not emojis:
             emojis = DEFAULT_EMOJIS
 
-        # Smart contextual reaction detection (Strict Telegram Bot API supported reactions)
-        chosen_emoji = None
-        lower_txt = (text or "").lower()
-        if any(w in lower_txt for w in ["good morning", "gm", "suprabhat", "subah", "hello", "hi", "namaste", "pyar", "love"]):
-            chosen_emoji = random.choice(["❤️", "🥰", "😍", "😘", "💖"])
-        elif any(w in lower_txt for w in ["haha", "hehe", "lol", "lmao", "xd", "rofl", "haso", "joke", "funny"]):
-            chosen_emoji = random.choice(["😂", "🤣", "😁", "😆"])
-        elif any(w in lower_txt for w in ["?", "kaun", "kya", "kaha", "kyu", "kaisa", "why", "how", "what", "who"]):
-            chosen_emoji = random.choice(["🤔", "🤨", "👀"])
-        elif any(w in lower_txt for w in ["fire", "op", "bawal", "super", "mast", "king", "pro", "best"]):
-            chosen_emoji = random.choice(["🔥", "⚡", "🎉", "👏", "🫡", "💯"])
-        elif any(w in lower_txt for w in ["sad", "dukhi", "cry", "bye", "alvida", "miss"]):
-            chosen_emoji = random.choice(["🥺", "😢", "💔", "😭"])
+        # Smart contextual reaction detection (Whole-word boundaries, Telegram Bot API safe emojis)
+        chosen_emoji = detect_contextual_reaction(text)
 
         if not chosen_emoji:
             chosen_emoji = random.choice(emojis)

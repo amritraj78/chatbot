@@ -44,17 +44,21 @@ except ImportError:
                     os.environ.setdefault(k.strip(), v.strip())
 
 
-API_ID = "6435225"
+def _safe_int(env_key: str, default: int) -> int:
+    raw = getenv(env_key, str(default))
+    try:
+        return int(str(raw).strip()) if raw and str(raw).strip() else default
+    except (ValueError, TypeError):
+        return default
+
+
+API_ID = getenv("API_ID", "6435225").strip() or "6435225"
 # -------------------------------------------------------------
-API_HASH = "4e984ea35f854762dcde906dce426c2d"
+API_HASH = getenv("API_HASH", "4e984ea35f854762dcde906dce426c2d").strip() or "4e984ea35f854762dcde906dce426c2d"
 # --------------------------------------------------------------
 BOT_TOKEN = getenv("BOT_TOKEN", None)
 MONGO_URL = getenv("MONGO_URL", None)
-_raw_owner = getenv("OWNER_ID", "5423666218")
-try:
-    OWNER_ID = int(str(_raw_owner).strip()) if _raw_owner else 5423666218
-except (ValueError, AttributeError):
-    OWNER_ID = 5423666218
+OWNER_ID = _safe_int("OWNER_ID", 5423666218)
 SUPPORT_GRP = getenv("SUPPORT_GRP", "amrit_feel")
 UPDATE_CHNL = getenv("UPDATE_CHNL", "privatethink")
 DATABASE_GROUP = getenv("DATABASE_GROUP", "-1004415957871")
@@ -74,11 +78,11 @@ GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None
 
 NVIDIA_API_KEY = getenv("NVIDIA_API_KEY", None)
 KOYEB_PUBLIC_URL = getenv("KOYEB_PUBLIC_URL", getenv("PING_URL", None))
-STORAGE_THRESHOLD = int(getenv("STORAGE_THRESHOLD", "90"))
+STORAGE_THRESHOLD = _safe_int("STORAGE_THRESHOLD", 90)
 
 # Instagram AI Userbot Configuration
 INSTAGRAM_BOT_ENABLED = getenv("INSTAGRAM_BOT_ENABLED", "False").strip().lower() in ("true", "1", "yes")
 INSTAGRAM_USERNAME = getenv("INSTAGRAM_USERNAME", getenv("INSTAGRAM_USER", None))
 INSTAGRAM_PASSWORD = getenv("INSTAGRAM_PASSWORD", getenv("INSTAGRAM_PASS", None))
-INSTAGRAM_POLL_INTERVAL = int(getenv("INSTAGRAM_POLL_INTERVAL", "15"))
+INSTAGRAM_POLL_INTERVAL = _safe_int("INSTAGRAM_POLL_INTERVAL", 15)
 

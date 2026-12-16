@@ -68,6 +68,7 @@ async def tagall_command(client: Client, message: Message):
         return await message.reply_text("⚠️ **Ek tag-all process pehle se chal raha hai ji!**\nUse `/cancel` to stop it.")
 
     custom_text = " ".join(message.command[1:]).strip() if len(message.command) > 1 else "Utho sabhi, gupshup ka time ho gaya! 🌸✨"
+    safe_custom_text = custom_text.replace("*", "").replace("_", "").replace("`", "").replace("[", "").replace("]", "")
     ACTIVE_TAGALL[chat_id] = True
 
     status_msg = await message.reply_text("📢 **ᴛᴀɢ-ᴀʟʟ sᴛᴀʀᴛᴇᴅ...** 🌸\n*Stop karne ke liye `/cancel` likhein!*")
@@ -75,6 +76,21 @@ async def tagall_command(client: Client, message: Message):
     emojis = ["🌸", "✨", "💖", "🦋", "💫"]
     batch = []
     total_tagged = 0
+
+    async def _send_batch(text_payload: str, count: int) -> int:
+        try:
+            await client.send_message(chat_id, text_payload)
+            return count
+        except FloodWait as e:
+            await asyncio.sleep(int(e.value) + 1)
+            try:
+                await client.send_message(chat_id, text_payload)
+                return count
+            except Exception as ex:
+                logger.debug(f"Tagall retry notice: {ex}")
+        except Exception as ex:
+            logger.debug(f"Tagall send notice: {ex}")
+        return 0
 
     try:
         async for member in client.get_chat_members(chat_id):
@@ -87,18 +103,10 @@ async def tagall_command(client: Client, message: Message):
                     lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
                     tag_text = (
                         f"📢 **ᴀɴsʜɪᴋᴀ ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ**\n\n"
-                        f"• **ᴍᴇssᴀɢᴇ:** {custom_text}\n\n"
+                        f"• **ᴍᴇssᴀɢᴇ:** {safe_custom_text}\n\n"
                         + "\n".join(lines)
                     )
-                    try:
-                        await client.send_message(chat_id, tag_text)
-                        total_tagged += len(batch)
-                    except FloodWait as e:
-                        await asyncio.sleep(e.value + 1)
-                        await client.send_message(chat_id, tag_text)
-                    except Exception as ex:
-                        logger.debug(f"Tagall send notice: {ex}")
-
+                    total_tagged += await _send_batch(tag_text, len(batch))
                     batch = []
                     await asyncio.sleep(2.5)
 
@@ -106,14 +114,10 @@ async def tagall_command(client: Client, message: Message):
             lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
             tag_text = (
                 f"📢 **ᴀɴsʜɪᴋᴀ ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ**\n\n"
-                f"• **ᴍᴇssᴀɢᴇ:** {custom_text}\n\n"
+                f"• **ᴍᴇssᴀɢᴇ:** {safe_custom_text}\n\n"
                 + "\n".join(lines)
             )
-            try:
-                await client.send_message(chat_id, tag_text)
-                total_tagged += len(batch)
-            except Exception:
-                pass
+            total_tagged += await _send_batch(tag_text, len(batch))
 
         if ACTIVE_TAGALL.get(chat_id):
             await message.reply_text(f"✅ **Tag-all completed successfully!** 🌸\nTotal **{total_tagged}** members ko tag kar diya ji! 🥰")
@@ -122,6 +126,10 @@ async def tagall_command(client: Client, message: Message):
         await message.reply_text("❌ Tag-all mein thodi pareshani aayi ji!")
     finally:
         ACTIVE_TAGALL[chat_id] = False
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
 
 
 @Client.on_message(filters.command(["cancel", "stopmention", "stoptag"]))

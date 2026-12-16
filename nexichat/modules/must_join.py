@@ -21,9 +21,15 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
 import logging
 import time
 from pyrogram import Client, filters
+try:
+    from pyrogram import StopPropagation
+except ImportError:
+    class StopPropagation(Exception):
+        pass
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 from pyrogram.errors import ChatAdminRequired, UserNotParticipant, ChatWriteForbidden
 from nexichat import nexichat as app
@@ -84,8 +90,12 @@ async def must_join_channel(app: Client, msg: Message):
                     res = msg.stop_propagation()
                     if asyncio.iscoroutine(res):
                         await res
+                except StopPropagation:
+                    raise
                 except Exception:
                     pass
+    except StopPropagation:
+        raise
     except ChatAdminRequired:
         now = time.time()
         if now - _last_admin_warning > 1800:

@@ -18,6 +18,7 @@ Kaise kaam karta hai?
 """
 
 import os
+import re
 
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
@@ -54,7 +55,8 @@ async def link_command_handler(client: Client, message: Message):
         return
 
     group_id = message.command[1].strip()
-    file_name = f"group_info_{group_id.replace('@', '')}.txt"
+    safe_group_slug = re.sub(r"[^A-Za-z0-9_-]", "", group_id.replace("@", "")) or "chat"
+    file_name = f"group_info_{safe_group_slug}.txt"
 
     try:
         try:

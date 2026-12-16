@@ -22,6 +22,7 @@ Kaise kaam karta hai?
 """
 
 import os
+import re
 
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
@@ -49,7 +50,8 @@ async def link_command_handler(client: Client, message: Message):
         return
 
     group_id = message.command[1].strip()
-    file_name = f"group_info_{group_id.replace('@', '')}.txt"
+    safe_group_slug = re.sub(r"[^A-Za-z0-9_-]", "", group_id.replace("@", "")) or "chat"
+    file_name = f"group_info_{safe_group_slug}.txt"
 
     try:
         try:
@@ -89,10 +91,11 @@ async def link_command_handler(client: Client, message: Message):
             for key, value in group_data.items():
                 file.write(f"{key}: {value}\n")
 
+        bot_username = getattr(nexichat, "username", None) or getattr(getattr(client, "me", None), "username", None) or "bot"
         await client.send_document(
             chat_id=message.chat.id,
             document=file_name,
-            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {chat.title}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{nexichat.username}",
+            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {chat.title}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_username}",
         )
 
     except Exception as e:

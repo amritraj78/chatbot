@@ -222,32 +222,46 @@ async def ensure_database_indexes():
         logger.debug(f"MongoDB indexing notice: {e}")
 
 
+_bot_stickers_cache: Dict[int, List[str]] = {}
+
+
 async def load_replies_cache():
-    """Load all learned replies, Q&A memory, and stickers into cache."""
+    """Load all learned replies, Q&A memory, and stickers into cache (bounded for 512MB RAM)."""
     global _replies_cache, _qa_cache, _stickers_cache, _cache_loaded
     try:
         # Trigger background indexing for lag-free lookups
         asyncio.create_task(ensure_database_indexes())
 
         cursor = chatai_db.find()
-        _replies_cache = await cursor.to_list(length=None)
+        loaded_replies = await cursor.to_list(length=2500)
+        _replies_cache = loaded_replies[-2500:]
 
-        # Load Q&A cache
+        # Load Q&A cache (capped at 2500)
         qa_cursor = qa_cache_db.find()
-        qa_list = await qa_cursor.to_list(length=None)
-        for doc in qa_list:
+        qa_list = await qa_cursor.to_list(length=2500)
+        for doc in qa_list[-2500:]:
             if "q" in doc and "a" in doc:
                 ans = doc["a"]
                 if not is_toxic_or_canned_reply(ans):
                     _qa_cache[doc["q"]] = ans
 
-        # Load learned stickers
+        # Load learned stickers (capped at 500)
         stk_cursor = stickers_db.find()
-        stk_list = await stk_cursor.to_list(length=None)
-        for doc in stk_list:
+        stk_list = await stk_cursor.to_list(length=500)
+        for doc in stk_list[-500:]:
             fid = doc.get("file_id")
-            if fid and fid not in _stickers_cache:
-                _stickers_cache.append(fid)
+            bid = doc.get("bot_id")
+            if fid:
+                if bid:
+                    lst = _bot_stickers_cache.setdefault(bid, [])
+                    if fid not in lst:
+                        lst.append(fid)
+                        if len(lst) > 500:
+                            lst.pop(0)
+                if fid not in _stickers_cache:
+                    _stickers_cache.append(fid)
+                    if len(_stickers_cache) > 500:
+                        _stickers_cache.pop(0)
 
         _cache_loaded = True
     except Exception:
@@ -411,26 +425,29 @@ async def get_qa_answer(question: str) -> Optional[str]:
         if not is_toxic_or_canned_reply(ans):
             return ans
 
-    # 2. Token overlap similarity match (Jaccard similarity >= 0.40 or token subset)
+    # 2. High-precision token overlap similarity match (Jaccard >= 0.70, min 2 tokens)
     q_words = set(q_norm.split())
-    if len(q_words) >= 1:
+    if len(q_words) >= 2:
+        best_sim = 0.0
+        best_ans = None
         for saved_q, saved_a in _qa_cache.items():
             if not is_toxic_or_canned_reply(saved_a):
-                saved_words = set(saved_q.split())
-                if (q_words and saved_words and (q_words.issubset(saved_words) or saved_words.issubset(q_words))):
-                    return saved_a
                 sim = _jaccard_token_similarity(question, saved_q)
-                if sim >= 0.40:
-                    return saved_a
+                if sim >= 0.70 and sim > best_sim:
+                    best_sim = sim
+                    best_ans = saved_a
+        if best_ans:
+            return best_ans
 
     # 3. Direct MongoDB qa_cache_db fallback
     try:
         db_doc = await qa_cache_db.find_one({"q": q_norm})
         if db_doc and "a" in db_doc and not is_toxic_or_canned_reply(db_doc["a"]):
             return db_doc["a"]
-        db_rx = await qa_cache_db.find_one({"q": {"$regex": re.escape(q_norm), "$options": "i"}})
-        if db_rx and "a" in db_rx and not is_toxic_or_canned_reply(db_rx["a"]):
-            return db_rx["a"]
+        if len(q_norm) >= 4:
+            db_rx = await qa_cache_db.find_one({"q": {"$regex": f"^{re.escape(q_norm)}$", "$options": "i"}})
+            if db_rx and "a" in db_rx and not is_toxic_or_canned_reply(db_rx["a"]):
+                return db_rx["a"]
     except Exception:
         pass
 
@@ -438,19 +455,27 @@ async def get_qa_answer(question: str) -> Optional[str]:
 
 
 
-async def save_sticker(file_id: str, client: Optional[Any] = None):
+async def save_sticker(file_id: str, client: Optional[Any] = None, bot_id: Optional[int] = None):
     """Learn and store a sticker file ID in RAM, MongoDB, and Telegram Database."""
     global _stickers_cache
     if not file_id:
         return
-    if file_id not in _stickers_cache:
-        _stickers_cache.append(file_id)
-        if len(_stickers_cache) > 500:
-            _stickers_cache.pop(0)
+    if bot_id is not None:
+        lst = _bot_stickers_cache.setdefault(bot_id, [])
+        if file_id not in lst:
+            lst.append(file_id)
+            if len(lst) > 500:
+                lst.pop(0)
+    else:
+        if file_id not in _stickers_cache:
+            _stickers_cache.append(file_id)
+            if len(_stickers_cache) > 500:
+                _stickers_cache.pop(0)
     try:
+        query = {"file_id": file_id, "bot_id": bot_id} if bot_id is not None else {"file_id": file_id}
         await stickers_db.update_one(
-            {"file_id": file_id},
-            {"$set": {"file_id": file_id}},
+            query,
+            {"$set": query},
             upsert=True
         )
     except Exception:
@@ -463,11 +488,16 @@ async def save_sticker(file_id: str, client: Optional[Any] = None):
             pass
 
 
-def get_random_sticker(fallback: Optional[str] = None) -> Optional[str]:
-    """Get a random sticker file_id from cache, or fallback."""
+def get_random_sticker(fallback: Optional[str] = None, bot_id: Optional[int] = None, exclude_file_id: Optional[str] = None) -> Optional[str]:
+    """Get a random sticker file_id from cache (per-bot when bot_id given), or fallback."""
     global _stickers_cache
-    if _stickers_cache:
-        return random.choice(_stickers_cache)
+    pool = _bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache
+    if pool:
+        if exclude_file_id and len(pool) > 1:
+            choices = [s for s in pool if s != exclude_file_id]
+            if choices:
+                return random.choice(choices)
+        return random.choice(pool)
     return fallback
 
 
@@ -866,21 +896,48 @@ def _get_today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-async def track_api_call(provider: str, success: bool = True, client: Optional[Any] = None):
-    """Record an API request in RAM and MongoDB daily quota tracker and check 10% milestones."""
+async def _ensure_daily_usage_loaded() -> str:
+    """Load today's usage metrics from DB if RAM cache is empty or rolled over to a new UTC day."""
     global _daily_api_usage, _notified_milestones
     today = _get_today_utc()
+    if _daily_api_usage.get("date") == today:
+        return today
 
-    if _daily_api_usage.get("date") != today:
-        _daily_api_usage = {
-            "date": today,
-            "groq_calls": 0,
-            "gemini_calls": 0,
-            "waterfall_calls": 0,
-            "db_fallback_calls": 0,
-            "total_calls": 0
-        }
+    default_usage = {
+        "date": today,
+        "groq_calls": 0,
+        "gemini_calls": 0,
+        "nvidia_calls": 0,
+        "waterfall_calls": 0,
+        "db_fallback_calls": 0,
+        "total_calls": 0,
+    }
+    try:
+        doc = await api_usage_db.find_one({"date": today})
+        if doc:
+            _daily_api_usage = {
+                "date": today,
+                "groq_calls": doc.get("groq_calls", 0),
+                "gemini_calls": doc.get("gemini_calls", 0),
+                "nvidia_calls": doc.get("nvidia_calls", 0),
+                "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
+                "db_fallback_calls": doc.get("db_fallback_calls", 0),
+                "total_calls": doc.get("total_calls", 0),
+            }
+            _notified_milestones = set(doc.get("notified_milestones", []))
+        else:
+            _daily_api_usage = default_usage
+            _notified_milestones = set()
+    except Exception:
+        _daily_api_usage = default_usage
         _notified_milestones = set()
+    return today
+
+
+async def track_api_call(provider: str, success: bool = True, client: Optional[Any] = None):
+    """Record an API request in RAM and MongoDB daily quota tracker and check 10% milestones."""
+    global _daily_api_usage
+    today = await _ensure_daily_usage_loaded()
 
     provider_lower = provider.lower()
     field = "waterfall_calls"
@@ -1048,17 +1105,7 @@ async def notify_owner_api_switch(from_api: str, to_api: str, reason: str = "Rat
 async def track_db_fallback_call():
     """Record a fallback to the offline learned database when APIs reach quota limit."""
     global _daily_api_usage
-    today = _get_today_utc()
-
-    if _daily_api_usage.get("date") != today:
-        _daily_api_usage = {
-            "date": today,
-            "groq_calls": 0,
-            "gemini_calls": 0,
-            "waterfall_calls": 0,
-            "db_fallback_calls": 0,
-            "total_calls": 0
-        }
+    today = await _ensure_daily_usage_loaded()
 
     _daily_api_usage["db_fallback_calls"] = _daily_api_usage.get("db_fallback_calls", 0) + 1
 
@@ -1074,45 +1121,7 @@ async def track_db_fallback_call():
 
 async def get_api_usage_stats() -> Dict[str, Any]:
     """Calculate live usage counts and remaining percentage for today."""
-    global _daily_api_usage, _notified_milestones
-    today = _get_today_utc()
-
-    if _daily_api_usage.get("date") != today:
-        try:
-            doc = await api_usage_db.find_one({"date": today})
-            if doc:
-                _daily_api_usage = {
-                    "date": today,
-                    "groq_calls": doc.get("groq_calls", 0),
-                    "gemini_calls": doc.get("gemini_calls", 0),
-                    "nvidia_calls": doc.get("nvidia_calls", 0),
-                    "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
-                    "db_fallback_calls": doc.get("db_fallback_calls", 0),
-                    "total_calls": doc.get("total_calls", 0)
-                }
-                _notified_milestones = set(doc.get("notified_milestones", []))
-            else:
-                _daily_api_usage = {
-                    "date": today,
-                    "groq_calls": 0,
-                    "gemini_calls": 0,
-                    "nvidia_calls": 0,
-                    "waterfall_calls": 0,
-                    "db_fallback_calls": 0,
-                    "total_calls": 0
-                }
-                _notified_milestones = set()
-        except Exception:
-            _daily_api_usage = {
-                "date": today,
-                "groq_calls": 0,
-                "gemini_calls": 0,
-                "nvidia_calls": 0,
-                "waterfall_calls": 0,
-                "db_fallback_calls": 0,
-                "total_calls": 0
-            }
-            _notified_milestones = set()
+    today = await _ensure_daily_usage_loaded()
 
     groq_calls = _daily_api_usage.get("groq_calls", 0)
     gemini_calls = _daily_api_usage.get("gemini_calls", 0)
@@ -1124,8 +1133,8 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     import config
     groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
     gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
-    groq_quota = max(len([k for k in groq_keys if k]) * 1000, 1000)
-    gemini_quota = max(len([k for k in gemini_keys if k]) * 500, 500)
+    groq_quota = max(len([k for k in groq_keys if k]) * GROQ_DAILY_QUOTA, GROQ_DAILY_QUOTA)
+    gemini_quota = max(len([k for k in gemini_keys if k]) * GEMINI_DAILY_QUOTA, GEMINI_DAILY_QUOTA)
 
     groq_used_pct = round(min((groq_calls / groq_quota) * 100, 100.0), 1)
     groq_left_pct = round(max(100.0 - groq_used_pct, 0.0), 1)
@@ -1198,9 +1207,9 @@ def _ping_waterfall() -> tuple:
     try:
         with urllib.request.urlopen(req, timeout=2.5) as resp:
             ms = round((time.perf_counter() - t0) * 1000)
-            return True, ms
+            return resp.status == 200, ms
     except Exception:
-        return True, 120
+        return False, 0
 
 
 async def check_live_ai_apis() -> Dict[str, Any]:
@@ -1221,13 +1230,19 @@ async def check_live_ai_apis() -> Dict[str, Any]:
     gemini_tasks = [asyncio.to_thread(_ping_gemini_key, k) for k in gemini_keys]
     waterfall_task = asyncio.to_thread(_ping_waterfall)
 
-    # Fast MongoDB ping
+    # Honest MongoDB ping (never fake online when using In-Memory DB or unreachable)
     async def _ping_mongo():
         try:
-            from nexichat import mongodb
+            from nexichat import db, mongodb
+            if getattr(db, "is_in_memory", False):
+                return "in_memory", 0
+            if hasattr(db, "command"):
+                t0 = time.perf_counter()
+                await asyncio.wait_for(db.command("ping"), timeout=2.0)
+                return True, round((time.perf_counter() - t0) * 1000)
             if hasattr(mongodb, "command"):
                 t0 = time.perf_counter()
-                await asyncio.wait_for(mongodb.command("ping"), timeout=2.0)
+                await asyncio.to_thread(mongodb.command, "ping")
                 return True, round((time.perf_counter() - t0) * 1000)
         except Exception:
             pass
@@ -1249,7 +1264,7 @@ async def check_live_ai_apis() -> Dict[str, Any]:
         waterfall_res = res[2]
         mongo_ok, mongo_ms = res[3]
     except Exception:
-        groq_res, gemini_res, waterfall_res, (mongo_ok, mongo_ms) = [], [], (True, 120), (True, 35)
+        groq_res, gemini_res, waterfall_res, (mongo_ok, mongo_ms) = [], [], (False, 0), (False, 0)
 
     groq_active = sum(1 for ok, _ in groq_res if ok)
     groq_latencies = [ms for ok, ms in groq_res if ok]
@@ -1262,28 +1277,35 @@ async def check_live_ai_apis() -> Dict[str, Any]:
     waterfall_ok, waterfall_ms = waterfall_res
     nvidia_key = getattr(config, "NVIDIA_API_KEY", None)
 
+    if mongo_ok == "in_memory":
+        mongo_status = "🟡 ɪɴ-ᴍᴇᴍᴏʀʏ (ɴᴏ ᴍᴏɴɢᴏ)"
+    elif mongo_ok is True:
+        mongo_status = f"🟢 ᴄᴏɴɴᴇᴄᴛᴇᴅ ({mongo_ms}ms)"
+    else:
+        mongo_status = "🔴 ᴏғғʟɪɴᴇ"
+
     return {
         "groq": {
             "total": len(groq_keys),
             "active": groq_active,
             "avg_ms": groq_avg_ms,
-            "status": f"🟢 ᴏɴʟɪɴᴇ ({groq_avg_ms}ms)" if groq_active > 0 else "🔴 ᴏғғʟɪɴᴇ"
+            "status": f"🟢 ᴏɴʟɪɴᴇ ({groq_avg_ms}ms)" if groq_active > 0 else ("⚪ ɴᴏ ᴋᴇʏs" if not groq_keys else "🔴 ᴏғғʟɪɴᴇ")
         },
         "gemini": {
             "total": len(gemini_keys),
             "active": gemini_active,
             "avg_ms": gemini_avg_ms,
-            "status": f"🟢 ᴏɴʟɪɴᴇ ({gemini_avg_ms}ms)" if gemini_active > 0 else "🔴 ᴏғғʟɪɴᴇ"
+            "status": f"🟢 ᴏɴʟɪɴᴇ ({gemini_avg_ms}ms)" if gemini_active > 0 else ("⚪ ɴᴏ ᴋᴇʏs" if not gemini_keys else "🔴 ᴏғғʟɪɴᴇ")
         },
         "nvidia": {
             "status": "🟢 ʀᴇᴀᴅʏ" if nvidia_key else "⚪ sᴛᴀɴᴅʙʏ"
         },
         "waterfall": {
-            "status": f"🟢 ᴏɴʟɪɴᴇ ({waterfall_ms}ms)" if waterfall_ok else "🟡 sᴛᴀɴᴅʙʏ"
+            "status": f"🟢 ᴏɴʟɪɴᴇ ({waterfall_ms}ms)" if waterfall_ok else "🔴 ᴏғғʟɪɴᴇ"
         },
         "mongo": {
-            "status": f"🟢 ᴄᴏɴɴᴇᴄᴛᴇᴅ ({mongo_ms}ms)" if mongo_ok else "🟢 ᴄᴏɴɴᴇᴄᴛᴇᴅ (35ms)",
-            "ping_ms": mongo_ms if mongo_ok else 35
+            "status": mongo_status,
+            "ping_ms": mongo_ms if mongo_ok is True else 0
         }
     }
 
@@ -1329,7 +1351,12 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     else:
         active_priority = f"Groq AI Engine ({groq_left}% left)"
 
-    mongo_status = mongo_info.get("status", "🟢 ᴄᴏɴɴᴇᴄᴛᴇᴅ (35ms)")
+    mongo_status = mongo_info.get("status", "🔴 ᴏғғʟɪɴᴇ")
+    try:
+        from nexichat import nexichat
+        tg_status = "🟢 ᴏɴʟɪɴᴇ (>1000ɢʙ)" if getattr(nexichat, "is_connected", False) else "🟡 sᴛᴀɴᴅʙʏ"
+    except Exception:
+        tg_status = "🟡 sᴛᴀɴᴅʙʏ"
 
     return (
         f"📊 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ & ʜᴇᴀʟᴛʜ**\n\n"
@@ -1343,17 +1370,17 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"  • Active Pool: {gemini_pool}\n"
         f"  • Used Today: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` requests\n"
         f"  • Quota: `{stats['gemini_used_pct']}%` used  |  `{stats['gemini_left_pct']}%` left\n\n"
-        f"✦ **ɢʀᴏǫ ᴀɪ ᴇɴɢɪɴᴇ:** (ǫᴡᴇɴ 2.5 27ʙ ʟᴘᴜ ⚡)\n"
+        f"✦ **ɢʀᴏǫ ᴀɪ ᴇɴɢɪɴᴇ:** (ʟʟᴀᴍᴀ / ǫᴡᴇɴ ʟᴘᴜ ⚡)\n"
         f"  • Live Status: {groq_status}\n"
         f"  • Active Pool: {groq_pool}\n"
         f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests\n"
         f"  • Quota: `{stats['groq_used_pct']}%` used  |  `{stats['groq_left_pct']}%` left\n\n"
         f"✦ **ɴᴠɪᴅɪᴀ ɴɪᴍ ᴀɪ:** {nvidia_info.get('status', '⚪ sᴛᴀɴᴅʙʏ')} (`{stats['nvidia_calls']}` requests)\n"
-        f"✦ **ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ ᴀɪ:** {waterfall_info.get('status', '🟢 ᴏɴʟɪɴᴇ')} (`{stats['waterfall_calls']}` requests)\n"
+        f"✦ **ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ ᴀɪ:** {waterfall_info.get('status', '🔴 ᴏғғʟɪɴᴇ')} (`{stats['waterfall_calls']}` requests)\n"
         f"✦ **ᴛᴏᴛᴀʟ ᴀɪ ǫᴜᴇʀɪᴇs:** `{stats['total_calls']}` requests\n\n"
         f"✦ **ᴅᴀᴛᴀʙᴀsᴇ ғᴀʟʟʙᴀᴄᴋ sᴛᴀᴛᴜs:**\n"
         f"  • MongoDB Atlas: {mongo_status}\n"
-        f"  • Telegram Cloud: 🟢 ᴏɴʟɪɴᴇ (>1000ɢʙ)\n"
+        f"  • Telegram Cloud: {tg_status}\n"
         f"  • DB Fallback Triggers: `{stats['db_fallback_calls']}`"
     )
 

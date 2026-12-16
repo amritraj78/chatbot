@@ -47,7 +47,7 @@ def get_disk_stats() -> Dict[str, float]:
         # Koyeb Free Tier container ephemeral disk normalization:
         # On Koyeb, container is allocated a 2.50 GB ephemeral filesystem.
         is_koyeb = bool(os.getenv("KOYEB_APP_NAME") or os.getenv("KOYEB_PUBLIC_URL") or os.path.exists("/.dockerenv"))
-        if (total_gb <= 35.0 and used_gb <= 2.50) or is_koyeb:
+        if is_koyeb and total_gb <= 10.0:
             c_total_gb = 2.50
             c_used_gb = min(round(used_gb, 2), 2.50)
             c_free_gb = round(max(c_total_gb - c_used_gb, 0.0), 2)
@@ -195,9 +195,11 @@ def get_sentinel_keyboard() -> InlineKeyboardMarkup:
 
 
 async def get_mongodb_stats() -> Dict[str, Any]:
-    """Retrieve actual storage stats and live ping latency from MongoDB database."""
+    """Retrieve actual storage stats and live ping latency from MongoDB database (truthful)."""
     try:
         from nexichat import db, mongodb
+        if getattr(db, "is_in_memory", False):
+            return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "in_memory"}
         if hasattr(db, "command"):
             t0 = time.perf_counter()
             res = db.command("ping")
@@ -208,7 +210,7 @@ async def get_mongodb_stats() -> Dict[str, Any]:
             stats = await asyncio.wait_for(stats_coro, timeout=2.0) if hasattr(stats_coro, "__await__") else stats_coro
             data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
             objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True}
+            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
         elif hasattr(mongodb, "command"):
             loop = asyncio.get_running_loop()
             t0 = time.perf_counter()
@@ -217,14 +219,14 @@ async def get_mongodb_stats() -> Dict[str, Any]:
             stats = await loop.run_in_executor(None, lambda: mongodb.command("dbstats"))
             data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
             objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True}
+            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
     except Exception:
         pass
-    return {"docs": 0, "size_mb": 0.0, "ping_ms": 32, "online": True}
+    return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
 
 
 async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str, Any]:
-    """Retrieve actual live Telegram MTProto latency and cloud database status."""
+    """Retrieve actual live Telegram MTProto latency and cloud database status (truthful)."""
     try:
         from nexichat import nexichat
         active_cli = client or nexichat
@@ -235,7 +237,7 @@ async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str,
             return {"online": True, "ping_ms": ping_ms}
     except Exception:
         pass
-    return {"online": True, "ping_ms": 22}
+    return {"online": False, "ping_ms": 0}
 
 
 async def format_storage_text(client: Optional[Client] = None, action_text: str = "") -> str:
@@ -259,10 +261,19 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     status_text = "🔴 ᴄʀɪᴛɪᴄᴀʟ" if (disk["percent"] >= 90 or ram["percent"] >= 90) else ("🟡 ᴡᴀʀɴɪɴɢ" if (disk["percent"] >= 70 or ram["percent"] >= 70) else "🟢 ᴏᴘᴛɪᴍᴀʟ")
 
-    mongo_ping = f" 🟢 {mongo_stats['ping_ms']}ms" if mongo_stats.get("ping_ms") else ""
-    tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("ping_ms") else ""
+    if mongo_stats.get("online"):
+        mongo_ping = f" 🟢 {mongo_stats['ping_ms']}ms"
+        mongo_line = (
+            f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** `{mongo_stats['docs']} docs` ({mongo_stats['size_mb']} ᴍʙ / 512 ᴍʙ){mongo_ping}\n"
+            if mongo_stats["docs"] > 0
+            else f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** ᴄᴏɴɴᴇᴄᴛᴇᴅ (512 ᴍʙ ғʀᴇᴇ ᴛɪᴇʀ){mongo_ping}\n"
+        )
+    elif mongo_stats.get("mode") == "in_memory":
+        mongo_line = "• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** 🟡 ɪɴ-ᴍᴇᴍᴏʀʏ ᴍᴏᴅᴇ (ɴᴏ ᴍᴏɴɢᴏ_ᴜʀʟ)\n"
+    else:
+        mongo_line = "• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** 🔴 ᴏғғʟɪɴᴇ / ᴜɴʀᴇᴀᴄʜᴀʙʟᴇ\n"
 
-    mongo_line = f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** `{mongo_stats['docs']} docs` ({mongo_stats['size_mb']} ᴍʙ / 512 ᴍʙ){mongo_ping}\n" if mongo_stats["docs"] > 0 else f"• **ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs:** ᴄᴏɴɴᴇᴄᴛᴇᴅ (512 ᴍʙ ғʀᴇᴇ ᴛɪᴇʀ){mongo_ping}\n"
+    tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
     action_line = f"✨ *{action_text}*\n\n" if action_text else ""
 

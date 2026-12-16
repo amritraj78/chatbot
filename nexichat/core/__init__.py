@@ -17,19 +17,9 @@ from nexichat.core.diagnostics import (
     report_exception_to_owner,
     get_system_health_report,
 )
-from nexichat.core.keepalive import (
-    start_flask_server,
-    run_koyeb_keepalive
-)
 from nexichat.core.banner import (
     log_startup_banner,
-    get_startup_banner
-)
-from nexichat.core.instagram_bot import (
-    start_instagram_bot,
-    stop_instagram_bot,
-    InstagramUserbot,
-    InstagramChatbotClient,
+    get_startup_banner,
 )
 
 __all__ = [
@@ -47,4 +37,14 @@ __all__ = [
     "InstagramUserbot",
     "InstagramChatbotClient",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("start_flask_server", "run_koyeb_keepalive"):
+        from nexichat.core import keepalive
+        return getattr(keepalive, name)
+    if name in ("start_instagram_bot", "stop_instagram_bot", "InstagramUserbot", "InstagramChatbotClient"):
+        from nexichat.core import instagram_bot
+        return getattr(instagram_bot, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

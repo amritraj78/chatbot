@@ -35,7 +35,8 @@ import uuid
 import random
 import asyncio
 import logging
-from typing import Optional, Dict, Any, Set
+from collections import deque
+from typing import Optional, Dict, Any, Set, Deque
 
 try:
     from nexichat.modules.helpers.ai import generate_conversational_response
@@ -66,14 +67,30 @@ try:
 except ImportError:
     INSTAGRAM_LIBRARY_AVAILABLE = False
     Client = object
-    ClientError = Exception
-    ClientLoginError = Exception
-    ClientLoginRequiredError = Exception
-    ClientCookieExpiredError = Exception
-    ClientCheckpointRequiredError = Exception
-    ClientChallengeRequiredError = Exception
-    ClientThrottledError = Exception
-    ClientSentryBlockError = Exception
+
+    class ClientError(Exception):
+        pass
+
+    class ClientLoginError(ClientError):
+        pass
+
+    class ClientLoginRequiredError(ClientError):
+        pass
+
+    class ClientCookieExpiredError(ClientError):
+        pass
+
+    class ClientCheckpointRequiredError(ClientError):
+        pass
+
+    class ClientChallengeRequiredError(ClientError):
+        pass
+
+    class ClientThrottledError(ClientError):
+        pass
+
+    class ClientSentryBlockError(ClientError):
+        pass
 
 
 SESSION_FILE_PATH = os.path.join("cache", "ig_session.json")
@@ -138,17 +155,29 @@ class InstagramUserbot:
         self,
         username: Optional[str] = None,
         password: Optional[str] = None,
-        poll_interval: int = 15,
+        poll_interval: Optional[float] = None,
         session_file: str = SESSION_FILE_PATH,
     ):
         self.username = username or getattr(config, "INSTAGRAM_USERNAME", None)
         self.password = password or getattr(config, "INSTAGRAM_PASSWORD", None)
-        self.poll_interval = poll_interval or getattr(config, "INSTAGRAM_POLL_INTERVAL", 15)
+        if poll_interval is not None:
+            self.poll_interval = float(poll_interval)
+        else:
+            self.poll_interval = float(getattr(config, "INSTAGRAM_POLL_INTERVAL", 15))
         self.session_file = session_file
         self.client: Optional[InstagramChatbotClient] = None
         self.is_running = False
         self.seen_message_ids: Set[str] = set()
+        self._seen_order: Deque[str] = deque()
         self._worker_task: Optional[asyncio.Task] = None
+
+    def _mark_seen(self, item_id: str) -> None:
+        if item_id and item_id not in self.seen_message_ids:
+            self.seen_message_ids.add(item_id)
+            self._seen_order.append(item_id)
+            while len(self._seen_order) > 3000:
+                oldest = self._seen_order.popleft()
+                self.seen_message_ids.discard(oldest)
 
     def _ensure_cache_dir(self) -> None:
         directory = os.path.dirname(self.session_file)
@@ -255,7 +284,7 @@ class InstagramUserbot:
                 for item in thread.get("items", []):
                     item_id = str(item.get("item_id", ""))
                     if item_id:
-                        self.seen_message_ids.add(item_id)
+                        self._mark_seen(item_id)
             LOGGER.info(
                 f"📥 [Instagram] Seeded {len(self.seen_message_ids)} existing inbox messages. "
                 "Only new incoming messages will receive AI replies."
@@ -296,69 +325,68 @@ class InstagramUserbot:
                     if not items:
                         continue
 
-                    latest_item = items[0]
-                    item_id = str(latest_item.get("item_id", ""))
-                    if not item_id or item_id in self.seen_message_ids:
-                        continue
+                    for msg_item in reversed(items):
+                        item_id = str(msg_item.get("item_id", ""))
+                        if not item_id or item_id in self.seen_message_ids:
+                            continue
 
-                    # Record message as seen
-                    self.seen_message_ids.add(item_id)
-                    if len(self.seen_message_ids) > 3000:
-                        # Keep memory bounded
-                        self.seen_message_ids = set(list(self.seen_message_ids)[-1500:])
+                        # Record message as seen in FIFO order
+                        self._mark_seen(item_id)
 
-                    sender_id = str(latest_item.get("user_id", ""))
-                    if sender_id and sender_id == my_id:
-                        # Ignore messages sent by ourselves
-                        continue
+                        sender_id = str(msg_item.get("user_id", ""))
+                        if sender_id and sender_id == my_id:
+                            # Ignore messages sent by ourselves
+                            continue
 
-                    item_type = latest_item.get("item_type", "")
-                    user_text = latest_item.get("text", "")
-                    if item_type != "text" or not user_text:
-                        # Only text messages are answered for now
-                        continue
+                        item_type = msg_item.get("item_type", "")
+                        user_text = msg_item.get("text", "")
+                        if item_type != "text" or not user_text:
+                            # Only text messages are answered for now
+                            continue
 
-                    # Determine sender name for friendly persona addressing
-                    sender_name = "Friend"
-                    for u in thread.get("users", []):
-                        if str(u.get("pk", "")) == sender_id:
-                            sender_name = u.get("full_name") or u.get("username") or "Friend"
-                            break
+                        # Determine sender name for friendly persona addressing
+                        sender_name = "Friend"
+                        for u in thread.get("users", []):
+                            if str(u.get("pk", "")) == sender_id:
+                                sender_name = u.get("full_name") or u.get("username") or "Friend"
+                                break
 
-                    LOGGER.info(f"📩 [Instagram DM] New message from {sender_name}: '{user_text}'")
+                        LOGGER.info(f"📩 [Instagram DM] New message from {sender_name}: '{user_text}'")
 
-                    # Generate AI response via Anshika sweet girl brain
-                    reply_text = None
-                    if generate_conversational_response is not None:
+                        # Generate AI response via Anshika sweet girl brain
+                        reply_text = None
+                        if generate_conversational_response is not None:
+                            try:
+                                reply_text = await generate_conversational_response(
+                                    user_text=user_text,
+                                    user_name=sender_name,
+                                    user_id=int(sender_id) if sender_id.isdigit() else None,
+                                )
+                            except Exception as ai_err:
+                                LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
+
+                        if not reply_text:
+                            reply_text = "Hii! Kaise ho aap? 😊"
+
+                        # Natural human delay before sending reply
+                        typing_delay = 0.01 if self.poll_interval < 5 else random.uniform(2.0, 4.0)
+                        await asyncio.sleep(typing_delay)
+
+                        # Send reply back to thread
                         try:
-                            reply_text = await generate_conversational_response(
-                                user_text=user_text,
-                                user_name=sender_name,
-                                user_id=int(sender_id) if sender_id.isdigit() else None,
+                            await asyncio.to_thread(
+                                self.client.send_direct_text,
+                                text=reply_text,
+                                thread_id=thread_id,
                             )
-                        except Exception as ai_err:
-                            LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
+                            LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{reply_text}'")
+                        except Exception as send_err:
+                            LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
 
-                    if not reply_text:
-                        reply_text = "Hii! Kaise ho aap? 😊"
-
-
-                    # Natural human delay before sending reply
-                    typing_delay = 0.01 if self.poll_interval < 5 else random.uniform(2.0, 4.0)
-                    await asyncio.sleep(typing_delay)
-
-
-                    # Send reply back to thread
-                    try:
-                        await asyncio.to_thread(
-                            self.client.send_direct_text,
-                            text=reply_text,
-                            thread_id=thread_id,
-                        )
-                        LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{reply_text}'")
-                    except Exception as send_err:
-                        LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
-
+            except (ClientCookieExpiredError, ClientLoginRequiredError) as auth_err:
+                LOGGER.warning(f"🔑 [Instagram] Session expired ({auth_err}). Attempting re-login...")
+                await asyncio.to_thread(self.login)
+                await asyncio.sleep(10.0)
             except (ClientThrottledError, ClientSentryBlockError) as throttle_err:
                 LOGGER.warning(f"⚠️ [Instagram Throttled] Backing off for 60s: {throttle_err}")
                 await asyncio.sleep(60.0)
@@ -366,7 +394,7 @@ class InstagramUserbot:
                 break
             except Exception as loop_err:
                 LOGGER.warning(f"⚠️ [Instagram Worker Notice] {loop_err}")
-                await asyncio.sleep(10.0)
+                await asyncio.sleep(min(max(self.poll_interval, 0.05), 10.0))
 
         LOGGER.info("🛑 [Instagram] Auto-reply userbot worker stopped.")
 
