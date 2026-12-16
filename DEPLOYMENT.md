@@ -11,7 +11,7 @@
 
 Click the deployment badge below to launch directly onto Koyeb:
 
-[![Deploy to Koyeb](https://www.koyeb.com/static/images/deploy/button.svg)](https://app.koyeb.com/deploy?type=git&repository=github.com/amritraj78/VIP-REACTION-BOT&branch=master&name=vip-reaction-bot)
+[![Deploy to Koyeb](https://www.koyeb.com/static/images/deploy/button.svg)](https://app.koyeb.com/deploy?type=git&repository=github.com/amritraj78/chatbot&branch=main&name=chatbot)
 
 ---
 
@@ -20,15 +20,15 @@ Click the deployment badge below to launch directly onto Koyeb:
 ### Step 1: Fork or Push Repository
 Fork this repository or push your clone to your own GitHub account:
 ```bash
-git remote set-url origin https://github.com/YOUR_USERNAME/VIP-REACTION-BOT.git
-git push -u origin master
+git remote set-url origin https://github.com/YOUR_USERNAME/chatbot.git
+git push -u origin main
 ```
 
 ### Step 2: Create a Koyeb Web Service
 1. Log in to your [Koyeb Console](https://app.koyeb.com/).
 2. Click **Create Service** -> Select **GitHub**.
-3. Choose your repository: `VIP-REACTION-BOT`.
-4. Choose the branch: `master` (or `main`).
+3. Choose your repository: `chatbot`.
+4. Choose the branch: `main`.
 5. Choose Service Type: **Web Service**.
 
 ### Step 3: Configure Build & Runtime
@@ -73,8 +73,8 @@ Click **Deploy**! Koyeb will build the Docker container and start your bot withi
 For Termux (Android) or Linux VPS:
 ```bash
 # Clone and enter repo
-git clone https://github.com/amritraj78/VIP-REACTION-BOT
-cd VIP-REACTION-BOT
+git clone https://github.com/amritraj78/chatbot
+cd chatbot
 
 # Setup environment
 cp .env.example .env

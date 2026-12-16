@@ -103,7 +103,7 @@
 ### 🚀 KOYEB 24/7 FREE TIER DEPLOYMENT
 
 <p align="center">
-  <a href="https://app.koyeb.com/deploy?type=git&repository=github.com/amritraj78/BRANDED-REACTION-BOT&branch=master&name=branded-reaction-bot">
+  <a href="https://app.koyeb.com/deploy?type=git&repository=github.com/amritraj78/chatbot&branch=main&name=chatbot">
     <img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" width="220">
   </a>
 </p>
@@ -113,7 +113,7 @@
 1. Click the **Deploy to Koyeb** button above or fork this repository to your **GitHub** account.
 2. Sign up on [Koyeb.com](https://www.koyeb.com/) (Free Tier - no credit card required for standard free tier).
 3. Click **"Create Web Service"** and select **GitHub**.
-4. Choose your repository: `VIP-REACTION-BOT`.
+4. Choose your repository: `chatbot` (branch: `main`).
 5. Under **Builder**, select **Dockerfile** (or **Buildpack**).
 6. Under **Environment Variables**, add:
    - `BOT_TOKEN`: Your Telegram Bot Token from [@BotFather](https://t.me/BotFather)
@@ -137,7 +137,7 @@
 <details><summary>Run Locally or on VPS</summary>
 
 ```bash
-git clone https://github.com/amritraj78/BRANDED-REACTION-BOT && cd BRANDED-REACTION-BOT
+git clone https://github.com/amritraj78/chatbot && cd chatbot
 pip install -r requirements.txt
 cp sample.env .env
 # Edit .env with your BOT_TOKEN and OWNER_ID

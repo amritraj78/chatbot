@@ -11,7 +11,7 @@
     "pyrogram",
     "koyeb"
   ],
-  "repository": "https://github.com/amritraj78/BRANDED-REACTION-BOT",
+  "repository": "https://github.com/amritraj78/chatbot",
   "env": {
     "BOT_TOKEN": {
       "description": "Telegram Bot Token from @BotFather",
