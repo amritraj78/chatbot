@@ -554,6 +554,19 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertEqual(captured_payloads[0]["model"], "openai/gpt-oss-20b")
         self.assertEqual(captured_payloads[0].get("reasoning_effort"), "low")
 
+    def test_track_task_only_receives_coroutines_in_main(self):
+        import ast
+        repo_root = os.path.dirname(os.path.dirname(__file__))
+        main_path = os.path.join(repo_root, "nexichat", "__main__.py")
+        with open(main_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("track_task(configure_telegram_menu_button", src)
+        tree = ast.parse(src, filename=main_path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "track_task":
+                self.assertTrue(len(node.args) >= 1)
+                self.assertIsInstance(node.args[0], ast.Call)
+
 
 if __name__ == "__main__":
     unittest.main()

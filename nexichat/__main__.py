@@ -50,7 +50,6 @@ from nexichat.core import (
     start_flask_server,
     run_koyeb_keepalive,
     log_startup_banner,
-    configure_telegram_menu_button,
     set_main_event_loop,
 )
 from nexichat.core.tg_compat import track_task, cancel_tracked_tasks
@@ -88,8 +87,6 @@ async def anony_boot():
         await nexichat.start()
         db_mode = "MongoDB Atlas" if config.MONGO_URL else "In-Memory RAM Engine + Telegram Cloud DB"
         log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=8)
-        if public_url and str(public_url).startswith("https://"):
-            track_task(configure_telegram_menu_button(nexichat, public_url), name="menu_button")
 
         try:
             await nexichat.send_message(
