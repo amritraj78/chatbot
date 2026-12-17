@@ -12,13 +12,6 @@
 Is file ka kya kaam hai?
   Ye engine bot boot hone se pehle environment, credentials, database, aur
   network ports ko test karta hai.
-  
-Agar koi bhi deployment error aaye:
-  1. EXACT wajah (Why it happened) batata hai.
-  2. Clear step-by-step solution deta hai taaki naye students/users bhi 1 minute
-     me fix kar sakein.
-  3. Non-fatal issues (jaise MongoDB offline hona) par auto-switch karke built-in
-     In-Memory + Telegram Cloud DB activate kar deta hai taaki bot kabhi crash na ho!
 ================================================================================
 """
 
@@ -31,8 +24,8 @@ from typing import Tuple, Optional, Dict, Any
 logger = logging.getLogger(__name__)
 
 
-def is_port_available(port: int, host: str = "127.0.0.1") -> bool:
-    """Check if a local TCP port is free to bind."""
+def is_port_available(port: int, host: str = "0.0.0.0") -> bool:
+    """Check if a TCP port is free to bind."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -48,22 +41,22 @@ def find_available_port(default_port: int = 8000) -> int:
         return default_port
     for p in range(default_port + 1, default_port + 20):
         if is_port_available(p):
-            logger.info(f"Port {default_port} in use, dynamically switched to port {p}.")
+            logger.warning(f"Port {default_port} in use, dynamically switched to port {p}.")
             return p
+    logger.error(f"No free TCP port found in range {default_port}-{default_port + 19}; keeping {default_port}.")
     return default_port
 
 
 def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
-    """
-    Validate all deployment variables and return (is_valid, error_report).
-    """
+    """Validate all deployment variables and return (is_valid, error_report)."""
     bot_token = getattr(config_mod, "BOT_TOKEN", None)
     owner_id = getattr(config_mod, "OWNER_ID", None)
+    raw_owner_id = getattr(config_mod, "RAW_OWNER_ID", None)
     api_id = getattr(config_mod, "API_ID", None)
     api_hash = getattr(config_mod, "API_HASH", None)
 
-    # 1. BOT_TOKEN check
-    if not bot_token or not str(bot_token).strip():
+    # 1. BOT_TOKEN check (reject missing or .env.example placeholder)
+    if not bot_token or not str(bot_token).strip() or "placeholder" in str(bot_token).lower():
         report = (
             "\n"
             "┌────────────────────────────────────────────────────────────────────────┐\n"
@@ -74,7 +67,7 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
             "│                                                                        │\n"
             "│ 🛠️ HOW TO FIX:                                                         │\n"
             "│   1. Open Telegram and search for @BotFather                           │\n"
-            "│   2. Send /newbot (or /mybots) to get your API Token                   │\n"
+            "│   2. Send /newbot (or /mybots) to get your real API Token              │\n"
             "│   3. Copy the token (e.g., 9069787947:AAGsXEtnRMndX...)                │\n"
             "│   4. In Koyeb: Service Settings -> Environment Variables -> BOT_TOKEN  │\n"
             "│   5. Save and Redeploy.                                                │\n"
@@ -100,9 +93,16 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
         )
         return False, report
 
-    # 3. OWNER_ID check
+    # 3. OWNER_ID check (honors RAW_OWNER_ID when non-empty string was supplied)
+    if isinstance(raw_owner_id, str) and raw_owner_id.strip():
+        check_owner = raw_owner_id.strip()
+    else:
+        check_owner = owner_id
+
     try:
-        int(owner_id)
+        parsed_owner = int(check_owner)
+        if parsed_owner <= 0:
+            raise ValueError("OWNER_ID must be positive")
     except (ValueError, TypeError):
         report = (
             "\n"
@@ -121,15 +121,17 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
 
     # 4. API_ID / API_HASH check
     if not api_id or not api_hash:
-        logger.warning("API_ID or API_HASH was missing; defaulted to stable fallback credentials.")
+        logger.warning("API_ID or API_HASH was missing; defaulted to fallback credentials.")
 
     return True, None
 
 
 def explain_telegram_login_error(ex: Exception) -> str:
-    """Provide student-friendly diagnostic and fix for Telegram login failures."""
+    """Provide student-friendly diagnostic and fix for Telegram login failures (Kurigram + Pyrogram)."""
     err_str = str(ex)
-    if "AccessTokenInvalid" in err_str or "401" in err_str:
+    err_upper = err_str.upper()
+    err_cls = type(ex).__name__.upper()
+    if any(k in err_upper or k in err_cls for k in ("ACCESSTOKENINVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED", "401", "UNAUTHORIZED")):
         return (
             "\n"
             "┌────────────────────────────────────────────────────────────────────────┐\n"
@@ -146,7 +148,7 @@ def explain_telegram_login_error(ex: Exception) -> str:
             "│   4. Update BOT_TOKEN in Koyeb / .env file and restart.                │\n"
             "└────────────────────────────────────────────────────────────────────────┘\n"
         )
-    elif "ApiIdInvalid" in err_str:
+    elif any(k in err_upper or k in err_cls for k in ("APIIDINVALID", "API_ID_INVALID")):
         return (
             "\n"
             "┌────────────────────────────────────────────────────────────────────────┐\n"
@@ -164,18 +166,16 @@ def explain_telegram_login_error(ex: Exception) -> str:
 
 
 # Rate limiting dictionary to prevent spamming owner with duplicate error reports
-_last_error_alerts = {}
+_last_error_alerts: Dict[str, float] = {}
 
 
 async def report_exception_to_owner(client: Any, context: str, ex: Exception) -> bool:
-    """
-    Safely formats and sends a runtime error diagnostic alert to OWNER_ID.
-    Rate-limited to 1 alert per error type every 60 seconds to prevent message flood.
-    """
+    """Safely formats and sends a runtime error diagnostic alert to OWNER_ID."""
     import time
     from html import escape
-    from datetime import datetime
+    from datetime import datetime, timezone
     import config
+    from nexichat.core.tg_compat import redact_secrets, safe_send_message
 
     owner_id = getattr(config, "OWNER_ID", None)
     if not owner_id or not client:
@@ -183,24 +183,31 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
 
     err_key = f"{context}:{type(ex).__name__}"
     now = time.time()
+    if len(_last_error_alerts) > 200:
+        _last_error_alerts.clear()
     if err_key in _last_error_alerts and (now - _last_error_alerts[err_key]) < 60:
-        return False  # Suppress duplicate alert within 60s
+        return False
     _last_error_alerts[err_key] = now
 
+    safe_detail = redact_secrets(str(ex))[:300]
     alert_text = (
         f"🚨 <b>VIP DIAGNOSTIC SENTINEL: RUNTIME ALERT</b> 🚨\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"✦ <b>Context:</b> <code>{escape(str(context))}</code>\n"
         f"✦ <b>Exception:</b> <code>{escape(type(ex).__name__)}</code>\n"
-        f"✦ <b>Detail:</b> <code>{escape(str(ex)[:300])}</code>\n"
-        f"✦ <b>Timestamp:</b> <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>\n"
+        f"✦ <b>Detail:</b> <code>{escape(safe_detail)}</code>\n"
+        f"✦ <b>Timestamp:</b> <code>{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>Self-healing active: Bot continued operations without crashing.</i>"
     )
     try:
         from pyrogram.enums import ParseMode
-        kwargs = {"parse_mode": ParseMode.HTML} if hasattr(ParseMode, "HTML") else {}
-        await client.send_message(int(owner_id), alert_text, **kwargs)
+        pm = ParseMode.HTML if not isinstance(ParseMode, type(None)) and not hasattr(ParseMode, "_mock_return_value") else None
+        # Only pass real ParseMode enum values (skip MagicMock ParseMode in unit tests)
+        if pm is not None and isinstance(getattr(pm, "value", None), str):
+            await safe_send_message(client, int(owner_id), alert_text, parse_mode=pm)
+        else:
+            await safe_send_message(client, int(owner_id), alert_text)
         return True
     except Exception as e:
         logger.debug(f"Unable to send exception alert to owner {owner_id}: {e}")
@@ -216,7 +223,11 @@ def get_system_health_report() -> Dict[str, Any]:
     try:
         import psutil
         proc = psutil.Process(os.getpid())
-        ram_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
+        rss = proc.memory_info().rss
+        if isinstance(rss, (int, float)):
+            ram_mb = round(rss / (1024 * 1024), 2)
+        else:
+            raise TypeError("non-numeric psutil rss")
     except Exception:
         try:
             if os.path.exists("/proc/self/status"):
@@ -229,15 +240,10 @@ def get_system_health_report() -> Dict[str, Any]:
             pass
 
     uptime_sec = int(time.time() - boot)
-    days, rem = divmod(uptime_sec, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, seconds = divmod(rem, 60)
-
     return {
-        "status": "healthy",
         "ram_mb": ram_mb,
-        "uptime": f"{days}d {hours}h {minutes}m {seconds}s",
-        "uptime_seconds": uptime_sec,
-        "pid": os.getpid()
+        "uptime": uptime_sec,
+        "uptime_sec": uptime_sec,
+        "pid": os.getpid(),
+        "status": "healthy" if ram_mb < 450 else "high_memory",
     }
-

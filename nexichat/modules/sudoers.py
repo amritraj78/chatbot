@@ -26,109 +26,105 @@ from pyrogram.types import Message
 from config import OWNER_ID
 from nexichat import nexichat as app
 from nexichat import SUDOERS
+from nexichat.core.tg_compat import escape_code, escape_md, get_msg_arg, safe_get_user, safe_reply_text
 from nexichat.database import add_sudo, remove_sudo
 
-@app.on_message(filters.command("addsudo") & filters.user(OWNER_ID))
+
+@app.on_message(filters.command("addsudo") & filters.user(int(OWNER_ID)))
 async def useradd(client, message: Message):
     if not message.reply_to_message:
-        if len(message.command) != 2:
-            return await message.reply_text("ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
-        user = message.text.split(None, 1)[1]
-        if "@" in user:
-            user = user.replace("@", "")
-        try:
-            user = await app.get_users(user)
-        except Exception as e:
-            return await message.reply_text(f"❌ **User not found:** `{e}`")
+        arg = get_msg_arg(message)
+        if not arg:
+            return await safe_reply_text(message, "ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
+        target = arg.split()[0].strip().lstrip("@")
+        user = await safe_get_user(app, target)
+        if not user:
+            return await safe_reply_text(message, f"❌ **User not found:** `{escape_code(target)}`")
         if user.id in SUDOERS:
-            return await message.reply_text(f"{user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ.")
+            return await safe_reply_text(message, f"{user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ.")
         added = await add_sudo(user.id)
         if added:
             SUDOERS.add(user.id)
-            await message.reply_text(f"ᴀᴅᴅᴇᴅ **{user.mention}** ᴛᴏ sᴜᴅᴏ ᴜsᴇʀs.")
+            await safe_reply_text(message, f"ᴀᴅᴅᴇᴅ **{user.mention}** ᴛᴏ sᴜᴅᴏ ᴜsᴇʀs.")
         else:
-            await message.reply_text("ғᴀɪʟᴇᴅ")
+            await safe_reply_text(message, "ғᴀɪʟᴇᴅ")
         return
     if not message.reply_to_message.from_user:
-        return await message.reply_text("❌ **Cannot get user information from this message.**")
+        return await safe_reply_text(message, "❌ **Cannot get user information from this message.**")
     target_user = message.reply_to_message.from_user
     if target_user.id in SUDOERS:
-        return await message.reply_text(
+        return await safe_reply_text(
+            message,
             f"{target_user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ."
         )
     added = await add_sudo(target_user.id)
     if added:
         SUDOERS.add(target_user.id)
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"ᴀᴅᴅᴇᴅ **{target_user.mention}** ᴛᴏ sᴜᴅᴏ ᴜsᴇʀs."
         )
     else:
-        await message.reply_text("ғᴀɪʟᴇᴅ")
-    return
+        await safe_reply_text(message, "ғᴀɪʟᴇᴅ")
 
 
-@app.on_message(filters.command(["rmsudo", "delsudo"]) & filters.user(OWNER_ID))
+@app.on_message(filters.command(["rmsudo", "delsudo"]) & filters.user(int(OWNER_ID)))
 async def userdel(client, message: Message):
     if not message.reply_to_message:
-        if len(message.command) != 2:
-            return await message.reply_text("ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
-        user = message.text.split(None, 1)[1]
-        if "@" in user:
-            user = user.replace("@", "")
-        try:
-            user = await app.get_users(user)
-        except Exception as e:
-            return await message.reply_text(f"❌ **User not found:** `{e}`")
+        arg = get_msg_arg(message)
+        if not arg:
+            return await safe_reply_text(message, "ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
+        target = arg.split()[0].strip().lstrip("@")
+        user = await safe_get_user(app, target)
+        if not user:
+            return await safe_reply_text(message, f"❌ **User not found:** `{escape_code(target)}`")
         if user.id == int(OWNER_ID):
-            return await message.reply_text("❌ **Cannot remove the Bot Owner from sudoers.**")
+            return await safe_reply_text(message, "❌ **Cannot remove the Bot Owner from sudoers.**")
         if user.id not in SUDOERS:
-            return await message.reply_text("ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
+            return await safe_reply_text(message, "ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
         removed = await remove_sudo(user.id)
         if removed:
             SUDOERS.discard(user.id)
-            await message.reply_text("ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
+            await safe_reply_text(message, "ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
             return
-        await message.reply_text("sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ")
+        await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ")
         return
     if not message.reply_to_message.from_user:
-        return await message.reply_text("❌ **Cannot get user information from this message.**")
+        return await safe_reply_text(message, "❌ **Cannot get user information from this message.**")
     user_id = message.reply_to_message.from_user.id
     if user_id == int(OWNER_ID):
-        return await message.reply_text("❌ **Cannot remove the Bot Owner from sudoers.**")
+        return await safe_reply_text(message, "❌ **Cannot remove the Bot Owner from sudoers.**")
     if user_id not in SUDOERS:
-        return await message.reply_text("ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
+        return await safe_reply_text(message, "ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
     removed = await remove_sudo(user_id)
     if removed:
         SUDOERS.discard(user_id)
-        await message.reply_text("ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
+        await safe_reply_text(message, "ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
         return
-    await message.reply_text("sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
+    await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
 
 
 @app.on_message(filters.command(["sudo", "sudolist"]))
 async def sudoers_list(client, message: Message):
-    text = "🔥<u> **ᴏᴡɴᴇʀ:**</u>\n"
+    text = "🔥 **ᴏᴡɴᴇʀ:**\n"
     count = 0
-    try:
-        user = await app.get_users(OWNER_ID)
-        user_name = user.first_name if not user.mention else user.mention
+    owner_user = await safe_get_user(app, int(OWNER_ID))
+    if owner_user:
+        user_name = getattr(owner_user, "mention", None) or escape_md(owner_user.first_name or "Owner")
         count += 1
         text += f"{count}➤ {user_name}\n"
-    except Exception:
-        pass
 
     smex = 0
-    for user_id in SUDOERS:
-        if user_id != OWNER_ID:
-            try:
-                user = await app.get_users(user_id)
-                user_name = user.first_name if not user.mention else user.mention
-                if smex == 0:
-                    smex += 1
-                    text += "\n🔥<u> **sᴜᴅᴏᴇʀs:**</u>\n"
-                count += 1
-                text += f"{count}➤ {user_name} ({user.id})\n"
-            except Exception:
+    for user_id in list(SUDOERS):
+        if user_id != int(OWNER_ID):
+            user = await safe_get_user(app, user_id)
+            if not user:
                 continue
+            user_name = getattr(user, "mention", None) or escape_md(user.first_name or "User")
+            if smex == 0:
+                smex += 1
+                text += "\n🔥 **sᴜᴅᴏᴇʀs:**\n"
+            count += 1
+            text += f"{count}➤ {user_name} (`{user.id}`)\n"
 
-    await message.reply_text(text)
+    await safe_reply_text(message, text)

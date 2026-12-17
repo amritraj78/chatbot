@@ -24,13 +24,16 @@ Telegram Database kyu use karte hain?
 ================================================================================
 """
 
+import re
 import logging
 import asyncio
 from datetime import datetime
 from typing import Optional, List, Any
 from pyrogram import Client
+from pyrogram.errors import FloodWait
 from pyrogram.types import User, Chat
 import config
+from nexichat.core.tg_compat import clean_handle, normalize_peer, safe_send_message
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +53,10 @@ def get_db_chats() -> List[str]:
     # 2. Dedicated Central Database Group (Fallback storage if channel is unavailable)
     db_group = getattr(config, "DATABASE_GROUP", None)
     if db_group and str(db_group).strip():
-        raw_targets.append(str(db_group).strip())
-        raw_targets.append("chatbotsaved")
+        raw_group = str(db_group).strip()
+        raw_targets.append(raw_group)
+        if clean_handle(raw_group, "") == "-1004415957871":
+            raw_targets.append("chatbotsaved")
 
     custom_db = getattr(config, "DATABASE_CHAT", None)
     if custom_db and str(custom_db).strip():
@@ -65,7 +70,7 @@ def get_db_chats() -> List[str]:
     clean_targets = []
     seen = set()
     for item in raw_targets:
-        c = str(item).replace("https://t.me/", "").replace("@", "").strip()
+        c = clean_handle(item, "")
         if c and c.lower() not in seen:
             seen.add(c.lower())
             clean_targets.append(c)
@@ -73,16 +78,38 @@ def get_db_chats() -> List[str]:
     return clean_targets
 
 
-async def _dispatch_to_chat(client: Client, chat_target: Any, text: Optional[str] = None, sticker_file_id: Optional[str] = None) -> bool:
+async def _dispatch_to_chat(
+    client: Client,
+    chat_target: Any,
+    text: Optional[str] = None,
+    sticker_file_id: Optional[str] = None,
+    allow_text_only_if_sticker_fails: bool = False,
+) -> bool:
     """Helper to dispatch text or sticker to a target chat using a specific client."""
     success = False
     try:
         if sticker_file_id:
-            await client.send_sticker(chat_target, sticker_file_id)
-            success = True
+            try:
+                await client.send_sticker(chat_target, sticker_file_id)
+                success = True
+            except Exception as st_err:
+                if not allow_text_only_if_sticker_fails:
+                    raise
+                logger.debug(f"Sticker fallback skipped on {chat_target}: {st_err}")
         if text:
-            await client.send_message(chat_target, text, disable_web_page_preview=True)
+            await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
             success = True
+    except FloodWait as fw:
+        wait_s = int(getattr(fw, "value", 1))
+        if wait_s <= 10:
+            await asyncio.sleep(wait_s + 1)
+            try:
+                if text:
+                    await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
+                    return True
+            except Exception:
+                pass
+        return False
     except Exception as e:
         logger.debug(f"Dispatch error with client to {chat_target}: {e}")
         return False
@@ -102,11 +129,7 @@ async def send_to_telegram_db(client: Optional[Client], text: str, sticker_file_
 
     targets = get_db_chats()
     for target_clean in targets:
-        # Determine chat identifier
-        if target_clean.startswith("-100") or (target_clean.lstrip("-").isdigit()):
-            chat_target = int(target_clean)
-        else:
-            chat_target = target_clean
+        chat_target = normalize_peer(target_clean)
 
         delivered = False
 
@@ -120,16 +143,28 @@ async def send_to_telegram_db(client: Optional[Client], text: str, sticker_file_
         # Attempt 2: If caller failed or wasn't provided or is a clone, fallback to main_app
         if not delivered and main_app and getattr(main_app, "is_connected", False):
             try:
-                delivered = await _dispatch_to_chat(main_app, chat_target, text=text, sticker_file_id=sticker_file_id)
+                delivered = await _dispatch_to_chat(
+                    main_app,
+                    chat_target,
+                    text=text,
+                    sticker_file_id=sticker_file_id,
+                    allow_text_only_if_sticker_fails=True,
+                )
             except Exception as fe:
                 logger.debug(f"Main bot fallback dispatch failed to {chat_target}: {fe}")
 
-        # Attempt 3: If target was numeric ID and failed with PeerIdInvalid, try username fallback
+        # Attempt 3: If target was default numeric ID and failed with PeerIdInvalid, try username fallback
         if not delivered and isinstance(chat_target, int) and target_clean == "-1004415957871":
             for fallback_name in ["chatbotsaved", "Yaarwinprofits"]:
                 try:
                     if main_app and getattr(main_app, "is_connected", False):
-                        delivered = await _dispatch_to_chat(main_app, fallback_name, text=text, sticker_file_id=sticker_file_id)
+                        delivered = await _dispatch_to_chat(
+                            main_app,
+                            fallback_name,
+                            text=text,
+                            sticker_file_id=sticker_file_id,
+                            allow_text_only_if_sticker_fails=True,
+                        )
                         if delivered:
                             break
                 except Exception:
@@ -262,22 +297,18 @@ def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
         matched_key = None
         for fname in field_names:
             # Matches e.g. '❓ **Question:** foo' or 'Question: foo' or 'Q: foo'
-            lower_s = line_s.lower()
-            token = f"{fname.lower()}:"
-            if token in lower_s and (
-                lower_s.startswith(token)
-                or f"**{token}" in lower_s
-                or f" {token}" in lower_s
-            ):
+            m = re.search(rf"(?:^|\*\*|\s){re.escape(fname)}:", line_s, re.IGNORECASE)
+            if m:
                 matched_key = fname.lower()
-                val = _strip_header_md(line_s.split(":", 1)[1])
+                val = _strip_header_md(line_s[m.end():])
                 parsed[matched_key] = val
                 break
         if matched_key:
             current_key = matched_key
         elif current_key and line_s:
-            # Ignore trailing metadata lines
-            if any(m in line_s.lower() for m in ["learned by:", "date:", "bot:"]):
+            # Ignore trailing metadata lines only when they appear at line start
+            meta_prefix = line_s.lstrip("🤖🧠📅*• \t").lower()
+            if meta_prefix.startswith(("learned by:", "date:", "bot:")):
                 current_key = None
             else:
                 parsed[current_key] = (parsed[current_key] + "\n" + line_s).strip()
@@ -288,8 +319,8 @@ async def sync_database_from_telegram(client: Client):
     """
     Synchronizes memories from Telegram Database group & channel into RAM:
     Restores Q&A cache, word replies, stickers, and served users/chats.
-    Note: Telegram Bot API forbids bot accounts from calling get_chat_history;
-    if an active ID Clone userbot is running, it is used automatically.
+    Note: Telegram Bot API forbids bot accounts from calling get_chat_history.
+    Third-party user clones are never hijacked for central DB syncing.
     """
     if not client:
         return
@@ -303,19 +334,8 @@ async def sync_database_from_telegram(client: Client):
     sync_client = client
     me = getattr(client, "me", None)
     if me is not None and isinstance(getattr(me, "is_bot", None), bool) and me.is_bot:
-        userbot_fallback = None
-        try:
-            from nexichat.modules.clone import USER_CLONES
-            for uc in USER_CLONES.values():
-                if getattr(uc, "is_connected", False):
-                    userbot_fallback = uc
-                    break
-        except Exception:
-            pass
-        if userbot_fallback is None:
-            logger.debug("Telegram Cloud DB history sync skipped: Bot accounts cannot call get_chat_history without an active userbot session.")
-            return
-        sync_client = userbot_fallback
+        logger.debug("Telegram Cloud DB history sync skipped: Bot accounts cannot call get_chat_history.")
+        return
 
     qa_count = 0
     replies_count = 0
@@ -324,27 +344,29 @@ async def sync_database_from_telegram(client: Client):
     targets = get_db_chats()
     for target in targets:
         try:
-            target_clean = str(target).replace("https://t.me/", "").replace("@", "").strip()
-            if not target_clean:
+            chat_target = normalize_peer(target)
+            if not chat_target:
                 continue
-            if target_clean.startswith("-100") or (target_clean.lstrip("-").isdigit()):
-                chat_target = int(target_clean)
-            else:
-                chat_target = target_clean
 
+            history_msgs = []
             async for msg in sync_client.get_chat_history(chat_target, limit=200):
+                history_msgs.append(msg)
+
+            # Process oldest-to-newest so latest entries take precedence
+            for msg in reversed(history_msgs):
                 # 1. Stickers
-                if msg.sticker:
+                if getattr(msg, "sticker", None) and getattr(msg.sticker, "file_id", None):
                     await save_sticker(msg.sticker.file_id, client=None)
                     stickers_count += 1
 
-                # 2. Text logs
-                if msg.text:
-                    text_lower = msg.text.lower()
+                # 2. Text / caption logs
+                msg_text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+                if msg_text:
+                    text_lower = msg_text.lower()
 
                     # Standard #QA_LEARNED format
                     if "#qa_learned" in text_lower:
-                        fields = _parse_multiline_fields(msg.text, ["question", "answer"])
+                        fields = _parse_multiline_fields(msg_text, ["question", "answer"])
                         q_match = fields.get("question")
                         a_match = fields.get("answer")
                         if q_match and a_match:
@@ -353,7 +375,7 @@ async def sync_database_from_telegram(client: Client):
 
                     # Standard #REPLY_LEARNED format
                     elif "#reply_learned" in text_lower:
-                        fields = _parse_multiline_fields(msg.text, ["trigger", "type", "content"])
+                        fields = _parse_multiline_fields(msg_text, ["trigger", "type", "content"])
                         w_match = fields.get("trigger")
                         t_match = fields.get("type") or "text"
                         c_match = fields.get("content")
@@ -363,7 +385,7 @@ async def sync_database_from_telegram(client: Client):
 
                     # Manual training pair format (e.g. Q: ... A: ... or Question: ... Answer: ...)
                     elif ("q:" in text_lower or "question:" in text_lower) and ("a:" in text_lower or "answer:" in text_lower):
-                        fields = _parse_multiline_fields(msg.text, ["q", "question", "a", "answer"])
+                        fields = _parse_multiline_fields(msg_text, ["q", "question", "a", "answer"])
                         q_match = fields.get("question") or fields.get("q")
                         a_match = fields.get("answer") or fields.get("a")
                         if q_match and a_match:
@@ -372,28 +394,26 @@ async def sync_database_from_telegram(client: Client):
 
                     # Manual trigger format (Trigger: ... Reply: ...)
                     elif "trigger:" in text_lower and "reply:" in text_lower:
-                        fields = _parse_multiline_fields(msg.text, ["trigger", "reply"])
+                        fields = _parse_multiline_fields(msg_text, ["trigger", "reply"])
                         w_match = fields.get("trigger")
                         c_match = fields.get("reply")
                         if w_match and c_match:
                             await save_chat_reply(w_match, "text", c_match, client=None)
                             replies_count += 1
 
-                    # Track served users from logs
+                    # Track served users from logs (works with or without backticks)
                     elif "#new_user" in text_lower:
-                        for line in msg.text.split("\n"):
-                            if "id:" in line.lower() and "`" in line:
-                                uid_str = line.split("`")[1]
-                                if uid_str.isdigit():
-                                    await add_served_user(int(uid_str))
+                        for line in msg_text.split("\n"):
+                            m = re.search(r"id:\s*(?:\*\*)?`?(\d+)`?", line, re.IGNORECASE)
+                            if m:
+                                await add_served_user(int(m.group(1)))
 
-                    # Track served chats from logs
+                    # Track served chats from logs (works with or without backticks)
                     elif "#new_chat" in text_lower:
-                        for line in msg.text.split("\n"):
-                            if "id:" in line.lower() and "`" in line:
-                                cid_str = line.split("`")[1]
-                                if cid_str.lstrip("-").isdigit():
-                                    await add_served_chat(int(cid_str))
+                        for line in msg_text.split("\n"):
+                            m = re.search(r"id:\s*(?:\*\*)?`?(-\d+|\d+)`?", line, re.IGNORECASE)
+                            if m:
+                                await add_served_chat(int(m.group(1)))
         except Exception as e:
             logger.debug(f"Sync from Telegram DB {target} skipped: {e}")
 

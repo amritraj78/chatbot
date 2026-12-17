@@ -25,17 +25,18 @@
      - `_replies_cache` capped to 1,500 entries.
      - `_stickers_cache` capped to 500 entries.
      - User conversational history capped to last 3 turns (100 chars each).
-  3. `sentinel_monitor_loop` automatically triggers `gc.collect()` and purges ephemeral temp audio/image files if memory reaches 85%.
+  3. `sentinel_monitor_loop` automatically triggers `gc.collect()` and purges ephemeral temp audio/image files if memory reaches 85%, while preserving protected files (`ig_session.json`, `chatbot_mode.txt`, `.gitkeep`).
 
 ---
 
-## 2. Telegram MTProto & Pyrogram Concurrency
+## 2. Telegram MTProto & Kurigram (Pyrogram v2) Concurrency
 
 ### Issue: `sqlite3.OperationalError: database is locked` on Fast Restarts
-- **Root Cause:** When Pyrogram crashes or is abruptly killed (`kill -9`), SQLite session files (`nexichat.session`) may remain locked by lingering file descriptors.
+- **Root Cause:** When Kurigram/Pyrogram crashes or is abruptly killed (`kill -9`), SQLite session files (`nexichat.session`) may remain locked by lingering file descriptors.
 - **Implemented Mitigation:**
-  1. `anony_boot()` in `nexichat/__main__.py` implements a graceful `finally:` block catching `asyncio.CancelledError` and `KeyboardInterrupt`, explicitly calling `await nexichat.stop()` to release database locks.
+  1. `anony_boot()` in `nexichat/__main__.py` implements a graceful `finally:` block catching `asyncio.CancelledError` and `KeyboardInterrupt`, explicitly calling `await nexichat.stop()` (plus stopping all cloned bots and userbots) to release database locks.
   2. `start` script cleanly cleans dangling `.session-journal` files before booting.
+  3. Shared Kurigram 2.2.27 compatibility helpers in `nexichat/core/tg_compat.py` ensure `ChatType.FORUM` support, safe `reply_text`/`edit_text`/`reply_sticker` signatures, strict `normalize_peer` resolution, and entity escaping.
 - **Prevention Strategy:** Always allow the bot to shut down gracefully using `SIGINT` (Ctrl+C) or `SIGTERM` rather than hard kills.
 
 ### Issue: `FloodWait` (Telegram API Rate Limiting)
@@ -47,14 +48,14 @@
 
 ---
 
-## 3. Gemini 3.5 AI Token Consumption & Thinking Latency
+## 3. Multi-Provider AI Waterfall, Gemini Thinking Latency & Token Quotas
 
-### Issue: High API Latency (4-6s) and Premature Quota Exhaustion
-- **Root Cause:** Google's `gemini-3.5-flash` model defaults to internal multi-step "thinking" processes, consuming 150-300 hidden tokens per query and introducing 4+ seconds of latency.
+### Issue: High API Latency and Quota Exhaustion on Single Providers
+- **Root Cause:** Thinking-enabled models can waste tokens and add latency, and relying on a single AI provider can fail on rate limits or invalid/revoked keys.
 - **Implemented Mitigation:**
-  1. API payload explicitly specifies `"thinkingConfig": {"thinkingBudget": 0}`, cutting latency to 1.2s and saving 100% of thinking tokens.
-  2. `maxOutputTokens` is capped at 250 for crisp, loving Priya responses.
-  3. Token Overlap Jaccard Similarity Cache (`_jaccard_token_similarity >= 0.70`) serves frequent user questions from RAM in 0.001s with **0 API quota consumed**.
+  1. Live multi-provider waterfall spans **Groq** (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`), **Google Gemini** (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` with `x-goog-api-key` header and `"thinkingConfig": {"thinkingBudget": 0}`), **NVIDIA NIM** (`google/gemma-3-12b-it`, `google/gemma-3-4b-it`, `nvidia/nemotron-3.5-lightning-30b-a3b`, `qwen/qwen4-35b-a3b`, `z-ai/glm-5.3-flash`, with 24h cooldown on auth failures), and **Pollinations** (`text.pollinations.ai` / `gen.pollinations.ai`) with automatic failover.
+  2. `maxOutputTokens` is tuned for crisp, natural Anshika responses.
+  3. Token Overlap Jaccard Similarity Cache (`_jaccard_token_similarity >= 0.70`) serves frequent user questions from RAM in ~0.001s with **0 API quota consumed**.
 
 ---
 
@@ -73,7 +74,7 @@
 
 | Tool / Command | File / Component | Purpose |
 | :--- | :--- | :--- |
-| `bash manage.sh test` | `tests/test_features.py` | 57 automated unit tests covering all modules |
+| `bash manage.sh test` | `tests/` | Automated unit test suite covering core, modules, clones & security |
 | `bash manage.sh check` | `nexichat/core/diagnostics.py` | Validates environment, port availability & tokens |
 | `/storage` | `nexichat/modules/sentinel.py` | Real-time RAM, CPU, and disk usage report |
 | `/ping` | `nexichat/modules/ping.py` | Telegram MTProto ping and gateway latency |

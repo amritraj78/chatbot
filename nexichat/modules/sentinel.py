@@ -37,12 +37,14 @@ from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineK
 import config
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.tg_compat import safe_edit_text, safe_reply_text, safe_send_message
 
 logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt"}
 
 # Step-by-step milestones to notify owner
 MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95]
@@ -148,7 +150,8 @@ def get_ram_stats() -> Dict[str, float]:
 def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
     """
     Remove temporary cache files (.mp3 voice notes, .jpg images).
-    If max_age_seconds <= 0, deletes all files in cache.
+    Preserves persistent session/config files (ig_session.json, chatbot_mode.txt, .gitkeep).
+    If max_age_seconds <= 0, deletes all non-protected files in cache.
     Returns (files_deleted_count, megabytes_freed).
     """
     files_deleted = 0
@@ -157,7 +160,7 @@ def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
     try:
         if os.path.exists(CACHE_DIR):
             for filename in os.listdir(CACHE_DIR):
-                if filename == ".gitkeep":
+                if filename in PROTECTED_CACHE_FILES:
                     continue
                 filepath = os.path.join(CACHE_DIR, filename)
                 if os.path.isfile(filepath):
@@ -181,13 +184,13 @@ def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
 
 
 def get_cache_size() -> Tuple[int, float]:
-    """Get total number of files and total size in MB currently in cache."""
+    """Get total number of temp cache files and total size in MB currently in cache."""
     count = 0
     total_bytes = 0
     try:
         if os.path.exists(CACHE_DIR):
             for filename in os.listdir(CACHE_DIR):
-                if filename == ".gitkeep":
+                if filename in PROTECTED_CACHE_FILES:
                     continue
                 filepath = os.path.join(CACHE_DIR, filename)
                 if os.path.isfile(filepath):
@@ -415,7 +418,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
-    action_line = f"✨ *{action_text}*\n\n" if action_text else ""
+    action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
 ᴠ2.0
@@ -443,9 +446,9 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 @nexichat.on_message(filters.command(["storage", "disk", "mem", "memory"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def storage_command(client: Client, message: Message):
     """Display real-time server disk, RAM, and cache diagnostics card."""
-    status_msg = await message.reply_text("🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
+    status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
     text = await format_storage_text(client)
-    await status_msg.edit_text(text, reply_markup=get_sentinel_keyboard())
+    await safe_edit_text(status_msg, text, reply_markup=get_sentinel_keyboard(), fallback_message=message)
 
 
 @nexichat.on_callback_query(filters.regex(r"^sentinel_"))
@@ -459,26 +462,17 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
 
     action_text = ""
     if query.data == "sentinel_clean_cache":
-        deleted, freed = clean_cache(max_age_seconds=0)
-        gc.collect()
+        deleted, freed = await asyncio.to_thread(clean_cache, 0)
         action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed)!\nPython RAM released via gc.collect().\n🛡️ All learned data safe in Telegram DB!"
         await query.answer(f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)
     elif query.data == "sentinel_info_clean":
         info_msg = (
-            "ℹ️ [KOYEB STORAGE & CLEANING GUIDE]\n\n"
-            "❓ What gets cleaned & Why?\n"
-            "• cache/ directory: Temp audio (.mp3) & images (.jpg) are cleared to stop disk buildup.\n"
-            "• Python RAM heap: gc.collect() frees unused objects for Koyeb 512MB RAM.\n\n"
-            "🛡️ Learned Memory Safety Guarantee:\n"
-            "• Aapka bot jo bhi seekhta hai, wo Telegram Channel (>1000GB) aur MongoDB me 100% safe hai.\n"
-            "• Cache clean karne se seekha hua data KABHI delete nahi hota!"
+            "ℹ️ Temp .mp3/.jpg files in cache/ and unused Python RAM are cleaned.\n\n"
+            "🛡️ All learned chats & Q&A in MongoDB/Telegram DB stay 100% safe!"
         )
         return await query.answer(info_msg, show_alert=True)
     elif query.data == "sentinel_refresh":
         await query.answer("Diagnostics refreshed live! 🔄", show_alert=False)
 
     text = await format_storage_text(client, action_text)
-    try:
-        await query.message.edit_text(text, reply_markup=get_sentinel_keyboard())
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=get_sentinel_keyboard(), fallback_message=query.message)

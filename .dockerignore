@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+*.env
+*.session
+*.session-journal
+log.txt
+log.txt.*
+__pycache__/
+*.py[cod]
+cache/*
+!cache/.gitkeep
+tests/

@@ -195,11 +195,12 @@ class TestInstagramBot(unittest.TestCase):
 
         self.loop.run_until_complete(run_test())
 
-        # Check that AI was called with the message text and sender name
+        # Check that AI was called with the message text, sender name, and Instagram memory scope
         mock_ai_response.assert_called_with(
             user_text="Hello bot!",
             user_name="Friend",
             user_id=11111,
+            bot_id="instagram",
         )
         # Check that direct_send was called to reply
         mock_client.send_direct_text.assert_called_with(

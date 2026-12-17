@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import json
 import asyncio
@@ -7,68 +8,82 @@ from datetime import datetime, timezone
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 
-from config import OWNER_ID
-from nexichat.mplugin.helpers import is_owner
+from nexichat.core.tg_compat import (
+    escape_code,
+    get_msg_arg,
+    safe_edit_text,
+    safe_get_me,
+    safe_reply_text,
+    safe_send_message,
+)
+from nexichat.mplugin.helpers import is_strict_clone_owner
 from nexichat.database.clonestats import get_served_cchats, get_served_cusers
 
 logger = logging.getLogger(__name__)
 
-AUTO_SLEEP = 5
 ACTIVE_BROADCASTS = {}
+
+
+def _parse_broadcast_flags(raw_args: str):
+    """Parse exact whitespace-delimited broadcast flags without substring collisions."""
+    tokens = raw_args.split()
+    valid_flags = {"-pin", "-pinloud", "-nogroup", "-user"}
+    flags = {flag: False for flag in valid_flags}
+    remaining = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in valid_flags:
+            flags[low] = True
+        else:
+            remaining.append(tok)
+    cleaned_text = raw_args
+    for flag, active in flags.items():
+        if active:
+            cleaned_text = re.sub(rf"(?<!\S){re.escape(flag)}(?!\S)", "", cleaned_text, flags=re.IGNORECASE)
+    cleaned_text = cleaned_text.strip()
+    if not cleaned_text and remaining:
+        cleaned_text = " ".join(remaining)
+    return flags, cleaned_text
 
 
 @Client.on_message(filters.command(["broadcast", "gcast"]))
 async def broadcast_message(client, message):
-    bot_id = (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
-    if not await is_owner(bot_id, user_id):
-        await message.reply_text("You don't have permission to use this command on this bot.")
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    bot_id = bot_me.id
+    user_id = message.from_user.id
+    if not await is_strict_clone_owner(bot_id, user_id):
+        await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
 
     if ACTIVE_BROADCASTS.get(bot_id):
-        return await message.reply_text(
-            "A broadcast is already in progress on this bot. Please wait for it to complete."
+        return await safe_reply_text(
+            message,
+            "A broadcast is already in progress on this bot. Please wait for it to complete.",
         )
 
     ACTIVE_BROADCASTS[bot_id] = True
     try:
-        try:
-            query = message.text.split(None, 1)[1].strip()
-        except IndexError:
-            query = message.text.strip()
-        except Exception as eff:
-            return await message.reply_text(f"**Error**: {eff}")
+        query = get_msg_arg(message)
+        flags, cleaned_text = _parse_broadcast_flags(query)
 
         if message.reply_to_message:
             broadcast_content = message.reply_to_message
             broadcast_type = "reply"
-            flags = {
-                "-pin": "-pin" in query,
-                "-pinloud": "-pinloud" in query,
-                "-nogroup": "-nogroup" in query,
-                "-user": "-user" in query,
-            }
         else:
-            if len(message.command) < 2:
-                return await message.reply_text(
-                    "**Please provide text after the command or reply to a message for broadcasting.**"
+            if not cleaned_text:
+                return await safe_reply_text(
+                    message,
+                    "**Please provide text after the command or reply to a message for broadcasting.**\n\n"
+                    "Flags: `-pin`, `-pinloud`, `-nogroup`, `-user`",
                 )
-            flags = {
-                "-pin": "-pin" in query,
-                "-pinloud": "-pinloud" in query,
-                "-nogroup": "-nogroup" in query,
-                "-user": "-user" in query,
-            }
-            for flag in flags:
-                query = query.replace(flag, "").strip()
-            if not query:
-                return await message.reply_text(
-                    "Please provide a valid text message or a flag: -pin, -nogroup, -pinloud, -user"
-                )
-            broadcast_content = query
+            broadcast_content = cleaned_text
             broadcast_type = "text"
 
-        await message.reply_text("**Started broadcasting...**")
+        await safe_reply_text(message, "**Started broadcasting...**")
 
         async def _send_target(target_id: int):
             if broadcast_type == "reply":
@@ -76,7 +91,7 @@ async def broadcast_message(client, message):
                     target_id, message.chat.id, [broadcast_content.id]
                 )
                 return m[0] if isinstance(m, list) and m else m
-            return await client.send_message(target_id, text=broadcast_content)
+            return await safe_send_message(client, target_id, broadcast_content)
 
         if not flags.get("-nogroup", False):
             sent = 0
@@ -95,17 +110,21 @@ async def broadcast_message(client, message):
                             continue
                         await asyncio.sleep(flood_time + 1)
                         m = await _send_target(chat_id)
-                    sent += 1
-                    if flags.get("-pin", False) or flags.get("-pinloud", False):
+                    if m is not None:
+                        sent += 1
+                    if m and (flags.get("-pin", False) or flags.get("-pinloud", False)):
                         try:
-                            await m.pin(disable_notification=flags.get("-pin", False))
+                            disable_notif = not flags.get("-pinloud", False)
+                            await m.pin(disable_notification=disable_notif)
                             pin_count += 1
                         except Exception:
                             pass
                 except Exception:
                     continue
-            await message.reply_text(
-                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.**"
+                await asyncio.sleep(0.05)
+            await safe_reply_text(
+                message,
+                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.**",
             )
 
         if flags.get("-user", False):
@@ -115,39 +134,52 @@ async def broadcast_message(client, message):
                 uid = int(user["user_id"])
                 try:
                     try:
-                        await _send_target(uid)
+                        m = await _send_target(uid)
                     except FloodWait as e:
                         flood_time = int(e.value)
                         if flood_time > 200:
                             continue
                         await asyncio.sleep(flood_time + 1)
-                        await _send_target(uid)
-                    susr += 1
+                        m = await _send_target(uid)
+                    if m is not None:
+                        susr += 1
                 except Exception:
                     continue
-            await message.reply_text(f"**Broadcasted to {susr} users.**")
+                await asyncio.sleep(0.05)
+            await safe_reply_text(message, f"**Broadcasted to {susr} users.**")
     finally:
         ACTIVE_BROADCASTS.pop(bot_id, None)
 
 
 @Client.on_message(filters.command(["exportdb", "backupdb"]))
 async def export_database(client, message):
-    bot_id = (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
-    if not await is_owner(bot_id, user_id) and user_id != int(OWNER_ID):
-        await message.reply_text("You don't have permission to use this command.")
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    bot_id = bot_me.id
+    user_id = message.from_user.id
+    if not await is_strict_clone_owner(bot_id, user_id):
+        await safe_reply_text(message, "You don't have permission to use this command.")
         return
 
-    status_msg = await message.reply_text("⏳ **Exporting database, please wait...**")
+    status_msg = await safe_reply_text(message, "⏳ **Exporting clone database, please wait...**")
     filename = f"clone_db_backup_{bot_id}_{int(time.time())}.json"
     try:
         from nexichat.database import chatbot as cb_mod
         if not cb_mod._cache_loaded:
             await cb_mod.load_replies_cache()
-        from nexichat.database.clonestats import get_served_cchats, get_served_cusers
 
         served_users = await get_served_cusers(bot_id)
         served_chats = await get_served_cchats(bot_id)
+
+        bot_stickers_map = getattr(cb_mod, "_bot_stickers_cache", {})
+        clone_stickers = list(bot_stickers_map.get(bot_id, []))
+        clone_nicknames = {}
+        for key, nick in cb_mod._nicknames_cache.items():
+            if isinstance(key, tuple) and len(key) == 2 and key[0] == bot_id:
+                clone_nicknames[str(key[1])] = nick
 
         backup_data = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -155,19 +187,20 @@ async def export_database(client, message):
             "stats": {
                 "served_users_count": len(served_users),
                 "served_chats_count": len(served_chats),
-                "qa_memory_count": len(cb_mod._qa_cache),
-                "nicknames_count": len(cb_mod._nicknames_cache),
-                "stickers_count": len(cb_mod._stickers_cache),
-                "learned_replies_count": len(cb_mod._replies_cache)
+                "nicknames_count": len(clone_nicknames),
+                "stickers_count": len(clone_stickers),
             },
-            "qa_memory": cb_mod._qa_cache,
-            "nicknames": {str(k): v for k, v in cb_mod._nicknames_cache.items()},
+            "nicknames": clone_nicknames,
+            "stickers": clone_stickers,
             "served_users": [u.get("user_id") for u in served_users if isinstance(u, dict)],
             "served_chats": [c.get("chat_id") for c in served_chats if isinstance(c, dict)],
         }
 
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(backup_data, f, indent=2, ensure_ascii=False)
+        def _write_json():
+            with open(filename, "w", encoding="utf-8") as f:
+                json.dump(backup_data, f, indent=2, ensure_ascii=False)
+
+        await asyncio.to_thread(_write_json)
 
         await message.reply_document(
             document=filename,
@@ -175,14 +208,21 @@ async def export_database(client, message):
                 f"📁 **Clone VIP Database Backup**\n\n"
                 f"👥 Users: {len(served_users)}\n"
                 f"💬 Chats: {len(served_chats)}\n"
-                f"🧠 Q&A Learned: {len(cb_mod._qa_cache)}\n"
-                f"💖 Nicknames: {len(cb_mod._nicknames_cache)}\n\n"
+                f"🎭 Stickers: {len(clone_stickers)}\n"
+                f"💖 Nicknames: {len(clone_nicknames)}\n\n"
                 f"👑 **Backup Complete!**"
-            )
+            ),
         )
-        await status_msg.delete()
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
     except Exception as e:
-        await status_msg.edit_text(f"❌ **Export failed:** `{e}`")
+        if status_msg:
+            await safe_edit_text(status_msg, f"❌ **Export failed:** `{escape_code(e)}`", fallback_message=message)
+        else:
+            await safe_reply_text(message, f"❌ **Export failed:** `{escape_code(e)}`")
     finally:
         if os.path.exists(filename):
             try:

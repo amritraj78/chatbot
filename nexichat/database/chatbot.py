@@ -22,13 +22,30 @@ Isme kya-kya save hota hai?
 """
 
 import os
+import re
+import time
+import json
+import urllib.request
 import random
 import asyncio
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Union
 from nexichat import db
+from nexichat.core.tg_compat import track_task, safe_send_message
 
 logger = logging.getLogger(__name__)
+
+_LOOP_LOCKS: Dict[tuple, asyncio.Lock] = {}
+
+
+def _get_async_lock(name: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = (name, id(loop))
+    lock = _LOOP_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_LOCKS[key] = lock
+    return lock
 
 from nexichat.database.telegram_db import (
     log_qa_to_telegram,
@@ -50,15 +67,25 @@ dm_history_db = db.dm_history
 _replies_cache: List[Dict[str, Any]] = []
 _qa_cache: Dict[str, str] = {}
 _stickers_cache: List[str] = []
-_nicknames_cache: Dict[int, str] = {}
-_afk_cache: Dict[int, Dict[str, Any]] = {}
-_user_vivid_memory: Dict[int, Dict[str, Any]] = {}
-_dm_history_cache: Dict[int, List[Dict[str, Any]]] = {}
+_nicknames_cache: Dict[Any, str] = {}
+_afk_cache: Dict[Any, Dict[str, Any]] = {}
+_afk_miss_cache: Dict[Any, float] = {}
+_user_vivid_memory: Dict[Any, Dict[str, Any]] = {}
+_dm_history_cache: Dict[Any, List[Dict[str, Any]]] = {}
 _daily_api_usage: Dict[str, Any] = {}
+_last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
 _notified_milestones: set = set()
 _last_switch_alert_time: Dict[str, float] = {}
 _cache_loaded = False
+
+
+def _scoped_key(item_id: Any, bot_id: Optional[Union[int, str]] = None) -> Any:
+    return item_id if bot_id is None else (bot_id, item_id)
+
+
+def _scoped_filter(field: str, item_id: Any, bot_id: Optional[Union[int, str]] = None) -> Dict[str, Any]:
+    return {field: item_id, "bot_id": {"$exists": False}} if bot_id is None else {field: item_id, "bot_id": bot_id}
 
 
 MODE_PERSIST_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "cache", "chatbot_mode.txt")
@@ -66,7 +93,7 @@ MODE_PERSIST_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname
 def _read_persistent_mode() -> Optional[str]:
     try:
         if os.path.exists(MODE_PERSIST_FILE):
-            with open(MODE_PERSIST_FILE, "r") as f:
+            with open(MODE_PERSIST_FILE, "r", encoding="utf-8") as f:
                 val = f.read().strip().lower()
                 if val in ["auto", "database", "api"]:
                     return val
@@ -77,7 +104,7 @@ def _read_persistent_mode() -> Optional[str]:
 def _write_persistent_mode(mode: str) -> None:
     try:
         os.makedirs(os.path.dirname(MODE_PERSIST_FILE), exist_ok=True)
-        with open(MODE_PERSIST_FILE, "w") as f:
+        with open(MODE_PERSIST_FILE, "w", encoding="utf-8") as f:
             f.write(mode.strip().lower())
     except Exception:
         pass
@@ -128,35 +155,35 @@ async def set_chatbot_mode(mode: str):
         pass
 
 
-async def is_chatbot_enabled(chat_id: int) -> bool:
+async def is_chatbot_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if chatbot is enabled for a given chat (defaults to True)."""
-    status_doc = await chatbot_status_db.find_one({"chat_id": chat_id})
+    status_doc = await chatbot_status_db.find_one(_scoped_filter("chat_id", chat_id, bot_id))
     if not status_doc:
         return True
     return status_doc.get("enabled", True)
 
 
-async def set_chatbot_enabled(chat_id: int, enabled: bool):
+async def set_chatbot_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable chatbot for a given chat."""
     await chatbot_status_db.update_one(
-        {"chat_id": chat_id},
+        _scoped_filter("chat_id", chat_id, bot_id),
         {"$set": {"enabled": enabled}},
         upsert=True
     )
 
 
-async def is_voicemode_enabled(chat_id: int) -> bool:
+async def is_voicemode_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if voice note mode is enabled for a given chat (defaults to False)."""
-    status_doc = await chatbot_status_db.find_one({"chat_id": chat_id})
+    status_doc = await chatbot_status_db.find_one(_scoped_filter("chat_id", chat_id, bot_id))
     if not status_doc:
         return False
     return status_doc.get("voicemode", False)
 
 
-async def set_voicemode_enabled(chat_id: int, enabled: bool):
+async def set_voicemode_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable voice note mode for a given chat."""
     await chatbot_status_db.update_one(
-        {"chat_id": chat_id},
+        _scoped_filter("chat_id", chat_id, bot_id),
         {"$set": {"voicemode": enabled}},
         upsert=True
     )
@@ -174,30 +201,59 @@ async def set_db_fallback_enabled(enabled: bool):
     await set_chatbot_mode(new_mode)
 
 
-def is_toxic_or_canned_reply(text: str) -> bool:
+_TOXIC_WORD_RE = re.compile(
+    r"\b(priya|amrit|safone|rahul|farzii|mannat|jxtttvibes|kanhaiya|krrish|vinxvine|maahi)\b",
+    re.IGNORECASE,
+)
+
+_TOXIC_PHRASES = (
+    "as an ai",
+    "i am an ai",
+    "i'm an ai",
+    "language model",
+    "created by amrit",
+    "maine is baare me search kiya",
+    "maine is baare me pata lagaya",
+    "abstracttext",
+    "wikipedia",
+    "convert currencies",
+    "bus aur hell",
+    "rhyme scheme",
+    "what are u finding for",
+    "kidnap kiya",
+    "call kyu kiya",
+    "local game ranking",
+    "guessed the word in record time",
+    "climb the mini-game leaderboard",
+    "we need to obey",
+    "we must obey",
+    "strict length rule",
+    "constraints:",
+    "words per reply",
+    "75% to 80%",
+    "plain text with zero emojis",
+    "emoji rule",
+    "character prompt",
+    "internal thought",
+    "thinking process",
+    "anshika_character_prompt",
+    "maximum 3 to 12",
+)
+
+
+def is_toxic_or_canned_reply(text: str, allow_short: bool = False) -> bool:
     """Check if the text is robotic, search engine dump, contains third-party names, or mentions Priya / AI assistant."""
     if not text:
         return True
     cleaned = text.strip()
-    # Reject empty, 1-word or 2-word fragments (e.g. 'Main', 'Bas', 'Hn')
-    if len(cleaned.split()) < 3:
+    # Reject empty, 1-word or 2-word fragments for freeform text (e.g. 'Main', 'Bas', 'Hn')
+    if not allow_short and len(cleaned.split()) < 3:
         return True
 
     lower = cleaned.lower()
-    toxic_markers = [
-        "priya", "amrit", "safone", "as an ai", "i am an ai", "i'm an ai",
-        "language model", "created by amrit", "maine is baare me search kiya",
-        "maine is baare me pata lagaya", "abstracttext", "wikipedia", "convert currencies",
-        "rahul", "farzii", "mannat", "jxtttvibes", "kanhaiya", "krrish", "dia",
-        "vinxvine", "maahi", "bus aur hell", "rhyme scheme", "what are u finding for",
-        "kidnap kiya", "call kyu kiya", "in the group", "local game ranking",
-        "guessed the word in record time", "climb the mini-game leaderboard",
-        "we need to obey", "we must obey", "strict length rule", "constraints:",
-        "words per reply", "75% to 80%", "plain text with zero emojis", "emoji rule",
-        "character prompt", "internal thought", "thinking process", "anshika_character_prompt",
-        "maximum 3 to 12"
-    ]
-    return any(marker in lower for marker in toxic_markers)
+    if _TOXIC_WORD_RE.search(lower):
+        return True
+    return any(marker in lower for marker in _TOXIC_PHRASES)
 
 
 async def ensure_database_indexes():
@@ -226,46 +282,64 @@ _bot_stickers_cache: Dict[int, List[str]] = {}
 
 
 async def load_replies_cache():
-    """Load all learned replies, Q&A memory, and stickers into cache (bounded for 512MB RAM)."""
-    global _replies_cache, _qa_cache, _stickers_cache, _cache_loaded
-    try:
-        # Trigger background indexing for lag-free lookups
-        asyncio.create_task(ensure_database_indexes())
+    """Load all learned replies, Q&A memory, nicknames, and stickers into cache (bounded for 512MB RAM)."""
+    global _replies_cache, _qa_cache, _stickers_cache, _nicknames_cache, _cache_loaded
+    lock = _get_async_lock("cache_load")
+    async with lock:
+        if _cache_loaded:
+            return
+        try:
+            # Trigger background indexing for lag-free lookups
+            track_task(ensure_database_indexes(), name="ensure_db_indexes")
 
-        cursor = chatai_db.find()
-        loaded_replies = await cursor.to_list(length=2500)
-        _replies_cache = loaded_replies[-2500:]
+            cursor = chatai_db.find()
+            loaded_replies = await cursor.to_list(length=2500)
+            _replies_cache = loaded_replies[-2500:]
 
-        # Load Q&A cache (capped at 2500)
-        qa_cursor = qa_cache_db.find()
-        qa_list = await qa_cursor.to_list(length=2500)
-        for doc in qa_list[-2500:]:
-            if "q" in doc and "a" in doc:
-                ans = doc["a"]
-                if not is_toxic_or_canned_reply(ans):
-                    _qa_cache[doc["q"]] = ans
+            # Load Q&A cache (capped at 2500)
+            qa_cursor = qa_cache_db.find()
+            qa_list = await qa_cursor.to_list(length=2500)
+            for doc in qa_list[-2500:]:
+                if "q" in doc and "a" in doc:
+                    ans = doc["a"]
+                    if not is_toxic_or_canned_reply(ans):
+                        q_norm = re.sub(r"[^\w\s]", "", str(doc["q"]).strip().lower())
+                        key = q_norm or str(doc["q"]).strip().lower()
+                        if key:
+                            _qa_cache[key] = ans
 
-        # Load learned stickers (capped at 500)
-        stk_cursor = stickers_db.find()
-        stk_list = await stk_cursor.to_list(length=500)
-        for doc in stk_list[-500:]:
-            fid = doc.get("file_id")
-            bid = doc.get("bot_id")
-            if fid:
-                if bid:
-                    lst = _bot_stickers_cache.setdefault(bid, [])
-                    if fid not in lst:
-                        lst.append(fid)
-                        if len(lst) > 500:
-                            lst.pop(0)
-                if fid not in _stickers_cache:
-                    _stickers_cache.append(fid)
-                    if len(_stickers_cache) > 500:
-                        _stickers_cache.pop(0)
+            # Load learned stickers (capped at 500)
+            stk_cursor = stickers_db.find()
+            stk_list = await stk_cursor.to_list(length=500)
+            for doc in stk_list[-500:]:
+                fid = doc.get("file_id")
+                bid = doc.get("bot_id")
+                if fid:
+                    if bid is not None:
+                        lst = _bot_stickers_cache.setdefault(bid, [])
+                        if fid not in lst:
+                            lst.append(fid)
+                            if len(lst) > 500:
+                                lst.pop(0)
+                    else:
+                        if fid not in _stickers_cache:
+                            _stickers_cache.append(fid)
+                            if len(_stickers_cache) > 500:
+                                _stickers_cache.pop(0)
 
-        _cache_loaded = True
-    except Exception:
-        pass
+            # Load nicknames (capped at 1000)
+            nick_cursor = user_nicknames_db.find()
+            nick_list = await nick_cursor.to_list(length=1000)
+            for doc in nick_list[-1000:]:
+                uid = doc.get("user_id")
+                nick = doc.get("nickname")
+                bid = doc.get("bot_id")
+                if uid and nick:
+                    _nicknames_cache[_scoped_key(uid, bid)] = nick
+
+            _cache_loaded = True
+        except Exception:
+            pass
 
 
 async def save_chat_reply(word: str, reply_type: str, content: str, client: Optional[Any] = None):
@@ -278,7 +352,11 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
     if not word or not content:
         return
 
-    if is_toxic_or_canned_reply(content):
+    is_text_reply = (reply_type == "text")
+    if is_text_reply:
+        if is_toxic_or_canned_reply(content):
+            return
+    elif not str(content).strip():
         return
 
     word_clean = word.strip().lower()
@@ -308,6 +386,16 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
             pass
 
 
+def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
+    rtype = r.get("type", "text")
+    content = r.get("content", "")
+    if not content:
+        return False
+    if rtype == "text":
+        return not is_toxic_or_canned_reply(content)
+    return True
+
+
 async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Search for a learned reply matching the given word/phrase."""
     global _replies_cache, _cache_loaded
@@ -321,8 +409,8 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
     word_clean = target_text.strip().lower()
 
     exact_matches = [
-        r for r in _replies_cache 
-        if r.get("word") == word_clean and not is_toxic_or_canned_reply(r.get("content", ""))
+        r for r in _replies_cache
+        if r.get("word") == word_clean and _is_valid_cached_reply(r)
     ]
     if exact_matches:
         return random.choice(exact_matches)
@@ -331,7 +419,7 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
     tokens = set(word_clean.split())
     token_matches = [
         r for r in _replies_cache
-        if r.get("word") in tokens and len(r.get("word", "")) >= 3 and not is_toxic_or_canned_reply(r.get("content", ""))
+        if r.get("word") in tokens and len(r.get("word", "")) >= 3 and _is_valid_cached_reply(r)
     ]
     if token_matches:
         return random.choice(token_matches)
@@ -339,12 +427,12 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
     # Fallback directly to MongoDB chatai collection if not found in RAM cache
     try:
         db_exact = await chatai_db.find_one({"word": word_clean})
-        if db_exact and not is_toxic_or_canned_reply(db_exact.get("content", "")):
+        if db_exact and _is_valid_cached_reply(db_exact):
             return db_exact
         for tok in tokens:
             if len(tok) >= 3:
                 db_tok = await chatai_db.find_one({"word": tok})
-                if db_tok and not is_toxic_or_canned_reply(db_tok.get("content", "")):
+                if db_tok and _is_valid_cached_reply(db_tok):
                     return db_tok
     except Exception:
         pass
@@ -362,7 +450,11 @@ async def save_qa_pair(question: str, answer: str, client: Optional[Any] = None)
     if is_toxic_or_canned_reply(answer):
         return
 
-    q_key = question.strip().lower()
+    q_raw = question.strip().lower()
+    q_norm = re.sub(r"[^\w\s]", "", q_raw)
+    q_key = q_norm or q_raw
+    if not q_key:
+        return
     _qa_cache[q_key] = answer
 
     # Koyeb Free Tier RAM Guard: Cap in-memory Q&A cache to 2500 items
@@ -376,7 +468,7 @@ async def save_qa_pair(question: str, answer: str, client: Optional[Any] = None)
     try:
         await qa_cache_db.update_one(
             {"q": q_key},
-            {"$set": {"a": answer}},
+            {"$set": {"a": answer, "raw_q": q_raw}},
             upsert=True
         )
     except Exception:
@@ -501,13 +593,14 @@ def get_random_sticker(fallback: Optional[str] = None, bot_id: Optional[int] = N
     return fallback
 
 
-async def save_user_nickname(user_id: int, nickname: str):
+async def save_user_nickname(user_id: int, nickname: str, bot_id: Optional[Any] = None):
     """Save custom user nickname in RAM and DB."""
     global _nicknames_cache
     if not user_id or not nickname:
         return
     clean_name = str(nickname).strip()[:50]
-    _nicknames_cache[user_id] = clean_name
+    ckey = _scoped_key(user_id, bot_id)
+    _nicknames_cache[ckey] = clean_name
     if len(_nicknames_cache) > 1000:
         try:
             oldest_k = next(iter(_nicknames_cache))
@@ -516,7 +609,7 @@ async def save_user_nickname(user_id: int, nickname: str):
             pass
     try:
         await user_nicknames_db.update_one(
-            {"user_id": user_id},
+            _scoped_filter("user_id", user_id, bot_id),
             {"$set": {"nickname": clean_name}},
             upsert=True
         )
@@ -524,34 +617,42 @@ async def save_user_nickname(user_id: int, nickname: str):
         pass
 
 
-async def get_user_nickname(user_id: int) -> Optional[str]:
+async def get_user_nickname(user_id: int, bot_id: Optional[Any] = None) -> Optional[str]:
     """Retrieve saved nickname for a user."""
     global _nicknames_cache
-    if user_id in _nicknames_cache:
-        return _nicknames_cache[user_id]
+    ckey = _scoped_key(user_id, bot_id)
+    if ckey in _nicknames_cache:
+        return _nicknames_cache[ckey]
     try:
-        doc = await user_nicknames_db.find_one({"user_id": user_id})
+        doc = await user_nicknames_db.find_one(_scoped_filter("user_id", user_id, bot_id))
         if doc and "nickname" in doc:
-            _nicknames_cache[user_id] = doc["nickname"]
+            _nicknames_cache[ckey] = doc["nickname"]
             return doc["nickname"]
     except Exception:
         pass
     return None
 
 
-async def set_user_afk(user_id: int, reason: str = ""):
+async def set_user_afk(user_id: int, reason: str = "", bot_id: Optional[Any] = None):
     """Store AFK state with timestamp and reason."""
-    import time
     global _afk_cache
+    ckey = _scoped_key(user_id, bot_id)
     data = {
         "afk": True,
         "reason": reason.strip(),
         "time": time.time()
     }
-    _afk_cache[user_id] = data
+    _afk_miss_cache.pop(ckey, None)
+    _afk_cache[ckey] = data
+    if len(_afk_cache) > 2000:
+        try:
+            oldest_k = next(iter(_afk_cache))
+            _afk_cache.pop(oldest_k, None)
+        except Exception:
+            pass
     try:
         await afk_db.update_one(
-            {"user_id": user_id},
+            _scoped_filter("user_id", user_id, bot_id),
             {"$set": data},
             upsert=True
         )
@@ -559,28 +660,38 @@ async def set_user_afk(user_id: int, reason: str = ""):
         pass
 
 
-async def get_user_afk(user_id: int) -> Optional[Dict[str, Any]]:
+async def get_user_afk(user_id: int, bot_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """Get AFK state if active."""
     global _afk_cache
-    if user_id in _afk_cache:
-        return _afk_cache[user_id]
+    ckey = _scoped_key(user_id, bot_id)
+    if ckey in _afk_cache:
+        return _afk_cache[ckey]
+    miss_ts = _afk_miss_cache.get(ckey)
+    if miss_ts and (time.time() - miss_ts) < 60:
+        return None
     try:
-        doc = await afk_db.find_one({"user_id": user_id})
+        doc = await afk_db.find_one(_scoped_filter("user_id", user_id, bot_id))
         if doc and doc.get("afk"):
-            _afk_cache[user_id] = doc
+            _afk_miss_cache.pop(ckey, None)
+            _afk_cache[ckey] = doc
             return doc
+        _afk_miss_cache[ckey] = time.time()
+        if len(_afk_miss_cache) > 3000:
+            _afk_miss_cache.pop(next(iter(_afk_miss_cache)), None)
     except Exception:
         pass
     return None
 
 
-async def remove_user_afk(user_id: int) -> Optional[Dict[str, Any]]:
+async def remove_user_afk(user_id: int, bot_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """Remove AFK state and return previous data."""
     global _afk_cache
-    old_data = await get_user_afk(user_id)
-    _afk_cache.pop(user_id, None)
+    ckey = _scoped_key(user_id, bot_id)
+    old_data = await get_user_afk(user_id, bot_id=bot_id)
+    _afk_cache.pop(ckey, None)
+    _afk_miss_cache[ckey] = time.time()
     try:
-        await afk_db.delete_one({"user_id": user_id})
+        await afk_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
     except Exception:
         pass
     return old_data
@@ -589,29 +700,29 @@ async def remove_user_afk(user_id: int) -> Optional[Dict[str, Any]]:
 # ==============================================================================
 # MULTI-TURN CONVERSATION CONTEXT (5-Minute Sliding Ring Buffer)
 # ==============================================================================
-_conversation_context: Dict[int, List[Dict[str, Any]]] = {}
+_conversation_context: Dict[Any, List[Dict[str, Any]]] = {}
 
 
-def append_user_context(user_id: int, role: str, text: str):
+def append_user_context(user_id: int, role: str, text: str, bot_id: Optional[Any] = None):
     """Store recent dialogue turn in sliding conversation buffer."""
-    import time
     global _conversation_context
     if not user_id or not text:
         return
+    ckey = _scoped_key(user_id, bot_id)
     now = time.time()
-    if user_id not in _conversation_context:
-        _conversation_context[user_id] = []
+    if ckey not in _conversation_context:
+        _conversation_context[ckey] = []
 
     # Prune expired turns older than 300s (5 minutes)
-    _conversation_context[user_id] = [
-        m for m in _conversation_context[user_id] if (now - m.get("time", 0)) < 300
+    _conversation_context[ckey] = [
+        m for m in _conversation_context[ckey] if (now - m.get("time", 0)) < 300
     ]
 
-    _conversation_context[user_id].append({"role": role, "text": text.strip(), "time": now})
+    _conversation_context[ckey].append({"role": role, "text": text.strip(), "time": now})
 
     # Keep at most 6 recent turns (3 user + 3 Anshika) to protect RAM
-    if len(_conversation_context[user_id]) > 6:
-        _conversation_context[user_id] = _conversation_context[user_id][-6:]
+    if len(_conversation_context[ckey]) > 6:
+        _conversation_context[ckey] = _conversation_context[ckey][-6:]
 
     if len(_conversation_context) > 500:
         try:
@@ -621,43 +732,48 @@ def append_user_context(user_id: int, role: str, text: str):
             pass
 
 
-def get_user_context(user_id: int) -> List[Dict[str, Any]]:
+def get_user_context(user_id: int, bot_id: Optional[Any] = None) -> List[Dict[str, Any]]:
     """Fetch active dialogue history for user within last 5 minutes."""
-    import time
     global _conversation_context
     if not user_id:
         return []
+    ckey = _scoped_key(user_id, bot_id)
     now = time.time()
-    history = _conversation_context.get(user_id, [])
+    history = _conversation_context.get(ckey)
+    if not history:
+        return []
     active = [m for m in history if (now - m.get("time", 0)) < 300]
-    _conversation_context[user_id] = active
+    if active:
+        _conversation_context[ckey] = active
+    else:
+        _conversation_context.pop(ckey, None)
     return active
 
 
-def clear_user_context(user_id: int):
+def clear_user_context(user_id: int, bot_id: Optional[Any] = None):
     """Reset dialogue history when user requests to forget or on reset."""
     global _conversation_context
-    _conversation_context.pop(user_id, None)
+    _conversation_context.pop(_scoped_key(user_id, bot_id), None)
 
 
-async def save_dm_message(user_id: int, role: str, text: str, user_name: str = ""):
+async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "", bot_id: Optional[Any] = None):
     """
     Persistently save user and Anshika messages in MongoDB Atlas for long-term recall.
     Caps history at 40 messages to maintain clean performance while remembering extensive context.
     """
-    import time
     global _dm_history_cache
     if not user_id or not text:
         return
 
+    ckey = _scoped_key(user_id, bot_id)
     now = time.time()
     turn = {"role": role, "text": text.strip(), "time": now}
 
-    if user_id not in _dm_history_cache:
-        _dm_history_cache[user_id] = []
-    _dm_history_cache[user_id].append(turn)
-    if len(_dm_history_cache[user_id]) > 40:
-        _dm_history_cache[user_id] = _dm_history_cache[user_id][-40:]
+    if ckey not in _dm_history_cache:
+        _dm_history_cache[ckey] = []
+    _dm_history_cache[ckey].append(turn)
+    if len(_dm_history_cache[ckey]) > 40:
+        _dm_history_cache[ckey] = _dm_history_cache[ckey][-40:]
 
     if len(_dm_history_cache) > 500:
         try:
@@ -682,7 +798,7 @@ async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "
             update_doc["$set"]["user_name"] = user_name
 
         await dm_history_db.update_one(
-            {"user_id": user_id},
+            _scoped_filter("user_id", user_id, bot_id),
             update_doc,
             upsert=True
         )
@@ -690,7 +806,7 @@ async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "
         logger.debug(f"Failed to save DM message to MongoDB: {e}")
 
 
-async def get_dm_history(user_id: int, limit: int = 14) -> List[Dict[str, Any]]:
+async def get_dm_history(user_id: int, limit: int = 14, bot_id: Optional[Any] = None) -> List[Dict[str, Any]]:
     """
     Fetch persistent DM conversation history for a user from in-memory cache or MongoDB.
     Returns chronologically ordered list of conversation turns.
@@ -699,31 +815,32 @@ async def get_dm_history(user_id: int, limit: int = 14) -> List[Dict[str, Any]]:
     if not user_id:
         return []
 
+    ckey = _scoped_key(user_id, bot_id)
     # Check cache first
-    if user_id in _dm_history_cache and _dm_history_cache[user_id]:
-        return _dm_history_cache[user_id][-limit:]
+    if ckey in _dm_history_cache and _dm_history_cache[ckey]:
+        return _dm_history_cache[ckey][-limit:]
 
     # Fetch from MongoDB Atlas
     try:
-        doc = await dm_history_db.find_one({"user_id": user_id})
+        doc = await dm_history_db.find_one(_scoped_filter("user_id", user_id, bot_id))
         if doc and "messages" in doc and isinstance(doc["messages"], list):
-            _dm_history_cache[user_id] = doc["messages"][-40:]
-            return _dm_history_cache[user_id][-limit:]
+            _dm_history_cache[ckey] = doc["messages"][-40:]
+            return _dm_history_cache[ckey][-limit:]
     except Exception as e:
         logger.debug(f"Failed to fetch DM history from MongoDB: {e}")
 
     # Fallback to local user context if available
-    return get_user_context(user_id)[-limit:]
+    return get_user_context(user_id, bot_id=bot_id)[-limit:]
 
 
-async def clear_dm_history(user_id: int):
+async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
     """
     Clear all persistent DM history for a user when they request to reset chat or forget.
     """
     global _dm_history_cache
-    _dm_history_cache.pop(user_id, None)
+    _dm_history_cache.pop(_scoped_key(user_id, bot_id), None)
     try:
-        await dm_history_db.delete_one({"user_id": user_id})
+        await dm_history_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
     except Exception as e:
         logger.debug(f"Failed to clear DM history from MongoDB: {e}")
 
@@ -746,22 +863,23 @@ async def update_vivid_user_memory(
     role: str,
     text: str,
     user_name: str = "",
-    username: str = ""
+    username: str = "",
+    bot_id: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Store vivid, personalized interaction context in RAM and MongoDB.
     Records past conversations, user nicknames, detected topics, and dialogue history.
     """
-    import time
     global _user_vivid_memory
     if not user_id or not text:
         return {}
 
+    ckey = _scoped_key(user_id, bot_id)
     now = time.time()
-    mem = _user_vivid_memory.get(user_id)
+    mem = _user_vivid_memory.get(ckey)
     if not mem:
         try:
-            doc = await user_vivid_memory_db.find_one({"user_id": user_id})
+            doc = await user_vivid_memory_db.find_one(_scoped_filter("user_id", user_id, bot_id))
             if doc:
                 mem = doc
         except Exception:
@@ -788,11 +906,11 @@ async def update_vivid_user_memory(
     mem["interactions"] = mem.get("interactions", 0) + 1
     mem["last_seen"] = now
 
-    # Detect topics dynamically
+    # Detect topics dynamically using word boundaries
     text_lower = text.lower()
     current_topics = set(mem.get("topics", []))
     for topic, keywords in TOPIC_KEYWORDS.items():
-        if any(kw in text_lower for kw in keywords):
+        if any(re.search(rf"\b{re.escape(kw)}\b", text_lower) for kw in keywords):
             current_topics.add(topic)
     mem["topics"] = list(current_topics)[:6]
 
@@ -803,7 +921,7 @@ async def update_vivid_user_memory(
         dialogue = dialogue[-10:]
     mem["dialogue"] = dialogue
 
-    _user_vivid_memory[user_id] = mem
+    _user_vivid_memory[ckey] = mem
     if len(_user_vivid_memory) > 500:
         try:
             oldest_k = next(iter(_user_vivid_memory))
@@ -814,7 +932,7 @@ async def update_vivid_user_memory(
     # Asynchronously persist to MongoDB
     try:
         await user_vivid_memory_db.update_one(
-            {"user_id": user_id},
+            _scoped_filter("user_id", user_id, bot_id),
             {"$set": {
                 "name": mem.get("name"),
                 "username": mem.get("username"),
@@ -831,29 +949,30 @@ async def update_vivid_user_memory(
     return mem
 
 
-async def get_vivid_user_memory(user_id: int) -> Dict[str, Any]:
+async def get_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> Dict[str, Any]:
     """Retrieve vivid personalized memory for a user from RAM or DB."""
     global _user_vivid_memory
     if not user_id:
         return {}
-    if user_id in _user_vivid_memory:
-        return _user_vivid_memory[user_id]
+    ckey = _scoped_key(user_id, bot_id)
+    if ckey in _user_vivid_memory:
+        return _user_vivid_memory[ckey]
     try:
-        doc = await user_vivid_memory_db.find_one({"user_id": user_id})
+        doc = await user_vivid_memory_db.find_one(_scoped_filter("user_id", user_id, bot_id))
         if doc:
-            _user_vivid_memory[user_id] = doc
+            _user_vivid_memory[ckey] = doc
             return doc
     except Exception:
         pass
     return {}
 
 
-async def format_vivid_user_context(user_id: int, user_name: str = "") -> str:
+async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: Optional[Any] = None) -> str:
     """
     Generate rich conversational context summary for AI prompt.
     Enables Anshika to naturally recall user's name, previous topics, and past friendship details.
     """
-    mem = await get_vivid_user_memory(user_id)
+    mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
     name = user_name or "Friend"
     interactions = 1
     topics_str = "general conversation"
@@ -873,12 +992,12 @@ async def format_vivid_user_context(user_id: int, user_name: str = "") -> str:
     return context_str
 
 
-async def clear_vivid_user_memory(user_id: int):
+async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
     """Clear personalized memory for a user upon reset."""
     global _user_vivid_memory
-    _user_vivid_memory.pop(user_id, None)
+    _user_vivid_memory.pop(_scoped_key(user_id, bot_id), None)
     try:
-        await user_vivid_memory_db.delete_one({"user_id": user_id})
+        await user_vivid_memory_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
     except Exception:
         pass
 
@@ -898,40 +1017,48 @@ def _get_today_utc() -> str:
 
 async def _ensure_daily_usage_loaded() -> str:
     """Load today's usage metrics from DB if RAM cache is empty or rolled over to a new UTC day."""
-    global _daily_api_usage, _notified_milestones
+    global _daily_api_usage, _notified_milestones, _last_usage_load_fail
     today = _get_today_utc()
     if _daily_api_usage.get("date") == today:
         return today
 
-    default_usage = {
-        "date": today,
-        "groq_calls": 0,
-        "gemini_calls": 0,
-        "nvidia_calls": 0,
-        "waterfall_calls": 0,
-        "db_fallback_calls": 0,
-        "total_calls": 0,
-    }
-    try:
-        doc = await api_usage_db.find_one({"date": today})
-        if doc:
-            _daily_api_usage = {
-                "date": today,
-                "groq_calls": doc.get("groq_calls", 0),
-                "gemini_calls": doc.get("gemini_calls", 0),
-                "nvidia_calls": doc.get("nvidia_calls", 0),
-                "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
-                "db_fallback_calls": doc.get("db_fallback_calls", 0),
-                "total_calls": doc.get("total_calls", 0),
-            }
-            _notified_milestones = set(doc.get("notified_milestones", []))
-        else:
-            _daily_api_usage = default_usage
-            _notified_milestones = set()
-    except Exception:
-        _daily_api_usage = default_usage
-        _notified_milestones = set()
-    return today
+    lock = _get_async_lock("daily_usage")
+    async with lock:
+        if _daily_api_usage.get("date") == today:
+            return today
+
+        default_usage = {
+            "date": today,
+            "groq_calls": 0,
+            "gemini_calls": 0,
+            "nvidia_calls": 0,
+            "waterfall_calls": 0,
+            "db_fallback_calls": 0,
+            "total_calls": 0,
+        }
+        try:
+            doc = await api_usage_db.find_one({"date": today})
+            if doc:
+                _daily_api_usage = {
+                    "date": today,
+                    "groq_calls": doc.get("groq_calls", 0),
+                    "gemini_calls": doc.get("gemini_calls", 0),
+                    "nvidia_calls": doc.get("nvidia_calls", 0),
+                    "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
+                    "db_fallback_calls": doc.get("db_fallback_calls", 0),
+                    "total_calls": doc.get("total_calls", 0),
+                }
+                _notified_milestones = set(doc.get("notified_milestones", []))
+            else:
+                _daily_api_usage = default_usage
+                _notified_milestones = set()
+            _last_usage_load_fail = 0.0
+        except Exception:
+            if not _daily_api_usage:
+                _daily_api_usage = {k: v for k, v in default_usage.items() if k != "date"}
+                _notified_milestones = set()
+            _last_usage_load_fail = time.time()
+        return today
 
 
 async def track_api_call(provider: str, success: bool = True, client: Optional[Any] = None):
@@ -989,8 +1116,7 @@ async def check_and_notify_api_milestones(client: Optional[Any] = None):
                 )
             except Exception:
                 pass
-            import asyncio
-            asyncio.create_task(notify_owner_milestone(m, stats, client))
+            track_task(notify_owner_milestone(m, stats, client), name=f"milestone_{m}")
 
 
 async def notify_owner_milestone(milestone: int, stats: Dict[str, Any], client: Optional[Any] = None):
@@ -1038,7 +1164,7 @@ async def notify_owner_milestone(milestone: int, stats: Dict[str, Any], client: 
             f"✦ **ᴏᴡɴᴇʀ ʀᴇᴘʟʏ sᴏᴜʀᴄᴇ ᴄᴏɴᴛʀᴏʟ:**\n"
             f"ᴀᴀᴘ ᴄʜᴀʜᴇɪɴ ᴛᴏʜ ɴᴇᴇᴄʜᴇ ʙᴜᴛᴛᴏɴ ᴄʟɪᴄᴋ ᴋᴀʀᴋᴇ ʀᴇᴘʟʏ sᴏᴜʀᴄᴇ ᴛᴜʀᴀɴᴛ sᴡɪᴛᴄʜ ᴋᴀʀ sᴀᴋᴛᴇ ʜᴀɪɴ:"
         )
-        await bot_client.send_message(chat_id=int(owner_id), text=msg, reply_markup=btn)
+        await safe_send_message(bot_client, int(owner_id), msg, reply_markup=btn, silent_errors=True)
     except Exception:
         pass
 
@@ -1097,7 +1223,7 @@ async def notify_owner_api_switch(from_api: str, to_api: str, reason: str = "Rat
             f"✦ **ᴍᴀɴᴜᴀʟ ᴄᴏɴᴛʀᴏʟ (ᴏᴘᴛɪᴏɴᴀʟ):**\n"
             f"ᴀᴀᴘ ᴄʜᴀʜᴇɪɴ ᴛᴏʜ ɴᴇᴇᴄʜᴇ ᴅɪʏᴇ ɢᴀʏᴇ ʙᴜᴛᴛᴏɴs sᴇ ʀᴇᴘʟʏ ᴍᴏᴅᴇ ᴍᴀɴᴜᴀʟʟʏ ᴄʜᴀɴɢᴇ ᴋᴀʀ sᴀᴋᴛᴇ ʜᴀɪɴ:"
         )
-        await bot_client.send_message(chat_id=int(owner_id), text=msg, reply_markup=btn)
+        await safe_send_message(bot_client, int(owner_id), msg, reply_markup=btn, silent_errors=True)
     except Exception:
         pass
 
@@ -1165,8 +1291,6 @@ async def get_api_usage_stats() -> Dict[str, Any]:
 
 def _ping_groq_key(key: str) -> tuple:
     """Test a Groq key with standard models endpoint."""
-    import urllib.request
-    import time
     t0 = time.perf_counter()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -1182,12 +1306,13 @@ def _ping_groq_key(key: str) -> tuple:
 
 
 def _ping_gemini_key(key: str) -> tuple:
-    """Test a Gemini key with models endpoint."""
-    import urllib.request
-    import time
+    """Test a Gemini key with models endpoint via header auth."""
     t0 = time.perf_counter()
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "x-goog-api-key": key,
+    }
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=3.5) as resp:
@@ -1198,16 +1323,18 @@ def _ping_gemini_key(key: str) -> tuple:
 
 
 def _ping_waterfall() -> tuple:
-    """Ping free waterfall AI endpoint."""
-    import urllib.request
-    import time
+    """Ping live Pollinations /models API JSON endpoint (never HTML docs page)."""
     t0 = time.perf_counter()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    req = urllib.request.Request("https://text.pollinations.ai/", headers=headers)
+    req = urllib.request.Request("https://text.pollinations.ai/models", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            if resp.status != 200:
+                return False, 0
+            raw = resp.read(2048).decode("utf-8", errors="ignore").strip()
+            data = json.loads(raw) if raw.startswith("[") else None
             ms = round((time.perf_counter() - t0) * 1000)
-            return resp.status == 200, ms
+            return isinstance(data, list) and len(data) > 0, ms
     except Exception:
         return False, 0
 
@@ -1346,10 +1473,14 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
 
     groq_left = stats["groq_left_pct"]
     gemini_left = stats["gemini_left_pct"]
-    if gemini_left >= groq_left:
+    if gemini_key_count > 0 and (groq_key_count == 0 or gemini_left >= groq_left):
         active_priority = f"Google Gemini AI ({gemini_left}% left)"
-    else:
+    elif groq_key_count > 0:
         active_priority = f"Groq AI Engine ({groq_left}% left)"
+    elif getattr(config, "NVIDIA_API_KEY", None):
+        active_priority = "NVIDIA NIM AI Engine"
+    else:
+        active_priority = "Free Pollinations Waterfall"
 
     mongo_status = mongo_info.get("status", "🔴 ᴏғғʟɪɴᴇ")
     try:

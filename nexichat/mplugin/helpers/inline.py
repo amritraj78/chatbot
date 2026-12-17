@@ -20,6 +20,11 @@ from pyrogram.types import InlineKeyboardButton
 
 from config import SUPPORT_GRP, UPDATE_CHNL, OWNER_USERNAME
 from nexichat import nexichat
+from nexichat.core.tg_compat import clean_handle
+
+_OWNER_HANDLE = clean_handle(OWNER_USERNAME, "Villanns")
+_SUPPORT_HANDLE = clean_handle(SUPPORT_GRP, "amrit_feel")
+_UPDATE_HANDLE = clean_handle(UPDATE_CHNL, "privatethink")
 
 START_BOT = [
     [
@@ -28,7 +33,7 @@ START_BOT = [
 ]
 
 def get_start_buttons(bot_username: str = None):
-    uname = bot_username or getattr(nexichat, "username", None) or "Reactions_rebot"
+    uname = clean_handle(bot_username, "") or clean_handle(getattr(nexichat, "username", None), "Reactions_rebot")
     return [
         [
             InlineKeyboardButton(
@@ -41,11 +46,11 @@ def get_start_buttons(bot_username: str = None):
             InlineKeyboardButton(text="ℹ️ ᴀʙᴏᴜᴛ ᴍᴇ", callback_data="ABOUT"),
         ],
         [
-            InlineKeyboardButton(text="👑 ᴏᴡɴᴇʀ", url=f"https://t.me/{OWNER_USERNAME}"),
-            InlineKeyboardButton(text="💬 sᴜᴘᴘᴏʀᴛ", url=f"https://t.me/{SUPPORT_GRP}"),
+            InlineKeyboardButton(text="👑 ᴏᴡɴᴇʀ", url=f"https://t.me/{_OWNER_HANDLE}"),
+            InlineKeyboardButton(text="💬 sᴜᴘᴘᴏʀᴛ", url=f"https://t.me/{_SUPPORT_HANDLE}"),
         ],
         [
-            InlineKeyboardButton(text="📢 ᴜᴘᴅᴀᴛᴇs ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{UPDATE_CHNL}"),
+            InlineKeyboardButton(text="📢 ᴜᴘᴅᴀᴛᴇs ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{_UPDATE_HANDLE}"),
         ],
     ]
 
@@ -142,16 +147,16 @@ HELP_BUTN = [
 
 ABOUT_BTN = [
     [
-        InlineKeyboardButton(text="👥 sᴜᴘᴘᴏʀᴛ ɢʀᴏᴜᴘ", url=f"https://t.me/{SUPPORT_GRP}"),
-        InlineKeyboardButton(text="📢 ᴜᴘᴅᴀᴛᴇs ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{UPDATE_CHNL}"),
+        InlineKeyboardButton(text="👥 sᴜᴘᴘᴏʀᴛ ɢʀᴏᴜᴘ", url=f"https://t.me/{_SUPPORT_HANDLE}"),
+        InlineKeyboardButton(text="📢 ᴜᴘᴅᴀᴛᴇs ᴄʜᴀɴɴᴇʟ", url=f"https://t.me/{_UPDATE_HANDLE}"),
     ],
     [
         InlineKeyboardButton(text="📷 ɪɴsᴛᴀɢʀᴀᴍ", url="https://instagram.com/ex_amrit"),
         InlineKeyboardButton(text="👻 sɴᴀᴘᴄʜᴀᴛ", url="https://snapchat.com/add/ex_amrit"),
     ],
     [
-        InlineKeyboardButton(text="👑 ᴄʀᴇᴀᴛᴏʀ", url="https://t.me/Villanns"),
-        InlineKeyboardButton(text="🌟 sᴏᴜʀᴄᴇ ᴄᴏᴅᴇ", url="https://github.com/amritraj78/VIP-REACTION-BOT"),
+        InlineKeyboardButton(text="👑 ᴄʀᴇᴀᴛᴏʀ", url=f"https://t.me/{_OWNER_HANDLE}"),
+        InlineKeyboardButton(text="🌟 sᴏᴜʀᴄᴇ ᴄᴏᴅᴇ", url="https://github.com/amritraj78/VIP-CHATBOT"),
     ],
     [
         InlineKeyboardButton(text="« ʜᴇʟᴘ »", callback_data="HELP"),

@@ -22,7 +22,7 @@
 
 - ⚡ **Auto-Reactions**: Reacts instantly to messages, photos, videos, stickers in groups, channels, and private chats.
 - 🎨 **Custom Emojis**: Set custom reaction emojis per chat using `/setreactions 👍 ❤️ 🔥`.
-- 🤖 **AI Chatbot**: Intelligent conversational engine (Hinglish/English) with optional Google Gemini or DeepSeek API.
+- 🤖 **AI Chatbot**: Intelligent conversational engine (Hinglish/English) powered by Groq, Google Gemini, NVIDIA NIM, and Pollinations multi-provider waterfall.
 - 💬 **Interactive Chatbot Toggle**: Enable/disable chatbot with inline buttons or `/chatbot on|off`.
 - 🧠 **Self-Learning**: Learns replies from group chats automatically.
 - 💖 **Love Compatibility Calculator**: Test love match percentage with `/love <name1> <name2>`.
@@ -47,7 +47,9 @@
 * `SUPPORT_GRP` - (Optional) Support group username without @ (default: `amrit_feel`)
 * `UPDATE_CHNL` - (Optional) Updates channel username without @ (default: `privatethink`)
 * `MONGO_URL` - (Optional) MongoDB connection URI (leave empty for built-in in-memory DB)
-* `GEMINI_API_KEY` - (Optional) Free Google AI Gemini API key
+* `GROQ_API_KEY` - (Optional) Groq API key for fast conversational inference
+* `GEMINI_API_KEY` - (Optional) Google AI Gemini API key
+* `NVIDIA_API_KEY` - (Optional) NVIDIA NIM API key
 * `PORT` - (Optional) Web port for health checks (default: `8000`)
 
 </details>
@@ -82,7 +84,7 @@
 /flirt - Sweet romantic flirts
 /roast - Friendly roasts
 /toss - Coin toss (heads/tails)
-/roll or /dice - Interactive dice match vs Priya 🎲
+/roll or /dice - Interactive dice match vs Anshika 🎲
 /quote - Motivational quotes
 /love <name1> <name2> - Calculate love compatibility percentage
 /shayri - Get romantic or motivational shayari

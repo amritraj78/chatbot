@@ -38,9 +38,10 @@ def _dice_max(emoji: str) -> int:
         return 5
     return 6
 from pyrogram import Client, filters
-from pyrogram.enums import ChatAction, ChatType
+from pyrogram.enums import ChatAction
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from nexichat import nexichat
+from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text, safe_get_me, safe_get_user, safe_reply_text
 
 logger = logging.getLogger(__name__)
 
@@ -82,10 +83,10 @@ ROASTS = [
 ]
 
 QUOTES = [
-    "🌟 *\"Koshish karne walon ki kabhi haar nahi hoti!\"* - Harivansh Rai Bachchan",
-    "✨ *\"Zindagi lambi nahi, badi honi chahiye babumoshai!\"* - Anand",
-    "🚀 *\"Sapne wo nahi jo hum sote huye dekhte hain, sapne wo hain jo humein sone nahi dete!\"* - Dr. A.P.J. Abdul Kalam",
-    "🌸 *\"Har din ek naya mauka hai apni kahani ko behtar banane ka!\"*",
+    "🌟 __\"Koshish karne walon ki kabhi haar nahi hoti!\"__ - Harivansh Rai Bachchan",
+    "✨ __\"Zindagi lambi nahi, badi honi chahiye babumoshai!\"__ - Anand",
+    "🚀 __\"Sapne wo nahi jo hum sote huye dekhte hain, sapne wo hain jo humein sone nahi dete!\"__ - Dr. A.P.J. Abdul Kalam",
+    "🌸 __\"Har din ek naya mauka hai apni kahani ko behtar banane ka!\"__",
 ]
 
 
@@ -97,10 +98,11 @@ async def truth_command(client: Client, message: Message):
     except Exception:
         pass
     truth = random.choice(TRUTHS)
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         f"🤫 **ᴛʀᴜᴛʜ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n"
         f"• **sᴀᴡᴀʟ:** {truth}\n\n"
-        f"🌸 *Sach sach batana padega haan ji! Jhooth nahi chalega!* 🙈"
+        f"🌸 __Sach sach batana padega haan ji! Jhooth nahi chalega!__ 🙈"
     )
 
 
@@ -112,10 +114,11 @@ async def dare_command(client: Client, message: Message):
     except Exception:
         pass
     dare = random.choice(DARES)
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         f"🎯 **ᴅᴀʀᴇ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n"
         f"• **ᴄʜᴀʟʟᴇɴɢᴇ:** {dare}\n\n"
-        f"🔥 *Darr ke bhaagna mana hai! Himmat hai toh pura karo!*"
+        f"🔥 __Darr ke bhaagna mana hai! Himmat hai toh pura karo!__"
     )
 
 
@@ -127,10 +130,11 @@ async def flirt_command(client: Client, message: Message):
     except Exception:
         pass
     flirt = random.choice(FLIRTS)
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         f"💖 **sᴡᴇᴇᴛ ғʟɪʀᴛ**\n\n"
         f"{flirt}\n\n"
-        f"🌸 *Hehe sharmana mat haan ji!* 🙈"
+        f"🌸 __Hehe sharmana mat haan ji!__ 🙈"
     )
 
 
@@ -141,13 +145,15 @@ async def roast_command(client: Client, message: Message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    target = message.reply_to_message.from_user.first_name if (message.reply_to_message and message.reply_to_message.from_user) else (message.from_user.first_name if message.from_user else "Dost")
+    raw_target = message.reply_to_message.from_user.first_name if (message.reply_to_message and message.reply_to_message.from_user) else (message.from_user.first_name if message.from_user else "Dost")
+    target = escape_md(raw_target)
     roast = random.choice(ROASTS)
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         f"🔥 **ғʀɪᴇɴᴅʟʏ ʀᴏᴀsᴛ**\n\n"
         f"Arey {target}! 😂\n"
         f"{roast}\n\n"
-        f"✨ *Dil par mat lena ji, sirf mazak tha!* 😜"
+        f"✨ __Dil par mat lena ji, sirf mazak tha!__ 😜"
     )
 
 
@@ -158,13 +164,13 @@ async def toss_command(client: Client, message: Message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    msg = await message.reply_text("🪙 **sɪᴋᴋᴀ ʜᴀᴡᴀ ᴍᴇɪɴ ʜᴀɪ...** 🌪️")
+    msg = await safe_reply_text(message, "🪙 **sɪᴋᴋᴀ ʜᴀᴡᴀ ᴍᴇɪɴ ʜᴀɪ...** 🌪️")
     await asyncio.sleep(0.8)
     outcome = random.choice(["HEADS (चित)", "TAILS (पट)"])
-    await msg.edit_text(f"🪙 **Toss Result:** `{outcome}`! 🎉")
+    await safe_edit_text(msg, f"🪙 **Toss Result:** `{outcome}`! 🎉", fallback_message=message)
 
 
-@nexichat.on_message(filters.command(["roll", "dice", "dart", "basket", "football", "slot", "bowling"], prefixes=["/", "!", "."]) | filters.dice)
+@nexichat.on_message((filters.command(["roll", "dice", "dart", "basket", "football", "slot", "bowling"], prefixes=["/", "!", "."]) | filters.dice) & ~filters.bot)
 async def interactive_dice_match(client: Client, message: Message):
     """
     Interactive Dice & Sports Minigame:
@@ -172,9 +178,18 @@ async def interactive_dice_match(client: Client, message: Message):
     - Supports direct Telegram animated emoji (🎲, 🎯, 🏀, ⚽, 🎰, 🎳)
     - Bot rolls back and plays against the user!
     """
+    if message.from_user and isinstance(getattr(message.from_user, "is_bot", None), bool) and message.from_user.is_bot:
+        return
+    via_bot = getattr(message, "via_bot", None)
+    if via_bot is not None and isinstance(getattr(via_bot, "id", None), int):
+        return
+    me = await safe_get_me(client)
+    if me and message.from_user and message.from_user.id == me.id:
+        return
+
     chat_id = message.chat.id
-    user_name = message.from_user.first_name if message.from_user else "Dost"
-    
+    user_name = escape_md(message.from_user.first_name) if (message.from_user and message.from_user.first_name) else "Dost"
+
     # Determine the emoji
     emoji = "🎲"
     if message.dice:
@@ -194,26 +209,28 @@ async def interactive_dice_match(client: Client, message: Message):
         else:
             emoji = "🎲"
 
+    bot_rolled = False
     try:
         # If user sent a native dice, read their score
         user_val = message.dice.value if message.dice else None
-        
+
         # If user used a text command, roll user's dice first
         max_val = _dice_max(emoji)
         if user_val is None:
             user_dice_msg = await message.reply_dice(emoji=emoji)
             await asyncio.sleep(2.0)
-            user_val = user_dice_msg.dice.value if user_dice_msg.dice else random.randint(1, max_val)
-        
+            user_val = user_dice_msg.dice.value if (user_dice_msg and user_dice_msg.dice) else random.randint(1, max_val)
+
         # Now Anshika (bot) rolls her own dice to compete with user!
         await asyncio.sleep(0.8)
-        status = await message.reply_text(f"🌸 **Meri baari! Dekhte hain mera kya aata hai...** {emoji}✨")
+        status = await safe_reply_text(message, f"🌸 **Meri baari! Dekhte hain mera kya aata hai...** {emoji}✨")
         await asyncio.sleep(1.0)
-        
+
         bot_dice_msg = await client.send_dice(chat_id, emoji=emoji)
+        bot_rolled = True
         await asyncio.sleep(2.2)
-        bot_val = bot_dice_msg.dice.value if bot_dice_msg.dice else random.randint(1, _dice_max(emoji))
-        
+        bot_val = bot_dice_msg.dice.value if (bot_dice_msg and bot_dice_msg.dice) else random.randint(1, max_val)
+
         # Declare the result
         if user_val > bot_val:
             verdict = f"🎉 **Waah {user_name}! Aap jeet gaye!** 💖\nMera luck thoda kharab tha aaj, hehe! 🙈"
@@ -222,32 +239,36 @@ async def interactive_dice_match(client: Client, message: Message):
         else:
             verdict = f"🤝 **Arre waah! Hum dono ka tie ho gaya!** 🌟\nRab ne bana di jodi, score barabar! 🥰"
 
-        await status.edit_text(
+        await safe_edit_text(
+            status,
             f"🎲 **ᴍᴀᴛᴄʜ ʀᴇsᴜʟᴛ** {emoji}\n\n"
             f"• **{user_name}:** `{user_val}` {emoji}\n"
             f"• **Anshika:** `{bot_val}` {emoji}\n\n"
-            f"{verdict}"
+            f"{verdict}",
+            fallback_message=message,
         )
     except Exception as e:
         logger.debug(f"Dice interactive match fallback: {e}")
-        # Safe fallback if reply_dice is restricted in chat
-        max_val = _dice_max(emoji)
-        u_score = random.randint(1, max_val)
-        b_score = random.randint(1, max_val)
-        outcome = "Aap jeet gaye! 🎉" if u_score > b_score else ("Main jeet gayi! 🙈" if b_score > u_score else "Tie ho gaya! 🤝")
-        await message.reply_text(
-            f"🎲 **Dice Rolled!**\n\n"
-            f"• **Aapka :** `{u_score}`\n"
-            f"• **Mera :** `{b_score}`\n\n"
-            f"{outcome} ✨"
-        )
+        if not bot_rolled:
+            max_val = _dice_max(emoji)
+            u_score = random.randint(1, max_val)
+            b_score = random.randint(1, max_val)
+            outcome = "Aap jeet gaye! 🎉" if u_score > b_score else ("Main jeet gayi! 🙈" if b_score > u_score else "Tie ho gaya! 🤝")
+            await safe_reply_text(
+                message,
+                f"🎲 **Dice Rolled!**\n\n"
+                f"• **Aapka :** `{u_score}`\n"
+                f"• **Mera :** `{b_score}`\n\n"
+                f"{outcome} ✨",
+            )
 
 
 @nexichat.on_message(filters.command(["quote", "motivation"]))
 async def quote_command(client: Client, message: Message):
     """Get an inspirational quote."""
     quote = random.choice(QUOTES)
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         f"🌟 **ᴅᴀɪʟʏ ᴍᴏᴛɪᴠᴀᴛɪᴏɴ**\n\n"
         f"{quote}"
     )
@@ -256,8 +277,8 @@ async def quote_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["couples", "couple"]))
 async def couple_command(client: Client, message: Message):
     """Find the couple of the day in group chats (seeded by today's date)."""
-    if message.chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        return await message.reply_text("❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
+    if not message.chat or not is_group_chat(message.chat):
+        return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -276,7 +297,7 @@ async def couple_command(client: Client, message: Message):
         pass
 
     if len(members) < 2:
-        return await message.reply_text("🌸 Group mein couple banane ke liye kam se kam 2 active members hone chahiye ji! 🥰")
+        return await safe_reply_text(message, "🌸 Group mein couple banane ke liye kam se kam 2 active members hone chahiye ji! 🥰")
 
     # Deterministic seed using date and chat_id so couple of the day stays fixed today!
     seed_val = int(hashlib.md5(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
@@ -294,7 +315,7 @@ async def couple_command(client: Client, message: Message):
     ]
     verdict = rng.choice(verdicts)
 
-    status = await message.reply_text("🔮 **ᴅʜᴏᴏɴᴅʜ ʀᴀʜɪ ʜᴏᴏɴ ᴀᴀᴊ ᴋɪ ᴊᴏᴅɪ...** ✨")
+    status = await safe_reply_text(message, "🔮 **ᴅʜᴏᴏɴᴅʜ ʀᴀʜɪ ʜᴏᴏɴ ᴀᴀᴊ ᴋɪ ᴊᴏᴅɪ...** ✨")
     await asyncio.sleep(0.8)
 
     text = (
@@ -302,19 +323,16 @@ async def couple_command(client: Client, message: Message):
         f"• **ᴅᴀᴛᴇ:** `{today_str}`\n"
         f"• **ʟᴜᴄᴋʏ ᴄᴏᴜᴘʟᴇ:** {user1.mention} 💕 + {user2.mention} 💕\n"
         f"• **ᴄᴏᴍᴘᴀᴛɪʙɪʟɪᴛʏ:** **{compat}%** 🔥\n"
-        f"• **ᴀɴsʜɪᴋᴀ's ᴠᴇʀᴅɪᴄᴛ:** _{verdict}_"
+        f"• **ᴀɴsʜɪᴋᴀ's ᴠᴇʀᴅɪᴄᴛ:** __{verdict}__"
     )
-    try:
-        await status.edit_text(text)
-    except Exception:
-        await message.reply_text(text)
+    await safe_edit_text(status, text, fallback_message=message)
 
 
 @nexichat.on_message(filters.command(["propose", "proposal"]))
 async def propose_command(client: Client, message: Message):
     """Propose to a user in group with Accept/Reject inline buttons."""
-    if message.chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        return await message.reply_text("❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
+    if not message.chat or not is_group_chat(message.chat):
+        return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
 
     proposer = message.from_user
     if not proposer:
@@ -325,28 +343,28 @@ async def propose_command(client: Client, message: Message):
         target = message.reply_to_message.from_user
     elif len(message.command) > 1:
         target_username = message.command[1].replace("@", "")
-        try:
-            target = await client.get_users(target_username)
-        except Exception:
-            pass
+        target = await safe_get_user(client, target_username)
 
     if not target:
-        return await message.reply_text(
+        return await safe_reply_text(
+            message,
             "💍 **Usage:** Reply to someone's message with `/propose` or `/propose @username`\n\n"
             "**Example:** `/propose @username`"
         )
 
     if target.id == proposer.id:
-        return await message.reply_text("Arey khud ko propose kaise karoge ji? Kisi aur ko propose karo na! 🙈😂")
+        return await safe_reply_text(message, "Arey khud ko propose kaise karoge ji? Kisi aur ko propose karo na! 🙈😂")
 
-    if target.is_bot:
-        bot_id = client.me.id if client.me else (await client.get_me()).id
-        if target.id == bot_id:
-            return await message.reply_text(
+    if getattr(target, "is_bot", False):
+        bot_me = await safe_get_me(client)
+        bot_id = getattr(bot_me, "id", None)
+        if bot_id and target.id == bot_id:
+            return await safe_reply_text(
+                message,
                 f"Aww {proposer.mention}! 🙈 Main toh bohot sharma gayi! "
                 "Par main toh sabki pyari dost Anshika hoon ji! Chalo hum hamesha ke liye best friends ban jaate hain! 💖✨"
             )
-        return await message.reply_text("Bot ko propose mat karo ji, wo reply nahi karega! 🤖😂")
+        return await safe_reply_text(message, "Bot ko propose mat karo ji, wo reply nahi karega! 🤖😂")
 
     buttons = InlineKeyboardMarkup([
         [
@@ -366,10 +384,10 @@ async def propose_command(client: Client, message: Message):
         f"💍 **ʟᴏᴠᴇ ᴘʀᴏᴘᴏsᴀʟ**\n\n"
         f"• **ғʀᴏᴍ:** {proposer.mention}\n"
         f"• **ᴛᴏ:** {target.mention}\n\n"
-        f"💬 *\"{proposer.first_name} says: {chosen_line}\"*\n\n"
-        f"🌸 *Anshika: Awww kitna romantic moment hai! {target.first_name}, jaldi reply do na!* 🥰"
+        f"💬 __\"{escape_md(proposer.first_name or 'Dost')} says: {chosen_line}\"__\n\n"
+        f"🌸 __Anshika: Awww kitna romantic moment hai! {escape_md(target.first_name or 'Friend')}, jaldi reply do na!__ 🥰"
     )
-    await message.reply_text(text, reply_markup=buttons)
+    await safe_reply_text(message, text, reply_markup=buttons)
 
 
 @nexichat.on_callback_query(filters.regex(r"^prop_(acc|rej)_(\d+)_(\d+)$"))
@@ -387,13 +405,14 @@ async def propose_callback_handler(client: Client, query: CallbackQuery):
     if user_id != target_id:
         return await query.answer("❌ Arey ye proposal aapke liye nahi hai ji! Beech mein mat aao! 🙈", show_alert=True)
 
-    try:
-        proposer = await client.get_users(proposer_id)
-        proposer_mention = proposer.mention
-    except Exception:
-        proposer_mention = f"[User](tg://user?id={proposer_id})"
+    proposer = await safe_get_user(client, proposer_id)
+    proposer_mention = getattr(proposer, "mention", None) or getattr(proposer, "first_name", None) or f"[User](tg://user?id={proposer_id})"
 
-    target_mention = query.from_user.mention if query.from_user else f"[User](tg://user?id={target_id})"
+    target_mention = (
+        getattr(query.from_user, "mention", None)
+        or getattr(query.from_user, "first_name", None)
+        or f"[User](tg://user?id={target_id})"
+    ) if query.from_user else f"[User](tg://user?id={target_id})"
 
     if action == "acc":
         text = (
@@ -401,21 +420,18 @@ async def propose_callback_handler(client: Client, query: CallbackQuery):
             f"• **ʜᴀᴘᴘʏ ᴄᴏᴜᴘʟᴇ:** {proposer_mention} 💕 💍 💕 {target_mention}\n\n"
             f"🥳 **SHE/HE SAID YES!**\n"
             f"{target_mention} ne {proposer_mention} ka proposal ACCEPT kar liya hai!\n\n"
-            f"🌸 *Anshika: Mubarak ho dono ko! Ekdum Rab ne bana di jodi! Dher saara pyaar aur duayein!* 🌹✨"
+            f"🌸 __Anshika: Mubarak ho dono ko! Ekdum Rab ne bana di jodi! Dher saara pyaar aur duayein!__ 🌹✨"
         )
     else:
         text = (
             f"💔 **ᴘʀᴏᴘᴏsᴀʟ ʀᴇᴊᴇᴄᴛᴇᴅ**\n\n"
             f"• **ᴜɴғᴏʀᴛᴜɴᴀᴛᴇʟʏ:** {target_mention} ne {proposer_mention} ka proposal REJECT kar diya... 🥺\n\n"
-            f"🥀 *Anshika: Ouch! Dil ke armaan aansuon me beh gaye... Koi baat nahi {proposer_mention}, aap bohot achhe ho! Himmat rakho!* 🌸"
+            f"🥀 __Anshika: Ouch! Dil ke armaan aansuon me beh gaye... Koi baat nahi {proposer_mention}, aap bohot achhe ho! Himmat rakho!__ 🌸"
         )
     try:
         await query.answer("🎉 Proposal accepted!" if action == "acc" else "💔 Proposal rejected...")
     except Exception:
         pass
 
-    try:
-        await query.message.edit_text(text)
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text)
 

@@ -25,19 +25,26 @@ from pyrogram import filters
 from pyrogram.types import Message
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.tg_compat import escape_code, escape_md, safe_edit_text, safe_reply_text
+
+_speedtest_lock = asyncio.Lock()
 
 server_result_template = (
-    "✯ sᴩᴇᴇᴅᴛᴇsᴛ ʀᴇsᴜʟᴛs ✯\n\n"
-    "ᴄʟɪᴇɴᴛ:\n"
+    "✯ **sᴩᴇᴇᴅᴛᴇsᴛ ʀᴇsᴜʟᴛs** ✯\n\n"
+    "**ᴄʟɪᴇɴᴛ:**\n"
     "» ɪsᴩ: {isp}\n"
     "» ᴄᴏᴜɴᴛʀʏ: {country}\n\n"
-    "sᴇʀᴠᴇʀ:\n"
+    "**sᴇʀᴠᴇʀ:**\n"
     "» ɴᴀᴍᴇ: {server_name}\n"
     "» ᴄᴏᴜɴᴛʀʏ: {server_country}, {server_cc}\n"
     "» sᴩᴏɴsᴏʀ: {sponsor}\n"
     "» ʟᴀᴛᴇɴᴄʏ: {latency} ms\n"
-    "» ᴩɪɴɢ: {ping} ms"
+    "» ᴩɪɴɢ: {ping} ms\n\n"
+    "**sᴘᴇᴇᴅ:**\n"
+    "» ᴅᴏᴡɴʟᴏᴀᴅ: `{download_mbps}` Mbps\n"
+    "» ᴜᴘʟᴏᴀᴅ: `{upload_mbps}` Mbps"
 )
+
 
 def run_speedtest():
     try:
@@ -57,35 +64,48 @@ def run_speedtest():
     results["share"] = share_link
     return results
 
+
 @nexichat.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def speedtest_function(client, message: Message):
-    m = await message.reply_text("ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅ...")
-    try:
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, run_speedtest)
+    if _speedtest_lock.locked():
+        return await safe_reply_text(message, "⏳ **Ek speedtest pehle se chal raha hai ji, thoda wait karein!**")
 
-        output = server_result_template.format(
-            isp=result["client"]["isp"],
-            country=result["client"]["country"],
-            server_name=result["server"]["name"],
-            server_country=result["server"]["country"],
-            server_cc=result["server"]["cc"],
-            sponsor=result["server"]["sponsor"],
-            latency=result["server"]["latency"],
-            ping=result["ping"],
-        )
-
-        if result.get("share"):
-            try:
-                await message.reply_photo(photo=result["share"], caption=output)
-            except Exception:
-                await message.reply_text(output)
-        else:
-            await message.reply_text(output)
-
+    async with _speedtest_lock:
+        m = await safe_reply_text(message, "ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅᴛᴇsᴛ...")
         try:
-            await m.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        await m.edit_text(f"Error: {e}")
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, run_speedtest)
+
+            dl_mbps = round(float(result.get("download", 0) or 0) / 1_000_000, 2)
+            ul_mbps = round(float(result.get("upload", 0) or 0) / 1_000_000, 2)
+            client_info = result.get("client", {})
+            server_info = result.get("server", {})
+
+            output = server_result_template.format(
+                isp=escape_md(client_info.get("isp", "Unknown")),
+                country=escape_md(client_info.get("country", "Unknown")),
+                server_name=escape_md(server_info.get("name", "Unknown")),
+                server_country=escape_md(server_info.get("country", "Unknown")),
+                server_cc=escape_md(server_info.get("cc", "")),
+                sponsor=escape_md(server_info.get("sponsor", "Unknown")),
+                latency=server_info.get("latency", 0),
+                ping=result.get("ping", 0),
+                download_mbps=dl_mbps,
+                upload_mbps=ul_mbps,
+            )
+
+            if result.get("share"):
+                try:
+                    await message.reply_photo(photo=result["share"], caption=output)
+                except Exception:
+                    await safe_reply_text(message, output)
+            else:
+                await safe_reply_text(message, output)
+
+            try:
+                if m:
+                    await m.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            await safe_edit_text(m, f"❌ Speedtest error: `{escape_code(e)}`", fallback_message=message)

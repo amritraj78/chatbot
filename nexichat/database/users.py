@@ -26,28 +26,41 @@ usersdb = db.users
 
 
 async def is_served_user(user_id: int) -> bool:
-    user = await usersdb.find_one({"user_id": user_id})
-    if not user:
+    try:
+        user = await usersdb.find_one({"user_id": user_id})
+        return bool(user)
+    except Exception:
         return False
-    return True
 
 
 async def get_served_users() -> list:
-    users_list = []
-    async for user in usersdb.find({"user_id": {"$gt": 0}}):
-        users_list.append(user)
-    return users_list
+    try:
+        users_list = []
+        async for user in usersdb.find({"user_id": {"$gt": 0}}):
+            users_list.append(user)
+        return users_list
+    except Exception:
+        return []
 
 
 async def add_served_user(user_id: int, client=None, user=None):
-    is_served = await is_served_user(user_id)
-    if is_served:
-        return
-    res = await usersdb.insert_one({"user_id": user_id})
-    if client and user:
-        try:
-            from nexichat.database.telegram_db import log_user_to_telegram
-            await log_user_to_telegram(client, user)
-        except Exception:
-            pass
-    return res
+    if not user_id:
+        return None
+    try:
+        is_served = await is_served_user(user_id)
+        if is_served:
+            return None
+        res = await usersdb.update_one(
+            {"user_id": user_id},
+            {"$set": {"user_id": user_id}},
+            upsert=True,
+        )
+        if client and user:
+            try:
+                from nexichat.database.telegram_db import log_user_to_telegram
+                await log_user_to_telegram(client, user)
+            except Exception:
+                pass
+        return res
+    except Exception:
+        return None

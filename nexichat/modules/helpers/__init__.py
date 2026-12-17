@@ -18,6 +18,8 @@ def is_admins(func: Callable) -> Callable:
             return await func(c, m, *args, **kwargs)
         if m.chat and m.chat.type == ChatType.PRIVATE:
             return await func(c, m, *args, **kwargs)
+        if not m.chat:
+            return
 
         try:
             admin = await c.get_chat_member(m.chat.id, m.from_user.id)

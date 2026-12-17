@@ -10,66 +10,107 @@
   KOYEB 24/7 KEEP-ALIVE DAEMON & WEB HEALTH SERVER
 ================================================================================
 Is file ka kya kaam hai?
-  Koyeb Free Tier containers agar 15-30 minute tak koi HTTP traffic na mile toh
-  sleep/idle mode me chale jaate hain.
-  
-Ye daemon kaise solve karta hai?
-  1. Lightweight Flask server PORT 8000 (ya assigned PORT) par run karta hai.
-  2. Background me har 4 minute par local /health aur remote KOYEB_PUBLIC_URL ko
-     ping karta rehta hai.
-  3. Isse Koyeb ko hamesha inbound traffic milta rehta hai aur bot lifetime tak
-     bina sleep huye active rehta hai!
+  Koyeb Free Tier containers agar HTTP traffic na mile toh sleep mode me jaate
+  hain. Lightweight Flask server PORT 8000 par /health & /webapp serve karta hai
+  aur background me har ~95-120s par local + remote /health ping karta rehta hai.
 ================================================================================
 """
 
 import os
+import hmac
+import hashlib
 import time
 import random
 import asyncio
 import logging
 import threading
 import json
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response
 from nexichat.core.webapp_html import WEBAPP_HTML
+from nexichat.core.diagnostics import get_system_health_report
+from nexichat.core.tg_compat import clean_handle
 
 logger = logging.getLogger(__name__)
 
 app = Flask("VIP_Reaction_HealthServer")
-
-# Suppress flask development server banner spam
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 _main_event_loop = None
 _chat_rate_limits = {}
+_rate_limit_lock = threading.Lock()
 
 
 def set_main_event_loop(loop):
-    """Register the main bot asyncio loop so Flask routes can schedule Motor/async tasks safely."""
+    """Register the main bot asyncio loop so Flask routes can schedule async tasks safely."""
     global _main_event_loop
     _main_event_loop = loop
+
+
+def _verify_telegram_webapp_user(init_data: str, bot_token: str) -> tuple:
+    """
+    Verify Telegram WebApp initData HMAC-SHA256 signature.
+    Returns (verified_user_id, verified_first_name) or (None, None).
+    """
+    if not init_data or not bot_token:
+        return None, None
+    try:
+        parsed = dict(urllib.parse.parse_qsl(init_data, strict_parsing=True))
+        received_hash = parsed.pop("hash", None)
+        if not received_hash:
+            return None, None
+        data_check_string = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None, None
+        user_raw = parsed.get("user")
+        if user_raw:
+            user_obj = json.loads(user_raw)
+            uid = int(user_obj["id"])
+            fname = str(user_obj.get("first_name") or "Friend")[:60]
+            return uid, fname
+    except Exception:
+        pass
+    return None, None
 
 
 @app.route("/")
 @app.route("/webapp")
 def webapp():
-    """Serve modern interactive Telegram Mini App."""
+    """Serve modern interactive Telegram Mini App with dynamic config links."""
+    import config
     try:
         from nexichat import nexichat
-        bot_uname = getattr(nexichat, "username", None) or "Reactions_rebot"
+        bot_uname = clean_handle(getattr(nexichat, "username", None), "Reactions_rebot")
     except Exception:
         bot_uname = "Reactions_rebot"
-    rendered = WEBAPP_HTML.replace("https://t.me/anishikabot", f"https://t.me/{bot_uname}")
+
+    support_grp = clean_handle(getattr(config, "SUPPORT_GRP", None), "amrit_feel")
+    update_chnl = clean_handle(getattr(config, "UPDATE_CHNL", None), "privatethink")
+    owner_uname = clean_handle(getattr(config, "OWNER_USERNAME", None), "Villanns")
+
+    rendered = (
+        WEBAPP_HTML
+        .replace("https://t.me/anishikabot", f"https://t.me/{bot_uname}")
+        .replace("https://t.me/amrit_feel", f"https://t.me/{support_grp}")
+        .replace("https://t.me/privatethink", f"https://t.me/{update_chnl}")
+        .replace("https://t.me/Villanns", f"https://t.me/{owner_uname}")
+    )
     return Response(rendered, mimetype="text/html; charset=utf-8")
 
 
 @app.route("/api/info")
 def info():
+    import config
+    support_grp = clean_handle(getattr(config, "SUPPORT_GRP", None), "amrit_feel")
     return jsonify({
         "service": "VIP Reaction & AI Chatbot",
         "status": "online",
         "author": "Amrit Raj (@Villanns)",
-        "telegram": "https://t.me/amrit_feel",
+        "telegram": f"https://t.me/{support_grp}",
     })
 
 
@@ -83,28 +124,38 @@ def api_chat():
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
         return resp
 
-    # Simple per-client rate limiting (max 20 requests per 60 seconds)
-    client_ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "unknown")
+    # Thread-safe per-IP rate limiting (max 20 requests per 60 seconds)
+    client_ip = request.remote_addr or "unknown"
     now = time.time()
-    recent = [ts for ts in _chat_rate_limits.get(client_ip, []) if now - ts < 60]
-    if len(recent) >= 20:
-        resp = jsonify({"error": "Rate limit exceeded. Please wait a minute."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        return resp, 429
-    recent.append(now)
-    _chat_rate_limits[client_ip] = recent
-    if len(_chat_rate_limits) > 500:
-        _chat_rate_limits.clear()
+    with _rate_limit_lock:
+        recent = [ts for ts in _chat_rate_limits.get(client_ip, []) if now - ts < 60]
+        if len(recent) >= 20:
+            resp = jsonify({"error": "Rate limit exceeded. Please wait a minute."})
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            return resp, 429
+        recent.append(now)
+        _chat_rate_limits[client_ip] = recent
+        if len(_chat_rate_limits) > 500:
+            cutoff = now - 60
+            stale = [ip for ip, times in _chat_rate_limits.items() if not any(t > cutoff for t in times)]
+            for ip in stale:
+                _chat_rate_limits.pop(ip, None)
+            if len(_chat_rate_limits) > 500:
+                oldest_ip = next(iter(_chat_rate_limits))
+                _chat_rate_limits.pop(oldest_ip, None)
 
     data = request.get_json(silent=True) or {}
     msg = str(data.get("message", "")).strip()[:500]
-    user_name = str(data.get("user_name") or "Friend")[:60]
-    user_id = data.get("user_id")
-    if user_id is not None:
-        try:
-            user_id = int(user_id)
-        except (ValueError, TypeError):
-            user_id = None
+    user_name = str(data.get("user_name") or "Friend").strip()[:60] or "Friend"
+
+    # Prevent unauthenticated HTTP callers from reading/poisoning arbitrary Telegram DM memory
+    import config
+    init_data = str(data.get("init_data") or "")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    verified_uid, verified_name = _verify_telegram_webapp_user(init_data, bot_token)
+    user_id = verified_uid if verified_uid else None
+    if verified_name:
+        user_name = verified_name
 
     if not msg:
         resp = jsonify({"error": "Empty message"})
@@ -120,21 +171,22 @@ def api_chat():
                 generate_conversational_response(msg, user_name=user_name, user_id=user_id),
                 _main_event_loop,
             )
-            reply = future.result(timeout=12)
+            reply = future.result(timeout=25)
         else:
             def _get_reply():
                 new_loop = asyncio.new_event_loop()
                 try:
                     asyncio.set_event_loop(new_loop)
+                    # Force memory-free call if main loop is not active so Motor never fails cross-loop
                     return new_loop.run_until_complete(
-                        generate_conversational_response(msg, user_name=user_name, user_id=user_id)
+                        generate_conversational_response(msg, user_name=user_name, user_id=None)
                     )
                 finally:
                     new_loop.close()
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(_get_reply)
-                reply = future.result(timeout=12)
+                reply = future.result(timeout=25)
 
         resp = jsonify({"reply": reply})
         resp.headers["Access-Control-Allow-Origin"] = "*"
@@ -148,9 +200,22 @@ def api_chat():
 
 @app.route("/health")
 def health():
+    bot_connected = False
+    try:
+        from nexichat import nexichat
+        bot_connected = bool(getattr(nexichat, "is_connected", False))
+    except Exception:
+        pass
+    try:
+        metrics = get_system_health_report()
+    except Exception:
+        metrics = {"status": "healthy"}
     return jsonify({
         "status": "healthy",
-        "timestamp": os.environ.get("HOSTNAME", "localhost")
+        "bot_connected": bot_connected,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "hostname": os.environ.get("HOSTNAME", "localhost"),
+        **metrics,
     })
 
 
@@ -159,7 +224,12 @@ def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = 
     if not bot_token or not public_url:
         return
     try:
-        clean_url = public_url.rstrip("/") + "/webapp"
+        base_url = public_url.strip().rstrip("/")
+        if base_url.endswith("/health"):
+            base_url = base_url[:-len("/health")]
+        if base_url.startswith("http://"):
+            base_url = "https://" + base_url[len("http://"):]
+        clean_url = base_url.rstrip("/") + "/webapp"
         api_url = f"https://api.telegram.org/bot{bot_token}/setChatMenuButton"
         payload = {
             "menu_button": {
@@ -189,11 +259,14 @@ def start_flask_server(port: int = 8000):
         pass
 
     def _run():
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        try:
+            app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        except Exception as e:
+            logger.error(f"Flask Web Health Server failed on port {port}: {e}")
 
     flask_thread = threading.Thread(target=_run, name="FlaskHealthServer", daemon=True)
     flask_thread.start()
-    logger.info(f"Flask Web Health Server active on port {port}.")
+    logger.info(f"Flask Web Health Server starting on port {port}.")
 
 
 def _http_get_ping(url: str, timeout: int = 8) -> None:
@@ -203,39 +276,38 @@ def _http_get_ping(url: str, timeout: int = 8) -> None:
 
 
 async def run_koyeb_keepalive(port: int, public_url: str = None):
-    """
-    Background keep-alive loop that continuously pings health endpoints
-    to prevent Koyeb free tier suspension.
-    """
+    """Background keep-alive loop to prevent Koyeb free tier suspension."""
+    import config
     local_url = f"http://127.0.0.1:{port}/health"
 
-    # Auto-detect public URL from common platform environment variables if not provided
     if not public_url:
-        public_url = os.environ.get("KOYEB_PUBLIC_URL") or os.environ.get("PING_URL")
+        public_url = getattr(config, "KOYEB_PUBLIC_URL", None) or os.environ.get("KOYEB_PUBLIC_URL") or os.environ.get("PING_URL")
 
-    # Automatically set Telegram Menu Button to open Anshika Mini App (non-blocking)
-    bot_token = os.environ.get("BOT_TOKEN")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN")
     if bot_token and public_url:
         await asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika AI")
 
+    fail_streak = 0
     while True:
         try:
-            # 90-120s interval to prevent Koyeb free tier edge proxy idle timeout
             sleep_duration = 90 + random.randint(5, 30)
             await asyncio.sleep(sleep_duration)
 
-            # 1. Local loopback ping (non-blocking)
             await asyncio.to_thread(_http_get_ping, local_url, 8)
 
-            # 2. Public URL ping (traverses Koyeb edge router to guarantee 24/7 active status)
-            if public_url and public_url.strip():
-                clean_url = public_url.strip().rstrip("/")
+            if public_url and str(public_url).strip():
+                clean_url = str(public_url).strip().rstrip("/")
                 target = clean_url if clean_url.endswith("/health") else f"{clean_url}/health"
                 await asyncio.to_thread(_http_get_ping, target, 12)
                 logger.info(f"Koyeb 24/7 Keep-Alive Ping successful to {target}.")
             else:
-                logger.info("Local keepalive ping successful. 💡 Tip: Set KOYEB_PUBLIC_URL in Koyeb settings to keep it awake 24/7.")
+                logger.debug("Local keepalive ping successful (KOYEB_PUBLIC_URL unset).")
+            fail_streak = 0
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.debug(f"Keep-Alive notice: {e}")
+            fail_streak += 1
+            if fail_streak >= 3:
+                logger.warning(f"Keep-Alive ping warning ({fail_streak}x): {e}")
+            else:
+                logger.debug(f"Keep-Alive notice: {e}")

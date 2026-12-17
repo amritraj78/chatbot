@@ -11,18 +11,19 @@ for VIP Reaction Bot ID Clone feature.
 """
 
 import asyncio
+import os
 import sys
 
 # Official credentials or custom from environment
-DEFAULT_API_ID = 6435225
-DEFAULT_API_HASH = "4e984ea35f854762dcde906dce426c2d"
+DEFAULT_API_ID = int(os.getenv("API_ID") or 6435225)
+DEFAULT_API_HASH = os.getenv("API_HASH") or "4e984ea35f854762dcde906dce426c2d"
 
 BANNER = r"""
 ╔═══════════════════════════════════════════════════════════════════════════╗
 ║            VIP REACTION BOT - PYROGRAM V2 SESSION GENERATOR               ║
 ║              Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.║
 ╠═══════════════════════════════════════════════════════════════════════════╣
-║  • Framework  : Pyrogram v2 (64-Bit Clean Session)                        ║
+║  • Framework  : Kurigram / Pyrogram v2 (64-Bit Clean Session)             ║
 ║  • Target     : VIP Reaction & AI Chatbot ID Clone Engine                 ║
 ║  • Security   : 100% In-Memory (No Session File Saved on Disk)           ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
@@ -37,16 +38,23 @@ async def generate_session():
     try:
         from pyrogram import Client
     except ImportError:
-        print("❌ Pyrogram is not installed! Run: pip install pyrogram")
+        print("❌ Kurigram/Pyrogram is not installed! Run: pip install kurigram")
         sys.exit(1)
 
-    api_id_in = input(f"Enter API_ID [Press Enter for default: {DEFAULT_API_ID}]: ").strip()
-    api_id = int(api_id_in) if api_id_in else DEFAULT_API_ID
+    while True:
+        api_id_in = input(f"Enter API_ID [Press Enter for default: {DEFAULT_API_ID}]: ").strip()
+        if not api_id_in:
+            api_id = DEFAULT_API_ID
+            break
+        if api_id_in.isdigit() and int(api_id_in) > 0:
+            api_id = int(api_id_in)
+            break
+        print("❌ API_ID must be a positive integer. Try again.")
 
-    api_hash_in = input(f"Enter API_HASH [Press Enter for default]: ").strip()
+    api_hash_in = input("Enter API_HASH [Press Enter for default]: ").strip()
     api_hash = api_hash_in if api_hash_in else DEFAULT_API_HASH
 
-    print("\n⏳ Initializing in-memory Pyrogram client...")
+    print("\n⏳ Initializing in-memory client...")
     print("📲 You will be asked for your phone number (+countrycode number) and OTP code.")
     print("🔒 If you have 2-Step Verification (Two-Factor Password), enter it when prompted.\n")
 
@@ -67,12 +75,10 @@ async def generate_session():
             f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"👤 **Account:** {me.first_name} ({user_tag})\n"
             f"🆔 **User ID:** `{me.id}`\n"
-            f"🔑 **Pyrogram v2 String Session:**\n`{session_str}`\n"
+            f"🔑 **String Session:**\n`{session_str}`\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚠️ **SECURITY WARNING:**\n"
-            f"Never share this session string with anyone!\n\n"
-            f"🚀 **How to activate ID Clone:**\n"
-            f"Send this command to your VIP Reaction Bot:\n"
+            f"⚠️ **SECURITY WARNING:** Never share this session string with anyone!\n\n"
+            f"🚀 **How to activate ID Clone:** Send this command in bot Private DM:\n"
             f"`/idclone {session_str}`"
         )
 
@@ -83,16 +89,13 @@ async def generate_session():
             sent_to_saved = False
 
         print("\n" + "═" * 70)
-        print("🎉 SUCCESS! Pyrogram v2 String Session generated successfully!")
+        print("🎉 SUCCESS! String Session generated successfully!")
         print(f"👤 Account : {me.first_name} (ID: {me.id} | {user_tag})")
         if sent_to_saved:
-            print("📬 Delivery: Sent directly to your Telegram 'Saved Messages'!")
-        print("═" * 70)
-        print(f"\n🔑 YOUR PYROGRAM V2 STRING SESSION:\n\n{session_str}\n")
-        print("═" * 70)
-        print("💡 Next Step:")
-        print(f"   Copy the session above and send to your bot:")
-        print(f"   /idclone {session_str}")
+            print("📬 Delivery: Sent to your Telegram 'Saved Messages'! Copy it from there for DM `/idclone`.")
+        else:
+            print(f"\n🔑 YOUR STRING SESSION:\n\n{session_str}\n")
+        print("🔒 Keep your session secret and send `/idclone <session>` ONLY in Bot DM.")
         print("═" * 70 + "\n")
 
 

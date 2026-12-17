@@ -1,1 +1,2 @@
-python3 -m nexichat
+#!/usr/bin/env bash
+exec python3 -m nexichat

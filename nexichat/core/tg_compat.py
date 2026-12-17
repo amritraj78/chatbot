@@ -1,0 +1,403 @@
+# ---------------------------------------------------------------------------------
+#  VIP REACTION & AI CHATBOT
+#  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
+#  Support Group : https://t.me/amrit_feel
+#  Updates Channel: https://t.me/privatethink
+#  Licensed under Proprietary Terms. Unauthorized copying is strictly prohibited.
+# ---------------------------------------------------------------------------------
+"""Shared Kurigram/Pyrogram compatibility, safety, escaping, and async task helpers."""
+
+import asyncio
+import inspect
+import logging
+import re
+from typing import Any, Coroutine, Dict, Optional, Set
+from pyrogram.enums import ChatType
+from pyrogram.errors import FloodWait
+
+try:
+    from pyrogram.types import LinkPreviewOptions
+except ImportError:
+    LinkPreviewOptions = None
+
+logger = logging.getLogger(__name__)
+
+# Verified live HTTPS JPEG asset (200 OK on graph.org)
+LIVE_DEFAULT_IMAGE = "https://graph.org/file/210751796ff48991b86a3.jpg"
+
+_SECRET_PATTERNS = [
+    (re.compile(r"\bgsk_[A-Za-z0-9]{15,}"), "[REDACTED_GROQ_KEY]"),
+    (re.compile(r"\bAQ\.[A-Za-z0-9_-]{20,}"), "[REDACTED_GEMINI_KEY]"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}"), "[REDACTED_NVIDIA_KEY]"),
+    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}"), "[REDACTED_BOT_TOKEN]"),
+    (re.compile(r"(mongodb(?:\+srv)?://[^\s:@]+:)[^\s@]+(@)"), r"\1***\2"),
+]
+
+
+def redact_secrets(text: Any) -> str:
+    """Scrub API keys, bot tokens, and MongoDB credentials from logs and error alerts."""
+    if text is None:
+        return ""
+    s = str(text)
+    for pattern, repl in _SECRET_PATTERNS:
+        s = pattern.sub(repl, s)
+    return s
+
+
+# Strong references prevent aggressive GC from destroying background tasks mid-flight
+_BACKGROUND_TASKS: Set[asyncio.Task] = set()
+
+
+def track_task(coro: Coroutine[Any, Any, Any], name: Optional[str] = None) -> asyncio.Task:
+    """Create an asyncio.Task with a strong reference so GC cannot collect it early."""
+    task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+async def cancel_tracked_tasks() -> None:
+    """Cancel and drain all tracked background tasks on shutdown."""
+    tasks = list(_BACKGROUND_TASKS)
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _BACKGROUND_TASKS.clear()
+
+
+def is_group_chat(chat: Any) -> bool:
+    """Return True for GROUP, SUPERGROUP, and Kurigram FORUM chats."""
+    if not chat:
+        return False
+    ctype = getattr(chat, "type", None)
+    allowed = {ChatType.GROUP, ChatType.SUPERGROUP}
+    forum_type = getattr(ChatType, "FORUM", None)
+    if forum_type is not None:
+        allowed.add(forum_type)
+    return ctype in allowed
+
+
+def is_group_or_channel(chat: Any) -> bool:
+    """Return True for GROUP, SUPERGROUP, FORUM, or CHANNEL chats."""
+    if not chat:
+        return False
+    return is_group_chat(chat) or getattr(chat, "type", None) == ChatType.CHANNEL
+
+
+async def safe_get_me(client: Any) -> Any:
+    """Safely return client.me or fetch via client.get_me() without raising."""
+    if not client:
+        return None
+    me = getattr(client, "me", None)
+    if me is not None:
+        return me
+    try:
+        return await client.get_me()
+    except Exception:
+        return None
+
+
+def is_userbot_me(me: Any) -> bool:
+    """Return True only for confirmed non-bot user accounts (safe with MagicMock)."""
+    if not me:
+        return False
+    is_bot_val = getattr(me, "is_bot", None)
+    return isinstance(is_bot_val, bool) and (not is_bot_val)
+
+
+async def safe_is_userbot(client: Any) -> bool:
+    """Check asynchronously whether client is a personal userbot account."""
+    me = await safe_get_me(client)
+    return is_userbot_me(me)
+
+
+def clean_handle(value: Any, default: str = "") -> str:
+    """Strip URL prefixes, leading @, and whitespace from Telegram/social handles."""
+    if value is None:
+        return default
+    s = str(value).strip()
+    for prefix in (
+        "https://t.me/",
+        "http://t.me/",
+        "t.me/",
+        "https://instagram.com/",
+        "http://instagram.com/",
+        "https://www.instagram.com/",
+        "https://snapchat.com/add/",
+        "http://snapchat.com/add/",
+    ):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+    s = s.lstrip("@").strip().strip("/")
+    return s or default
+
+
+def normalize_peer(target: Any) -> Any:
+    """Convert numeric string IDs (e.g. '-100123456') to int for Kurigram resolve_peer."""
+    if isinstance(target, int):
+        return target
+    s = str(target).strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    return clean_handle(s, s)
+
+
+async def safe_get_user(client: Any, target: Any) -> Any:
+    """Safely resolve a Telegram user by username or numeric ID (int-cast for Kurigram)."""
+    if not client or target is None:
+        return None
+    if isinstance(target, str):
+        cleaned = target.strip().lstrip("@")
+        if not cleaned:
+            return None
+        query: Any = int(cleaned) if cleaned.lstrip("-").isdigit() else cleaned
+    else:
+        query = target
+    try:
+        user = await client.get_users(query)
+        if isinstance(user, list):
+            return user[0] if user else None
+        return user
+    except Exception:
+        return None
+
+
+def escape_md(text: Any) -> str:
+    """Escape HTML angle brackets & Markdown control chars for ParseMode.DEFAULT."""
+    if text is None:
+        return ""
+    s = str(text)
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for ch in ("\\", "*", "_", "`", "[", "]"):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def escape_code(text: Any) -> str:
+    """Safely format arbitrary text inside inline code backticks for ParseMode.DEFAULT."""
+    if text is None:
+        return ""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("`", "'")
+
+
+def get_msg_text(message: Any) -> str:
+    """Extract text or caption safely from a Telegram Message."""
+    if not message:
+        return ""
+    return getattr(message, "text", None) or getattr(message, "caption", None) or ""
+
+
+def get_msg_arg(message: Any) -> str:
+    """Extract command argument string from message.text or message.caption."""
+    raw = get_msg_text(message).strip()
+    if not raw:
+        return ""
+    parts = raw.split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _build_preview_kwargs(func: Any, disable_web_page_preview: bool) -> Dict[str, Any]:
+    if not disable_web_page_preview:
+        return {}
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return {"disable_web_page_preview": True}
+
+    if "link_preview_options" in params and LinkPreviewOptions is not None:
+        try:
+            sig = inspect.signature(LinkPreviewOptions)
+            if "is_disabled" in sig.parameters:
+                return {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
+        except (TypeError, ValueError):
+            pass
+    if "disable_web_page_preview" in params:
+        return {"disable_web_page_preview": True}
+    return {}
+
+
+def _supports_param(func: Any, param_name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+        if "kwargs" in params:
+            return True
+        return param_name in params
+    except (TypeError, ValueError):
+        return False
+
+
+async def safe_reply_text(
+    message: Any,
+    text: str,
+    *,
+    reply_markup: Any = None,
+    disable_web_page_preview: bool = False,
+    quote: Optional[bool] = None,
+    parse_mode: Any = None,
+    silent_errors: bool = False,
+) -> Any:
+    """Cross-compatible Message.reply_text supporting Kurigram 2.x, Pyrogram 2.x, and mocks."""
+    if not message:
+        return None
+    fn = message.reply_text
+    kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
+    if quote is not None and _supports_param(fn, "quote"):
+        kwargs["quote"] = quote
+
+    try:
+        return await fn(text, **kwargs)
+    except TypeError:
+        kwargs.pop("quote", None)
+        kwargs.pop("link_preview_options", None)
+        kwargs.pop("disable_web_page_preview", None)
+        try:
+            return await fn(text, **kwargs)
+        except Exception:
+            if not silent_errors:
+                raise
+            return None
+    except FloodWait as fw:
+        wait_s = int(getattr(fw, "value", 1))
+        if wait_s <= 10:
+            await asyncio.sleep(wait_s + 1)
+            try:
+                return await fn(text, **kwargs)
+            except Exception:
+                if not silent_errors:
+                    raise
+                return None
+        if not silent_errors:
+            raise
+        return None
+    except Exception:
+        if not silent_errors:
+            raise
+        return None
+
+
+async def safe_edit_text(
+    msg: Any,
+    text: str,
+    *,
+    reply_markup: Any = None,
+    disable_web_page_preview: bool = False,
+    parse_mode: Any = None,
+    fallback_message: Any = None,
+) -> Any:
+    """Safely edit a message (falling back to edit_caption for media or reply_text)."""
+    if not msg:
+        return None
+    fn = msg.edit_text
+    kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
+
+    try:
+        return await fn(text, **kwargs)
+    except TypeError:
+        kwargs.pop("link_preview_options", None)
+        kwargs.pop("disable_web_page_preview", None)
+        try:
+            return await fn(text, **kwargs)
+        except Exception:
+            pass
+    except Exception as e:
+        err_up = str(e).upper()
+        if "MESSAGE_NOT_MODIFIED" in err_up:
+            return msg
+        # Media messages (/ping photo) require edit_caption or new reply
+        if getattr(msg, "photo", None) or "MESSAGE_EMPTY" in err_up or "MEDIA_CAPTION_TOO_LONG" in err_up or "NO TEXT" in err_up:
+            try:
+                if len(text) <= 1024 and hasattr(msg, "edit_caption"):
+                    cap_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+                    return await msg.edit_caption(caption=text, **cap_kwargs)
+            except Exception:
+                pass
+        if isinstance(e, FloodWait):
+            wait_s = int(getattr(e, "value", 1))
+            if wait_s <= 10:
+                await asyncio.sleep(wait_s + 1)
+                try:
+                    return await fn(text, **kwargs)
+                except Exception:
+                    pass
+
+    target_msg = fallback_message or msg
+    if target_msg and hasattr(target_msg, "reply_text"):
+        return await safe_reply_text(
+            target_msg,
+            text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview,
+            parse_mode=parse_mode,
+            silent_errors=True,
+        )
+    return None
+
+
+async def safe_reply_sticker(message: Any, sticker: str, *, quote: Optional[bool] = None) -> Any:
+    """Safely send sticker reply across Kurigram 2.x (no quote arg) and Pyrogram 2.x."""
+    fn = message.reply_sticker
+    kwargs: Dict[str, Any] = {}
+    if quote is not None and _supports_param(fn, "quote"):
+        kwargs["quote"] = quote
+    try:
+        return await fn(sticker, **kwargs)
+    except TypeError:
+        return await fn(sticker)
+
+
+async def safe_send_message(
+    client: Any,
+    chat_id: Any,
+    text: str,
+    *,
+    disable_web_page_preview: bool = False,
+    reply_markup: Any = None,
+    parse_mode: Any = None,
+    silent_errors: bool = False,
+) -> Any:
+    """Cross-compatible Client.send_message with preview adaptation and FloodWait safety."""
+    fn = client.send_message
+    kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
+    try:
+        return await fn(chat_id, text, **kwargs)
+    except TypeError:
+        kwargs.pop("link_preview_options", None)
+        kwargs.pop("disable_web_page_preview", None)
+        try:
+            return await fn(chat_id, text, **kwargs)
+        except Exception:
+            if not silent_errors:
+                raise
+            return None
+    except FloodWait as fw:
+        wait_s = int(getattr(fw, "value", 1))
+        if wait_s <= 10:
+            await asyncio.sleep(wait_s + 1)
+            try:
+                return await fn(chat_id, text, **kwargs)
+            except Exception:
+                if not silent_errors:
+                    raise
+                return None
+        if not silent_errors:
+            raise
+        return None
+    except Exception:
+        if not silent_errors:
+            raise
+        return None

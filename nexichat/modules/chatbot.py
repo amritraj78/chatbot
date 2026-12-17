@@ -44,6 +44,18 @@ from pyrogram.types import (
 
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.tg_compat import (
+    escape_code,
+    escape_md,
+    get_msg_arg,
+    get_msg_text,
+    is_group_chat,
+    safe_edit_text,
+    safe_get_me,
+    safe_reply_sticker,
+    safe_reply_text,
+    track_task,
+)
 from nexichat.database.chatbot import (
     is_chatbot_enabled,
     set_chatbot_enabled,
@@ -85,7 +97,7 @@ _blocklist = {}
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
     """Check if the sender is an admin or sudo."""
     if not message.from_user:
-        if message.sender_chat and message.sender_chat.id == message.chat.id:
+        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
             return True
         return False
 
@@ -93,7 +105,7 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
     if user_id in SUDOERS or user_id == int(OWNER_ID):
         return True
 
-    if message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
+    if is_group_chat(message.chat):
         try:
             member = await client.get_chat_member(message.chat.id, user_id)
             if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
@@ -115,19 +127,19 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
     chat_id = message.chat.id
 
     if len(message.command) > 1:
-        if message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
+        if is_group_chat(message.chat):
             if not await is_admin_or_sudo(client, message):
-                return await message.reply_text("❌ **Only administrators can change chatbot settings.**")
+                return await safe_reply_text(message, "❌ **Only administrators can change chatbot settings.**")
 
         action = message.command[1].lower()
         if action in ["on", "enable", "yes", "true"]:
             await set_chatbot_enabled(chat_id, True)
-            return await message.reply_text("🤖 **AI Chatbot is now ENABLED for this chat!** 🌸\nMain ab yahan sabhi messages, stickers aur voice notes ka reply dungi ji! 🥰")
+            return await safe_reply_text(message, "🤖 **AI Chatbot is now ENABLED for this chat!** 🌸\nMain ab yahan sabhi messages, stickers aur voice notes ka reply dungi ji! 🥰")
         elif action in ["off", "disable", "no", "false"]:
             await set_chatbot_enabled(chat_id, False)
-            return await message.reply_text("🛑 **AI Chatbot is now DISABLED for this chat.** 😴")
+            return await safe_reply_text(message, "🛑 **AI Chatbot is now DISABLED for this chat.** 😴")
         else:
-            return await message.reply_text("ℹ️ **Usage:** `/chatbot on` or `/chatbot off`")
+            return await safe_reply_text(message, "ℹ️ **Usage:** `/chatbot on` or `/chatbot off`")
 
     enabled = await is_chatbot_enabled(chat_id)
     status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if enabled else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
@@ -142,38 +154,39 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
         ]
     ])
 
+    chat_label = escape_md(message.chat.title or getattr(message.chat, "first_name", None) or "This Chat")
     text = (
         f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-        f"✦ **ᴄʜᴀᴛ:** {message.chat.title or message.chat.first_name or 'This Chat'}\n"
+        f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
         f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
         f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
         f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
         f"✦ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
         f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
         f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-        f"• `/ask <query>` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-        f"• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
+        f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
+        f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
         f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
         f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
     )
-    await message.reply_text(text, reply_markup=btn)
+    await safe_reply_text(message, text, reply_markup=btn)
 
 
-@nexichat.on_callback_query(filters.regex(r"^cb_(enable|disable)_chatbot$"))
 async def chatbot_callback_handler(client: Client, query: CallbackQuery):
-    """Handles inline button clicks for enabling/disabling chatbot."""
+    """Handles inline button clicks for enabling/disabling chatbot (delegated from callback.py)."""
     if not query.message:
         return await query.answer("Message expired or unavailable.", show_alert=True)
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
 
-    if query.message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        try:
-            member = await client.get_chat_member(chat_id, user_id)
-            if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR] and user_id not in SUDOERS and user_id != int(OWNER_ID):
-                return await query.answer("❌ Only admins can toggle chatbot settings!", show_alert=True)
-        except Exception:
-            return await query.answer("❌ Admin verification failed.", show_alert=True)
+    if is_group_chat(query.message.chat):
+        if user_id not in SUDOERS and user_id != int(OWNER_ID):
+            try:
+                member = await client.get_chat_member(chat_id, user_id)
+                if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
+                    return await query.answer("❌ Only admins can toggle chatbot settings!", show_alert=True)
+            except Exception:
+                return await query.answer("❌ Admin verification failed.", show_alert=True)
 
     action = query.data.split("_")[1]
     if action == "enable":
@@ -196,24 +209,22 @@ async def chatbot_callback_handler(client: Client, query: CallbackQuery):
         ]
     ])
 
+    chat_label = escape_md(query.message.chat.title or getattr(query.message.chat, "first_name", None) or "This Chat")
     text = (
         f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-        f"✦ **ᴄʜᴀᴛ:** {query.message.chat.title or query.message.chat.first_name or 'This Chat'}\n"
+        f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
         f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
         f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
         f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
         f"✦ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
         f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
         f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-        f"• `/ask <query>` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-        f"• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
+        f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
+        f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
         f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
         f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
     )
-    try:
-        await query.message.edit_text(text, reply_markup=btn)
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=btn)
 
 
 @nexichat.on_message(filters.command(["api", "usage", "quota"]))
@@ -224,9 +235,9 @@ async def api_usage_cmd(client: Client, message: Message):
     """
     user_id = message.from_user.id if message.from_user else 0
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
-        return await message.reply_text("❌ **This API Quota Dashboard is reserved for the Bot Creator/Sudoers.**")
+        return await safe_reply_text(message, "❌ **This API Quota Dashboard is reserved for the Bot Creator/Sudoers.**")
 
-    status_msg = await message.reply_text("🔍 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ & sᴇʀᴠᴇʀ ǫᴜᴏᴛᴀ ᴄʜᴇᴄᴋ...**")
+    status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ & sᴇʀᴠᴇʀ ǫᴜᴏᴛᴀ ᴄʜᴇᴄᴋ...**")
     dashboard_text = await format_api_usage_dashboard(live_check=True)
     btn = InlineKeyboardMarkup([
         [
@@ -241,10 +252,9 @@ async def api_usage_cmd(client: Client, message: Message):
             InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
         ]
     ])
-    await status_msg.edit_text(dashboard_text, reply_markup=btn)
+    await safe_edit_text(status_msg, dashboard_text, reply_markup=btn, fallback_message=message)
 
 
-@nexichat.on_callback_query(filters.regex(r"^cb_refresh_api_usage$"))
 async def api_usage_callback_handler(client: Client, query: CallbackQuery):
     """Refreshes the live API usage dashboard on demand for Creator/Sudoers."""
     if not query.message:
@@ -268,10 +278,7 @@ async def api_usage_callback_handler(client: Client, query: CallbackQuery):
             InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
         ]
     ])
-    try:
-        await query.message.edit_text(dashboard_text, reply_markup=btn)
-    except Exception:
-        pass
+    await safe_edit_text(query.message, dashboard_text, reply_markup=btn)
 
 
 @nexichat.on_message(filters.command(["mode", "dbmode", "databasemode"]))
@@ -285,27 +292,26 @@ async def db_mode_cmd(client: Client, message: Message):
     """
     user_id = message.from_user.id if message.from_user else 0
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
-        return await message.reply_text("❌ **This setting is reserved for the Bot Creator/Sudoers.**")
+        return await safe_reply_text(message, "❌ **This setting is reserved for the Bot Creator/Sudoers.**")
 
     if len(message.command) > 1:
         action = message.command[1].lower()
         if action in ["auto", "default"]:
             await set_chatbot_mode("auto")
-            return await message.reply_text("🤖 **Chatbot Mode: AUTO (Recommended)**\nHigh-speed AI APIs will be used first. When API quotas hit limit, Telegram Cloud & MongoDB DB will be used automatically!")
+            return await safe_reply_text(message, "🤖 **Chatbot Mode: AUTO (Recommended)**\nHigh-speed AI APIs will be used first. When API quotas hit limit, Telegram Cloud & MongoDB DB will be used automatically!")
         elif action in ["database", "db", "on", "enable", "yes", "true"]:
             await set_chatbot_mode("database")
-            return await message.reply_text("🗄️ **Chatbot Mode: DATABASE ONLY**\nAll external APIs are bypassed! Bot will strictly search and reply from Telegram Cloud Channel and MongoDB database (0 API credits used).")
+            return await safe_reply_text(message, "🗄️ **Chatbot Mode: DATABASE ONLY**\nAll external APIs are bypassed! Bot will strictly search and reply from Telegram Cloud Channel and MongoDB database (0 API credits used).")
         elif action in ["api", "off", "disable", "no", "false"]:
             await set_chatbot_mode("api")
-            return await message.reply_text("⚡ **Chatbot Mode: STRICT API ONLY**\nBot will strictly use Live AI APIs and will NOT fallback to database replies.")
+            return await safe_reply_text(message, "⚡ **Chatbot Mode: STRICT API ONLY**\nBot will strictly use Live AI APIs and will NOT fallback to database replies.")
         else:
-            return await message.reply_text("ℹ️ **Usage:** `/mode auto`, `/mode database`, or `/mode api`")
+            return await safe_reply_text(message, "ℹ️ **Usage:** `/mode auto`, `/mode database`, or `/mode api`")
 
     text, btn = await format_mode_dashboard()
-    await message.reply_text(text, reply_markup=btn)
+    await safe_reply_text(message, text, reply_markup=btn)
 
 
-@nexichat.on_callback_query(filters.regex(r"^cb_mode_(auto|database|api)$"))
 async def mode_callback_handler(client: Client, query: CallbackQuery):
     """Handles owner/sudo callbacks to select chatbot reply mode."""
     if not query.message:
@@ -324,13 +330,9 @@ async def mode_callback_handler(client: Client, query: CallbackQuery):
     await query.answer(f"✅ Switched to {target_mode.upper()} mode!", show_alert=True)
 
     text, btn = await format_mode_dashboard()
-    try:
-        await query.message.edit_text(text, reply_markup=btn)
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=btn)
 
 
-@nexichat.on_callback_query(filters.regex(r"^cb_dbmode_(enable|disable)$"))
 async def dbmode_callback_handler(client: Client, query: CallbackQuery):
     """Handles legacy callbacks to toggle Database Fallback mode."""
     if not query.message:
@@ -345,23 +347,23 @@ async def dbmode_callback_handler(client: Client, query: CallbackQuery):
     await query.answer("✅ Database fallback mode ENABLED!" if is_en else "🛑 Strict API-only mode ENABLED!", show_alert=True)
 
     text, btn = await format_mode_dashboard()
-    try:
-        await query.message.edit_text(text, reply_markup=btn)
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=btn)
 
 
 @nexichat.on_message(filters.command(["ask", "ai", "gemini", "gpt", "chatgpt"]))
 async def ask_ai_command(client: Client, message: Message):
     """Ask AI any question directly via command with animated typing effect."""
-    if len(message.command) < 2 and not (message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption)):
-        return await message.reply_text(
-            "💡 **Usage:** `/ask <your question>` or reply to a message with `/ask`\n\n"
+    arg_q = get_msg_arg(message)
+    reply_q = get_msg_text(message.reply_to_message).strip() if message.reply_to_message else ""
+    query = arg_q or reply_q
+    if not query:
+        return await safe_reply_text(
+            message,
+            "💡 **Usage:** `/ask &lt;your question&gt;` or reply to a message with `/ask`\n\n"
             "**Example:** `/ask who is cm of bihar`\n"
             "**Example:** `/ask how day is long`"
         )
 
-    query = " ".join(message.command[1:]) if len(message.command) > 1 else (message.reply_to_message.text or message.reply_to_message.caption)
     user_name = message.from_user.first_name if message.from_user else "Friend"
     user_id = message.from_user.id if message.from_user else None
 
@@ -369,46 +371,42 @@ async def ask_ai_command(client: Client, message: Message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    status_msg = await message.reply_text("✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
+    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
 
     response = await generate_conversational_response(query, user_name, is_question_mode=True, client=client, user_id=user_id)
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
-        await status_msg.edit_text("💭 **sᴏᴄʜ ʀᴀʜɪ ʜᴏᴏɴ...** ✨")
+        if status_msg:
+            await safe_edit_text(status_msg, "💭 **sᴏᴄʜ ʀᴀʜɪ ʜᴏᴏɴ...** ✨")
         await asyncio.sleep(0.5)
-        await status_msg.edit_text(response)
     except Exception:
-        try:
-            await status_msg.edit_text(response)
-        except Exception:
-            await message.reply_text(response, quote=True)
+        pass
+    await safe_edit_text(status_msg, response, fallback_message=message)
 
 
 @nexichat.on_message(filters.command(["love", "crush"]))
 async def love_command(client: Client, message: Message):
     """Calculate love compatibility percentage with typing animation."""
     if len(message.command) < 3:
-        return await message.reply_text(
-            "❤️ **Usage:** `/love <Name1> <Name2>`\n\n"
+        return await safe_reply_text(
+            message,
+            "❤️ **Usage:** `/love &lt;Name1&gt; &lt;Name2&gt;`\n\n"
             "**Example:** `/love Rahul Anshika`",
             quote=True
         )
 
-    name1 = message.command[1]
-    name2 = message.command[2]
+    name1 = escape_md(message.command[1])
+    name2 = escape_md(message.command[2])
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    status_msg = await message.reply_text("❤️ **ᴄᴀʟᴄᴜʟᴀᴛɪɴɢ ʟᴏᴠᴇ...** 🔮", quote=True)
+    status_msg = await safe_reply_text(message, "❤️ **ᴄᴀʟᴄᴜʟᴀᴛɪɴɢ ʟᴏᴠᴇ...** 🔮", quote=True)
     await asyncio.sleep(0.7)
     result = calculate_love(name1, name2)
-    try:
-        await status_msg.edit_text(result)
-    except Exception:
-        await message.reply_text(result, quote=True)
+    await safe_edit_text(status_msg, result, fallback_message=message)
 
 
 @nexichat.on_message(filters.command(["shayri", "shayari"]))
@@ -418,13 +416,10 @@ async def shayari_command(client: Client, message: Message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    status_msg = await message.reply_text("✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸", quote=True)
+    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸", quote=True)
     await asyncio.sleep(0.6)
     shayari = get_random_shayari()
-    try:
-        await status_msg.edit_text(shayari)
-    except Exception:
-        await message.reply_text(shayari, quote=True)
+    await safe_edit_text(status_msg, shayari, fallback_message=message)
 
 
 @nexichat.on_message(filters.command(["joke", "jokes"]))
@@ -434,52 +429,55 @@ async def joke_command(client: Client, message: Message):
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
-    status_msg = await message.reply_text("✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂", quote=True)
+    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂", quote=True)
     await asyncio.sleep(0.6)
     joke = get_random_joke()
-    try:
-        await status_msg.edit_text(joke)
-    except Exception:
-        await message.reply_text(joke, quote=True)
-
+    await safe_edit_text(status_msg, joke, fallback_message=message)
 
 
 @nexichat.on_message(filters.command(["draw", "imagine", "art", "gen"]))
 async def draw_command(client: Client, message: Message):
     """Generate high-quality AI image from prompt."""
-    if len(message.command) < 2 and not (message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption)):
-        return await message.reply_text(
-            "🎨 **Usage:** `/draw <your prompt>`\n\n"
+    arg_p = get_msg_arg(message)
+    reply_p = get_msg_text(message.reply_to_message).strip() if message.reply_to_message else ""
+    prompt = arg_p or reply_p
+    if not prompt:
+        return await safe_reply_text(
+            message,
+            "🎨 **Usage:** `/draw &lt;your prompt&gt;`\n\n"
             "**Example:** `/draw cute anime girl with flowers`\n"
             "**Example:** `/draw cyberpunk lord shiva 4k`"
         )
-
-    prompt = " ".join(message.command[1:]) if len(message.command) > 1 else (message.reply_to_message.text or message.reply_to_message.caption)
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_PHOTO)
     except Exception:
         pass
-    status_msg = await message.reply_text("🎨 **ɢᴇɴᴇʀᴀᴛɪɴɢ ʏᴏᴜʀ ᴀɪ ᴀʀᴛ...** ✨\n*Please wait 5-10 seconds...* ⏳")
+    status_msg = await safe_reply_text(message, "🎨 **ɢᴇɴᴇʀᴀᴛɪɴɢ ʏᴏᴜʀ ᴀɪ ᴀʀᴛ...** ✨\n__Please wait 5-10 seconds...__ ⏳")
 
     img_path = await asyncio.to_thread(generate_ai_image, prompt)
     if not img_path or not os.path.exists(img_path):
-        return await status_msg.edit_text("❌ Image generate nahi ho payi ji, please dusra prompt try karein!")
+        return await safe_edit_text(status_msg, "❌ Image generate nahi ho payi ji, please dusra prompt try karein!", fallback_message=message)
 
     try:
+        me = await safe_get_me(client)
         await message.reply_photo(
             photo=img_path,
             caption=(
                 f"🎨 **ᴀɪ ɢᴇɴᴇʀᴀᴛᴇᴅ ᴀʀᴛ**\n\n"
-                f"• **ᴘʀᴏᴍᴘᴛ:** `{prompt}`\n"
-                f"• **ɢᴇɴᴇʀᴀᴛᴇᴅ ʙʏ:** {client.me.mention if client.me else 'VIP AI'}\n"
+                f"• **ᴘʀᴏᴍᴘᴛ:** `{escape_code(prompt)}`\n"
+                f"• **ɢᴇɴᴇʀᴀᴛᴇᴅ ʙʏ:** {me.mention if (me and getattr(me, 'mention', None)) else 'VIP AI'}\n"
                 f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 👑"
             )
         )
-        await status_msg.delete()
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
     except Exception as e:
         logger.error(f"Failed to send drawn photo: {e}")
-        await status_msg.edit_text("❌ Photo upload nahi ho saki ji!")
+        await safe_edit_text(status_msg, "❌ Photo upload nahi ho saki ji!", fallback_message=message)
     finally:
         if img_path and os.path.exists(img_path):
             try:
@@ -491,32 +489,39 @@ async def draw_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["voice", "tts", "speak"]))
 async def voice_command(client: Client, message: Message):
     """Generate a sweet girl voice note (.mp3) from text."""
-    if len(message.command) < 2 and not (message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption)):
-        return await message.reply_text(
-            "🎤 **Usage:** `/voice <your text>` or reply to a message with `/voice`\n\n"
+    arg_t = get_msg_arg(message)
+    reply_t = get_msg_text(message.reply_to_message).strip() if message.reply_to_message else ""
+    text = arg_t or reply_t
+    if not text:
+        return await safe_reply_text(
+            message,
+            "🎤 **Usage:** `/voice &lt;your text&gt;` or reply to a message with `/voice`\n\n"
             "**Example:** `/voice Namaste ji, kaise ho aap?`"
         )
 
-    text = " ".join(message.command[1:]) if len(message.command) > 1 else (message.reply_to_message.text or message.reply_to_message.caption)
     try:
         await client.send_chat_action(message.chat.id, ChatAction.RECORD_AUDIO)
     except Exception:
         pass
-    status_msg = await message.reply_text("🎤 **ʀᴇᴄᴏʀᴅɪɴɢ ᴠᴏɪᴄᴇ ɴᴏᴛᴇ...** 🌸")
+    status_msg = await safe_reply_text(message, "🎤 **ʀᴇᴄᴏʀᴅɪɴɢ ᴠᴏɪᴄᴇ ɴᴏᴛᴇ...** 🌸")
 
     voice_path = await asyncio.to_thread(generate_voice_file, text)
     if not voice_path or not os.path.exists(voice_path):
-        return await status_msg.edit_text("❌ Voice note generate nahi ho paya ji, please thodi der baad try karein!")
+        return await safe_edit_text(status_msg, "❌ Voice note generate nahi ho paya ji, please thodi der baad try karein!", fallback_message=message)
 
     try:
         await message.reply_voice(
             voice=voice_path,
-            caption=f"🎤 *Anshika Voice Note* 🌸",
+            caption="🎤 __Anshika Voice Note__ 🌸",
         )
-        await status_msg.delete()
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
     except Exception as e:
         logger.error(f"Failed to send voice note: {e}")
-        await status_msg.edit_text("❌ Voice note send nahi ho saka ji!")
+        await safe_edit_text(status_msg, "❌ Voice note send nahi ho saka ji!", fallback_message=message)
     finally:
         if voice_path and os.path.exists(voice_path):
             try:
@@ -528,24 +533,26 @@ async def voice_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["setname", "nickname", "myname"]))
 async def setname_command(client: Client, message: Message):
     """Set custom nickname so the bot addresses the user by this name."""
-    if len(message.command) < 2:
-        return await message.reply_text(
-            "🏷️ **Usage:** `/setname <your nickname>`\n\n"
+    new_name = get_msg_arg(message)
+    if not new_name:
+        return await safe_reply_text(
+            message,
+            "🏷️ **Usage:** `/setname &lt;your nickname&gt;`\n\n"
             "**Example:** `/setname Vicky`"
         )
 
     if not message.from_user:
-        return await message.reply_text("❌ **Only personal users can set a nickname.**")
+        return await safe_reply_text(message, "❌ **Only personal users can set a nickname.**")
 
-    new_name = " ".join(message.command[1:]).strip()
     await save_user_nickname(message.from_user.id, new_name)
-    await message.reply_text(f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{new_name}** bulaungi! ✨")
+    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
 
 
 async def mark_as_read(client: Client, message: Message):
     """Mark incoming message as read so the sender sees double tick (seen ✓✓)."""
     try:
-        if client.me and not getattr(client.me, "is_bot", False):
+        me = getattr(client, "me", None)
+        if me and isinstance(getattr(me, "is_bot", None), bool) and not me.is_bot:
             await client.read_chat_history(message.chat.id, max_id=message.id)
     except Exception as e:
         logger.debug(f"read_chat_history notice: {e}")
@@ -557,7 +564,6 @@ async def send_natural_chat_reply(client: Client, message: Message, response_tex
     - 2.0s to 3.5s realistic reading pause
     - Marks message as read (Seen -> Double Tick ✓✓)
     - 4.0s to 8.5s active typing indicator ('typing...')
-    - Eliminates robotic instantaneous machine-speed replies!
     """
     chat_id = message.chat.id
     try:
@@ -579,25 +585,28 @@ async def send_natural_chat_reply(client: Client, message: Message, response_tex
             await asyncio.sleep(chunk)
             elapsed += chunk
 
-        await message.reply_text(response_text, quote=True)
+        await safe_reply_text(message, response_text, quote=True)
     except Exception as e:
         logger.debug(f"Failed to send natural chatbot reply: {e}")
+
+
+_NICK_STOPWORDS = {
+    "baby", "babu", "shona", "yaar", "yrr", "later", "soon", "back",
+    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now"
+}
 
 
 # Automatic conversational listener for ALL media types
 @nexichat.on_message(
     (filters.incoming & (filters.group | filters.private)),
-    group=2
+    group=3
 )
 async def auto_chatbot_listener(client: Client, message: Message):
     """
-    Conversational girl listener:
+    Conversational girl listener (group=3, after security=1 and afk=2):
     - Replies in private chats automatically.
     - Replies in groups when chatbot is enabled!
     - Handles text, stickers (with sticker), voice notes, photos, videos, GIFs!
-    - Strict anti-abuse refusal without using bad words.
-    - Q&A Memory learning so it remembers answers.
-    - Anti-flood spam protection.
     """
     global _message_counts, _blocklist
 
@@ -605,7 +614,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # 1. Strictly ignore any bot messages
-    if message.from_user.is_bot:
+    if getattr(message.from_user, "is_bot", False):
         return
 
     # 2. Ignore messages sent via inline bots
@@ -613,7 +622,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # 3. Ignore own messages
-    if client.me and message.from_user.id == client.me.id:
+    me = await safe_get_me(client)
+    if me and message.from_user.id == me.id:
         return
 
     # 4. Ignore cloned bots or userbots running on this system
@@ -625,22 +635,22 @@ async def auto_chatbot_listener(client: Client, message: Message):
         pass
 
     # 5. In groups: if message was a reply to another bot (and not to our bot), do not reply
-    if message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
+    if is_group_chat(message.chat):
         if (
             message.reply_to_message
             and message.reply_to_message.from_user
-            and message.reply_to_message.from_user.is_bot
-            and client.me
-            and message.reply_to_message.from_user.id != client.me.id
+            and getattr(message.reply_to_message.from_user, "is_bot", False)
+            and me
+            and message.reply_to_message.from_user.id != me.id
         ):
             return
 
     # Ignore animated dice and game triggers so games module processes them
-    if message.dice:
+    if getattr(message, "dice", None):
         return
 
     # Ignore bot commands so commands are handled by their own handlers
-    raw_text = message.text or message.caption or ""
+    raw_text = get_msg_text(message)
     if raw_text.startswith(("/", "!", ".")) or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
         return
 
@@ -649,10 +659,15 @@ async def auto_chatbot_listener(client: Client, message: Message):
     current_time = datetime.now()
 
     # Track served entities & log to Telegram DB
-    if message.chat.type == ChatType.PRIVATE:
+    is_private = (message.chat.type == ChatType.PRIVATE)
+    if is_private:
         await add_served_user(user_id, client=client, user=message.from_user)
     else:
         await add_served_chat(chat_id, client=client, chat=message.chat)
+
+    # Check if chatbot is enabled for this chat before flood / DB lookups
+    if not await is_chatbot_enabled(chat_id):
+        return
 
     # Clean expired blocks and stale message counts per (chat_id, user_id)
     flood_key = (chat_id, user_id)
@@ -666,7 +681,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # Anti-spam flood check: Max 15 in private chats, 7 in groups per 10s
-    flood_threshold = 15 if message.chat.type == ChatType.PRIVATE else 7
+    flood_threshold = 15 if is_private else 7
     if flood_key not in _message_counts:
         _message_counts[flood_key] = {"count": 1, "last_time": current_time}
     else:
@@ -679,40 +694,28 @@ async def auto_chatbot_listener(client: Client, message: Message):
         if _message_counts[flood_key]["count"] >= flood_threshold:
             _blocklist[flood_key] = current_time + timedelta(seconds=8)
             _message_counts.pop(flood_key, None)
-            await message.reply_text(
+            await safe_reply_text(
+                message,
                 f"⚠️ Arey {message.from_user.mention}! Thoda sa aaram se na please! 🙈\n"
                 "Anshika thak jayegi! Thoda ruk ke baat karo na! 🌸✨",
-                quote=True
+                quote=True,
+                silent_errors=True,
             )
             return
 
-    # Check if chatbot is enabled for this chat
-    if not await is_chatbot_enabled(chat_id):
-        return
-
     saved_name = await get_user_nickname(user_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
-    bot_me = client.me or (await client.get_me())
-    bot_id = bot_me.id
-    bot_username = (bot_me.username or "").lower()
+    bot_id = getattr(me, "id", 0) or 0
+    bot_username = (getattr(me, "username", None) or "").lower()
 
-    # In groups:
-    # 1. If replied to bot or mentioned bot -> 100% reply
-    # 2. If general group message and chatbot is ON -> reply!
-    is_private = message.chat.type == ChatType.PRIVATE
-    is_reply_to_bot = (
-        message.reply_to_message
-        and message.reply_to_message.from_user
-        and message.reply_to_message.from_user.id == bot_id
-    )
-    is_mentioned = bot_username and (f"@{bot_username}" in raw_text.lower())
+    is_mentioned = bool(bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE))
 
     # Passive self-learning for human-to-human conversations in groups
     if not is_private and message.reply_to_message and message.reply_to_message.from_user:
         replied_u = message.reply_to_message.from_user
-        if not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
-            prompt_t = (message.reply_to_message.text or "").strip()
-            reply_t = (message.text or "").strip()
+        if not getattr(replied_u, "is_bot", False) and replied_u.id != bot_id and replied_u.id != user_id:
+            prompt_t = get_msg_text(message.reply_to_message).strip()
+            reply_t = raw_text.strip()
             if prompt_t and reply_t and 2 <= len(prompt_t) <= 200 and 2 <= len(reply_t) <= 300:
                 if (
                     not prompt_t.startswith(("/", "!", "."))
@@ -721,15 +724,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     and not is_abusive(reply_t)
                     and not re.search(r"(https?://|t\.me/|@\w+)", prompt_t + " " + reply_t, re.IGNORECASE)
                 ):
-                    asyncio.create_task(save_chat_reply(prompt_t, "text", reply_t, client=client))
+                    track_task(save_chat_reply(prompt_t, "text", reply_t, client=client), name="passive_learn")
             if not is_mentioned:
                 return
-
 
     # ========================================================
     # 1. HANDLE STICKERS (Sticker ka reply sticker se, per-bot file_id scope)
     # ========================================================
-    if message.sticker:
+    if getattr(message, "sticker", None):
         reply_stk = get_random_sticker(fallback=message.sticker.file_id, bot_id=bot_id, exclude_file_id=message.sticker.file_id)
         await save_sticker(message.sticker.file_id, client=client, bot_id=bot_id)
         await asyncio.sleep(random.uniform(2.0, 3.5))
@@ -738,7 +740,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             try:
                 await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
                 await asyncio.sleep(random.uniform(2.0, 3.5))
-                await message.reply_sticker(reply_stk, quote=True)
+                await safe_reply_sticker(message, reply_stk, quote=True)
                 return
             except Exception:
                 try:
@@ -752,14 +754,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # ========================================================
     # 2. HANDLE VOICE NOTES & AUDIO (Reply with Text Message)
     # ========================================================
-    if message.voice or message.audio:
+    if getattr(message, "voice", None) or getattr(message, "audio", None):
         await send_natural_chat_reply(client, message, get_voice_reply())
         return
 
     # ========================================================
     # 3. HANDLE PHOTOS
     # ========================================================
-    if message.photo:
+    if getattr(message, "photo", None):
         if message.caption and len(message.caption.strip()) > 1:
             caption_reply = await generate_conversational_response(message.caption.strip(), user_name, is_question_mode=True, client=client, user_id=user_id)
             await send_natural_chat_reply(client, message, caption_reply)
@@ -770,14 +772,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # ========================================================
     # 4. HANDLE VIDEOS
     # ========================================================
-    if message.video:
+    if getattr(message, "video", None):
         await send_natural_chat_reply(client, message, get_video_reply())
         return
 
     # ========================================================
     # 5. HANDLE ANIMATIONS / GIFS
     # ========================================================
-    if message.animation:
+    if getattr(message, "animation", None):
         await send_natural_chat_reply(client, message, get_animation_reply())
         return
 
@@ -789,16 +791,18 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
     clean_text = message.text
     if bot_username:
-        clean_text = clean_text.replace(f"@{bot_username}", "").strip()
+        clean_text = re.sub(rf"@{re.escape(bot_username)}\b", "", clean_text, flags=re.IGNORECASE).strip()
 
     if not clean_text:
         clean_text = "hello"
 
-    # Auto-learn user nickname if user introduces themselves
-    name_match = re.search(r"(?:mera naam|my name is|call me)\s+([a-zA-Z\u0900-\u097F]+)", clean_text, re.IGNORECASE)
+    # Auto-learn user nickname only on explicit name introductions
+    name_match = re.search(r"\b(?:mera naam|my name is)\s+([a-zA-Z\u0900-\u097F]+)\b", clean_text, re.IGNORECASE)
+    if not name_match:
+        name_match = re.search(r"\bcall me\s+([A-Z][a-zA-Z\u0900-\u097F]{1,18})\b", clean_text)
     if name_match:
         extracted = name_match.group(1).strip()
-        if 2 <= len(extracted) <= 20 and not is_abusive(extracted):
+        if 2 <= len(extracted) <= 20 and extracted.lower() not in _NICK_STOPWORDS and not is_abusive(extracted):
             await save_user_nickname(user_id, extracted)
             user_name = extracted.title()
 

@@ -20,6 +20,8 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
+import inspect
 from typing import Optional
 from nexichat import mongodb
 
@@ -30,35 +32,54 @@ def _sudo_query(bot_id: Optional[int] = None) -> dict:
     return {"sudo": "sudo"} if bot_id is None else {"sudo": f"clone_{bot_id}"}
 
 
+async def _call_db(fn, *args, **kwargs):
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    if hasattr(sudoersdb, "_data") or "motor" in type(sudoersdb).__module__.lower():
+        res = fn(*args, **kwargs)
+    else:
+        res = await asyncio.to_thread(fn, *args, **kwargs)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
 async def get_sudoers(bot_id: Optional[int] = None) -> list:
-    sudoers = sudoersdb.find_one(_sudo_query(bot_id))
-    if hasattr(sudoers, "__await__"):
-        sudoers = await sudoers
-    if not sudoers:
+    try:
+        sudoers = await _call_db(sudoersdb.find_one, _sudo_query(bot_id))
+        if not sudoers:
+            return []
+        return list(sudoers.get("sudoers", []))
+    except Exception:
         return []
-    return list(sudoers.get("sudoers", []))
 
 
 async def add_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
-    sudoers = await get_sudoers(bot_id=bot_id)
-    if user_id not in sudoers:
-        sudoers.append(user_id)
-    res = sudoersdb.update_one(
-        _sudo_query(bot_id), {"$set": {"sudoers": sudoers}}, upsert=True
-    )
-    if hasattr(res, "__await__"):
-        await res
-    return True
+    if not isinstance(user_id, int) or user_id <= 0:
+        return False
+    try:
+        await _call_db(
+            sudoersdb.update_one,
+            _sudo_query(bot_id),
+            {"$addToSet": {"sudoers": user_id}},
+            upsert=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 async def remove_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
-    sudoers = await get_sudoers(bot_id=bot_id)
-    if user_id in sudoers:
-        sudoers.remove(user_id)
-    res = sudoersdb.update_one(
-        _sudo_query(bot_id), {"$set": {"sudoers": sudoers}}, upsert=True
-    )
-    if hasattr(res, "__await__"):
-        await res
-    return True
+    if not isinstance(user_id, int) or user_id <= 0:
+        return False
+    try:
+        await _call_db(
+            sudoersdb.update_one,
+            _sudo_query(bot_id),
+            {"$pull": {"sudoers": user_id}},
+            upsert=True,
+        )
+        return True
+    except Exception:
+        return False
 

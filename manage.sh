@@ -12,20 +12,20 @@ ACTION="${1:-help}"
 case "$ACTION" in
     test)
         echo "🧪 Running Unit Test Suite (Tests & Core Architecture)..."
-        python3 -m unittest discover tests
+        python3 -m unittest discover tests -v
         ;;
     clean)
         echo "🧹 Cleaning temporary cache files, byte-compiled bytecode and dumps..."
         find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
         find . -type f -name "*.py[cod]" -delete 2>/dev/null || true
         find . -type f -name "*.session-journal" -delete 2>/dev/null || true
-        rm -rf cache/* .cache/* 2>/dev/null || true
+        find cache -maxdepth 1 -type f ! -name ".gitkeep" ! -name "ig_session.json" ! -name "chatbot_mode.txt" -delete 2>/dev/null || true
         touch cache/.gitkeep 2>/dev/null || true
         echo "✅ Cleanup complete!"
         ;;
     check)
         echo "🔍 Running Pre-Flight Environment & Diagnostic Validation..."
-        python3 -c "import config; from nexichat.core.diagnostics import validate_environment; ok, err = validate_environment(config); print('✅ Environment and credentials are 100% valid!' if ok else f'❌ Error:\n{err}')"
+        python3 -c "import sys, config; from nexichat.core.diagnostics import validate_environment; ok, err = validate_environment(config); print('✅ Environment and credentials are 100% valid!' if ok else f'❌ Error:\n{err}'); sys.exit(0 if ok else 1)"
         ;;
     start)
         echo "🚀 Starting VIP Reaction Bot via start script..."
@@ -33,7 +33,7 @@ case "$ACTION" in
         ;;
     status)
         echo "📊 Checking active VIP Reaction processes..."
-        pgrep -fl "python3 -m nexichat" || echo "Bot process is currently not running."
+        pgrep -fa "python.*-m nexichat" || echo "Bot process is currently not running."
         ;;
     help|*)
         echo "╔════════════════════════════════════════════════════════════════╗"
@@ -45,7 +45,7 @@ case "$ACTION" in
         echo ""
         echo "Available Commands:"
         echo "  test    - Run all unit tests and verify 100% passing status"
-        echo "  clean   - Flush all temporary media cache and __pycache__ files"
+        echo "  clean   - Flush temporary media cache and __pycache__ files"
         echo "  check   - Perform diagnostic environment & token pre-flight check"
         echo "  start   - Launch the bot daemon in foreground or background"
         echo "  status  - Check PID of running bot process"

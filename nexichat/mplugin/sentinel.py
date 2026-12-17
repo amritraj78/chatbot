@@ -129,15 +129,18 @@ def get_ram_stats() -> Dict[str, float]:
     }
 
 
+PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt"}
+
+
 def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
-    """Remove temporary cache files."""
+    """Remove temporary cache files while preserving critical session/config files."""
     files_deleted = 0
     bytes_freed = 0
     now = time.time()
     try:
         if os.path.exists(CACHE_DIR):
             for filename in os.listdir(CACHE_DIR):
-                if filename == ".gitkeep":
+                if filename in PROTECTED_CACHE_FILES:
                     continue
                 filepath = os.path.join(CACHE_DIR, filename)
                 if os.path.isfile(filepath):
@@ -159,13 +162,13 @@ def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
 
 
 def get_cache_size() -> Tuple[int, float]:
-    """Get total number of files and total size in MB currently in cache."""
+    """Get total number of temporary files and total size in MB currently in cache."""
     count = 0
     total_bytes = 0
     try:
         if os.path.exists(CACHE_DIR):
             for filename in os.listdir(CACHE_DIR):
-                if filename == ".gitkeep":
+                if filename in PROTECTED_CACHE_FILES:
                     continue
                 filepath = os.path.join(CACHE_DIR, filename)
                 if os.path.isfile(filepath):
@@ -275,7 +278,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
-    action_line = f"✨ *{action_text}*\n\n" if action_text else ""
+    action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
 ᴠ2.0
@@ -303,25 +306,32 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 @Client.on_message(filters.command(["storage", "disk", "mem", "memory"]))
 async def storage_command(client: Client, message: Message):
     """Display real-time server disk, RAM, and cache diagnostics card."""
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
-    if not await is_owner(bot_id, user_id) and user_id != int(OWNER_ID):
-        return await message.reply_text("You don't have permission to use this command.")
+    from nexichat import SUDOERS
+    from nexichat.core.tg_compat import safe_edit_text, safe_reply_text
 
-    status_msg = await message.reply_text("🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **Only the host Owner/Sudoers can inspect container storage.**")
+
+    status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
     text = await format_storage_text(client)
-    await status_msg.edit_text(text, reply_markup=get_sentinel_keyboard())
+    if status_msg:
+        await safe_edit_text(status_msg, text, reply_markup=get_sentinel_keyboard(), fallback_message=message)
+    else:
+        await safe_reply_text(message, text, reply_markup=get_sentinel_keyboard())
 
 
 @Client.on_callback_query(filters.regex(r"^sentinel_"))
 async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     """Handle cache cleaning, refresh, and clean info guide."""
+    from nexichat import SUDOERS
+    from nexichat.core.tg_compat import safe_edit_text
+
     if not query.message:
         return await query.answer("Message expired or unavailable.", show_alert=True)
-    bot_id = client.me.id if client.me else (await client.get_me()).id
     user_id = query.from_user.id if query.from_user else 0
-    if not await is_owner(bot_id, user_id) and user_id != int(OWNER_ID):
-        return await query.answer("Only the bot owner can perform this action.", show_alert=True)
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await query.answer("❌ Only the host Owner/Sudoers can perform this action.", show_alert=True)
 
     action_text = ""
     if query.data == "sentinel_clean_cache":
@@ -331,20 +341,14 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
         await query.answer(f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)
     elif query.data == "sentinel_info_clean":
         info_msg = (
-            "ℹ️ [KOYEB STORAGE & CLEANING GUIDE]\n\n"
-            "❓ What gets cleaned & Why?\n"
-            "• cache/ directory: Temp audio (.mp3) & images (.jpg) are cleared to stop disk buildup.\n"
-            "• Python RAM heap: gc.collect() frees unused objects for Koyeb 512MB RAM.\n\n"
-            "🛡️ Learned Memory Safety Guarantee:\n"
-            "• Aapka bot jo bhi seekhta hai, wo Telegram Channel (>1000GB) aur MongoDB me 100% safe hai.\n"
-            "• Cache clean karne se seekha hua data KABHI delete nahi hota!"
+            "🛡️ What gets cleaned?\n"
+            "• cache/: Temp .mp3/.jpg cleared to save disk.\n"
+            "• gc.collect(): Frees unused RAM.\n"
+            "• Learned data in Telegram DB & MongoDB is NEVER deleted!"
         )
         return await query.answer(info_msg, show_alert=True)
     elif query.data == "sentinel_refresh":
         await query.answer("Diagnostics refreshed live! 🔄", show_alert=False)
 
     text = await format_storage_text(client, action_text)
-    try:
-        await query.message.edit_text(text, reply_markup=get_sentinel_keyboard())
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=get_sentinel_keyboard())

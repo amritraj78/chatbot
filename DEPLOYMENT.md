@@ -1,6 +1,6 @@
 # 🚀 KOYEB DEPLOYMENT & PRODUCTION RUNBOOK
 
-> **VIP REACTION & AI CHATBOT (Priya AI Engine)**  
+> **VIP REACTION & AI CHATBOT (Anshika AI Engine)**  
 > **Author & Creator:** [Amrit Raj (@Villanns)](https://t.me/Villanns)  
 > **Instagram:** [@ex_amrit](https://instagram.com/ex_amrit) | **Snapchat:** [@ex_amrit](https://snapchat.com/add/ex_amrit)  
 > **Support:** [@amrit_feel](https://t.me/amrit_feel) | **Updates:** [@privatethink](https://t.me/privatethink)
@@ -33,7 +33,7 @@ git push -u origin main
 
 ### Step 3: Configure Build & Runtime
 - **Builder:** Select **Dockerfile**.
-  - The repository's optimized `Dockerfile` uses lightweight Python with uvloop, sets up non-root security, pre-compiles dependencies, and exposes port `8000`.
+  - The repository's optimized `Dockerfile` sets up a lightweight non-root Python runtime with Kurigram, pre-compiles source files, and exposes port `8000` with built-in `/health` checks.
 - **Instance Size:** `Free` (Nano) or `Standard` (Micro / 512MB RAM).
 - **Regions:** Select nearest region (e.g., `fra` Frankfurt or `was` Washington).
 
@@ -44,9 +44,13 @@ In the **Environment variables** section, add the following key-value pairs:
 | :--- | :--- | :--- | :--- |
 | `BOT_TOKEN` | **YES** | Telegram Bot Token from [@BotFather](https://t.me/BotFather) | `123456789:ABCdefGhIJKlm...` |
 | `OWNER_ID` | **YES** | Numeric ID of Bot Owner | `5423666218` |
-| `PORT` | Optional | Web server port for health checks | `8000` (default) |
-| `KOYEB_PUBLIC_URL`| Optional | Koyeb public service URL for keep-alive ping | `https://vip-reaction-bot-xyz.koyeb.app` |
-| `GEMINI_API_KEY` | Optional | Free Google Gemini 3.5 AI Key | From [Google AI Studio](https://aistudio.google.com) |
+| `API_ID` | Recommended | Telegram API ID from [my.telegram.org](https://my.telegram.org) | `12345678` |
+| `API_HASH` | Recommended | Telegram API Hash from [my.telegram.org](https://my.telegram.org) | `0123456789abcdef...` |
+| `PORT` | Optional | Web server port for health checks & Mini App | `8000` (default) |
+| `KOYEB_PUBLIC_URL`| Optional | Koyeb public service URL for keep-alive ping & WebApp | `https://vip-reaction-bot-xyz.koyeb.app` |
+| `GROQ_API_KEY` | Optional | Groq API Key (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`) | From [Groq Console](https://console.groq.com) |
+| `GEMINI_API_KEY` | Optional | Google Gemini API Key (`gemini-3.8-flash` / `3.5-flash-lite` / `3.1-flash-lite`) | From [Google AI Studio](https://aistudio.google.com) |
+| `NVIDIA_API_KEY` | Optional | NVIDIA NIM API Key (`google/gemma-3-12b-it` / `nemotron-3.5-lightning`) | From [NVIDIA Build](https://build.nvidia.com) |
 | `MONGO_URL` | Optional | MongoDB Atlas URI | Leave blank for built-in In-Memory engine |
 | `DATABASE_GROUP` | Optional | Group ID for backup stream | `-1004415957871` |
 | `DATABASE_CHANNEL`| Optional| Channel username for backup stream | `Yaarwinprofits` |

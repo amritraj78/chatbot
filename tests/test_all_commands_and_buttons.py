@@ -75,6 +75,11 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.message.edit_text = AsyncMock()
 
     def tearDown(self):
+        try:
+            from nexichat.core.tg_compat import cancel_tracked_tasks
+            self.loop.run_until_complete(cancel_tracked_tasks())
+        except Exception:
+            pass
         self.loop.close()
 
     def test_inline_keyboards_structure(self):

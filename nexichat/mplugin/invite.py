@@ -17,95 +17,114 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
 import os
 import re
+import uuid
 
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
+from nexichat.core.tg_compat import (
+    clean_handle,
+    escape_code,
+    escape_md,
+    normalize_peer,
+    safe_get_me,
+    safe_reply_text,
+)
 from nexichat.mplugin.helpers import is_owner
 
 
 @Client.on_message(filters.command("givelink"))
 async def give_link_command(client, message):
-    chat = message.chat.id
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
-    if not await is_owner(bot_id, user_id):
-        await message.reply_text("You don't have permission to use this command on this bot.")
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    if not await is_owner(bot_me.id, message.from_user.id):
+        await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
     try:
-        link = await client.export_chat_invite_link(chat)
-        await message.reply_text(f"**Here's the invite link for this chat:**\n\n{link}")
+        link = await client.export_chat_invite_link(message.chat.id)
+        await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}")
     except FloodWait as e:
-        await message.reply_text(f"**FloodWait: {e.value} seconds.**")
+        await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
     except Exception as e:
-        await message.reply_text(f"❌ **Unable to generate invite link:** `{e}`")
+        await safe_reply_text(message, f"❌ **Unable to generate invite link:** `{escape_code(e)}`")
 
 
 @Client.on_message(filters.command(["link", "invitelink"], prefixes=["/", "!", "%", ",", ".", "@", "#"]))
 async def link_command_handler(client: Client, message: Message):
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
-    if not await is_owner(bot_id, user_id):
-        await message.reply_text("You don't have permission to use this command on this bot.")
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    if not await is_owner(bot_me.id, message.from_user.id):
+        await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
     if len(message.command) != 2:
-        await message.reply("**Invalid usage. Correct format: /link group_id**")
+        await safe_reply_text(message, "**Invalid usage. Correct format: `/link &lt;group_id&gt;`**")
         return
 
     group_id = message.command[1].strip()
     safe_group_slug = re.sub(r"[^A-Za-z0-9_-]", "", group_id.replace("@", "")) or "chat"
-    file_name = f"group_info_{safe_group_slug}.txt"
+    file_name = f"group_info_{safe_group_slug}_{uuid.uuid4().hex[:8]}.txt"
 
     try:
-        try:
-            chat_target = int(group_id)
-        except ValueError:
-            chat_target = group_id
-
+        chat_target = normalize_peer(group_id)
         chat = await client.get_chat(chat_target)
 
         if chat is None:
-            await message.reply("**Unable to get information for the specified group ID.**")
+            await safe_reply_text(message, "**Unable to get information for the specified group ID.**")
             return
 
         try:
             invite_link = await client.export_chat_invite_link(chat.id)
         except FloodWait as e:
-            await message.reply(f"**FloodWait: {e.value} seconds.**")
+            await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
             return
 
         group_data = {
             "id": chat.id,
             "type": str(chat.type),
             "title": chat.title,
-            "members_count": chat.members_count,
-            "description": chat.description,
+            "members_count": getattr(chat, "members_count", None),
+            "description": getattr(chat, "description", None),
             "invite_link": invite_link,
-            "is_verified": chat.is_verified,
-            "is_restricted": chat.is_restricted,
-            "is_creator": chat.is_creator,
-            "is_scam": chat.is_scam,
-            "is_fake": chat.is_fake,
-            "dc_id": chat.dc_id,
-            "has_protected_content": chat.has_protected_content,
+            "is_verified": getattr(chat, "is_verified", False),
+            "is_restricted": getattr(chat, "is_restricted", False),
+            "is_creator": getattr(chat, "is_creator", False),
+            "is_scam": getattr(chat, "is_scam", False),
+            "is_fake": getattr(chat, "is_fake", False),
+            "dc_id": getattr(chat, "dc_id", None),
+            "has_protected_content": getattr(chat, "has_protected_content", False),
         }
 
-        with open(file_name, "w", encoding="utf-8") as file:
-            for key, value in group_data.items():
-                file.write(f"{key}: {value}\n")
+        def _write_file():
+            with open(file_name, "w", encoding="utf-8") as file:
+                for key, value in group_data.items():
+                    file.write(f"{key}: {value}\n")
 
-        bot_uname = (client.me.username if client.me else None) or getattr(client, "username", "chatbot")
+        await asyncio.to_thread(_write_file)
+
+        bot_uname = clean_handle(getattr(bot_me, "username", None) or getattr(client, "username", None), "chatbot")
         await client.send_document(
             chat_id=message.chat.id,
             document=file_name,
-            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {chat.title}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
+            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title)}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
         )
 
+    except FloodWait as e:
+        await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
     except Exception as e:
-        await message.reply(f"**Error:** {str(e)}")
+        await safe_reply_text(message, f"**Error:** `{escape_code(e)}`")
 
     finally:
         if os.path.exists(file_name):
-            os.remove(file_name)
+            try:
+                os.remove(file_name)
+            except Exception:
+                pass

@@ -51,6 +51,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       display: flex;
       flex-direction: column;
       height: 100vh;
+      height: 100dvh;
       position: relative;
     }
 
@@ -405,7 +406,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       <div class="profile-header">
         <div class="avatar-wrapper">
           <div class="avatar">
-            <img src="https://telegra.ph/file/0c9a59b207dfec2b0716b.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+            <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
           </div>
           <div class="online-badge" title="Active"></div>
         </div>
@@ -430,7 +431,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
     <div class="chat-container" id="chatContainer">
       <div class="msg-row anshika">
         <div class="msg-avatar">
-          <img src="https://telegra.ph/file/0c9a59b207dfec2b0716b.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+          <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
         </div>
         <div class="msg-bubble">
           Hii! Main Anshika hoon! Chamoli se... Padhai se thoda break liya tha. Aap batao kaise ho? 😊🌸
@@ -516,7 +517,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (sender === 'anshika') {
         row.innerHTML = `
           <div class="msg-avatar">
-            <img src="https://telegra.ph/file/0c9a59b207dfec2b0716b.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+            <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
           </div>
           <div class="msg-bubble">
             ${escapeHtml(text)}
@@ -542,15 +543,23 @@ WEBAPP_HTML = """<!DOCTYPE html>
       return div.innerHTML;
     }
 
+    let isSending = false;
+
     function sendSuggestion(text) {
+      if (isSending) return;
       if (tg?.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
       chatInput.value = text;
       sendMessage();
     }
 
     async function sendMessage() {
+      if (isSending) return;
       const text = chatInput.value.trim();
       if (!text) return;
+
+      isSending = true;
+      const sendBtn = document.getElementById('sendBtn');
+      if (sendBtn) sendBtn.disabled = true;
 
       if (tg?.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
 
@@ -568,14 +577,23 @@ WEBAPP_HTML = """<!DOCTYPE html>
           body: JSON.stringify({
             message: text,
             user_name: userName,
-            user_id: userId
+            user_id: userId,
+            init_data: tg?.initData || ''
           })
         });
 
-        const data = await response.json();
+        let data = null;
+        try {
+          data = await response.json();
+        } catch (_) {
+          data = null;
+        }
         typingIndicator.classList.remove('active');
 
-        if (data && data.reply) {
+        if (!response.ok) {
+          const errMsg = (data && data.reply) || "Thoda ruk jao yaar, abhi network busy hai! 🌸";
+          appendMessage(errMsg, 'anshika');
+        } else if (data && data.reply) {
           appendMessage(data.reply, 'anshika');
           if (tg?.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
         } else {
@@ -584,11 +602,15 @@ WEBAPP_HTML = """<!DOCTYPE html>
       } catch (err) {
         typingIndicator.classList.remove('active');
         appendMessage("Arey lagta hai connection slow hai thoda! Fir se bolo na?", 'anshika');
+      } finally {
+        isSending = false;
+        if (sendBtn) sendBtn.disabled = false;
       }
     }
 
     chatInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
         sendMessage();
       }
     });

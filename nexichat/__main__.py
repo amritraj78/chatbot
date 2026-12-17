@@ -50,13 +50,21 @@ from nexichat.core import (
     start_flask_server,
     run_koyeb_keepalive,
     log_startup_banner,
+    configure_telegram_menu_button,
+    set_main_event_loop,
 )
+from nexichat.core.tg_compat import track_task, cancel_tracked_tasks
 
 
 async def anony_boot():
     LOGGER.info("═══════════════════════════════════════════════")
     LOGGER.info("🚀 Starting VIP Reaction & AI Chatbot Engine...")
     LOGGER.info("═══════════════════════════════════════════════")
+
+    try:
+        set_main_event_loop(asyncio.get_running_loop())
+    except RuntimeError:
+        pass
 
     # 1. Pre-Flight Diagnostic Check
     is_valid, report = validate_environment(config)
@@ -65,17 +73,23 @@ async def anony_boot():
         return
 
     # 2. Determine Web Port & Launch Keep-Alive Health Server
-    env_port = int(os.environ.get("PORT", 8000))
+    raw_port = (os.environ.get("PORT") or "8000").strip() or "8000"
+    try:
+        env_port = int(raw_port)
+    except ValueError:
+        env_port = 8000
     port = find_available_port(env_port)
     start_flask_server(port)
     public_url = getattr(config, "KOYEB_PUBLIC_URL", None)
-    asyncio.create_task(run_koyeb_keepalive(port, public_url))
+    track_task(run_koyeb_keepalive(port, public_url), name="koyeb_keepalive")
 
     # 3. Start Pyrogram Client
     try:
         await nexichat.start()
         db_mode = "MongoDB Atlas" if config.MONGO_URL else "In-Memory RAM Engine + Telegram Cloud DB"
         log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=8)
+        if public_url and str(public_url).startswith("https://"):
+            track_task(configure_telegram_menu_button(nexichat, public_url), name="menu_button")
 
         try:
             await nexichat.send_message(
@@ -102,30 +116,30 @@ async def anony_boot():
             LOGGER.error(f"❌ Failed to load module '{all_module}': {err}", exc_info=True)
 
     await load_clone_owners()
-    asyncio.create_task(restart_bots())
-    asyncio.create_task(restart_user_clones())
+    track_task(restart_bots(), name="restart_bots")
+    track_task(restart_user_clones(), name="restart_user_clones")
 
     # 5. Restore & Sync Database from Telegram Cloud & Initialize DB Indexes
     try:
         from nexichat.database.chatbot import ensure_database_indexes
-        asyncio.create_task(ensure_database_indexes())
+        track_task(ensure_database_indexes(), name="db_indexes")
         from nexichat.database.telegram_db import sync_database_from_telegram, start_periodic_telegram_sync
-        asyncio.create_task(sync_database_from_telegram(nexichat))
-        asyncio.create_task(start_periodic_telegram_sync(nexichat, interval_seconds=600))
+        track_task(sync_database_from_telegram(nexichat), name="tg_db_initial_sync")
+        track_task(start_periodic_telegram_sync(nexichat, interval_seconds=600), name="tg_db_periodic_sync")
     except Exception as ex:
         LOGGER.warning(f"Telegram DB sync task startup notice: {ex}")
 
     # 6. Storage & RAM Sentinel Monitor (Alerts owner if storage >= 90% and auto-cleans cache)
     try:
         from nexichat.modules.sentinel import sentinel_monitor_loop
-        asyncio.create_task(sentinel_monitor_loop(nexichat))
+        track_task(sentinel_monitor_loop(nexichat), name="sentinel_monitor")
     except Exception as ex:
         LOGGER.warning(f"Storage sentinel monitor startup notice: {ex}")
 
     # 7. Start Instagram AI Userbot (if configured and enabled)
     try:
         from nexichat.core.instagram_bot import start_instagram_bot
-        asyncio.create_task(start_instagram_bot())
+        track_task(start_instagram_bot(), name="instagram_userbot")
     except Exception as ex:
         LOGGER.warning(f"Instagram userbot startup notice: {ex}")
 
@@ -138,6 +152,9 @@ async def anony_boot():
                 BotCommand("help", "Help & all commands guide"),
                 BotCommand("chatbot", "Toggle Anshika AI chat (on/off)"),
                 BotCommand("reactions", "Toggle reactions (on/off)"),
+                BotCommand("setreactions", "Set custom group reactions"),
+                BotCommand("resetreactions", "Reset default group reactions"),
+                BotCommand("setname", "Set your custom nickname for AI"),
                 BotCommand("ask", "Ask Anshika AI any question"),
                 BotCommand("couples", "Couple of the day game 💍"),
                 BotCommand("propose", "Group propose game 💕"),
@@ -161,9 +178,17 @@ async def anony_boot():
                 BotCommand("security", "Group shield & antilink protection 🛡️"),
                 BotCommand("antilink", "Toggle group anti-link security"),
                 BotCommand("antispam", "Toggle group flood protector"),
+                BotCommand("mode", "Control AI reply source (Owner)"),
+                BotCommand("api", "Check AI API health & quota (Owner)"),
                 BotCommand("storage", "Koyeb RAM & Disk sentinel (Owner)"),
+                BotCommand("speedtest", "Run network speedtest (Owner)"),
                 BotCommand("clone", "Make your own reaction bot"),
                 BotCommand("cloned", "List all cloned bots"),
+                BotCommand("delclone", "Delete your cloned bot"),
+                BotCommand("idclone", "Clone personal account via session"),
+                BotCommand("idclones", "List all ID clones"),
+                BotCommand("delidclone", "Delete your ID clone"),
+                BotCommand("sudo", "List sudo users"),
                 BotCommand("ping", "Check bot latency"),
                 BotCommand("id", "Get user/chat ID"),
                 BotCommand("stats", "Check bot stats"),
@@ -183,10 +208,26 @@ async def anony_boot():
     finally:
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
         try:
+            await cancel_tracked_tasks()
+        except Exception as e:
+            LOGGER.debug(f"Background task cancellation notice: {e}")
+        try:
             from nexichat.core.instagram_bot import stop_instagram_bot
             await stop_instagram_bot()
         except Exception as e:
             LOGGER.debug(f"Instagram stop notice: {e}")
+        try:
+            from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+            for clone_dict in (CLONE_CLIENTS, USER_CLONES):
+                for cid, clone_client in list(clone_dict.items()):
+                    try:
+                        if getattr(clone_client, "is_connected", False):
+                            await clone_client.stop()
+                    except Exception:
+                        pass
+                clone_dict.clear()
+        except Exception as e:
+            LOGGER.debug(f"Clone stop notice: {e}")
         try:
             if getattr(nexichat, "is_connected", False):
                 await nexichat.stop()

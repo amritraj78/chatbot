@@ -167,6 +167,7 @@ class InstagramUserbot:
         self.session_file = session_file
         self.client: Optional[InstagramChatbotClient] = None
         self.is_running = False
+        self._stop_requested = False
         self.seen_message_ids: Set[str] = set()
         self._seen_order: Deque[str] = deque()
         self._worker_task: Optional[asyncio.Task] = None
@@ -193,6 +194,10 @@ class InstagramUserbot:
             settings = client.settings
             with open(self.session_file, "w", encoding="utf-8") as f:
                 json.dump(settings, f, indent=2)
+            try:
+                os.chmod(self.session_file, 0o600)
+            except OSError:
+                pass
             LOGGER.info(f"💾 [Instagram] Session successfully cached to '{self.session_file}'.")
         except Exception as ex:
             LOGGER.warning(f"⚠️ [Instagram] Could not save session settings: {ex}")
@@ -353,10 +358,18 @@ class InstagramUserbot:
 
                         LOGGER.info(f"📩 [Instagram DM] New message from {sender_name}: '{user_text}'")
 
-                        # Generate AI response via Anshika sweet girl brain
+                        # Generate AI response via Anshika sweet girl brain (isolated Instagram memory scope)
                         reply_text = None
                         if generate_conversational_response is not None:
                             try:
+                                reply_text = await generate_conversational_response(
+                                    user_text=user_text,
+                                    user_name=sender_name,
+                                    user_id=int(sender_id) if sender_id.isdigit() else None,
+                                    bot_id="instagram",
+                                )
+                            except TypeError:
+                                # Fallback for mocked signatures without bot_id
                                 reply_text = await generate_conversational_response(
                                     user_text=user_text,
                                     user_name=sender_name,
@@ -371,6 +384,8 @@ class InstagramUserbot:
                         # Natural human delay before sending reply
                         typing_delay = 0.01 if self.poll_interval < 5 else random.uniform(2.0, 4.0)
                         await asyncio.sleep(typing_delay)
+                        if not self.is_running:
+                            break
 
                         # Send reply back to thread
                         try:
@@ -380,13 +395,15 @@ class InstagramUserbot:
                                 thread_id=thread_id,
                             )
                             LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{reply_text}'")
+                        except (ClientCookieExpiredError, ClientLoginRequiredError, ClientThrottledError, ClientSentryBlockError):
+                            raise
                         except Exception as send_err:
                             LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
 
             except (ClientCookieExpiredError, ClientLoginRequiredError) as auth_err:
                 LOGGER.warning(f"🔑 [Instagram] Session expired ({auth_err}). Attempting re-login...")
-                await asyncio.to_thread(self.login)
-                await asyncio.sleep(10.0)
+                relogin_ok = await asyncio.to_thread(self.login)
+                await asyncio.sleep(10.0 if relogin_ok else 60.0)
             except (ClientThrottledError, ClientSentryBlockError) as throttle_err:
                 LOGGER.warning(f"⚠️ [Instagram Throttled] Backing off for 60s: {throttle_err}")
                 await asyncio.sleep(60.0)
@@ -405,8 +422,9 @@ class InstagramUserbot:
         if self.is_running:
             return True
 
+        self._stop_requested = False
         login_success = await asyncio.to_thread(self.login)
-        if not login_success:
+        if not login_success or self._stop_requested:
             return False
 
         self.is_running = True
@@ -417,6 +435,7 @@ class InstagramUserbot:
         """
         Stops the Instagram Userbot gracefully.
         """
+        self._stop_requested = True
         self.is_running = False
         if self._worker_task and not self._worker_task.done():
             self._worker_task.cancel()

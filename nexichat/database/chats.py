@@ -25,38 +25,51 @@ from nexichat import db
 chatsdb = db.chatsdb
 
 async def get_served_chats() -> list:
-    chats = chatsdb.find({"chat_id": {"$lt": 0}})
-    if not chats:
+    try:
+        chats = chatsdb.find({"chat_id": {"$lt": 0}})
+        if not chats:
+            return []
+        return list(await chats.to_list(length=None))
+    except Exception:
         return []
-    chats_list = []
-    for chat in await chats.to_list(length=1000000000):
-        chats_list.append(chat)
-    return chats_list
 
 
 async def is_served_chat(chat_id: int) -> bool:
-    chat = await chatsdb.find_one({"chat_id": chat_id})
-    if not chat:
+    try:
+        chat = await chatsdb.find_one({"chat_id": chat_id})
+        return bool(chat)
+    except Exception:
         return False
-    return True
 
 
 async def add_served_chat(chat_id: int, client=None, chat=None):
-    is_served = await is_served_chat(chat_id)
-    if is_served:
-        return
-    res = await chatsdb.insert_one({"chat_id": chat_id})
-    if client and chat:
-        try:
-            from nexichat.database.telegram_db import log_chat_to_telegram
-            await log_chat_to_telegram(client, chat)
-        except Exception:
-            pass
-    return res
+    if not chat_id:
+        return None
+    try:
+        is_served = await is_served_chat(chat_id)
+        if is_served:
+            return None
+        res = await chatsdb.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id}},
+            upsert=True,
+        )
+        if client and chat:
+            try:
+                from nexichat.database.telegram_db import log_chat_to_telegram
+                await log_chat_to_telegram(client, chat)
+            except Exception:
+                pass
+        return res
+    except Exception:
+        return None
 
 
 async def remove_served_chat(chat_id: int):
-    is_served = await is_served_chat(chat_id)
-    if not is_served:
-        return
-    return await chatsdb.delete_one({"chat_id": chat_id})
+    try:
+        is_served = await is_served_chat(chat_id)
+        if not is_served:
+            return None
+        return await chatsdb.delete_many({"chat_id": chat_id})
+    except Exception:
+        return None

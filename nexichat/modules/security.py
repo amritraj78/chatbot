@@ -36,6 +36,7 @@ from pyrogram.types import (
 )
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text, safe_reply_text, track_task
 from nexichat.database.reactions import (
     is_antilink_enabled,
     set_antilink_enabled,
@@ -51,7 +52,7 @@ LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", r
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
     """Verify if user is chat admin, owner, or bot sudoer."""
     if not message.from_user:
-        if message.sender_chat and message.sender_chat.id == message.chat.id:
+        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
             return True
         return False
 
@@ -59,7 +60,7 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
     if user_id in SUDOERS or user_id == int(OWNER_ID):
         return True
 
-    if message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
+    if is_group_chat(message.chat):
         try:
             member = await client.get_chat_member(message.chat.id, user_id)
             if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
@@ -90,12 +91,12 @@ def get_security_markup(antilink: bool, antispam: bool) -> InlineKeyboardMarkup:
 @nexichat.on_message(filters.command(["security", "shield", "protect"]))
 async def security_status_cmd(client: Client, message: Message):
     """View and toggle group security settings."""
+    if not message.chat or not is_group_chat(message.chat):
+        return await safe_reply_text(message, "❌ **Security shield sirf groups ke liye hai ji!** 🌸")
     chat_id = message.chat.id
-    if message.chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        return await message.reply_text("❌ **Security shield sirf groups ke liye hai ji!** 🌸")
 
     if not await is_admin_or_sudo(client, message):
-        return await message.reply_text("❌ **Only administrators can view or modify security settings.**")
+        return await safe_reply_text(message, "❌ **Only administrators can view or modify security settings.**")
 
     antilink = await is_antilink_enabled(chat_id)
     antispam = await is_antispam_enabled(chat_id)
@@ -105,15 +106,15 @@ async def security_status_cmd(client: Client, message: Message):
 
     text = (
         f"🛡️ **ɢʀᴏᴜᴘ sᴇᴄᴜʀɪᴛʏ sʜɪᴇʟᴅ**\n\n"
-        f"• **ᴄʜᴀᴛ:** {message.chat.title}\n"
+        f"• **ᴄʜᴀᴛ:** {escape_md(message.chat.title or 'Group')}\n"
         f"• **ᴀɴᴛɪ-ʟɪɴᴋ:** {link_icon}\n"
         f"• **ᴀɴᴛɪ-sᴘᴀᴍ:** {spam_icon}\n\n"
         f"⚙️ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
         f"• `/antilink on` | `/antilink off` - Toggle link deletion\n"
         f"• `/antispam on` | `/antispam off` - Toggle spam deletion\n\n"
-        f"🛡️ *Protects against scam bots, invite spam & mass forwards!*"
+        f"🛡️ __Protects against scam bots, invite spam & mass forwards!__"
     )
-    await message.reply_text(text, reply_markup=get_security_markup(antilink, antispam))
+    await safe_reply_text(message, text, reply_markup=get_security_markup(antilink, antispam))
 
 
 @nexichat.on_callback_query(filters.regex(r"^sec_toggle_(antilink|antispam)$"))
@@ -150,56 +151,53 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
 
     text = (
         f"🛡️ **ɢʀᴏᴜᴘ sᴇᴄᴜʀɪᴛʏ sʜɪᴇʟᴅ**\n\n"
-        f"• **ᴄʜᴀᴛ:** {query.message.chat.title}\n"
+        f"• **ᴄʜᴀᴛ:** {escape_md(query.message.chat.title or 'Group')}\n"
         f"• **ᴀɴᴛɪ-ʟɪɴᴋ:** {link_icon}\n"
         f"• **ᴀɴᴛɪ-sᴘᴀᴍ:** {spam_icon}\n\n"
         f"⚙️ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
         f"• `/antilink on` | `/antilink off` - Toggle link deletion\n"
         f"• `/antispam on` | `/antispam off` - Toggle spam deletion\n\n"
-        f"🛡️ *Protects against scam bots, invite spam & mass forwards!*"
+        f"🛡️ __Protects against scam bots, invite spam & mass forwards!__"
     )
-    try:
-        await query.message.edit_text(text, reply_markup=get_security_markup(antilink, antispam))
-    except Exception:
-        pass
+    await safe_edit_text(query.message, text, reply_markup=get_security_markup(antilink, antispam))
 
 
 @nexichat.on_message(filters.command("antilink"))
 async def antilink_cmd(client: Client, message: Message):
     """Command toggle for Anti-Link: /antilink on|off"""
-    if message.chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        return await message.reply_text("❌ Group command only!")
+    if not message.chat or not is_group_chat(message.chat):
+        return await safe_reply_text(message, "❌ Group command only!")
     if not await is_admin_or_sudo(client, message):
-        return await message.reply_text("❌ Admin command only!")
+        return await safe_reply_text(message, "❌ Admin command only!")
 
     if len(message.command) > 1:
         arg = message.command[1].lower()
         if arg in ["on", "enable", "yes"]:
             await set_antilink_enabled(message.chat.id, True)
-            return await message.reply_text("🛡️ **Anti-Link Shield is now ENABLED!**\nUnauthorized links will be automatically deleted! 🌸")
+            return await safe_reply_text(message, "🛡️ **Anti-Link Shield is now ENABLED!**\nUnauthorized links will be automatically deleted! 🌸")
         elif arg in ["off", "disable", "no"]:
             await set_antilink_enabled(message.chat.id, False)
-            return await message.reply_text("🛑 **Anti-Link Shield is now DISABLED.**")
-    return await message.reply_text("ℹ️ **Usage:** `/antilink on` or `/antilink off`")
+            return await safe_reply_text(message, "🛑 **Anti-Link Shield is now DISABLED.**")
+    return await safe_reply_text(message, "ℹ️ **Usage:** `/antilink on` or `/antilink off`")
 
 
 @nexichat.on_message(filters.command("antispam"))
 async def antispam_cmd(client: Client, message: Message):
     """Command toggle for Anti-Spam: /antispam on|off"""
-    if message.chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]:
-        return await message.reply_text("❌ Group command only!")
+    if not message.chat or not is_group_chat(message.chat):
+        return await safe_reply_text(message, "❌ Group command only!")
     if not await is_admin_or_sudo(client, message):
-        return await message.reply_text("❌ Admin command only!")
+        return await safe_reply_text(message, "❌ Admin command only!")
 
     if len(message.command) > 1:
         arg = message.command[1].lower()
         if arg in ["on", "enable", "yes"]:
             await set_antispam_enabled(message.chat.id, True)
-            return await message.reply_text("🛡️ **Anti-Spam Shield is now ENABLED!**\nMass-mentions and spam forwards will be deleted! 🌸")
+            return await safe_reply_text(message, "🛡️ **Anti-Spam Shield is now ENABLED!**\nMass-mentions and spam forwards will be deleted! 🌸")
         elif arg in ["off", "disable", "no"]:
             await set_antispam_enabled(message.chat.id, False)
-            return await message.reply_text("🛑 **Anti-Spam Shield is now DISABLED.**")
-    return await message.reply_text("ℹ️ **Usage:** `/antispam on` or `/antispam off`")
+            return await safe_reply_text(message, "🛑 **Anti-Spam Shield is now DISABLED.**")
+    return await safe_reply_text(message, "ℹ️ **Usage:** `/antispam on` or `/antispam off`")
 
 
 async def _delete_later(msg: Message, delay: int = 5) -> None:
@@ -212,10 +210,23 @@ async def _delete_later(msg: Message, delay: int = 5) -> None:
 
 def _count_mentions(message: Message, raw_text: str) -> int:
     count = len(re.findall(r"(?<!\S)@[A-Za-z0-9_]{3,}", raw_text))
-    for ent in getattr(message, "entities", None) or []:
-        if getattr(ent, "type", None) == getattr(MessageEntityType, "TEXT_MENTION", "text_mention"):
+    for ent in (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or []):
+        if getattr(ent, "type", None) in (getattr(MessageEntityType, "TEXT_MENTION", "text_mention"),):
             count += 1
     return count
+
+
+def _contains_link(message: Message, raw_text: str) -> bool:
+    if raw_text and LINK_REGEX.search(raw_text):
+        return True
+    for ent in (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or []):
+        etype = getattr(ent, "type", None)
+        if etype in (
+            getattr(MessageEntityType, "URL", "url"),
+            getattr(MessageEntityType, "TEXT_LINK", "text_link"),
+        ):
+            return True
+    return False
 
 
 # High-priority security listener
@@ -226,7 +237,7 @@ def _count_mentions(message: Message, raw_text: str) -> int:
 async def auto_security_guard(client: Client, message: Message):
     """
     Automatic guard checking incoming messages for unauthorized links and mass spam.
-    Runs with high priority (group=1) before reaction and chatbot handlers.
+    Runs with high priority (group=1) before AFK, chatbot, and reaction handlers.
     """
     if not message.from_user:
         return
@@ -234,58 +245,65 @@ async def auto_security_guard(client: Client, message: Message):
     chat_id = message.chat.id
     raw_text = message.text or message.caption or ""
 
+    link_enabled = await is_antilink_enabled(chat_id)
+    spam_enabled = await is_antispam_enabled(chat_id)
+    has_link = link_enabled and _contains_link(message, raw_text)
+    has_spam = spam_enabled and _count_mentions(message, raw_text) >= 5
+
+    # Fast return without expensive get_chat_member RPC if message is completely clean
+    if not has_link and not has_spam:
+        return
+
     # Don't restrict group admins
     if await is_admin_or_sudo(client, message):
         return
 
     # 1. Anti-Link Filter
-    if await is_antilink_enabled(chat_id):
-        if LINK_REGEX.search(raw_text):
-            deleted = False
+    if has_link:
+        deleted = False
+        try:
+            await message.delete()
+            deleted = True
+            mention_str = message.from_user.mention if message.from_user else "User"
+            warn = await client.send_message(
+                chat_id,
+                f"⚠️ {mention_str}! Is group me unauthorized links allowed nahi hain ji! 🌸"
+            )
+            track_task(_delete_later(warn, 5), name="sec_del_antilink")
+        except Exception as e:
+            logger.debug(f"Anti-link action notice: {e}")
+        if deleted:
             try:
-                await message.delete()
-                deleted = True
-                mention_str = message.from_user.mention if message.from_user else "User"
-                warn = await client.send_message(
-                    chat_id,
-                    f"⚠️ {mention_str}! Is group me unauthorized links allowed nahi hain ji! 🌸"
-                )
-                asyncio.create_task(_delete_later(warn, 5))
-            except Exception as e:
-                logger.debug(f"Anti-link action notice: {e}")
-            if deleted:
-                try:
-                    res = message.stop_propagation()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except StopPropagation:
-                    raise
-                except Exception:
-                    pass
-                return
+                res = message.stop_propagation()
+                if asyncio.iscoroutine(res):
+                    await res
+            except StopPropagation:
+                raise
+            except Exception:
+                pass
+            return
 
     # 2. Anti-Spam Filter (mass mentions >= 5)
-    if await is_antispam_enabled(chat_id):
-        if _count_mentions(message, raw_text) >= 5:
-            deleted = False
+    if has_spam:
+        deleted = False
+        try:
+            await message.delete()
+            deleted = True
+            mention_str = message.from_user.mention if message.from_user else "User"
+            warn = await client.send_message(
+                chat_id,
+                f"⚠️ {mention_str}! Mass spamming allowed nahi hai ji! 😴"
+            )
+            track_task(_delete_later(warn, 5), name="sec_del_antispam")
+        except Exception as e:
+            logger.debug(f"Anti-spam action notice: {e}")
+        if deleted:
             try:
-                await message.delete()
-                deleted = True
-                mention_str = message.from_user.mention if message.from_user else "User"
-                warn = await client.send_message(
-                    chat_id,
-                    f"⚠️ {mention_str}! Mass spamming allowed nahi hai ji! 😴"
-                )
-                asyncio.create_task(_delete_later(warn, 5))
-            except Exception as e:
-                logger.debug(f"Anti-spam action notice: {e}")
-            if deleted:
-                try:
-                    res = message.stop_propagation()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except StopPropagation:
-                    raise
-                except Exception:
-                    pass
-                return
+                res = message.stop_propagation()
+                if asyncio.iscoroutine(res):
+                    await res
+            except StopPropagation:
+                raise
+            except Exception:
+                pass
+            return

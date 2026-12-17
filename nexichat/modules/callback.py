@@ -28,6 +28,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardBu
 
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text
 from nexichat.database.chatbot import (
     set_chatbot_enabled,
     is_chatbot_enabled,
@@ -56,43 +57,56 @@ from nexichat.modules.helpers import (
 
 
 async def _safe_edit(query: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup = None):
-    """Safely edits the message using disable_web_page_preview and avoids unhandled errors."""
+    """Safely edits the message (adapting to Kurigram/Pyrogram and photo captions)."""
+    await safe_edit_text(
+        query.message,
+        text,
+        reply_markup=reply_markup,
+        disable_web_page_preview=True,
+        fallback_message=query.message,
+    )
+
+
+async def _safe_answer(query: CallbackQuery, text: str = "", show_alert: bool = False):
     try:
-        await query.message.edit_text(
-            text=text,
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
-        )
-    except Exception as e:
-        if "MESSAGE_NOT_MODIFIED" in str(e).upper():
-            return
-        try:
-            await query.message.reply_text(
-                text=text,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            pass
+        if text:
+            await query.answer(text, show_alert=show_alert)
+        else:
+            await query.answer()
+    except Exception:
+        pass
 
 
 HANDLED_QUERIES = {
     "HELP", "CLOSE", "BACK", "SBACK", "ABOUT", "ADMINS",
     "HELP_GAMES", "HELP_GROUP", "TOOLS_DATA", "BACK_HELP",
-    "CHATBOT_BACK", "BASICINFO_BACK", "USERBOT_BACK", "SOURCE_BACK",
-    "CHATBOT_CMD", "AI_CHATBOT_CMD",
+    "CHATBOT_BACK", "CHATBOT_CMD", "AI_CHATBOT_CMD",
     "cb_enable_chatbot", "cb_disable_chatbot",
     "cb_mode_auto", "cb_mode_database", "cb_mode_api",
     "cb_dbmode_enable", "cb_dbmode_disable",
     "cb_refresh_api_usage", "soon"
 }
 
+_DEFERRED_ANSWER_QUERIES = {
+    "soon",
+    "cb_refresh_api_usage",
+    "cb_enable_chatbot",
+    "cb_disable_chatbot",
+    "cb_mode_auto",
+    "cb_mode_database",
+    "cb_mode_api",
+    "cb_dbmode_enable",
+    "cb_dbmode_disable",
+}
+
 
 @nexichat.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
-    if not query.message:
-        return
     data = query.data
+    if not query.message:
+        if data in HANDLED_QUERIES:
+            await _safe_answer(query, "This menu is unavailable here.", show_alert=True)
+        return
 
     if data not in HANDLED_QUERIES:
         if hasattr(query, "continue_propagation"):
@@ -104,11 +118,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 pass
         return
 
-    if data not in ("soon", "cb_refresh_api_usage"):
-        try:
-            await query.answer()
-        except Exception:
-            pass
+    if data not in _DEFERRED_ANSWER_QUERIES:
+        await _safe_answer(query)
 
     if data == "HELP":
         await _safe_edit(query, text=HELP_READ, reply_markup=InlineKeyboardMarkup(HELP_BTN))
@@ -118,7 +129,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
         except Exception:
             pass
     elif data in ["BACK", "SBACK"]:
-        first_name = query.from_user.first_name if query.from_user else "Friend"
+        first_name = escape_md(query.from_user.first_name) if (query.from_user and query.from_user.first_name) else "Friend"
         back_text = (
             f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
             f"ᴠ2.0\n\n"
@@ -131,7 +142,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             f"• 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns)\n\n"
             f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
         )
-        bot_uname = getattr(client, "username", None) or (client.me.username if client.me else None)
+        bot_uname = getattr(client, "username", None) or (client.me.username if getattr(client, "me", None) else None)
         await _safe_edit(query, text=back_text, reply_markup=InlineKeyboardMarkup(get_start_buttons(bot_uname)))
     elif data == "ABOUT":
         await _safe_edit(query, text=ABOUT_READ, reply_markup=InlineKeyboardMarkup(ABOUT_BTN))
@@ -151,18 +162,19 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await _safe_edit(query, text=AI_CHATBOT_READ, reply_markup=InlineKeyboardMarkup(CHATBOT_BACK))
     elif data in ["cb_enable_chatbot", "cb_disable_chatbot"]:
         chat_id = query.message.chat.id
-        if query.message.chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
-            try:
-                user_id = query.from_user.id if query.from_user else 0
-                member = await client.get_chat_member(chat_id, user_id)
-                if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR] and user_id not in SUDOERS and user_id != int(OWNER_ID):
-                    return await query.answer("❌ Only admins can toggle chatbot settings!", show_alert=True)
-            except Exception:
-                return await query.answer("❌ Admin verification failed.", show_alert=True)
+        if is_group_chat(query.message.chat):
+            user_id = query.from_user.id if query.from_user else 0
+            if user_id not in SUDOERS and user_id != int(OWNER_ID):
+                try:
+                    member = await client.get_chat_member(chat_id, user_id)
+                    if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
+                        return await _safe_answer(query, "❌ Only admins can toggle chatbot settings!", show_alert=True)
+                except Exception:
+                    return await _safe_answer(query, "❌ Admin verification failed.", show_alert=True)
 
         is_en = (data == "cb_enable_chatbot")
         await set_chatbot_enabled(chat_id, is_en)
-        await query.answer("Chatbot enabled! 🌸" if is_en else "Chatbot disabled! 😴", show_alert=False)
+        await _safe_answer(query, "Chatbot enabled! 🌸" if is_en else "Chatbot disabled! 😴", show_alert=False)
 
         status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if is_en else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
         btn = InlineKeyboardMarkup([
@@ -174,29 +186,27 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
             ]
         ])
+        chat_label = escape_md(query.message.chat.title or query.message.chat.first_name or "This Chat")
         text = (
             f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-            f"✦ **ᴄʜᴀᴛ:** {query.message.chat.title or query.message.chat.first_name or 'This Chat'}\n"
+            f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
             f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
             f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
             f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
             f"**ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
             f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
             f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-            f"• `/ask <query>` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-            f"• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ\n"
+            f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
+            f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ\n"
             f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
             f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
         )
-        try:
-            await query.message.edit_text(text, reply_markup=btn)
-        except Exception:
-            pass
+        await _safe_edit(query, text, reply_markup=btn)
 
     elif data in ["cb_mode_auto", "cb_mode_database", "cb_mode_api"]:
         user_id = query.from_user.id if query.from_user else 0
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
-            return await query.answer("❌ Only Creator/Sudoers can change reply mode!", show_alert=True)
+            return await _safe_answer(query, "❌ Only Creator/Sudoers can change reply mode!", show_alert=True)
 
         mode_map = {
             "cb_mode_auto": "auto",
@@ -205,34 +215,28 @@ async def cb_handler(client: Client, query: CallbackQuery):
         }
         target_mode = mode_map[data]
         await set_chatbot_mode(target_mode)
-        await query.answer(f"✅ Switched to {target_mode.upper()} mode!", show_alert=True)
+        await _safe_answer(query, f"✅ Switched to {target_mode.upper()} mode!", show_alert=True)
 
         text, btn = await format_mode_dashboard()
-        try:
-            await query.message.edit_text(text, reply_markup=btn, disable_web_page_preview=True)
-        except Exception:
-            pass
+        await _safe_edit(query, text, reply_markup=btn)
 
     elif data in ["cb_dbmode_enable", "cb_dbmode_disable"]:
         user_id = query.from_user.id if query.from_user else 0
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
-            return await query.answer("❌ Only Creator/Sudoers can change this!", show_alert=True)
+            return await _safe_answer(query, "❌ Only Creator/Sudoers can change this!", show_alert=True)
 
         is_en = (data == "cb_dbmode_enable")
         await set_chatbot_mode("auto" if is_en else "api")
-        await query.answer("✅ Database fallback mode ENABLED!" if is_en else "🛑 Strict API-only mode ENABLED!", show_alert=True)
+        await _safe_answer(query, "✅ Database fallback mode ENABLED!" if is_en else "🛑 Strict API-only mode ENABLED!", show_alert=True)
 
         text, btn = await format_mode_dashboard()
-        try:
-            await query.message.edit_text(text, reply_markup=btn, disable_web_page_preview=True)
-        except Exception:
-            pass
+        await _safe_edit(query, text, reply_markup=btn)
 
     elif data == "cb_refresh_api_usage":
         user_id = query.from_user.id if query.from_user else 0
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
-            return await query.answer("❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
-        await query.answer("🔄 Live re-testing all AI APIs...", show_alert=False)
+            return await _safe_answer(query, "❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
+        await _safe_answer(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
         dashboard_text = await format_api_usage_dashboard(live_check=True)
         btn = InlineKeyboardMarkup([
             [
@@ -247,12 +251,9 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
             ]
         ])
-        try:
-            await query.message.edit_text(dashboard_text, reply_markup=btn)
-        except Exception:
-            pass
+        await _safe_edit(query, dashboard_text, reply_markup=btn)
 
     elif data == "soon":
-        await query.answer("🚀 This feature is coming soon in the next update! Stay tuned! 🌸", show_alert=True)
+        await _safe_answer(query, "🚀 This feature is coming soon in the next update! Stay tuned! 🌸", show_alert=True)
     else:
         query.continue_propagation()

@@ -23,105 +23,124 @@ from pyrogram import filters, Client
 from pyrogram.types import Message
 
 from config import OWNER_ID
+from nexichat.core.tg_compat import (
+    escape_code,
+    get_msg_arg,
+    safe_get_me,
+    safe_get_user,
+    safe_reply_text,
+)
 from nexichat.database.sudoers import add_sudo, remove_sudo, get_sudoers
 from nexichat.mplugin.helpers.cowner import is_strict_clone_owner, get_clone_owner
 
 
 @Client.on_message(filters.command("addsudo"))
 async def useradd(client, message: Message):
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    bot_id = bot_me.id
+    user_id = message.from_user.id
     if not await is_strict_clone_owner(bot_id, user_id):
-        return await message.reply_text("❌ Only the clone bot owner can use this command.")
+        return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
 
     target_user = None
     if not message.reply_to_message:
-        if len(message.command) != 2:
-            return await message.reply_text("ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
-        user = message.text.split(None, 1)[1].replace("@", "").strip()
-        try:
-            target_user = await client.get_users(user)
-        except Exception as e:
-            return await message.reply_text(f"❌ **User not found:** `{e}`")
+        arg = get_msg_arg(message)
+        if not arg:
+            return await safe_reply_text(message, "ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
+        target_user = await safe_get_user(client, arg)
+        if not target_user or getattr(target_user, "id", 0) <= 0:
+            return await safe_reply_text(message, f"❌ **User not found:** `{escape_code(arg)}`")
     else:
         if not message.reply_to_message.from_user:
-            return await message.reply_text("❌ **Cannot get user information from this message.**")
+            return await safe_reply_text(message, "❌ **Cannot get user information from this message.**")
         target_user = message.reply_to_message.from_user
 
     clone_sudos = await get_sudoers(bot_id=bot_id)
     if target_user.id in clone_sudos:
-        return await message.reply_text(f"{target_user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ ғᴏʀ ᴛʜɪs ʙᴏᴛ.")
+        return await safe_reply_text(message, f"{target_user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ ғᴏʀ ᴛʜɪs ʙᴏᴛ.")
 
     added = await add_sudo(target_user.id, bot_id=bot_id)
     if added:
-        await message.reply_text(f"ᴀᴅᴅᴇᴅ **{target_user.mention}** ᴛᴏ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀs.")
+        await safe_reply_text(message, f"ᴀᴅᴅᴇᴅ **{target_user.mention}** ᴛᴏ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀs.")
     else:
-        await message.reply_text("ғᴀɪʟᴇᴅ")
+        await safe_reply_text(message, "ғᴀɪʟᴇᴅ")
 
 
 @Client.on_message(filters.command(["rmsudo", "delsudo"]))
 async def userdel(client, message: Message):
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    user_id = message.from_user.id if message.from_user else 0
+    if not message.from_user:
+        return
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    bot_id = bot_me.id
+    user_id = message.from_user.id
     if not await is_strict_clone_owner(bot_id, user_id):
-        return await message.reply_text("❌ Only the clone bot owner can use this command.")
+        return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
 
     target_id = None
     if not message.reply_to_message:
-        if len(message.command) != 2:
-            return await message.reply_text("ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
-        user = message.text.split(None, 1)[1].replace("@", "").strip()
-        try:
-            target_id = (await client.get_users(user)).id
-        except Exception as e:
-            return await message.reply_text(f"❌ **User not found:** `{e}`")
+        arg = get_msg_arg(message)
+        if not arg:
+            return await safe_reply_text(message, "ʀᴇᴘʟʏ ᴛᴏ ᴀ ᴜsᴇʀ's ᴍᴇssᴀɢᴇ ᴏʀ ɢɪᴠᴇ ᴜsᴇʀɴᴀᴍᴇ/ᴜsᴇʀ_ɪᴅ.")
+        target_user = await safe_get_user(client, arg)
+        target_id = getattr(target_user, "id", 0) if target_user else 0
+        if not target_id or target_id <= 0:
+            return await safe_reply_text(message, f"❌ **User not found:** `{escape_code(arg)}`")
     else:
         if not message.reply_to_message.from_user:
-            return await message.reply_text("❌ **Cannot get user information from this message.**")
+            return await safe_reply_text(message, "❌ **Cannot get user information from this message.**")
         target_id = message.reply_to_message.from_user.id
+
+    if not target_id or target_id <= 0:
+        return await safe_reply_text(message, "❌ **Invalid user ID.**")
 
     clone_owner_id = await get_clone_owner(bot_id)
     if target_id == int(OWNER_ID) or (clone_owner_id and target_id == clone_owner_id):
-        return await message.reply_text("❌ **Cannot remove the bot owner from sudoers.**")
+        return await safe_reply_text(message, "❌ **Cannot remove the bot owner from sudoers.**")
 
     clone_sudos = await get_sudoers(bot_id=bot_id)
     if target_id not in clone_sudos:
-        return await message.reply_text("ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ.")
+        return await safe_reply_text(message, "ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ.")
 
     removed = await remove_sudo(target_id, bot_id=bot_id)
     if removed:
-        await message.reply_text("ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀs.")
+        await safe_reply_text(message, "ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ᴛʜɪs ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀs.")
     else:
-        await message.reply_text("sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
+        await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
 
 
 @Client.on_message(filters.command(["sudo", "sudolist"]))
 async def sudoers_list(client, message: Message):
-    text = "🔥<u> **ᴏᴡɴᴇʀ:**</u>\n"
+    text = "🔥 **ᴏᴡɴᴇʀ:**\n"
     count = 0
-    bot_id = client.me.id if client.me else (await client.get_me()).id
+    bot_me = await safe_get_me(client)
+    if not bot_me:
+        return
+    bot_id = bot_me.id
     clone_owner_id = await get_clone_owner(bot_id) or int(OWNER_ID)
-    try:
-        user = await client.get_users(clone_owner_id)
-        user_name = user.first_name if not user.mention else user.mention
+    user = await safe_get_user(client, clone_owner_id)
+    if user:
+        user_name = user.mention if getattr(user, "mention", None) else user.first_name
         count += 1
         text += f"{count}➤ {user_name}\n"
-    except Exception:
-        pass
 
     smex = 0
     clone_sudos = await get_sudoers(bot_id=bot_id)
     for uid in clone_sudos:
         if uid != clone_owner_id:
-            try:
-                user = await client.get_users(uid)
-                user_name = user.first_name if not user.mention else user.mention
-                if smex == 0:
-                    smex += 1
-                    text += "\n🔥<u> **sᴜᴅᴏᴇʀs:**</u>\n"
-                count += 1
-                text += f"{count}➤ {user_name} ({user.id})\n"
-            except Exception:
+            s_user = await safe_get_user(client, uid)
+            if not s_user:
                 continue
+            user_name = s_user.mention if getattr(s_user, "mention", None) else s_user.first_name
+            if smex == 0:
+                smex += 1
+                text += "\n🔥 **sᴜᴅᴏᴇʀs:**\n"
+            count += 1
+            text += f"{count}➤ {user_name} ({s_user.id})\n"
 
-    await message.reply_text(text)
+    await safe_reply_text(message, text)

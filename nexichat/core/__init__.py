@@ -7,13 +7,14 @@
 # ---------------------------------------------------------------------------------
 """
 Core architectural package for VIP Reaction & AI Chatbot.
-Provides diagnostics, keep-alive daemons, and system banners.
+Provides diagnostics, keep-alive daemons, Kurigram compatibility, and system banners.
 """
 
 from nexichat.core.diagnostics import (
     validate_environment,
     explain_telegram_login_error,
     find_available_port,
+    is_port_available,
     report_exception_to_owner,
     get_system_health_report,
 )
@@ -26,10 +27,13 @@ __all__ = [
     "validate_environment",
     "explain_telegram_login_error",
     "find_available_port",
+    "is_port_available",
     "report_exception_to_owner",
     "get_system_health_report",
     "start_flask_server",
     "run_koyeb_keepalive",
+    "configure_telegram_menu_button",
+    "set_main_event_loop",
     "log_startup_banner",
     "get_startup_banner",
     "start_instagram_bot",
@@ -40,11 +44,15 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in ("start_flask_server", "run_koyeb_keepalive"):
+    if name in (
+        "start_flask_server",
+        "run_koyeb_keepalive",
+        "configure_telegram_menu_button",
+        "set_main_event_loop",
+    ):
         from nexichat.core import keepalive
         return getattr(keepalive, name)
     if name in ("start_instagram_bot", "stop_instagram_bot", "InstagramUserbot", "InstagramChatbotClient"):
         from nexichat.core import instagram_bot
         return getattr(instagram_bot, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-

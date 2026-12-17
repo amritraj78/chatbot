@@ -17,6 +17,11 @@ Is file ka kya kaam hai?
 
 from config import OWNER_USERNAME, SUPPORT_GRP, UPDATE_CHNL
 from nexichat import nexichat
+from nexichat.core.tg_compat import clean_handle
+
+_OWNER_HANDLE = clean_handle(OWNER_USERNAME, "Villanns")
+_SUPPORT_HANDLE = clean_handle(SUPPORT_GRP, "amrit_feel")
+_UPDATE_HANDLE = clean_handle(UPDATE_CHNL, "privatethink")
 
 bot_name = getattr(nexichat, "name", "VIP REACTION BOT")
 bot_username = getattr(nexichat, "username", "Reactions_rebot")
@@ -62,12 +67,12 @@ TOOLS_DATA_READ = f"""⚙️ **ᴜᴛɪʟɪᴛʏ ᴛᴏᴏʟs**
 • `/speedtest` - sᴇʀᴠᴇʀ sᴘᴇᴇᴅ ᴛᴇsᴛ
 • `/id` - ɢᴇᴛ ᴜsᴇʀ, ᴄʜᴀᴛ & ᴍᴇssᴀɢᴇ ɪᴅ
 • `/stats` - ᴠɪᴇᴡ sᴇʀᴠᴇᴅ ᴜsᴇʀs & ᴄʜᴀᴛs
-• `/link <chat_id>` - ɢᴇᴛ ɪɴᴠɪᴛᴇ ʟɪɴᴋ
+• `/link &lt;chat_id&gt;` - ɢᴇᴛ ɪɴᴠɪᴛᴇ ʟɪɴᴋ
 • `/storage` - sᴇʀᴠᴇʀ ᴅɪsᴋ & ʀᴀᴍ ʜᴇᴀʟᴛʜ 💾
 • `/exportdb` - ᴅᴏᴡɴʟᴏᴀᴅ ᴅʙ ʙᴀᴄᴋᴜᴘ 📁
 • `/broadcast` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ (ᴏᴡɴᴇʀ)
 
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 CHATBOT_READ = f"""⚡ **ᴀᴜᴛᴏ ʀᴇᴀᴄᴛɪᴏɴs**
 
@@ -78,14 +83,14 @@ CHATBOT_READ = f"""⚡ **ᴀᴜᴛᴏ ʀᴇᴀᴄᴛɪᴏɴs**
 • `/reactions off` - ᴛᴜʀɴ ʀᴇᴀᴄᴛɪᴏɴs ᴏғғ
 • `/setreactions 👍 ❤️ 🔥` - sᴇᴛ ᴄᴜsᴛᴏᴍ ʀᴇᴀᴄᴛɪᴏɴs
 • `/resetreactions` - ʀᴇsᴇᴛ ᴛᴏ ᴅᴇғᴀᴜʟᴛ
-• `/clone <token>` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ᴏᴡɴ ʙᴏᴛ
+• `/clone &lt;token&gt;` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ᴏᴡɴ ʙᴏᴛ
 • `/cloned` - ʟɪsᴛ ᴀʟʟ ᴄʟᴏɴᴇᴅ ʙᴏᴛs
-• `/delclone <token>` - ᴅᴇʟᴇᴛᴇ ʙᴏᴛ ᴄʟᴏɴᴇ
-• `/idclone <session>` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ɪᴅ
+• `/delclone &lt;token&gt;` - ᴅᴇʟᴇᴛᴇ ʙᴏᴛ ᴄʟᴏɴᴇ
+• `/idclone &lt;session&gt;` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ɪᴅ
 • `/idclones` - ʟɪsᴛ ᴀʟʟ ɪᴅ ᴄʟᴏɴᴇs
 • `/delidclone` - ᴅᴇʟᴇᴛᴇ ʏᴏᴜʀ ɪᴅ ᴄʟᴏɴᴇ
 
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 AI_CHATBOT_READ = f"""🌸 **ᴀɪ ɢɪʀʟ ᴄʜᴀᴛ & ᴍᴇᴍᴏʀʏ**
 
@@ -95,46 +100,46 @@ AI_CHATBOT_READ = f"""🌸 **ᴀɪ ɢɪʀʟ ᴄʜᴀᴛ & ᴍᴇᴍᴏʀʏ**
 • `/chatbot` - ᴏᴘᴇɴ ᴛᴏɢɢʟᴇ ᴍᴇɴᴜ
 • `/chatbot on` - ᴇɴᴀʙʟᴇ ɪɴ ᴄʜᴀᴛ
 • `/chatbot off` - ᴅɪsᴀʙʟᴇ ɪɴ ᴄʜᴀᴛ
-• `/ask <query>` - ᴀsᴋ ᴀɴʏᴛʜɪɴɢ
-• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %
+• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏᴛʜɪɴɢ
+• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %
 • `/shayri` - sᴡᴇᴇᴛ ʜɪɴᴅɪ sʜᴀʏᴀʀɪ
 • `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs
-• `/draw <prompt>` - ᴀɪ ɪᴍᴀɢᴇ ɢᴇɴᴇʀᴀᴛᴏʀ 🎨
-• `/setname <nick>` - sᴇᴛ ʏᴏᴜʀ ɴɪᴄᴋɴᴀᴍᴇ
-• `/dbmode` - ᴀᴘɪ / ᴅᴀᴛᴀʙᴀsᴇ sᴡɪᴛᴄʜ (ᴏᴡɴᴇʀ) 🗄️
+• `/draw &lt;prompt&gt;` - ᴀɪ ɪᴍᴀɢᴇ ɢᴇɴᴇʀᴀᴛᴏʀ 🎨
+• `/setname &lt;nick&gt;` - sᴇᴛ ʏᴏᴜʀ ɴɪᴄᴋɴᴀᴍᴇ
+• `/mode` / `/dbmode` - ᴀᴘɪ / ᴅᴀᴛᴀʙᴀsᴇ sᴡɪᴛᴄʜ (ᴏᴡɴᴇʀ) 🗄️
 • `/api` - ʟɪᴠᴇ ᴀɪ ǫᴜᴏᴛᴀ ᴅᴀsʜʙᴏᴀʀᴅ 📊
 
 💡 **ᴅᴍ ᴍᴇᴍᴏʀʏ:** ᴍᴀɪɴ ᴀᴀᴘᴋɪ ᴘᴜʀᴀɴɪ sᴀʙʜɪ ʙᴀᴀᴛᴇɪɴ ʏᴀᴀᴅ ʀᴀᴋʜᴛɪ ʜᴏᴏɴ! 🥰
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 SOURCE_READ = f"""🌟 **ᴘʀᴏᴊᴇᴄᴛ & ᴄᴏᴘʏʀɪɢʜᴛ**
 
 • **ᴘʀᴏᴊᴇᴄᴛ:** ᴠɪᴘ ʀᴇᴀᴄᴛɪᴏɴ & ᴀɴsʜɪᴋᴀ ᴄʜᴀᴛʙᴏᴛ
-• **ᴄᴏᴘʏʀɪɢʜᴛ:** © 2026 [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}). ᴀʟʟ ʀɪɢʜᴛs ʀᴇsᴇʀᴠᴇᴅ.
-• **ʀᴇᴘᴏ:** [VIP-REACTION-BOT](https://github.com/amritraj78/VIP-REACTION-BOT)
-• **sᴜᴘᴘᴏʀᴛ:** [ᴀᴍʀɪᴛ ғᴇᴇʟ](https://t.me/{SUPPORT_GRP})
-• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME})
+• **ᴄᴏᴘʏʀɪɢʜᴛ:** © 2026 [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}). ᴀʟʟ ʀɪɢʜᴛs ʀᴇsᴇʀᴠᴇᴅ.
+• **ʀᴇᴘᴏ:** [VIP-CHATBOT](https://github.com/amritraj78/VIP-CHATBOT)
+• **sᴜᴘᴘᴏʀᴛ:** [ᴀᴍʀɪᴛ ғᴇᴇʟ](https://t.me/{_SUPPORT_HANDLE})
+• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE})
 • **ʟɪᴄᴇɴsᴇ:** ᴘʀᴏᴘʀɪᴇᴛᴀʀʏ (ᴄᴏᴘʏʀɪɢʜᴛ ᴘʀᴏᴛᴇᴄᴛᴇᴅ)"""
 
 ADMIN_READ = f"""👑 **ᴏᴡɴᴇʀ & ᴀᴅᴍɪɴ**
 
-• `/gcast <msg>` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ
+• `/gcast &lt;msg&gt;` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ
 • `/stats` - sᴇʀᴠᴇᴅ ᴜsᴇʀs & ᴄʜᴀᴛs
 • `/storage` - sᴇʀᴠᴇʀ ᴅɪsᴋ & ʀᴀᴍ ʜᴇᴀʟᴛʜ 💾
 • `/exportdb` - ᴅᴏᴡɴʟᴏᴀᴅ ᴅʙ ʙᴀᴄᴋᴜᴘ 📁
 • `/ping` - ᴄʜᴇᴄᴋ ʙᴏᴛ ʟᴀᴛᴇɴᴄʏ
 • `/speedtest` - sᴇʀᴠᴇʀ sᴘᴇᴇᴅ ᴛᴇsᴛ
 • `/id` - ɢᴇᴛ ᴜsᴇʀ, ᴄʜᴀᴛ & ᴍsɢ ɪᴅ
-• `/clone <token>` - ᴍᴀᴋᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
+• `/clone &lt;token&gt;` - ᴍᴀᴋᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
 • `/cloned` - ʟɪsᴛ ᴀʟʟ ᴄʟᴏɴᴇ ʙᴏᴛs
 • `/delclone` - ᴅᴇʟᴇᴛᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
-• `/idclone <session>` - ᴍᴀᴋᴇ ɪᴅ ᴄʟᴏɴᴇ
+• `/idclone &lt;session&gt;` - ᴍᴀᴋᴇ ɪᴅ ᴄʟᴏɴᴇ
 • `/idclones` - ʟɪsᴛ ᴀʟʟ ɪᴅ ᴄʟᴏɴᴇs
 • `/delidclone` - ᴅᴇʟᴇᴛᴇ ɪᴅ ᴄʟᴏɴᴇ
-• `/dbmode [on/off]` - ᴛᴏɢɢʟᴇ ᴅʙ ғᴀʟʟʙᴀᴄᴋ ᴍᴏᴅᴇ 🗄️
+• `/mode` / `/dbmode [on/off]` - ᴛᴏɢɢʟᴇ ᴅʙ / ᴀᴘɪ ᴍᴏᴅᴇ 🗄️
 • `/api` - ʟɪᴠᴇ ᴀɪ ǫᴜᴏᴛᴀ ᴅᴀsʜʙᴏᴀʀᴅ 📊
 
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 HELP_GAMES_READ = f"""🎮 **ɢᴀᴍᴇs & ғᴜɴ**
 
@@ -147,14 +152,14 @@ HELP_GAMES_READ = f"""🎮 **ɢᴀᴍᴇs & ғᴜɴ**
 • `/dare` - ғᴜɴ ᴅᴀʀᴇ ᴄʜᴀʟʟᴇɴɢᴇs 🎯
 • `/flirt` - sᴡᴇᴇᴛ ʀᴏᴍᴀɴᴛɪᴄ ғʟɪʀᴛs 💖
 • `/roast` - ғᴜɴɴʏ ʀᴏᴀsᴛs 🔥
-• `/love <name1> <name2>` - ʟᴏᴠᴇ % ᴛᴇsᴛ 🔮
+• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ % ᴛᴇsᴛ 🔮
 • `/couples` - ᴛᴏᴅᴀʏ's ɢʀᴏᴜᴘ ᴄᴏᴜᴘʟᴇ 💑
 • `/propose` - ᴘʀᴏᴘᴏsᴇ sᴏᴍᴇᴏɴᴇ 💍
 • `/shayri` - sᴡᴇᴇᴛ ʜɪɴᴅɪ sʜᴀʏᴀʀɪ 🌺
 • `/joke` - ғᴜɴɴʏ ʜɪɴᴅɪ ᴊᴏᴋᴇs 😂
 • `/quote` - ɪɴsᴘɪʀᴀᴛɪᴏɴᴀʟ ǫᴜᴏᴛᴇs 🌟
 
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 HELP_GROUP_READ = f"""👥 **ɢʀᴏᴜᴘ & ᴡᴇʟᴄᴏᴍᴇ**
 
@@ -163,7 +168,7 @@ HELP_GROUP_READ = f"""👥 **ɢʀᴏᴜᴘ & ᴡᴇʟᴄᴏᴍᴇ**
 • `/welcome` - ᴄʜᴇᴄᴋ ᴡᴇʟᴄᴏᴍᴇ sᴛᴀᴛᴜs
 • `/welcome on` - ᴇɴᴀʙʟᴇ ᴡᴇʟᴄᴏᴍᴇ ᴄᴀʀᴅ
 • `/welcome off` - ᴅɪsᴀʙʟᴇ ᴡᴇʟᴄᴏᴍᴇ ᴄᴀʀᴅ
-• `/tagall <text>` - ᴛᴀɢ ᴀʟʟ ᴍᴇᴍʙᴇʀs 📢
+• `/tagall &lt;text&gt;` - ᴛᴀɢ ᴀʟʟ ᴍᴇᴍʙᴇʀs 📢
 • `/cancel` - sᴛᴏᴘ ᴛᴀɢɢɪɴɢ 🛑
 • `/afk [reason]` - sᴇᴛ ᴀғᴋ sᴛᴀᴛᴜs 💤
 • `/security` - sᴇᴄᴜʀɪᴛʏ sʜɪᴇʟᴅ 🛡️
@@ -171,18 +176,18 @@ HELP_GROUP_READ = f"""👥 **ɢʀᴏᴜᴘ & ᴡᴇʟᴄᴏᴍᴇ**
 • `/antispam` - ᴛᴏɢɢʟᴇ ᴀɴᴛɪ-sᴘᴀᴍ ⚔️
 • `/profile` or `/me` - ᴠɪᴇᴡ ʏᴏᴜʀ ᴠɪᴘ ᴄᴀʀᴅ
 
-📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💞"""
+📡 **ᴅᴇᴠᴇʟᴏᴘᴇʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 💞"""
 
 ABOUT_READ = f"""ℹ️ **ᴀʙᴏᴜᴛ ᴛʜɪs ʙᴏᴛ**
 
 🌸 **ᴠɪᴘ ʀᴇᴀᴄᴛɪᴏɴ & ᴀɴsʜɪᴋᴀ ᴄʜᴀᴛʙᴏᴛ**
 ᴀɴ ᴀʟʟ-ɪɴ-ᴏɴᴇ ᴛᴇʟᴇɢʀᴀᴍ ʙᴏᴛ ᴄᴏᴍʙɪɴɪɴɢ ɪɴsᴛᴀɴᴛ ᴇᴍᴏᴊɪ ʀᴇᴀᴄᴛɪᴏɴs, ᴀ ʟᴏᴠɪɴɢ ɢɪʀʟ ᴘᴇʀsᴏɴᴀ, ɢᴀᴍᴇs & ᴀɪ ᴛᴏᴏʟs!
 
-• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 👑
-• **sᴜᴘᴘᴏʀᴛ:** [ᴀᴍʀɪᴛ ғᴇᴇʟ](https://t.me/{SUPPORT_GRP}) 👥
-• **ᴜᴘᴅᴀᴛᴇs:** [ᴘʀɪᴠᴀᴛᴇ ᴛʜɪɴᴋ](https://t.me/{UPDATE_CHNL}) 📢
+• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}) 👑
+• **sᴜᴘᴘᴏʀᴛ:** [ᴀᴍʀɪᴛ ғᴇᴇʟ](https://t.me/{_SUPPORT_HANDLE}) 👥
+• **ᴜᴘᴅᴀᴛᴇs:** [ᴘʀɪᴠᴀᴛᴇ ᴛʜɪɴᴋ](https://t.me/{_UPDATE_HANDLE}) 📢
 • **ʟᴀɴɢᴜᴀɢᴇ:** Python 3 🐍
-• **ғʀᴀᴍᴇᴡᴏʀᴋ:** Pyrogram ⚡
+• **ғʀᴀᴍᴇᴡᴏʀᴋ:** Kurigram (Pyrogram) ⚡
 • **ᴅᴀᴛᴀʙᴀsᴇ:** MongoDB & Telegram DB 🧠
 
 ✨ **ᴛʜᴀɴᴋ ʏᴏᴜ ғᴏʀ ᴜsɪɴɢ ᴏᴜʀ ʙᴏᴛ!**"""

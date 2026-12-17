@@ -115,14 +115,21 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
     # Wrap in gentle speech SSML with escaped XML text for natural cadence
     ssml_text = f'<speak><prosody rate="95%" pitch="+2%">{_xml_escape(cleaned)}</prosody></speak>'
 
-    for polly_voice in [voice, "Aditi", "Raveena"]:
+    for polly_voice in dict.fromkeys([voice, "Aditi", "Raveena"]):
         for payload_text in [ssml_text, cleaned]:
             try:
                 r = _media_session.post(polly_url, headers=polly_headers, data={"text": payload_text, "voice": polly_voice}, timeout=6)
                 if r.status_code == 200:
                     data = r.json()
-                    if data.get("success") and data.get("speak_url"):
-                        audio_r = _media_session.get(data["speak_url"], timeout=10)
+                    if isinstance(data, dict) and data.get("speak_url") and data.get("success") is not False:
+                        audio_r = _media_session.get(
+                            data["speak_url"],
+                            headers={
+                                "User-Agent": polly_headers["User-Agent"],
+                                "Referer": "https://streamlabs.com",
+                            },
+                            timeout=10,
+                        )
                         if audio_r.status_code == 200 and len(audio_r.content) > 500:
                             file_name = f"voice_{uuid.uuid4().hex[:8]}.mp3"
                             file_path = os.path.join(CACHE_DIR, file_name)
@@ -134,7 +141,7 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
 
     # 2. Secondary Fallback: Google Transliterated Hindi TTS
     try:
-        spoken_text = hinglish_to_hindi(cleaned)
+        spoken_text = hinglish_to_hindi(cleaned)[:200]
         encoded_text = urllib.parse.quote(spoken_text)
         url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded_text}&tl={lang}&client=tw-ob"
         headers = {
@@ -165,9 +172,9 @@ def generate_ai_image(prompt: str) -> Optional[str]:
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=768&nologo=true&seed={uuid.uuid4().int % 100000}"
 
     try:
-        response = _media_session.get(url, timeout=25)
+        response = _media_session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
         raw_headers = getattr(response, "headers", None)
-        content_type = raw_headers.get("content-type", "") if isinstance(raw_headers, dict) else ""
+        content_type = raw_headers.get("content-type", "") if hasattr(raw_headers, "get") else ""
         if isinstance(content_type, str) and any(bad in content_type.lower() for bad in ("text/html", "application/json", "text/plain")):
             logger.warning(f"AI image endpoint returned non-image content-type: {content_type}")
             return None

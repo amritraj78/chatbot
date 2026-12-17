@@ -34,12 +34,26 @@ if "instagram_private_api" not in sys.modules:
         pass
     class _IgClientChallengeRequiredError(_IgClientError):
         pass
+    class _IgClientLoginError(_IgClientError):
+        pass
+    class _IgClientThrottledError(_IgClientError):
+        pass
+    class _IgClientSentryBlockError(_IgClientError):
+        pass
+    class _IgClientCompatPatch:
+        @staticmethod
+        def user(data):
+            return data
     ig_mod.Client = _IgBaseClient
     ig_mod.ClientError = _IgClientError
     ig_mod.ClientLoginRequiredError = _IgClientLoginRequiredError
     ig_mod.ClientCookieExpiredError = _IgClientCookieExpiredError
     ig_mod.ClientCheckpointRequiredError = _IgClientCheckpointRequiredError
     ig_mod.ClientChallengeRequiredError = _IgClientChallengeRequiredError
+    ig_mod.ClientLoginError = _IgClientLoginError
+    ig_mod.ClientThrottledError = _IgClientThrottledError
+    ig_mod.ClientSentryBlockError = _IgClientSentryBlockError
+    ig_mod.ClientCompatPatch = _IgClientCompatPatch
     sys.modules["instagram_private_api"] = ig_mod
 
 # Configure pyrogram enums mock defaults
@@ -48,9 +62,18 @@ if not hasattr(pyro_enums, "ChatType") or isinstance(pyro_enums.ChatType, MagicM
     class MockChatType:
         SUPERGROUP = "supergroup"
         GROUP = "group"
+        FORUM = "forum"
         PRIVATE = "private"
         CHANNEL = "channel"
     pyro_enums.ChatType = MockChatType
+
+if not hasattr(pyro_enums, "ParseMode") or isinstance(pyro_enums.ParseMode, MagicMock):
+    class MockParseMode:
+        DEFAULT = "default"
+        MARKDOWN = "markdown"
+        HTML = "html"
+        DISABLED = "disabled"
+    pyro_enums.ParseMode = MockParseMode
 
 if not hasattr(pyro_enums, "ChatMemberStatus") or isinstance(pyro_enums.ChatMemberStatus, MagicMock):
     class MockChatMemberStatus:
@@ -68,6 +91,20 @@ if not hasattr(pyro_enums, "ChatAction") or isinstance(pyro_enums.ChatAction, Ma
     pyro_enums.ChatAction = MockChatAction
 
 pyro_mod = sys.modules["pyrogram"]
+if isinstance(pyro_mod, MagicMock):
+    if isinstance(getattr(pyro_mod, "Client", None), MagicMock):
+        class _MockPyroClient:
+            def __init__(self, *args, **kwargs):
+                self.me = None
+                self.username = kwargs.get("name", "mock_bot")
+                self.is_connected = False
+            @staticmethod
+            def on_message(*args, **kwargs):
+                return lambda f: f
+            @staticmethod
+            def on_callback_query(*args, **kwargs):
+                return lambda f: f
+        pyro_mod.Client = _MockPyroClient
 if isinstance(getattr(pyro_mod, "StopPropagation", None), MagicMock):
     class _StopPropagation(Exception):
         pass
@@ -101,4 +138,6 @@ if not hasattr(pyro_enums, "MessageEntityType") or isinstance(pyro_enums.Message
     class MockMessageEntityType:
         MENTION = "mention"
         TEXT_MENTION = "text_mention"
+        URL = "url"
+        TEXT_LINK = "text_link"
     pyro_enums.MessageEntityType = MockMessageEntityType

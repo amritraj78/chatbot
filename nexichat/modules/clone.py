@@ -28,8 +28,9 @@ from pyrogram.errors import PeerIdInvalid
 from pyrogram.errors.exceptions.bad_request_400 import AccessTokenExpired, AccessTokenInvalid
 from pyrogram.types import BotCommand
 from config import API_HASH, API_ID, OWNER_ID
-from nexichat import nexichat as app, save_clonebot_owner, delete_clone_owner
+from nexichat import nexichat as app, save_clonebot_owner, delete_clone_owner, save_idclonebot_owner
 from nexichat import db as mongodb
+from nexichat.core.tg_compat import escape_code, escape_md, get_msg_arg, safe_edit_text, safe_reply_text, safe_send_message
 from nexichat.database.clonestats import get_served_cusers, get_served_cchats
 
 logger = logging.getLogger(__name__)
@@ -42,14 +43,67 @@ clonebotdb = mongodb.clonebotdb
 cloneuserdb = mongodb.cloneuserdb
 
     
+def _clone_commands():
+    return [
+        BotCommand("start", "Start the bot"),
+        BotCommand("help", "Get the help menu"),
+        BotCommand("reactions", "Toggle reactions (/reactions on|off)"),
+        BotCommand("chatbot", "Toggle AI chatbot (/chatbot on|off)"),
+        BotCommand("ask", "Ask AI any question"),
+        BotCommand("couples", "Couple of the day game 💍"),
+        BotCommand("propose", "Group propose game 💕"),
+        BotCommand("afk", "Set AFK status 😴"),
+        BotCommand("tagall", "Mention all members in batches 📢"),
+        BotCommand("cancel", "Cancel tag-all process 🛑"),
+        BotCommand("voice", "Girl voice note generator"),
+        BotCommand("draw", "Free AI image generator"),
+        BotCommand("welcome", "Toggle group welcome card"),
+        BotCommand("profile", "View your VIP profile card"),
+        BotCommand("security", "Group shield & antilink protection 🛡️"),
+        BotCommand("antilink", "Toggle group anti-link security"),
+        BotCommand("antispam", "Toggle group flood protector"),
+        BotCommand("mode", "Control AI reply source (Owner)"),
+        BotCommand("api", "Check AI API health & quota (Owner)"),
+        BotCommand("truth", "Fun spicy truth game"),
+        BotCommand("dare", "Exciting dare game"),
+        BotCommand("flirt", "Sweet romantic flirt"),
+        BotCommand("love", "Love compatibility calculator"),
+        BotCommand("roast", "Playful roast card 🔥"),
+        BotCommand("quote", "Generate quote card 📜"),
+        BotCommand("shayri", "Poetic shayari generator"),
+        BotCommand("joke", "Funny joke generator"),
+        BotCommand("clone", "Make your own reaction bot"),
+        BotCommand("idclone", "Make your ID clone via string session"),
+        BotCommand("ping", "Check bot latency"),
+        BotCommand("id", "Get user/chat ID"),
+        BotCommand("stats", "Check bot stats"),
+        BotCommand("exportdb", "Download DB backup"),
+        BotCommand("gcast", "Broadcast message to groups/users"),
+    ]
+
+
 @app.on_message(filters.command(["clone", "host", "deploy"]))
 async def clone_txt(client, message):
+    if not message.from_user:
+        return await safe_reply_text(message, "❌ **Anonymous admins/channels cannot clone bots.**")
+    user_id = message.from_user.id
+
     if len(message.command) > 1:
         bot_token = message.command[1].strip()
-        mi = await message.reply_text("Please wait while I check the bot token.")
+        if getattr(message.chat, "type", None) != ChatType.PRIVATE:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            return await safe_reply_text(
+                message,
+                "🔒 **Security Alert:** Please send `/clone &lt;bot_token&gt;` ONLY in my Private DM (Inbox) so your token stays secret!"
+            )
+
+        mi = await safe_reply_text(message, "Please wait while I check the bot token.")
         existing_bot = await clonebotdb.find_one({"token": bot_token})
         if existing_bot and existing_bot.get("bot_id") in CLONE_CLIENTS:
-            await mi.edit_text("**🤖 Your bot is already cloned and running ✅**")
+            await safe_edit_text(mi, "**🤖 Your bot is already cloned and running ✅**", fallback_message=message)
             return
 
         ai = None
@@ -66,48 +120,18 @@ async def clone_txt(client, message):
             await ai.start()
             bot = await ai.get_me()
             bot_id = bot.id
-            user_id = message.from_user.id if message.from_user else int(OWNER_ID)
             await save_clonebot_owner(bot_id, user_id)
-            await ai.set_bot_commands([
-                    BotCommand("start", "Start the bot"),
-                    BotCommand("help", "Get the help menu"),
-                    BotCommand("reactions", "Toggle reactions (/reactions on|off)"),
-                    BotCommand("chatbot", "Toggle AI chatbot (/chatbot on|off)"),
-                    BotCommand("ask", "Ask AI any question"),
-                    BotCommand("couples", "Couple of the day game 💍"),
-                    BotCommand("propose", "Group propose game 💕"),
-                    BotCommand("afk", "Set AFK status 😴"),
-                    BotCommand("tagall", "Mention all members in batches 📢"),
-                    BotCommand("cancel", "Cancel tag-all process 🛑"),
-                    BotCommand("voice", "Girl voice note generator"),
-                    BotCommand("draw", "Free AI image generator"),
-                    BotCommand("welcome", "Toggle group welcome card"),
-                    BotCommand("profile", "View your VIP profile card"),
-                    BotCommand("security", "Group shield & antilink protection 🛡️"),
-                    BotCommand("antilink", "Toggle group anti-link security"),
-                    BotCommand("antispam", "Toggle group flood protector"),
-                    BotCommand("truth", "Fun spicy truth game"),
-                    BotCommand("dare", "Exciting dare game"),
-                    BotCommand("flirt", "Sweet romantic flirt"),
-                    BotCommand("love", "Love compatibility calculator"),
-                    BotCommand("roast", "Playful roast card 🔥"),
-                    BotCommand("quote", "Generate quote card 📜"),
-                    BotCommand("shayri", "Poetic shayari generator"),
-                    BotCommand("joke", "Funny joke generator"),
-                    BotCommand("clone", "Make your own reaction bot"),
-                    BotCommand("ping", "Check bot latency"),
-                    BotCommand("id", "Get user/chat ID"),
-                    BotCommand("stats", "Check bot stats"),
-                    BotCommand("exportdb", "Download DB backup"),
-                    BotCommand("gcast", "Broadcast message to groups/users"),
-                ])
+            try:
+                await ai.set_bot_commands(_clone_commands())
+            except Exception as cmd_err:
+                logger.debug(f"Clone set_bot_commands notice: {cmd_err}")
         except (AccessTokenExpired, AccessTokenInvalid):
             if ai:
                 try:
                     await ai.stop()
                 except Exception:
                     pass
-            await mi.edit_text("**Invalid bot token. Please provide a valid one.**")
+            await safe_edit_text(mi, "**Invalid bot token. Please provide a valid one.**", fallback_message=message)
             return
         except Exception as e:
             if ai:
@@ -116,12 +140,12 @@ async def clone_txt(client, message):
                 except Exception:
                     pass
             if existing_bot:
-                await mi.edit_text("**🤖 Your bot is already cloned ✅**")
+                await safe_edit_text(mi, "**🤖 Your bot is already cloned ✅**", fallback_message=message)
                 return
-            await mi.edit_text(f"⚠️ **Error starting bot:**\n\n`{e}`\n\n**Forward this message to @Villanns for assistance**")
+            await safe_edit_text(mi, f"⚠️ **Error starting bot:**\n\n`{escape_code(e)}`\n\n**Forward this message to @Villanns for assistance**", fallback_message=message)
             return
 
-        await mi.edit_text("**Cloning process started. Please wait for the bot to start.**")
+        await safe_edit_text(mi, "**Cloning process started. Please wait for the bot to start.**", fallback_message=message)
         try:
             details = {
                 "bot_id": bot.id,
@@ -137,9 +161,12 @@ async def clone_txt(client, message):
             CLONE_CLIENTS[bot.id] = ai
             cloned_bots_list = await clonebotdb.find().to_list(length=None)
             total_clones = len(cloned_bots_list)
-            
-            await app.send_message(
-                int(OWNER_ID), f"**#New_Clone**\n\n**Bot:- @{bot.username}**\n\n**Owner ID:-** `{user_id}`\n\n**Total Cloned:-** {total_clones}"
+
+            await safe_send_message(
+                app,
+                int(OWNER_ID),
+                f"**#New_Clone**\n\n**Bot:- @{bot.username}**\n\n**Owner ID:-** `{user_id}`\n\n**Total Cloned:-** {total_clones}",
+                silent_errors=True,
             )
             try:
                 from nexichat.database.telegram_db import send_to_telegram_db
@@ -157,19 +184,23 @@ async def clone_txt(client, message):
             except Exception:
                 pass
 
-            await mi.edit_text(
-                f"**Bot @{bot.username} has been successfully cloned and started ✅.**\n**Remove clone by :- /delclone**\n**Check all cloned bot list by:- /cloned**"
+            await safe_edit_text(
+                mi,
+                f"**Bot @{bot.username} has been successfully cloned and started ✅.**\n**Remove clone by :- /delclone**\n**Check all cloned bot list by:- /cloned**",
+                fallback_message=message,
             )
-        
+
         except PeerIdInvalid:
-            await mi.edit_text(f"**Your Bot Successfully Cloned👍**\n**You can check by /cloned**\n\n**But please start me (@{app.username}) from owner id**")
-        except BaseException as e:
-            logging.exception("Error while cloning bot.")
-            await mi.edit_text(
-                f"⚠️ **Error:**\n\n`{e}`\n\n**Forward this message to @Villanns for assistance**"
+            await safe_edit_text(mi, f"**Your Bot Successfully Cloned👍**\n**You can check by /cloned**\n\n**But please start me (@{getattr(app, 'username', None) or 'bot'}) from owner id**", fallback_message=message)
+        except Exception as e:
+            logging.exception("Error while saving cloned bot.")
+            await safe_edit_text(
+                mi,
+                f"⚠️ **Error:**\n\n`{escape_code(e)}`\n\n**Forward this message to @Villanns for assistance**",
+                fallback_message=message,
             )
     else:
-        await message.reply_text("**Provide Bot Token after /clone Command from @Botfather.**\n\n**Example:** `/clone bot token paste here`")
+        await safe_reply_text(message, "**Provide Bot Token after /clone Command from @Botfather in DM.**\n\n**Example:** `/clone &lt;bot_token&gt;`")
 
 
 @app.on_message(filters.command("cloned"))
@@ -178,18 +209,24 @@ async def list_cloned_bots(client, message):
         cloned_bots = clonebotdb.find()
         cloned_bots_list = await cloned_bots.to_list(length=None)
         if not cloned_bots_list:
-            await message.reply_text("No bots have been cloned yet.")
+            await safe_reply_text(message, "No bots have been cloned yet.")
             return
         total_clones = len(cloned_bots_list)
         text = f"**Total Cloned Bots:** {total_clones}\n\n"
-        for bot in cloned_bots_list:
-            text += f"**Bot ID:** `{bot['bot_id']}`\n"
-            text += f"**Bot Name:** {bot['name']}\n"
-            text += f"**Bot Username:** @{bot['username']}\n\n"
-        await message.reply_text(text)
+        shown = 0
+        for bot in cloned_bots_list[:25]:
+            b_name = escape_md(bot.get("name", "Bot"))
+            b_uname = escape_code(bot.get("username", "unknown"))
+            text += f"**Bot ID:** `{bot.get('bot_id')}`\n"
+            text += f"**Bot Name:** {b_name}\n"
+            text += f"**Bot Username:** @{b_uname}\n\n"
+            shown += 1
+        if total_clones > shown:
+            text += f"__...and {total_clones - shown} more clones.__"
+        await safe_reply_text(message, text)
     except Exception as e:
         logging.exception(e)
-        await message.reply_text("**An error occurred while listing cloned bots.**")
+        await safe_reply_text(message, "**An error occurred while listing cloned bots.**")
 
 
 @app.on_message(filters.command(["clonestats", "cstats"]) & (filters.user(int(OWNER_ID))))
@@ -231,30 +268,43 @@ async def clone_fleet_stats_cmd(client, message):
             f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 👑\n\n"
             f"📋 **ᴄʟᴏɴᴇs ʟɪsᴛ:**\n"
             + "\n".join(lines[:15]) +
-            f"\n\n💡 *All learned data auto-uploaded to Telegram DB!*"
+            f"\n\n💡 __All learned data auto-uploaded to Telegram DB!__"
         )
-        await message.reply_text(fleet_text)
+        await safe_reply_text(message, fleet_text)
     except Exception as e:
         logger.error(f"Error in clonestats: {e}")
-        await message.reply_text(f"❌ Failed to fetch fleet stats: {e}")
+        await safe_reply_text(message, f"❌ Failed to fetch fleet stats: `{escape_code(e)}`")
+
 
 @app.on_message(
     filters.command(["deletecloned", "delcloned", "delclone", "deleteclone", "removeclone", "cancelclone"])
 )
 async def delete_cloned_bot(client, message):
     try:
+        if not message.from_user:
+            return await safe_reply_text(message, "❌ **Anonymous admins/channels cannot delete clones.**")
         if len(message.command) < 2:
-            await message.reply_text("**⚠️ Please provide the bot token after the command.**")
+            await safe_reply_text(message, "**⚠️ Please provide the bot token or @username after `/delclone`.**")
             return
 
-        bot_token = " ".join(message.command[1:])
-        ok = await message.reply_text("**Checking the bot token...**")
+        arg = " ".join(message.command[1:]).strip()
+        ok = await safe_reply_text(message, "**Checking the cloned bot...**")
 
-        cloned_bot = await clonebotdb.find_one({"token": bot_token})
+        cloned_bot = await clonebotdb.find_one({"token": arg})
+        if not cloned_bot and arg.lstrip("-").isdigit():
+            cloned_bot = await clonebotdb.find_one({"bot_id": int(arg)})
+        if not cloned_bot:
+            uname = arg.lstrip("@").lower()
+            all_bots = await clonebotdb.find().to_list(length=None)
+            for b in all_bots:
+                if str(b.get("username", "")).lower() == uname:
+                    cloned_bot = b
+                    break
+
         if cloned_bot:
-            requester_id = message.from_user.id if message.from_user else 0
+            requester_id = message.from_user.id
             if requester_id != int(OWNER_ID) and requester_id != cloned_bot.get("user_id"):
-                return await ok.edit_text("❌ **Only the clone creator or bot owner can delete this clone.**")
+                return await safe_edit_text(ok, "❌ **Only the clone creator or bot owner can delete this clone.**", fallback_message=message)
 
             bid = cloned_bot.get("bot_id")
             running_cli = CLONE_CLIENTS.pop(bid, None)
@@ -263,27 +313,40 @@ async def delete_cloned_bot(client, message):
                     await running_cli.stop()
                 except Exception:
                     pass
-            await clonebotdb.delete_one({"token": bot_token})
+            if cloned_bot.get("token"):
+                await clonebotdb.delete_one({"token": cloned_bot["token"]})
+            elif bid is not None:
+                await clonebotdb.delete_one({"bot_id": bid})
             CLONES.discard(bid)
             if bid:
                 await delete_clone_owner(bid)
 
-            await ok.edit_text(
-                "**🤖 Your cloned bot has been stopped and removed from the database ✅**"
+            await safe_edit_text(
+                ok,
+                "**🤖 Your cloned bot has been stopped and removed from the database ✅**",
+                fallback_message=message,
             )
         else:
-            await ok.edit_text("**Provide Bot Token after /delclone Command from @Botfather.**\n\n**Example:** `/delclone bot token paste here`")
+            await safe_edit_text(
+                ok,
+                "**Provide Bot Token or @username after /delclone Command.**\n\n**Example:** `/delclone &lt;bot_token&gt;`",
+                fallback_message=message,
+            )
     except Exception as e:
-        await message.reply_text(f"**An error occurred while deleting the cloned bot:** {e}")
+        await safe_reply_text(message, f"**An error occurred while deleting the cloned bot:** `{escape_code(e)}`")
         logging.exception(e)
 
 # ==============================================================================
 #                      USER ID CLONE (PYROGRAM V2 STRING SESSION)
 # ==============================================================================
 
+
 @app.on_message(filters.command(["idclone", "cloneid", "userclone"]))
 async def id_clone_txt(client, message):
     """Clone a Telegram user account using a Pyrogram v2 string session."""
+    if not message.from_user:
+        return await safe_reply_text(message, "❌ **Anonymous admins/channels cannot create an ID clone.**")
+
     session_string = None
     if len(message.command) > 1:
         session_string = message.text.split(None, 1)[1].strip()
@@ -291,20 +354,21 @@ async def id_clone_txt(client, message):
         session_string = message.reply_to_message.text.strip()
 
     if not session_string:
-        return await message.reply_text(
+        return await safe_reply_text(
+            message,
             "👤 **ɪᴅ ᴄʟᴏɴᴇ sᴇᴛᴜᴘ ɢᴜɪᴅᴇ**\n\n"
             "🌸 **What is ID Clone?**\n"
             "ID Clone connects your personal Telegram ID as an AI Userbot!\n"
             "Your ID will automatically chat, react with emojis, and play games.\n\n"
             "• **ʀᴇǫᴜɪʀᴇᴅ sᴇssɪᴏɴ:** `Pyrogram v2 (64-bit)`\n"
-            "⚠️ *Telethon or Pyrogram v1 sessions are NOT supported!*\n\n"
+            "⚠️ __Telethon or Pyrogram v1 sessions are NOT supported!__\n\n"
             "📱 **ʜᴏᴡ ᴛᴏ ɢᴇᴛ sᴇssɪᴏɴ:**\n"
             "1. Bot: @StringSessionGeneratorRobot (Choose Pyrogram v2)\n"
             "2. Bot: @SessionGeneratorBot\n"
             "3. Termux Script: Run `python3 generate_session.py`\n\n"
             "🚀 **ᴄᴏᴍᴍᴀɴᴅ ᴜsᴀɢᴇ:**\n"
-            "`/idclone <your_pyrogram_v2_string_session>`\n\n"
-            "🔒 *Your session is encrypted in database & immediately deleted from chat history for your security!*"
+            "`/idclone &lt;your_pyrogram_v2_string_session&gt;`\n\n"
+            "🔒 __Your session message is immediately deleted from chat history & stored in private database for security!__"
         )
 
     # Privacy & Security: Immediately attempt to delete the message containing the sensitive string session
@@ -314,16 +378,17 @@ async def id_clone_txt(client, message):
         pass
 
     if getattr(message.chat, "type", None) != ChatType.PRIVATE:
-        return await message.reply_text(
-            "🔒 **Security Alert:** Please send `/idclone <session>` ONLY in my Private DM (Inbox), never in a public group!"
+        return await safe_reply_text(
+            message,
+            "🔒 **Security Alert:** Please send `/idclone &lt;session&gt;` ONLY in my Private DM (Inbox), never in a public group!"
         )
 
-    mi = await message.reply_text("⏳ **Validating string session and starting ID Clone...**")
-    user_id = message.from_user.id if message.from_user else int(OWNER_ID)
+    mi = await safe_reply_text(message, "⏳ **Validating string session and starting ID Clone...**")
+    user_id = message.from_user.id
 
     try:
         user_client = Client(
-            name=f"user_{user_id}_{int(asyncio.get_event_loop().time())}",
+            name=f"user_{user_id}_{int(asyncio.get_running_loop().time())}",
             api_id=API_ID,
             api_hash=API_HASH,
             session_string=session_string,
@@ -334,11 +399,13 @@ async def id_clone_txt(client, message):
         await user_client.start()
         me = await user_client.get_me()
 
-        if me.is_bot:
+        if getattr(me, "is_bot", False):
             await user_client.stop()
-            return await mi.edit_text(
+            return await safe_edit_text(
+                mi,
                 f"❌ **This string session belongs to a Bot (@{me.username})!**\n"
-                "For bots, please use `/clone <bot_token>` instead."
+                "For bots, please use `/clone &lt;bot_token&gt;` instead.",
+                fallback_message=message,
             )
 
         # Stop previous running instance in memory if active
@@ -360,6 +427,7 @@ async def id_clone_txt(client, message):
         }
 
         await cloneuserdb.update_one({"user_id": me.id}, {"$set": details}, upsert=True)
+        await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
 
         cloned_users_list = await cloneuserdb.find().to_list(length=None)
@@ -372,7 +440,7 @@ async def id_clone_txt(client, message):
                 app,
                 f"✦ **#DATABASE #NEW_ID_CLONE** ✦\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"👤 **Account:** {me.first_name} (@{me.username or 'None'})\n"
+                f"👤 **Account:** {escape_md(me.first_name or 'User')} (@{me.username or 'None'})\n"
                 f"🆔 **User ID:** `{me.id}`\n"
                 f"👑 **Cloned By:** `{user_id}`\n"
                 f"📊 **Total ID Clones:** `{total_users}`\n"
@@ -383,20 +451,20 @@ async def id_clone_txt(client, message):
             pass
 
         # Notify Owner
-        try:
-            await app.send_message(
-                int(OWNER_ID),
-                f"**#New_ID_Clone**\n\n"
-                f"👤 **User:** {me.first_name} (@{me.username or 'None'})\n"
-                f"🆔 **User ID:** `{me.id}`\n"
-                f"👑 **Cloned By:** `{user_id}`\n"
-                f"📊 **Total ID Clones:** {total_users}"
-            )
-        except Exception:
-            pass
+        await safe_send_message(
+            app,
+            int(OWNER_ID),
+            f"**#New_ID_Clone**\n\n"
+            f"👤 **User:** {escape_md(me.first_name or 'User')} (@{me.username or 'None'})\n"
+            f"🆔 **User ID:** `{me.id}`\n"
+            f"👑 **Cloned By:** `{user_id}`\n"
+            f"📊 **Total ID Clones:** {total_users}",
+            silent_errors=True,
+        )
 
-        user_tag = f"@{me.username}" if me.username else me.first_name
-        await mi.edit_text(
+        user_tag = f"@{me.username}" if me.username else escape_md(me.first_name or "User")
+        await safe_edit_text(
+            mi,
             f"👤 **ɪᴅ ᴄʟᴏɴᴇ ᴀᴄᴛɪᴠᴀᴛᴇᴅ**\n\n"
             f"🌸 **Congratulations! Your ID Clone is LIVE!** ⚡\n\n"
             f"• **ᴀᴄᴄᴏᴜɴᴛ:** {user_tag}\n"
@@ -408,29 +476,36 @@ async def id_clone_txt(client, message):
             f"• `/delidclone` - Stop & delete ID clone\n"
             f"• `/idclones` - View active ID clones\n"
             f"• `/reactions on/off` - Toggle reacts\n\n"
-            f"💡 *Your account is now protected and chatting autonomously!*"
+            f"💡 __Your account is now chatting autonomously!__",
+            fallback_message=message,
         )
 
     except Exception as e:
-        logging.exception(f"Error while ID cloning: {e}")
+        logging.warning(f"Error while ID cloning user {user_id}: {type(e).__name__}")
         err_msg = str(e)
         if "session" in err_msg.lower() or "base64" in err_msg.lower() or "codec" in err_msg.lower():
             err_msg = "Invalid Pyrogram v2 string session format. Ensure you generated a Pyrogram v2 session."
-        await mi.edit_text(f"❌ **Failed to start ID Clone:**\n`{err_msg}`\n\n**Contact @Villanns for support.**")
+        await safe_edit_text(mi, f"❌ **Failed to start ID Clone:**\n`{escape_code(err_msg)}`\n\n**Contact @Villanns for support.**", fallback_message=message)
 
 
 @app.on_message(filters.command(["delidclone", "deleteidclone", "delid", "removeidclone"]))
 async def del_id_clone_txt(client, message):
     """Stop and delete a user ID clone."""
     try:
-        user_id = message.from_user.id if message.from_user else int(OWNER_ID)
+        if not message.from_user:
+            return await safe_reply_text(message, "❌ **Anonymous admins/channels cannot delete ID clones.**")
+        user_id = message.from_user.id
         target_uid = None
 
         if len(message.command) > 1:
-            arg = message.text.split(None, 1)[1].strip()
-            if arg.isdigit():
+            arg = get_msg_arg(message)
+            if arg.lstrip("-").isdigit():
                 target_uid = int(arg)
             else:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
                 doc = await cloneuserdb.find_one({"session": arg})
                 if doc:
                     target_uid = doc.get("user_id")
@@ -442,10 +517,10 @@ async def del_id_clone_txt(client, message):
             clone_doc = await cloneuserdb.find_one({"cloned_by": target_uid})
 
         if not clone_doc:
-            return await message.reply_text("⚠️ **No active ID clone found for your account.**")
+            return await safe_reply_text(message, "⚠️ **No active ID clone found for your account.**")
 
         if user_id != int(OWNER_ID) and user_id != clone_doc.get("cloned_by") and user_id != clone_doc.get("user_id"):
-            return await message.reply_text("❌ **You are not authorized to delete this ID clone.**")
+            return await safe_reply_text(message, "❌ **You are not authorized to delete this ID clone.**")
 
         uid = clone_doc["user_id"]
         if uid in USER_CLONES:
@@ -457,19 +532,22 @@ async def del_id_clone_txt(client, message):
 
         await cloneuserdb.delete_one({"user_id": uid})
 
-        await message.reply_text(
-            f"✅ **ID Clone for `{clone_doc.get('name', uid)}` (`{uid}`) has been successfully stopped and removed!**"
+        await safe_reply_text(
+            message,
+            f"✅ **ID Clone for `{escape_code(clone_doc.get('name', uid))}` (`{uid}`) has been successfully stopped and removed!**"
         )
     except Exception as e:
-        logging.exception(f"Error deleting ID clone: {e}")
-        await message.reply_text(f"❌ **Error while deleting ID clone:** `{e}`")
+        logging.warning(f"Error deleting ID clone: {type(e).__name__}")
+        await safe_reply_text(message, f"❌ **Error while deleting ID clone:** `{escape_code(e)}`")
 
 
 @app.on_message(filters.command(["idclones", "idcloned", "myidclones"]))
 async def list_id_clones(client, message):
     """List all registered user ID clones."""
     try:
-        user_id = message.from_user.id if message.from_user else int(OWNER_ID)
+        if not message.from_user:
+            return await safe_reply_text(message, "❌ **Anonymous admins/channels cannot view ID clones.**")
+        user_id = message.from_user.id
         is_owner = (user_id == int(OWNER_ID))
 
         if is_owner:
@@ -479,15 +557,16 @@ async def list_id_clones(client, message):
 
         clones_list = await clones_cursor.to_list(length=None)
         if not clones_list:
-            return await message.reply_text(
+            return await safe_reply_text(
+                message,
                 "ℹ️ **No ID clones are currently registered.**\n\n"
-                "Use `/idclone <session>` to create your own Userbot ID clone!"
+                "Use `/idclone &lt;session&gt;` to create your own Userbot ID clone!"
             )
 
         lines = []
         for c in clones_list:
             uid = c.get("user_id")
-            name = c.get("name", "Unknown")
+            name = escape_md(c.get("name", "Unknown"))
             uname = f"@{c['username']}" if c.get("username") else "No username"
             status = "🟢 Live" if uid in USER_CLONES else "🔴 Offline"
             lines.append(f"• **{name}** ({uname})\n  🆔 `{uid}` | Status: {status}")
@@ -498,9 +577,9 @@ async def list_id_clones(client, message):
             f"• **ᴀᴄᴛɪᴠᴇ ɪɴ ʀᴀᴍ:** `{len(USER_CLONES)}`\n\n"
             f"📋 **ᴄʟᴏɴᴇs ʟɪsᴛ:**\n"
             + "\n".join(lines[:20]) +
-            f"\n\n💡 *Use `/delidclone` to remove your ID clone.*"
+            f"\n\n💡 __Use `/delidclone` to remove your ID clone.__"
         )
-        await message.reply_text(text)
+        await safe_reply_text(message, text)
     except Exception as e:
         logging.exception(e)
         await message.reply_text("❌ **An error occurred while listing ID clones.**")
@@ -582,57 +661,27 @@ async def restart_bots():
             try:
                 await ai.start()
                 bot_info = await ai.get_me()
-                await ai.set_bot_commands([
-                    BotCommand("start", "Start the bot"),
-                    BotCommand("help", "Get the help menu"),
-                    BotCommand("reactions", "Toggle reactions (/reactions on|off)"),
-                    BotCommand("chatbot", "Toggle AI chatbot (/chatbot on|off)"),
-                    BotCommand("ask", "Ask AI any question"),
-                    BotCommand("couples", "Couple of the day game 💍"),
-                    BotCommand("propose", "Group propose game 💕"),
-                    BotCommand("afk", "Set AFK status 😴"),
-                    BotCommand("tagall", "Mention all members in batches 📢"),
-                    BotCommand("cancel", "Cancel tag-all process 🛑"),
-                    BotCommand("voice", "Girl voice note generator"),
-                    BotCommand("draw", "Free AI image generator"),
-                    BotCommand("welcome", "Toggle group welcome card"),
-                    BotCommand("profile", "View your VIP profile card"),
-                    BotCommand("security", "Group shield & antilink protection 🛡️"),
-                    BotCommand("antilink", "Toggle group anti-link security"),
-                    BotCommand("antispam", "Toggle group flood protector"),
-                    BotCommand("truth", "Fun spicy truth game"),
-                    BotCommand("dare", "Exciting dare game"),
-                    BotCommand("flirt", "Sweet romantic flirt"),
-                    BotCommand("love", "Love compatibility calculator"),
-                    BotCommand("roast", "Playful roast card 🔥"),
-                    BotCommand("quote", "Generate quote card 📜"),
-                    BotCommand("shayri", "Poetic shayari generator"),
-                    BotCommand("joke", "Funny joke generator"),
-                    BotCommand("clone", "Make your own reaction bot"),
-                    BotCommand("idclone", "Make your ID clone via string session"),
-                    BotCommand("ping", "Check bot latency"),
-                    BotCommand("id", "Get user/chat ID"),
-                    BotCommand("stats", "Check bot stats"),
-                    BotCommand("exportdb", "Download DB backup"),
-                    BotCommand("gcast", "Broadcast message to groups/users"),
-                ])
+                try:
+                    await ai.set_bot_commands(_clone_commands())
+                except Exception as cmd_err:
+                    logger.debug(f"Restart clone set_bot_commands notice for {bid}: {cmd_err}")
 
                 CLONES.add(bot_info.id)
                 CLONE_CLIENTS[bot_info.id] = ai
-                    
+
             except (AccessTokenExpired, AccessTokenInvalid):
                 try:
                     await ai.stop()
                 except Exception:
                     pass
                 await clonebotdb.delete_one({"token": bot_token})
-                logging.info(f"Removed expired or invalid token for bot ID: {bot['bot_id']}")
+                logging.info(f"Removed expired or invalid token for bot ID: {bot.get('bot_id')}")
             except Exception as e:
                 try:
                     await ai.stop()
                 except Exception:
                     pass
-                logging.exception(f"Error while restarting bot with token {bot_token}: {e}")
+                logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
             
         await asyncio.gather(*(restart_bot(bot) for bot in bots))
         

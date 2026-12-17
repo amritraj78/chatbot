@@ -23,60 +23,106 @@ from nexichat import db as mongodb
 cloneownerdb = mongodb.cloneownerdb
 clonebotdb = mongodb.clonebotdb
 
+
 def get_bot_users_collection(bot_id):
+    if bot_id is None:
+        raise ValueError("bot_id cannot be None")
     from nexichat import db as mongodb
     return mongodb[f"{bot_id}_users"]
 
+
 def get_bot_chats_collection(bot_id):
+    if bot_id is None:
+        raise ValueError("bot_id cannot be None")
     from nexichat import db as mongodb
     return mongodb[f"{bot_id}_chats"]
 
+
 async def is_served_cuser(bot_id, user_id: int) -> bool:
-    usersdb = get_bot_users_collection(bot_id)
-    user = await usersdb.find_one({"user_id": user_id})
-    if not user:
+    if bot_id is None:
         return False
-    return True
+    try:
+        usersdb = get_bot_users_collection(bot_id)
+        user = await usersdb.find_one({"user_id": user_id})
+        return bool(user)
+    except Exception:
+        return False
+
 
 async def add_served_cuser(bot_id, user_id: int, client=None, user=None):
-    usersdb = get_bot_users_collection(bot_id)
-    is_served = await is_served_cuser(bot_id, user_id)
-    if is_served:
-        return
-    res = await usersdb.insert_one({"user_id": user_id})
-    if user:
-        try:
-            from nexichat.database.telegram_db import log_user_to_telegram
-            await log_user_to_telegram(client, user)
-        except Exception:
-            pass
-    return res
+    if bot_id is None or not user_id:
+        return None
+    try:
+        usersdb = get_bot_users_collection(bot_id)
+        is_served = await is_served_cuser(bot_id, user_id)
+        if is_served:
+            return None
+        res = await usersdb.update_one(
+            {"user_id": user_id},
+            {"$set": {"user_id": user_id}},
+            upsert=True,
+        )
+        if client and user:
+            try:
+                from nexichat.database.telegram_db import log_user_to_telegram
+                await log_user_to_telegram(client, user)
+            except Exception:
+                pass
+        return res
+    except Exception:
+        return None
+
 
 async def get_served_cusers(bot_id) -> list:
-    usersdb = get_bot_users_collection(bot_id)
-    return await usersdb.find({"user_id": {"$gt": 0}}).to_list(length=None)
+    if bot_id is None:
+        return []
+    try:
+        usersdb = get_bot_users_collection(bot_id)
+        return await usersdb.find({"user_id": {"$gt": 0}}).to_list(length=None)
+    except Exception:
+        return []
+
 
 async def is_served_cchat(bot_id, chat_id: int) -> bool:
-    chatsdb = get_bot_chats_collection(bot_id)
-    chat = await chatsdb.find_one({"chat_id": chat_id})
-    if not chat:
+    if bot_id is None:
         return False
-    return True
+    try:
+        chatsdb = get_bot_chats_collection(bot_id)
+        chat = await chatsdb.find_one({"chat_id": chat_id})
+        return bool(chat)
+    except Exception:
+        return False
+
 
 async def add_served_cchat(bot_id, chat_id: int, client=None, chat=None):
-    chatsdb = get_bot_chats_collection(bot_id)
-    is_served = await is_served_cchat(bot_id, chat_id)
-    if is_served:
-        return
-    res = await chatsdb.insert_one({"chat_id": chat_id})
-    if chat:
-        try:
-            from nexichat.database.telegram_db import log_chat_to_telegram
-            await log_chat_to_telegram(client, chat)
-        except Exception:
-            pass
-    return res
+    if bot_id is None or not chat_id:
+        return None
+    try:
+        chatsdb = get_bot_chats_collection(bot_id)
+        is_served = await is_served_cchat(bot_id, chat_id)
+        if is_served:
+            return None
+        res = await chatsdb.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id}},
+            upsert=True,
+        )
+        if client and chat:
+            try:
+                from nexichat.database.telegram_db import log_chat_to_telegram
+                await log_chat_to_telegram(client, chat)
+            except Exception:
+                pass
+        return res
+    except Exception:
+        return None
+
 
 async def get_served_cchats(bot_id) -> list:
-    chatsdb = get_bot_chats_collection(bot_id)
-    return await chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=None)
+    if bot_id is None:
+        return []
+    try:
+        chatsdb = get_bot_chats_collection(bot_id)
+        return await chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=None)
+    except Exception:
+        return []

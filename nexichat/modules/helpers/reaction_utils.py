@@ -6,8 +6,8 @@ from typing import List, Optional
 
 EMOJI_TOKEN_RE = re.compile(
     r"(?:[\U0001F1E6-\U0001F1FF]{2}|"
-    r"[\U00010000-\U0010ffff\u2600-\u27bf][\ufe0f\U0001F3FB-\U0001F3FF]*"
-    r"(?:\u200d[\U00010000-\U0010ffff\u2600-\u27bf][\ufe0f\U0001F3FB-\U0001F3FF]*)*)"
+    r"[\U0001F300-\U0001FAFF\u2600-\u27bf\u231A-\u23FA\u2B50-\u2B55][\ufe0f\U0001F3FB-\U0001F3FF]*"
+    r"(?:\u200d[\U0001F300-\U0001FAFF\u2600-\u27bf\u231A-\u23FA\u2B50-\u2B55][\ufe0f\U0001F3FB-\U0001F3FF]*)*)"
 )
 
 _RE_LOVE = re.compile(r"\b(good\s+morning|gm|suprabhat|subah|hello|hi|namaste|pyar|love)\b", re.IGNORECASE)

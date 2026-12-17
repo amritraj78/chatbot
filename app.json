@@ -1,14 +1,14 @@
 {
   "name": "VIP-REACTION-CHATBOT",
-  "description": "A high-speed Telegram auto-reaction and AI chatbot with custom emojis, group/channel support, and bot cloning by Amrit Raj (@Villanns).",
-  "logo": "https://envs.sh/IL_.jpg",
+  "description": "A high-speed Telegram auto-reaction and Anshika AI chatbot with custom emojis, group/channel support, and bot cloning by Amrit Raj (@Villanns).",
+  "logo": "https://graph.org/file/210751796ff48991b86a3.jpg",
   "keywords": [
     "ReactionBot",
     "ChatBot",
     "Telegram",
     "mongodb",
     "python",
-    "pyrogram",
+    "kurigram",
     "koyeb"
   ],
   "repository": "https://github.com/amritraj78/chatbot",
@@ -19,9 +19,19 @@
       "value": ""
     },
     "OWNER_ID": {
-      "description": "Your Telegram user ID",
+      "description": "Your Telegram numeric user ID",
       "required": true,
       "value": "5423666218"
+    },
+    "API_ID": {
+      "description": "Telegram API ID from https://my.telegram.org (optional)",
+      "required": false,
+      "value": ""
+    },
+    "API_HASH": {
+      "description": "Telegram API HASH from https://my.telegram.org (optional)",
+      "required": false,
+      "value": ""
     },
     "OWNER_USERNAME": {
       "description": "Your Telegram username without @",
@@ -43,13 +53,18 @@
       "required": false,
       "value": ""
     },
-    "GROQ_API_KEY": {
-      "description": "Free Groq API key for ultra-fast (0.3s) Angle AI chatbot",
+    "GROQ_API_KEYS": {
+      "description": "Comma-separated Groq API keys (or single GROQ_API_KEY) for Anshika AI chatbot",
       "required": false,
       "value": ""
     },
-    "GEMINI_API_KEY": {
-      "description": "Optional Google Gemini API key for smart AI answers",
+    "GEMINI_API_KEYS": {
+      "description": "Comma-separated Google Gemini API keys (or single GEMINI_API_KEY)",
+      "required": false,
+      "value": ""
+    },
+    "NVIDIA_API_KEY": {
+      "description": "Optional NVIDIA NIM API key for fallback AI inference",
       "required": false,
       "value": ""
     },
@@ -67,6 +82,11 @@
       "description": "Disk storage percentage threshold to trigger Telegram owner alert (default: 90)",
       "required": false,
       "value": "90"
+    },
+    "INSTAGRAM_BOT_ENABLED": {
+      "description": "Enable Instagram AI DM userbot (True/False)",
+      "required": false,
+      "value": "False"
     }
   }
 }

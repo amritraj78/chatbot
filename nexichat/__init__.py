@@ -36,13 +36,10 @@ except RuntimeError:
 
 import logging
 import re
+import copy
 import time
 import config
 
-try:
-    from Abg import patch
-except ImportError:
-    pass
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
 
@@ -57,13 +54,18 @@ SUDOERS = filters.user()
 CLONE_OWNERS = {}
 
 # Rotating file handler caps logs to 5MB (max 10MB total on disk forever)
+_log_handlers = [logging.StreamHandler()]
+try:
+    _log_handlers.insert(
+        0, RotatingFileHandler("log.txt", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+    )
+except OSError:
+    pass
+
 logging.basicConfig(
     format="[%(asctime)s - %(levelname)s] - %(name)s - %(message)s",
     datefmt="%d-%b-%y %H:%M:%S",
-    handlers=[
-        RotatingFileHandler("log.txt", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"),
-        logging.StreamHandler()
-    ],
+    handlers=_log_handlers,
     level=logging.INFO,
 )
 
@@ -95,19 +97,40 @@ class AwaitableResult:
 
 class InMemoryCursor:
     def __init__(self, data):
-        self._data = list(data)
+        self._data = [copy.deepcopy(d) for d in data]
+
+    def limit(self, count: int):
+        if isinstance(count, int) and count > 0:
+            self._data = self._data[:count]
+        return self
+
+    def sort(self, key_or_list, direction: int = 1):
+        if isinstance(key_or_list, list) and key_or_list:
+            for key, dir_val in reversed(key_or_list):
+                self._data.sort(key=lambda d: (d.get(key) is None, d.get(key)), reverse=(dir_val < 0))
+        elif isinstance(key_or_list, str):
+            rev = (direction < 0) if isinstance(direction, int) else False
+            self._data.sort(key=lambda d: (d.get(key_or_list) is None, d.get(key_or_list)), reverse=rev)
+        return self
+
     def __aiter__(self):
         self._iter = iter(self._data)
         return self
+
     async def __anext__(self):
         try:
-            return next(self._iter)
+            return copy.deepcopy(next(self._iter))
         except StopIteration:
             raise StopAsyncIteration
+
     async def to_list(self, length=None):
-        return list(self._data)
+        if isinstance(length, int) and length >= 0:
+            return copy.deepcopy(self._data[:length])
+        return copy.deepcopy(self._data)
+
     def __iter__(self):
         return iter(self._data)
+
 
 class InMemoryCollection:
     def __init__(self):
@@ -115,6 +138,10 @@ class InMemoryCollection:
 
     def _matches(self, doc, filt):
         for k, v in filt.items():
+            if k == "$or" and isinstance(v, list):
+                if not any(self._matches(doc, sub) for sub in v if isinstance(sub, dict)):
+                    return False
+                continue
             if isinstance(v, dict):
                 val = doc.get(k)
                 if "$gt" in v:
@@ -129,14 +156,32 @@ class InMemoryCollection:
                 if "$lte" in v:
                     if not isinstance(val, (int, float)) or not (val <= v["$lte"]):
                         return False
+                if "$ne" in v:
+                    if val == v["$ne"]:
+                        return False
+                if "$exists" in v:
+                    exists = k in doc
+                    if bool(v["$exists"]) != exists:
+                        return False
                 if "$in" in v:
                     if val not in v["$in"]:
                         return False
                 if "$regex" in v:
                     if not isinstance(val, str):
                         return False
-                    flags = re.IGNORECASE if "i" in str(v.get("$options", "")) else 0
-                    if not re.search(v["$regex"], val, flags):
+                    pattern = v["$regex"]
+                    try:
+                        if isinstance(pattern, re.Pattern):
+                            flags = pattern.flags
+                            if "i" in str(v.get("$options", "")):
+                                flags |= re.IGNORECASE
+                            if not re.search(pattern.pattern, val, flags):
+                                return False
+                        else:
+                            flags = re.IGNORECASE if "i" in str(v.get("$options", "")) else 0
+                            if not re.search(pattern, val, flags):
+                                return False
+                    except re.error:
                         return False
             elif doc.get(k) != v:
                 return False
@@ -146,21 +191,26 @@ class InMemoryCollection:
         filt = filt or {}
         for d in self._data:
             if self._matches(d, filt):
-                return AwaitableDict(dict(d))
+                return AwaitableDict(copy.deepcopy(d))
         return AwaitableNone()
 
     def find(self, filt=None):
         filt = filt or {}
-        matched = [dict(d) for d in self._data if self._matches(d, filt)]
+        matched = [copy.deepcopy(d) for d in self._data if self._matches(d, filt)]
         return InMemoryCursor(matched)
 
+    def count_documents(self, filt=None):
+        filt = filt or {}
+        cnt = sum(1 for d in self._data if self._matches(d, filt))
+        return AwaitableResult(cnt)
+
     def insert_one(self, doc):
-        self._data.append(dict(doc))
+        self._data.append(copy.deepcopy(doc))
         return AwaitableResult(True)
 
     def _apply_update(self, doc, update):
         if "$set" in update:
-            doc.update(update["$set"])
+            doc.update(copy.deepcopy(update["$set"]))
         if "$inc" in update:
             for k, delta in update["$inc"].items():
                 doc[k] = (doc.get(k, 0) or 0) + delta
@@ -172,20 +222,25 @@ class InMemoryCollection:
                 items = val.get("$each", [val]) if isinstance(val, dict) and "$each" in val else [val]
                 for item in items:
                     if item not in cur:
-                        cur.append(item)
+                        cur.append(copy.deepcopy(item))
                 doc[k] = cur
+        if "$pull" in update:
+            for k, val in update["$pull"].items():
+                cur = doc.get(k)
+                if isinstance(cur, list):
+                    doc[k] = [x for x in cur if x != val]
         if "$push" in update:
             for k, val in update["$push"].items():
                 cur = doc.get(k)
                 if not isinstance(cur, list):
                     cur = []
                 if isinstance(val, dict) and "$each" in val:
-                    cur.extend(val["$each"])
+                    cur.extend(copy.deepcopy(val["$each"]))
                     sl = val.get("$slice")
                     if isinstance(sl, int) and sl < 0:
                         cur = cur[sl:]
                 else:
-                    cur.append(val)
+                    cur.append(copy.deepcopy(val))
                 doc[k] = cur
 
     def update_one(self, filt, update, upsert=False):
@@ -197,15 +252,19 @@ class InMemoryCollection:
                 if is_ops:
                     self._apply_update(d, update)
                 else:
-                    d.update(update)
+                    d.update(copy.deepcopy(update))
                 found = True
                 break
         if not found and upsert:
-            new_doc = dict(filt)
+            new_doc = {
+                k: copy.deepcopy(v)
+                for k, v in filt.items()
+                if not k.startswith("$") and not isinstance(v, dict)
+            }
             if is_ops:
                 self._apply_update(new_doc, update)
             else:
-                new_doc.update(update)
+                new_doc.update(copy.deepcopy(update))
             self._data.append(new_doc)
         return AwaitableResult(True)
 
@@ -284,29 +343,30 @@ _boot_ = time.time()
 def sudo():
     global SUDOERS
     OWNER = config.OWNER_ID
-    SUDOERS.add(OWNER)
+    if isinstance(OWNER, int) and OWNER > 0:
+        SUDOERS.add(OWNER)
     try:
         sudoersdb = mongodb.sudoers
         res = sudoersdb.find_one({"sudo": "sudo"})
-        sudoers = res.get("sudoers", []) if isinstance(res, dict) else []
-        if OWNER not in sudoers:
+        sudoers = list(res.get("sudoers", [])) if isinstance(res, dict) else []
+        if isinstance(OWNER, int) and OWNER > 0 and OWNER not in sudoers:
             sudoers.append(OWNER)
             upd = sudoersdb.update_one(
                 {"sudo": "sudo"},
                 {"$set": {"sudoers": sudoers}},
                 upsert=True,
             )
-            # If async coroutine is returned by in-memory mock, schedule or ignore in sync init
             if asyncio.iscoroutine(upd):
                 try:
-                    asyncio.get_event_loop().create_task(upd)
-                except Exception:
-                    pass
+                    asyncio.get_running_loop().create_task(upd)
+                except RuntimeError:
+                    upd.close()
         for x in sudoers:
-            SUDOERS.add(x)
-        print(f"Sudoers Loaded ({len(SUDOERS)} members).")
+            if isinstance(x, int) and x > 0:
+                SUDOERS.add(x)
+        LOGGER.info(f"Sudoers Loaded ({len(SUDOERS)} members).")
     except Exception as e:
-        print(f"Sudoers loaded (Owner only: {e})")
+        LOGGER.info(f"Sudoers loaded (Owner only: {e})")
 
 cloneownerdb = db.clone_owners
 
@@ -351,7 +411,7 @@ async def get_idclone_owner(clone_id):
     return None
 
     
-class nexichat(Client):
+class VIPClient(Client):
     def __init__(self):
         try:
             _loop = asyncio.get_event_loop()
@@ -374,28 +434,33 @@ class nexichat(Client):
     async def start(self):
         await super().start()
         self.id = self.me.id
-        self.name = self.me.first_name + " " + (self.me.last_name or "")
+        self.name = " ".join(filter(None, [self.me.first_name, self.me.last_name]))
         self.username = self.me.username
         self.mention = self.me.mention
-        
-    async def stop(self):
-        await super().stop()
+        return self
+
+    async def stop(self, *args, **kwargs):
+        await super().stop(*args, **kwargs)
+
 
 def get_readable_time(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds == 0:
+        return "0s"
     count = 0
     ping_time = ""
     time_list = []
     time_suffix_list = ["s", "m", "h", "days"]
-    while count < 4:
+    while count < 3:
         count += 1
-        if count < 3:
-            remainder, result = divmod(seconds, 60)
-        else:
-            remainder, result = divmod(seconds, 24)
+        divisor = 60 if count < 3 else 24
+        remainder, result = divmod(seconds, divisor)
         if seconds == 0 and remainder == 0:
             break
         time_list.append(int(result))
         seconds = int(remainder)
+    if seconds > 0:
+        time_list.append(int(seconds))
     for i in range(len(time_list)):
         time_list[i] = str(time_list[i]) + time_suffix_list[i]
     if len(time_list) == 4:
@@ -403,6 +468,7 @@ def get_readable_time(seconds: int) -> str:
     time_list.reverse()
     ping_time += ":".join(time_list)
     return ping_time
-    
+
+
 sudo()
-nexichat = nexichat()
+nexichat = VIPClient()

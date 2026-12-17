@@ -29,8 +29,13 @@ from pyrogram.types import InlineKeyboardMarkup, Message
 
 from config import OWNER_USERNAME
 from nexichat import _boot_, get_readable_time
-from nexichat.database.chats import add_served_chat
-from nexichat.database.users import add_served_user
+from nexichat.core.tg_compat import (
+    clean_handle,
+    is_userbot_me,
+    safe_edit_text,
+    safe_get_me,
+    safe_reply_text,
+)
 from nexichat.database.clonestats import add_served_cuser, add_served_cchat
 from nexichat.mplugin.helpers import PNG_BTN
 
@@ -70,14 +75,13 @@ async def bot_sys_stats():
 @Client.on_message(filters.command("ping"))
 async def ping(client: Client, message: Message):
     start = datetime.now()
-    try:
-        bot_me = await client.get_me()
-    except Exception:
-        bot_me = getattr(client, "me", None)
+    bot_me = await safe_get_me(client)
     ms = round((datetime.now() - start).total_seconds() * 1000, 2)
-    bot_id = getattr(bot_me, "id", 0)
+    bot_id = getattr(bot_me, "id", None)
+    is_ub = is_userbot_me(bot_me)
     UP, CPU, RAM, DISK = await bot_sys_stats()
     is_photo = False
+    resp_msg = None
     try:
         resp_msg = await message.reply_photo(
             photo=random.choice(IMG),
@@ -85,7 +89,9 @@ async def ping(client: Client, message: Message):
         )
         is_photo = True
     except Exception:
-        resp_msg = await message.reply_text("ᴘɪɴɢɪɴɢ...")
+        resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
+
+    owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
     caption_text = (
         f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
         f"ᴠ2.0\n\n"
@@ -95,29 +101,33 @@ async def ping(client: Client, message: Message):
         f"• **ʀᴀᴍ:** {RAM}\n"
         f"• **ᴅɪsᴋ:** {DISK}\n"
         f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
-        f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{OWNER_USERNAME}) 💖"
+        f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
     )
-    if is_photo:
+    markup = None if is_ub else InlineKeyboardMarkup(PNG_BTN)
+
+    if is_photo and resp_msg:
         try:
             await resp_msg.edit_caption(
                 caption=caption_text,
-                reply_markup=InlineKeyboardMarkup(PNG_BTN),
+                reply_markup=markup,
             )
         except Exception:
-            await message.reply_text(caption_text, reply_markup=InlineKeyboardMarkup(PNG_BTN))
+            await safe_reply_text(message, caption_text, reply_markup=markup, disable_web_page_preview=True)
+    elif resp_msg:
+        await safe_edit_text(
+            resp_msg,
+            caption_text,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+            fallback_message=message,
+        )
     else:
-        try:
-            await resp_msg.edit_text(
-                text=caption_text,
-                reply_markup=InlineKeyboardMarkup(PNG_BTN),
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            await message.reply_text(caption_text, reply_markup=InlineKeyboardMarkup(PNG_BTN))
-    if message.chat.type == ChatType.PRIVATE:
-        if message.from_user:
-            await add_served_cuser(bot_id, message.from_user.id)
-            await add_served_user(message.from_user.id)
-    else:
-        await add_served_cchat(bot_id, message.chat.id)
-        await add_served_chat(message.chat.id)
+        await safe_reply_text(message, caption_text, reply_markup=markup, disable_web_page_preview=True)
+
+    if bot_id is not None:
+        log_client = None if is_ub else client
+        if message.chat.type == ChatType.PRIVATE:
+            if message.from_user:
+                await add_served_cuser(bot_id, message.from_user.id, client=log_client, user=message.from_user)
+        else:
+            await add_served_cchat(bot_id, message.chat.id, client=log_client, chat=message.chat)

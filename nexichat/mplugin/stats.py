@@ -1,10 +1,21 @@
 import time
 import logging
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import OWNER_ID, SUPPORT_GRP, INSTAGRAM, SNAPCHAT, OWNER_USERNAME
 from nexichat import _boot_, get_readable_time, SUDOERS
+from nexichat.core.tg_compat import (
+    clean_handle,
+    escape_code,
+    escape_md,
+    get_msg_arg,
+    is_userbot_me,
+    safe_get_me,
+    safe_get_user,
+    safe_reply_text,
+)
 from nexichat.database.clonestats import get_served_cchats, get_served_cusers
 from nexichat.database.chatbot import get_user_nickname
 from nexichat.mplugin.helpers import is_owner
@@ -14,10 +25,13 @@ logger = logging.getLogger(__name__)
 
 @Client.on_message(filters.command("stats"))
 async def stats(cli: Client, message: Message):
-    bot_id = (await cli.get_me()).id
+    bot_obj = await safe_get_me(cli)
+    if not bot_obj:
+        return
+    bot_id = bot_obj.id
     users = len(await get_served_cusers(bot_id))
     chats = len(await get_served_cchats(bot_id))
-    
+
     api_info = ""
     user_id = message.from_user.id if message.from_user else 0
     if await is_owner(bot_id, user_id) or user_id in SUDOERS or user_id == int(OWNER_ID):
@@ -33,11 +47,12 @@ async def stats(cli: Client, message: Message):
         except Exception:
             pass
 
-    bot_obj = await cli.get_me()
-    await message.reply_text(
-        f"📊 **{bot_obj.first_name or 'VIP REACTION'} sᴛᴀᴛs**\n\n"
+    bot_name = escape_md(getattr(bot_obj, "first_name", None) or "VIP REACTION")
+    await safe_reply_text(
+        message,
+        f"📊 **{bot_name} sᴛᴀᴛs**\n\n"
         f"• **ᴄʜᴀᴛs:** `{chats}`\n"
-        f"• **ᴜsᴇʀs:** `{users}`{api_info}"
+        f"• **ᴜsᴇʀs:** `{users}`{api_info}",
     )
 
 
@@ -55,28 +70,25 @@ async def getid(client: Client, message: Message):
         text = f"**ᴍᴇssᴀɢᴇ ɪᴅ:** `{message_id}`\n"
     text += f"**[ʏᴏᴜʀ ɪᴅ:](tg://user?id={your_id})** `{your_id}`\n"
 
-    if not getattr(message, "command", None):
-        message.command = (getattr(message, "text", "") or "").split()
+    arg = get_msg_arg(message)
+    if arg:
+        target_user = await safe_get_user(client, arg)
+        if not target_user:
+            return await safe_reply_text(message, "ᴛʜɪs ᴜsᴇʀ ᴅᴏᴇsɴ'ᴛ ᴇxɪsᴛ.", quote=True)
+        text += f"**[ᴜsᴇʀ ɪᴅ:](tg://user?id={target_user.id})** `{target_user.id}`\n"
 
-    if len(message.command) == 2:
-        try:
-            split = message.text.split(None, 1)[1].strip()
-            user_id = (await client.get_users(split)).id
-            text += f"**[ᴜsᴇʀ ɪᴅ:](tg://user?id={user_id})** `{user_id}`\n"
-        except Exception:
-            return await message.reply_text("ᴛʜɪs ᴜsᴇʀ ᴅᴏᴇsɴ'ᴛ ᴇxɪsᴛ.", quote=True)
-
-    chat_username = getattr(chat, "username", None)
+    chat_username = clean_handle(getattr(chat, "username", None))
     if chat_username:
         text += f"**[ᴄʜᴀᴛ ɪᴅ:](https://t.me/{chat_username})** `{chat.id}`\n\n"
     else:
         text += f"**ᴄʜᴀᴛ ɪᴅ :** `{chat.id}`\n\n"
 
     if (
-        not getattr(reply, "empty", True)
-        and not message.forward_from_chat
-        and not reply.sender_chat
-        and reply.from_user
+        reply
+        and not getattr(reply, "empty", False)
+        and not getattr(reply, "forward_from_chat", None)
+        and not getattr(reply, "sender_chat", None)
+        and getattr(reply, "from_user", None)
     ):
         reply_link = getattr(reply, "link", None)
         if reply_link:
@@ -85,18 +97,22 @@ async def getid(client: Client, message: Message):
             text += f"**ʀᴇᴘʟɪᴇᴅ ᴍᴇssᴀɢᴇ ɪᴅ:** `{reply.id}`\n"
         text += f"**[ʀᴇᴘʟɪᴇᴅ ᴜsᴇʀ ɪᴅ:](tg://user?id={reply.from_user.id})** `{reply.from_user.id}`\n\n"
 
-    if reply and reply.forward_from:
-        text += f"ᴛʜᴇ ғᴏʀᴡᴀʀᴅᴇᴅ ᴜsᴇʀ, {reply.forward_from.first_name}, ʜᴀs ᴀɴ ɪᴅ ᴏғ `{reply.forward_from.id}`\n\n"
+    if reply and getattr(reply, "forward_from", None):
+        fwd_name = escape_md(reply.forward_from.first_name)
+        text += f"ᴛʜᴇ ғᴏʀᴡᴀʀᴅᴇᴅ ᴜsᴇʀ, {fwd_name}, ʜᴀs ᴀɴ ɪᴅ ᴏғ `{reply.forward_from.id}`\n\n"
 
-    if reply and reply.forward_from_chat:
-        text += f"ᴛʜᴇ ғᴏʀᴡᴀʀᴅᴇᴅ ᴄʜᴀɴɴᴇʟ, {reply.forward_from_chat.title}, ʜᴀs ᴀɴ ɪᴅ ᴏғ `{reply.forward_from_chat.id}`\n\n"
+    if reply and getattr(reply, "forward_from_chat", None):
+        fwd_title = escape_md(reply.forward_from_chat.title)
+        text += f"ᴛʜᴇ ғᴏʀᴡᴀʀᴅᴇᴅ ᴄʜᴀɴɴᴇʟ, {fwd_title}, ʜᴀs ᴀɴ ɪᴅ ᴏғ `{reply.forward_from_chat.id}`\n\n"
 
-    if reply and reply.sender_chat:
+    if reply and getattr(reply, "sender_chat", None):
         text += f"ɪᴅ ᴏғ ᴛʜᴇ ʀᴇᴘʟɪᴇᴅ ᴄʜᴀᴛ/ᴄʜᴀɴɴᴇʟ, ɪs `{reply.sender_chat.id}`"
 
-    await message.reply_text(
+    await safe_reply_text(
+        message,
         text,
         disable_web_page_preview=True,
+        parse_mode=ParseMode.DEFAULT,
     )
 
 
@@ -105,37 +121,42 @@ async def user_profile(client: Client, message: Message):
     user = message.from_user
     if not user:
         return
-    
+
     uptime = get_readable_time(time.time() - _boot_)
-    bot_id = client.me.id if client.me else (await client.get_me()).id
-    is_owner_user = (user.id == int(OWNER_ID)) or await is_owner(bot_id, user.id)
+    bot_obj = await safe_get_me(client)
+    bot_id = getattr(bot_obj, "id", None)
+    is_ub = is_userbot_me(bot_obj)
+    is_owner_user = (user.id == int(OWNER_ID)) or (bot_id is not None and await is_owner(bot_id, user.id))
     role = "👑 ᴏᴡɴᴇʀ / ʙᴏss" if is_owner_user else "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ"
-    
-    nickname = await get_user_nickname(user.id)
-    nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{nickname}`\n" if nickname else ""
-    
+
+    nickname = await get_user_nickname(user.id, bot_id=bot_id)
+    nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{escape_code(nickname)}`\n" if nickname else ""
+    ig_handle = clean_handle(INSTAGRAM, "Instagram")
+    snap_handle = clean_handle(SNAPCHAT, "Snapchat")
+    owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
+
     text = f"""👑 **ᴜsᴇʀ ᴠɪᴘ ᴘʀᴏғɪʟᴇ**
 ᴠ2.0
 
 🌸 **ʜᴇʏ {user.mention}!**
 ʏᴏᴜʀ ᴏғғɪᴄɪᴀʟ ᴠɪᴘ ᴘʀᴏғɪʟᴇ ᴄᴀʀᴅ:
 
-• **ɴᴀᴍᴇ:** {user.first_name}
+• **ɴᴀᴍᴇ:** {escape_md(user.first_name)}
 • **ᴜsᴇʀ ɪᴅ:** `{user.id}`
-• **ᴜsᴇʀɴᴀᴍᴇ:** @{user.username if user.username else 'None'}
+• **ᴜsᴇʀɴᴀᴍᴇ:** @{clean_handle(user.username) if user.username else 'None'}
 {nick_str}• **sᴛᴀᴛᴜs:** {role}
-• **ᴅᴄ ɪᴅ:** `{user.dc_id or 'Unknown'}`
+• **ᴅᴄ ɪᴅ:** `{getattr(user, 'dc_id', None) or 'Unknown'}`
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** `{uptime}`
 
-👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 💖"""
-    btn = InlineKeyboardMarkup([
+👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"""
+    btn = None if is_ub else InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📷 ɪɴsᴛᴀɢʀᴀᴍ", url=f"https://instagram.com/{INSTAGRAM}"),
-            InlineKeyboardButton("👻 sɴᴀᴘᴄʜᴀᴛ", url=f"https://snapchat.com/add/{SNAPCHAT}"),
+            InlineKeyboardButton("📷 ɪɴsᴛᴀɢʀᴀᴍ", url=f"https://instagram.com/{ig_handle}"),
+            InlineKeyboardButton("👻 sɴᴀᴘᴄʜᴀᴛ", url=f"https://snapchat.com/add/{snap_handle}"),
         ],
         [
-            InlineKeyboardButton("👑 ᴄʀᴇᴀᴛᴏʀ", url=f"https://t.me/{OWNER_USERNAME}"),
+            InlineKeyboardButton("👑 ᴄʀᴇᴀᴛᴏʀ", url=f"https://t.me/{owner_handle}"),
             InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
         ]
     ])
-    await message.reply_text(text, reply_markup=btn, disable_web_page_preview=True)
+    await safe_reply_text(message, text, reply_markup=btn, disable_web_page_preview=True)
