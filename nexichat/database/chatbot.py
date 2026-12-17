@@ -23,6 +23,7 @@ Isme kya-kya save hota hai?
 
 import os
 import re
+import gc
 import time
 import json
 import urllib.request
@@ -62,6 +63,7 @@ afk_db = db.afk
 user_vivid_memory_db = db.user_vivid_memory
 api_usage_db = db.api_usage
 dm_history_db = db.dm_history
+tg_archive_db = db.tg_archive
 
 # In-memory caches for ultra-fast performance
 _replies_cache: List[Dict[str, Any]] = []
@@ -72,6 +74,9 @@ _afk_cache: Dict[Any, Dict[str, Any]] = {}
 _afk_miss_cache: Dict[Any, float] = {}
 _user_vivid_memory: Dict[Any, Dict[str, Any]] = {}
 _dm_history_cache: Dict[Any, List[Dict[str, Any]]] = {}
+_dm_tg_refs: Dict[Any, Dict[str, Any]] = {}
+_group_user_last_write: Dict[Any, float] = {}
+_last_group_turn: Dict[Any, Dict[str, Any]] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
@@ -467,6 +472,7 @@ async def ensure_database_indexes():
         from nexichat.database.users import usersdb
 
         await dm_history_db.create_index("user_id", background=True)
+        await tg_archive_db.create_index("user_id", background=True)
         await user_vivid_memory_db.create_index("user_id", background=True)
         await user_nicknames_db.create_index("user_id", background=True)
         await qa_cache_db.create_index("q", background=True)
@@ -1352,9 +1358,118 @@ async def save_dm_message(
             pass
 
 
-async def get_dm_history(user_id: int, limit: int = 20, bot_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+async def register_dm_telegram_ref(
+    user_id: int,
+    chat_target: Any,
+    msg_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Save lightweight pointer to uploaded #DM_CHAT message_id in Telegram DB channel."""
+    if not user_id or not chat_target or not isinstance(msg_id, int) or msg_id <= 0:
+        return
+    ckey = _scoped_key(user_id, bot_id)
+    entry = _dm_tg_refs.get(ckey) or {"chat_target": chat_target, "msg_ids": []}
+    entry["chat_target"] = chat_target
+    ids = [int(x) for x in entry.get("msg_ids", []) if isinstance(x, int)]
+    if msg_id not in ids:
+        ids.append(msg_id)
+    ids = ids[-10:]
+    entry["msg_ids"] = ids
+    _dm_tg_refs[ckey] = entry
+    if len(_dm_tg_refs) > 1500:
+        try:
+            _dm_tg_refs.pop(next(iter(_dm_tg_refs)), None)
+        except Exception:
+            pass
+    try:
+        await tg_archive_db.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {"$set": {"chat_target": str(chat_target), "msg_ids": ids, "updated_at": time.time()}},
+            upsert=True,
+        )
+    except Exception:
+        pass
+
+
+async def recall_dm_from_telegram_channel(
+    user_id: int,
+    *,
+    limit: int = 25,
+    bot_id: Optional[Any] = None,
+    client: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Pull archived #DM_CHAT transcripts directly from Telegram DB channel via get_messages(msg_ids)."""
+    if not user_id:
+        return []
+    ckey = _scoped_key(user_id, bot_id)
+    ref = _dm_tg_refs.get(ckey)
+    if not ref:
+        try:
+            doc = await tg_archive_db.find_one(_scoped_filter("user_id", user_id, bot_id))
+            if doc and doc.get("msg_ids"):
+                ref = {"chat_target": doc.get("chat_target"), "msg_ids": list(doc["msg_ids"])[-10:]}
+                _dm_tg_refs[ckey] = ref
+        except Exception:
+            ref = None
+    if not ref or not ref.get("chat_target") or not ref.get("msg_ids"):
+        return []
+
+    try:
+        from nexichat.database.telegram_db import fetch_telegram_messages_by_ids, parse_dm_chat_block
+        msgs = await fetch_telegram_messages_by_ids(ref["chat_target"], ref["msg_ids"], client=client)
+        recalled_turns: List[Dict[str, Any]] = []
+        seen = set()
+        topics_all: List[str] = []
+        facts_all: List[str] = []
+        last_summary = ""
+        user_name = "Friend"
+        for m in msgs:
+            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+            parsed = parse_dm_chat_block(txt)
+            if not parsed or parsed["user_id"] != int(user_id):
+                continue
+            if parsed.get("user_name"):
+                user_name = parsed["user_name"]
+            for t in parsed.get("topics") or []:
+                if t not in topics_all:
+                    topics_all.append(t)
+            for f in parsed.get("facts") or []:
+                if f not in facts_all:
+                    facts_all.append(f)
+            if parsed.get("summary"):
+                last_summary = parsed["summary"]
+            for turn in parsed.get("turns") or []:
+                pair = (turn.get("role"), turn.get("text"))
+                if pair not in seen:
+                    seen.add(pair)
+                    recalled_turns.append({"role": pair[0], "text": pair[1], "time": time.time()})
+        if recalled_turns:
+            _dm_history_cache[ckey] = recalled_turns[-100:]
+            await restore_dm_chat_from_telegram(
+                user_id,
+                user_name,
+                recalled_turns,
+                topics=topics_all,
+                facts=facts_all,
+                summary=last_summary,
+                bot_id=bot_id,
+            )
+            return _dm_history_cache[ckey][-limit:]
+    except Exception as e:
+        logger.debug(f"Telegram DM recall notice for {user_id}: {e}")
+    return []
+
+
+async def get_dm_history(
+    user_id: int,
+    limit: int = 20,
+    bot_id: Optional[Any] = None,
+    *,
+    client: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
     """
-    Fetch persistent DM conversation history for a user from in-memory cache or MongoDB.
+    Fetch persistent DM conversation history for a user from RAM, MongoDB, or Telegram DB Channel.
     Returns chronologically ordered list of conversation turns.
     """
     global _dm_history_cache
@@ -1372,6 +1487,11 @@ async def get_dm_history(user_id: int, limit: int = 20, bot_id: Optional[Any] = 
             return _dm_history_cache[ckey][-limit:]
     except Exception as e:
         logger.debug(f"Failed to fetch DM history from MongoDB: {e}")
+
+    # Recall archived turns directly from Telegram Database Channel (e.g. after RAM offload / fresh dyno)
+    recalled = await recall_dm_from_telegram_channel(user_id, limit=limit, bot_id=bot_id, client=client)
+    if recalled:
+        return recalled
 
     mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
     if mem and isinstance(mem.get("dialogue"), list) and mem["dialogue"]:
@@ -1723,6 +1843,223 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
         f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
     return context_str
+
+
+async def learn_user_from_group_message(
+    user_id: int,
+    text: str,
+    *,
+    user_name: str = "",
+    username: str = "",
+    bot_id: Optional[Any] = None,
+) -> None:
+    """
+    Passively update user profile (facts, topics, mood, name) across ALL group chats
+    (throttled per user) so Anshika remembers users even outside DM.
+    """
+    if not user_id or not text or len(text.split()) < 3:
+        return
+    ckey = _scoped_key(user_id, bot_id)
+    now = time.time()
+    if (now - _group_user_last_write.get(ckey, 0.0)) < 25.0:
+        return
+    _group_user_last_write[ckey] = now
+    if len(_group_user_last_write) > 1000:
+        try:
+            _group_user_last_write.pop(next(iter(_group_user_last_write)), None)
+        except Exception:
+            pass
+    await update_vivid_user_memory(
+        user_id,
+        "user",
+        text,
+        user_name=user_name,
+        username=username,
+        bot_id=bot_id,
+    )
+
+
+async def record_group_observation(
+    chat_id: int,
+    user_id: int,
+    text: str,
+    *,
+    user_name: str = "",
+    username: str = "",
+    bot_id: Any = 0,
+    reply_to_user_id: Optional[int] = None,
+    reply_to_is_bot: bool = False,
+    reply_to_text: str = "",
+    client: Optional[Any] = None,
+    allow_learn: bool = True,
+    abusive_check: Optional[Any] = None,
+) -> None:
+    """
+    Learn from ALL group chats cleanly:
+    1. Passively builds vivid user profile (facts, topics, mood) for every speaker.
+    2. Learns girl-appropriate chat pairs BOTH on quote-replies AND on consecutive
+       human-to-human replies within 35 seconds (even without Telegram quoting).
+    """
+    if not chat_id or not user_id or not text:
+        return
+    clean_t = text.strip()
+    if not clean_t or clean_t.startswith(("/", "!", ".")):
+        return
+
+    # Remember every group speaker even when bot does not reply directly
+    if allow_learn:
+        try:
+            await learn_user_from_group_message(
+                user_id,
+                clean_t,
+                user_name=user_name,
+                username=username,
+                bot_id=bot_id or None,
+            )
+        except Exception:
+            pass
+
+    gkey = (bot_id or 0, chat_id)
+    now = time.time()
+    prev_turn = _last_group_turn.get(gkey)
+    prompt_t = ""
+
+    if allow_learn:
+        if reply_to_text and reply_to_user_id and not reply_to_is_bot and reply_to_user_id not in (bot_id, user_id):
+            prompt_t = reply_to_text.strip()
+        elif (
+            prev_turn
+            and prev_turn.get("user_id") not in (None, user_id, bot_id)
+            and (now - float(prev_turn.get("ts", 0.0))) <= 35.0
+        ):
+            prompt_t = str(prev_turn.get("text") or "").strip()
+
+        if (
+            prompt_t
+            and len(prompt_t.split()) >= 2
+            and 3 <= len(prompt_t) <= 200
+            and 3 <= len(clean_t) <= 300
+        ):
+            p_bad = bool(abusive_check and abusive_check(prompt_t))
+            r_bad = bool(abusive_check and abusive_check(clean_t))
+            if (
+                not p_bad
+                and not r_bad
+                and is_quality_db_reply(prompt_t, clean_t, "text", require_girl_persona=True)
+            ):
+                try:
+                    await save_chat_reply(prompt_t, "text", clean_t, client=client, source="group")
+                except Exception:
+                    pass
+
+    if len(_last_group_turn) > 300 and gkey not in _last_group_turn:
+        try:
+            _last_group_turn.pop(next(iter(_last_group_turn)), None)
+        except Exception:
+            pass
+    _last_group_turn[gkey] = {"user_id": user_id, "text": clean_t[:220], "ts": now}
+
+
+async def offload_ram_to_telegram(
+    client: Optional[Any] = None,
+    *,
+    idle_seconds: int = 900,
+    shrink_caches: bool = False,
+    upload_snapshot: bool = False,
+) -> Dict[str, Any]:
+    """
+    Upload buffered/cold chat memory to Telegram DB channel and free Koyeb RAM:
+    1. Flushes all pending DM transcripts to Telegram Channel.
+    2. Evicts idle user history & profile caches from RAM (keeping lightweight Telegram msg_id pointers).
+    3. When shrink_caches=True, optionally uploads a compressed .json.gz snapshot to Telegram and trims
+       in-memory _replies_cache / _qa_cache down to top 500 hot items, then runs gc.collect().
+    """
+    global _replies_cache, _qa_cache, _qa_priority
+
+    from nexichat.database.telegram_db import flush_all_dm_chat_uploads, upload_memory_snapshot_to_telegram
+
+    try:
+        await flush_all_dm_chat_uploads()
+    except Exception:
+        pass
+
+    now = time.time()
+    evicted_users = 0
+    snapshot_uploaded = False
+
+    # Evict idle users from _dm_history_cache & _user_vivid_memory
+    for ckey in list(_dm_history_cache.keys()):
+        turns = _dm_history_cache.get(ckey) or []
+        last_t = float(turns[-1].get("time", 0.0)) if turns else 0.0
+        if (now - last_t) >= idle_seconds:
+            _dm_history_cache.pop(ckey, None)
+            _conversation_context.pop(ckey, None)
+            evicted_users += 1
+
+    for ckey in list(_user_vivid_memory.keys()):
+        mem = _user_vivid_memory.get(ckey) or {}
+        last_t = float(mem.get("last_seen", 0.0))
+        if (now - last_t) >= idle_seconds:
+            _user_vivid_memory.pop(ckey, None)
+
+    for ckey in list(_conversation_context.keys()):
+        turns = _conversation_context.get(ckey) or []
+        last_t = float(turns[-1].get("time", 0.0)) if turns else 0.0
+        if (now - last_t) >= min(idle_seconds, 300):
+            _conversation_context.pop(ckey, None)
+
+    # Clear ephemeral miss/feedback caches
+    for mk in list(_afk_miss_cache.keys()):
+        if (now - _afk_miss_cache.get(mk, 0.0)) >= 60:
+            _afk_miss_cache.pop(mk, None)
+    for fk in list(_last_db_reply_used.keys()):
+        entry = _last_db_reply_used.get(fk)
+        if not entry or (now - entry[2]) >= 300:
+            _last_db_reply_used.pop(fk, None)
+
+    replies_before = len(_replies_cache)
+    qa_before = len(_qa_cache)
+
+    if upload_snapshot and (_replies_cache or _qa_cache):
+        snap_payload = {
+            "replies": _replies_cache[:2500],
+            "qa": _qa_cache,
+            "profiles": [
+                {
+                    "user_id": v.get("user_id"),
+                    "name": v.get("name"),
+                    "topics": v.get("topics", []),
+                    "facts": v.get("facts", []),
+                    "last_seen": v.get("last_seen", 0),
+                }
+                for v in list(_user_vivid_memory.values())[:300]
+            ],
+        }
+        ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
+        snapshot_uploaded = ref is not None
+
+    if shrink_caches:
+        if len(_replies_cache) > 500:
+            _replies_cache.sort(key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))), reverse=True)
+            _replies_cache = _replies_cache[:500]
+        if len(_qa_cache) > 500:
+            sorted_q = sorted(
+                _qa_cache.items(),
+                key=lambda kv: _qa_priority.get(kv[0], 1),
+                reverse=True,
+            )[:500]
+            _qa_cache = dict(sorted_q)
+            _qa_priority = {k: _qa_priority.get(k, 1) for k in _qa_cache}
+
+    gc.collect()
+    return {
+        "evicted_users": evicted_users,
+        "replies_before": replies_before,
+        "replies_after": len(_replies_cache),
+        "qa_before": qa_before,
+        "qa_after": len(_qa_cache),
+        "snapshot_uploaded": snapshot_uploaded,
+    }
 
 
 async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):

@@ -233,10 +233,34 @@ async def check_and_alert_storage(client: Client):
     if (now - _last_clean_time) > 1800:
         clean_cache(max_age_seconds=1200)
         _last_clean_time = now
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            await offload_ram_to_telegram(client, idle_seconds=1200, shrink_caches=False, upload_snapshot=False)
+        except Exception as e:
+            logger.debug(f"Periodic RAM offload notice: {e}")
 
     disk = get_disk_stats()
     ram = get_ram_stats()
     cache_files, cache_mb = get_cache_size()
+
+    # Auto offload idle RAM to Telegram DB when Koyeb RAM rises >= 60%
+    if ram["percent"] >= 60.0:
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            high_ram = ram["percent"] >= 75.0
+            offload_res = await offload_ram_to_telegram(
+                client,
+                idle_seconds=180 if high_ram else 600,
+                shrink_caches=high_ram,
+                upload_snapshot=high_ram,
+            )
+            if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded"):
+                logger.info(
+                    f"Koyeb RAM Watchdog ({ram['percent']}%): offloaded {offload_res.get('evicted_users', 0)} idle user sessions to Telegram DB."
+                )
+            ram = get_ram_stats()
+        except Exception as e:
+            logger.debug(f"High-RAM Telegram offload notice: {e}")
 
     status_icon = "🟢 Healthy"
     if disk["percent"] >= 90 or ram["percent"] >= 90:
@@ -301,8 +325,15 @@ async def check_and_alert_storage(client: Client):
     crit_threshold = float(getattr(config, "STORAGE_THRESHOLD", 90))
     if disk["percent"] >= crit_threshold or ram["percent"] >= crit_threshold:
         deleted, freed = clean_cache(max_age_seconds=0)
+        evicted_n = 0
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            off_res = await offload_ram_to_telegram(client, idle_seconds=60, shrink_caches=True, upload_snapshot=True)
+            evicted_n = int(off_res.get("evicted_users", 0))
+        except Exception:
+            pass
         gc.collect()
-        if deleted > 0 or freed > 0:
+        if deleted > 0 or freed > 0 or evicted_n > 0:
             logger.info(f"High Resource Sentinel (>{crit_threshold}%): Auto-cleaned {deleted} files ({freed} MB).")
             # Debounce alert: At most once per 2 hours to prevent alert spamming
             if (now - _last_auto_clean_report_time) >= 7200:
@@ -463,12 +494,22 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     action_text = ""
     if query.data == "sentinel_clean_cache":
         deleted, freed = await asyncio.to_thread(clean_cache, 0)
-        action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed)!\nPython RAM released via gc.collect().\n🛡️ All learned data safe in Telegram DB!"
-        await query.answer(f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)
+        off_res = {}
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=False)
+        except Exception:
+            pass
+        evicted_n = int(off_res.get("evicted_users", 0))
+        action_text = (
+            f"🧹 Cleaned {deleted} cache files ({freed} MB freed) & offloaded {evicted_n} idle RAM sessions!\n"
+            f"🛡️ All learned data & DM transcripts safe in Telegram DB!"
+        )
+        await query.answer(f"Cleaned {deleted} files & freed {evicted_n} RAM sessions!", show_alert=True)
     elif query.data == "sentinel_info_clean":
         info_msg = (
-            "ℹ️ Temp .mp3/.jpg files in cache/ and unused Python RAM are cleaned.\n\n"
-            "🛡️ All learned chats & Q&A in MongoDB/Telegram DB stay 100% safe!"
+            "ℹ️ Temp .mp3/.jpg files in cache/ and idle user RAM sessions are uploaded to Telegram DB and freed cleanly.\n\n"
+            "🛡️ All learned chats & Q&A stay 100% safe in Telegram DB & MongoDB!"
         )
         return await query.answer(info_msg, show_alert=True)
     elif query.data == "sentinel_refresh":

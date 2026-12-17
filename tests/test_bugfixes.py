@@ -932,6 +932,109 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_telegram_cold_offload_direct_recall_all_chat_learning_and_offline_memory(self):
+        import time
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+
+        uid = 2233445566
+        archived_posts = {}
+        uploaded_docs = []
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 9000 + len(archived_posts) + 1
+            msg = MagicMock(id=mid, text=text, caption=None)
+            archived_posts[mid] = msg
+            return msg
+
+        async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
+            uploaded_docs.append((chat_id, caption, getattr(document, "name", "")))
+            return MagicMock(id=9900 + len(uploaded_docs))
+
+        async def fake_get_msgs(chat_id, message_ids=None, **kwargs):
+            ids = message_ids if isinstance(message_ids, list) else [message_ids]
+            return [archived_posts.get(i) for i in ids if i in archived_posts]
+
+        mock_bot = MagicMock(is_connected=True)
+        mock_bot.send_message = AsyncMock(side_effect=fake_send_msg)
+        mock_bot.send_document = AsyncMock(side_effect=fake_send_doc)
+        mock_bot.get_messages = AsyncMock(side_effect=fake_get_msgs)
+
+        async def run():
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            cb._dm_tg_refs.pop(uid, None)
+            cb.tg_archive_db._data.clear()
+            tg_db._DM_UPLOAD_BUFFERS.clear()
+            tg_db._DM_UPLOAD_TIMERS.clear()
+
+            with patch("nexichat.nexichat", mock_bot):
+                # 1. Chat uploads to Telegram DB & indexes exact msg_id
+                await cb.update_vivid_user_memory(uid, "user", "mera naam Vikram hai mai coding aur python karta hu", user_name="Vikram")
+                await cb.save_dm_message(uid, "user", "mera naam Vikram hai mai coding aur python karta hu", user_name="Vikram", client=mock_bot, upload_to_channel=True)
+                await cb.save_dm_message(uid, "anshika", "wah Vikram python badhiya hai", user_name="Vikram", client=mock_bot, upload_to_channel=True)
+
+                # Make user appear idle in RAM (>10 min old) & preload replies cache > 500
+                cb._dm_history_cache[uid][-1]["time"] = time.time() - 900
+                cb._user_vivid_memory[uid]["last_seen"] = time.time() - 18000  # 5 hours ago
+                cb._replies_cache.clear()
+                cb._cache_loaded = True
+                for i in range(600):
+                    cb._replies_cache.append({"word": f"k{i}", "type": "text", "content": f"valid reply number {i}", "priority": 1, "source": "group"})
+
+                # Offload Koyeb RAM -> Telegram Channel (flushes DM, uploads snapshot, shrinks RAM)
+                res = await cb.offload_ram_to_telegram(mock_bot, idle_seconds=300, shrink_caches=True, upload_snapshot=True)
+                self.assertGreaterEqual(res["evicted_users"], 1)
+                self.assertEqual(res["replies_after"], 500)
+                self.assertTrue(res["snapshot_uploaded"])
+                self.assertTrue(uploaded_docs)
+                self.assertNotIn(uid, cb._dm_history_cache)
+
+                # Even with Mongo dm_history_db empty, get_dm_history recalls directly from Telegram DB msg_ids!
+                cb.dm_history_db._data.clear()
+                recalled = await cb.get_dm_history(uid, limit=10, client=mock_bot)
+                self.assertEqual(len(recalled), 2)
+                self.assertIn("Vikram", recalled[0]["text"])
+                mock_bot.get_messages.assert_awaited()
+
+                # 2. All-chat passive group learning WITHOUT quote-reply
+                cb._group_user_last_write.clear()
+                cb._last_group_turn.clear()
+                await cb.record_group_observation(
+                    chat_id=-10088,
+                    user_id=301,
+                    text="aaj mausam kaisa hai dosto",
+                    user_name="Asha",
+                    bot_id=1,
+                    allow_learn=True,
+                )
+                await cb.record_group_observation(
+                    chat_id=-10088,
+                    user_id=302,
+                    text="yahan toh thandi hawa chal rahi",
+                    user_name="Neha",
+                    bot_id=1,
+                    allow_learn=True,
+                )
+                learned_grp = await cb.get_chat_reply("aaj mausam kaisa hai dosto")
+                self.assertIsNotNone(learned_grp)
+                self.assertEqual(learned_grp["content"], "yahan toh thandi hawa chal rahi")
+
+                # 3. Offline mode uses remembered profile + returning friend gap greeting
+                with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    name_ans = await ai.generate_conversational_response("mera naam kya hai", "Vikram", user_id=uid, client=mock_bot)
+                    self.assertIn("Vikram", name_ans)
+
+                    cb._user_vivid_memory[uid]["last_seen"] = time.time() - 18000
+                    ret_hi = await ai.generate_conversational_response("hii", "Vikram", user_id=uid, client=mock_bot)
+                    self.assertIn("coding", ret_hi.lower())
+
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

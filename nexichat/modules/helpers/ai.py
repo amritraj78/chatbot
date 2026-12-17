@@ -48,6 +48,7 @@ from nexichat.database.chatbot import (
     clear_dm_history,
     update_vivid_user_memory,
     format_vivid_user_context,
+    get_vivid_user_memory,
     clear_vivid_user_memory,
     evaluate_pending_db_feedback,
     mark_db_reply_used,
@@ -691,13 +692,45 @@ def _generate_smart_offline_reply(
     user_name: str,
     user_context: Optional[List[Dict[str, str]]] = None,
     exclude_replies: Optional[List[str]] = None,
+    *,
+    vivid_mem: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
-    Context-, time-, and anti-repeat-aware offline Hinglish conversational brain
+    Context-, memory-, time-, and anti-repeat-aware offline Hinglish conversational brain
     used when DB cache misses or AI providers are unavailable.
     """
+    import time as _time
     norm_text = normalize_hinglish(cleaned_text)
     words = norm_text.split()
+
+    mem_name = (vivid_mem.get("name") if vivid_mem else None) or user_name or "Friend"
+    mem_topics = list(vivid_mem.get("topics") or []) if vivid_mem else []
+    mem_facts = list(vivid_mem.get("facts") or []) if vivid_mem else []
+    last_seen = float(vivid_mem.get("last_seen", 0.0) or 0.0) if vivid_mem else 0.0
+
+    # 0. Personal memory recall in offline mode ('mera naam kya hai', 'bhool gayi kya', 'kya bataya tha')
+    if vivid_mem:
+        if re.search(r"\b(mera\s+naam\s+kya|my\s+name|naam\s+batao?|pehc?h?ana|jaanti\s+ho)\b", norm_text):
+            if mem_name and mem_name.lower() != "friend":
+                if mem_topics:
+                    return f"haan {mem_name} yaad ho ap {mem_topics[0]} pe baat hoti hai hamari"
+                return f"haan {mem_name} bilkul yaad ho ap"
+        if re.search(r"\b(bhool\s+gayi|yaad\s+hu|kya\s+bataya\s+tha|mere\s+bare\s+me)\b", norm_text):
+            if mem_facts:
+                return f"nhi bhooli hu {mem_name} || apka wo {mem_facts[-1]} yaad hai mujhe"
+            if mem_topics:
+                return f"yaad ho yrr {mem_topics[0]} ki baat karte the na pehle"
+        # Returning friend greeting after > 4 hours gap
+        if (
+            last_seen > 0
+            and (_time.time() - last_seen) > 14400
+            and re.match(r"^(hello|hi|hey|heyy|hii+|namaste|good\s+morning|good\s+evening)$", norm_text)
+        ):
+            topic_hint = mem_topics[0] if mem_topics else ""
+            if topic_hint == "studies":
+                return f"hii {mem_name if mem_name != 'Friend' else ''} kaise ho padhai kaisi chal rahi ab".strip()
+            if topic_hint:
+                return f"hii wapas aa gaye kaise ho ap aur {topic_hint} kaisa chal raha"
 
     # 1. Context continuation for ultra-short follow-ups ('haan', 'hmm', 'acha', 'kyu', 'what', 'kuch nhi')
     last_bot = ""
@@ -1846,15 +1879,24 @@ async def generate_conversational_response(
         and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
     )
 
-    # Load persistent DM dialogue history & returning-user analysis upfront so context guides routing
+    # Load persistent DM dialogue history (RAM -> MongoDB -> Telegram DB Channel) & returning-user analysis
+    vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id) if user_id else {}
     vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
-    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id) if user_id else []
+    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
         str(t.get("text") or "").strip()
         for t in (user_context or [])[-8:]
         if t.get("role") != "user" and t.get("text")
     ]
+    if vivid_mem and vivid_mem.get("last_seen"):
+        import time as _t
+        gap_hrs = (_t.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) / 3600.0
+        if gap_hrs >= 4.0 and vivid_mem.get("last_summary"):
+            vivid_context = (
+                f"{vivid_context}\n[Returning after {int(gap_hrs)} hours — greet them warmly while connecting naturally "
+                f"to their previous chat: '{vivid_mem['last_summary'][:90]}'.]"
+            )
 
     if is_userbot:
         if re.search(r"\b(owner|creator|boss|admin|kisne banaya|who made you|developer)\b", cleaned):
@@ -1893,7 +1935,7 @@ async def generate_conversational_response(
             return await _finalize("mera naam Anshika hai Chamoli se hu")
         if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
             return await _finalize("support group ka link /help me mil jayega")
-        if not has_active_chat and re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
+        if not has_active_chat and not vivid_mem and re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
             return await _finalize(random.choice([
                 "hii kaise ho ap",
                 "heyy bolo kya haal hai",
@@ -1918,7 +1960,9 @@ async def generate_conversational_response(
         except Exception:
             pass
 
-        smart_offline = _generate_smart_offline_reply(cleaned, user_name, user_context, recent_bot_replies)
+        smart_offline = _generate_smart_offline_reply(
+            cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+        )
         if smart_offline:
             return await _finalize(smart_offline)
 
@@ -2040,7 +2084,9 @@ async def generate_conversational_response(
             pass
 
     # 8. Context- & anti-repeat-aware Offline Natural Hinglish Brain + Core Knowledge Base
-    smart_offline = _generate_smart_offline_reply(cleaned, user_name, user_context, recent_bot_replies)
+    smart_offline = _generate_smart_offline_reply(
+        cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+    )
     if smart_offline:
         return await _finalize(smart_offline)
 

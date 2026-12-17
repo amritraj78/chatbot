@@ -64,6 +64,7 @@ from nexichat.database.chatbot import (
     format_mode_dashboard,
     is_quality_db_reply,
     purge_low_quality_db_entries,
+    record_group_observation,
     save_chat_reply,
     save_sticker,
     detect_sticker_mood,
@@ -734,20 +735,29 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
         return
 
-    # Passive self-learning for human-to-human conversations in groups (skip for userbots)
-    if not is_private and message.reply_to_message and message.reply_to_message.from_user:
-        replied_u = message.reply_to_message.from_user
-        if not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
-            if not is_userbot:
-                prompt_t = get_msg_text(message.reply_to_message).strip()
-                reply_t = get_msg_text(message).strip()
-                if prompt_t and reply_t and len(prompt_t.split()) >= 2 and 3 <= len(prompt_t) <= 200 and 3 <= len(reply_t) <= 300:
-                    if (
-                        not is_abusive(prompt_t)
-                        and not is_abusive(reply_t)
-                        and is_quality_db_reply(prompt_t, reply_t, "text", require_girl_persona=True)
-                    ):
-                        track_task(save_chat_reply(prompt_t, "text", reply_t, client=client, source="group"))
+    # Passive self-learning across ALL group chats (skip central DB leaks on third-party userbots)
+    if not is_private:
+        replied_msg = getattr(message, "reply_to_message", None)
+        replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
+        if raw_text.strip() and not is_userbot:
+            track_task(
+                record_group_observation(
+                    chat_id,
+                    user_id,
+                    raw_text,
+                    user_name=message.from_user.first_name or "Friend",
+                    username=getattr(message.from_user, "username", "") or "",
+                    bot_id=bot_id,
+                    reply_to_user_id=getattr(replied_u, "id", None),
+                    reply_to_is_bot=bool(getattr(replied_u, "is_bot", False)),
+                    reply_to_text=get_msg_text(replied_msg) if replied_msg else "",
+                    client=client,
+                    allow_learn=True,
+                    abusive_check=is_abusive,
+                ),
+                name="clone_passive_obs",
+            )
+        if replied_u and not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
                 return
 

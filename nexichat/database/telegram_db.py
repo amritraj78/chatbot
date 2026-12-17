@@ -25,6 +25,9 @@ Telegram Database kyu use karte hain?
 """
 
 import re
+import io
+import gzip
+import json
 import logging
 import asyncio
 from datetime import datetime
@@ -85,6 +88,52 @@ def get_db_chats() -> List[str]:
     return clean_targets
 
 
+async def _dispatch_to_chat_ref(
+    client: Client,
+    chat_target: Any,
+    text: Optional[str] = None,
+    sticker_file_id: Optional[str] = None,
+    allow_text_only_if_sticker_fails: bool = False,
+) -> Optional[Tuple[Any, int]]:
+    """Dispatch text or sticker to a target chat and return (chat_target, message_id) on success."""
+    sent_id = 0
+    delivered = False
+    try:
+        if sticker_file_id:
+            try:
+                sent_stk = await client.send_sticker(chat_target, sticker_file_id)
+                sid = getattr(sent_stk, "id", None)
+                if isinstance(sid, int) and sid > 0:
+                    sent_id = sid
+                delivered = True
+            except Exception as st_err:
+                if not allow_text_only_if_sticker_fails:
+                    raise
+                logger.debug(f"Sticker fallback skipped on {chat_target}: {st_err}")
+        if text:
+            sent_msg = await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
+            mid = getattr(sent_msg, "id", None)
+            if isinstance(mid, int) and mid > 0:
+                sent_id = mid
+            delivered = True
+    except FloodWait as fw:
+        wait_s = int(getattr(fw, "value", 1))
+        if wait_s <= 10:
+            await asyncio.sleep(wait_s + 1)
+            try:
+                if text:
+                    sent_msg = await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
+                    mid = getattr(sent_msg, "id", None)
+                    return (chat_target, mid if isinstance(mid, int) else 0)
+            except Exception:
+                pass
+        return None
+    except Exception as e:
+        logger.debug(f"Dispatch error with client to {chat_target}: {e}")
+        return None
+    return (chat_target, sent_id) if delivered else None
+
+
 async def _dispatch_to_chat(
     client: Client,
     chat_target: Any,
@@ -92,45 +141,24 @@ async def _dispatch_to_chat(
     sticker_file_id: Optional[str] = None,
     allow_text_only_if_sticker_fails: bool = False,
 ) -> bool:
-    """Helper to dispatch text or sticker to a target chat using a specific client."""
-    success = False
-    try:
-        if sticker_file_id:
-            try:
-                await client.send_sticker(chat_target, sticker_file_id)
-                success = True
-            except Exception as st_err:
-                if not allow_text_only_if_sticker_fails:
-                    raise
-                logger.debug(f"Sticker fallback skipped on {chat_target}: {st_err}")
-        if text:
-            await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
-            success = True
-    except FloodWait as fw:
-        wait_s = int(getattr(fw, "value", 1))
-        if wait_s <= 10:
-            await asyncio.sleep(wait_s + 1)
-            try:
-                if text:
-                    await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
-                    return True
-            except Exception:
-                pass
-        return False
-    except Exception as e:
-        logger.debug(f"Dispatch error with client to {chat_target}: {e}")
-        return False
-    return success
+    """Boolean wrapper over _dispatch_to_chat_ref for backwards compatibility."""
+    return (await _dispatch_to_chat_ref(
+        client,
+        chat_target,
+        text=text,
+        sticker_file_id=sticker_file_id,
+        allow_text_only_if_sticker_fails=allow_text_only_if_sticker_fails,
+    )) is not None
 
 
-async def send_to_telegram_db(client: Optional[Client], text: str, sticker_file_id: Optional[str] = None):
+async def send_to_telegram_db(
+    client: Optional[Client],
+    text: str,
+    sticker_file_id: Optional[str] = None,
+) -> Optional[Tuple[Any, int]]:
     """
     Safely sends a database entry to Telegram central database channel or group.
-    
-    CLONED BOT FALLBACK GUARANTEE:
-    If a cloned bot calls this function and fails (due to lack of admin/participant rights
-    in the database group/channel), it automatically falls back to using the main bot
-    (`nexichat`), guaranteeing that 100% of learned data from ALL cloned bots arrives safely!
+    Returns (chat_target, message_id) so callers can store lightweight Telegram archive pointers.
     """
     from nexichat import nexichat as main_app
 
@@ -138,19 +166,19 @@ async def send_to_telegram_db(client: Optional[Client], text: str, sticker_file_
     for target_clean in targets:
         chat_target = normalize_peer(target_clean)
 
-        delivered = False
+        ref = None
 
         # Attempt 1: Try with caller client (if provided)
         if client:
             try:
-                delivered = await _dispatch_to_chat(client, chat_target, text=text, sticker_file_id=sticker_file_id)
+                ref = await _dispatch_to_chat_ref(client, chat_target, text=text, sticker_file_id=sticker_file_id)
             except Exception:
-                delivered = False
+                ref = None
 
-        # Attempt 2: If caller failed or wasn't provided or is a clone, fallback to main_app
-        if not delivered and main_app and getattr(main_app, "is_connected", False):
+        # Attempt 2: Fallback to main_app so all clones still archive reliably
+        if ref is None and main_app and getattr(main_app, "is_connected", False):
             try:
-                delivered = await _dispatch_to_chat(
+                ref = await _dispatch_to_chat_ref(
                     main_app,
                     chat_target,
                     text=text,
@@ -160,26 +188,112 @@ async def send_to_telegram_db(client: Optional[Client], text: str, sticker_file_
             except Exception as fe:
                 logger.debug(f"Main bot fallback dispatch failed to {chat_target}: {fe}")
 
-        # Attempt 3: If target was default numeric ID and failed with PeerIdInvalid, try username fallback
-        if not delivered and isinstance(chat_target, int) and target_clean == "-1004415957871":
+        # Attempt 3: Fallback username when default numeric group fails with PeerIdInvalid
+        if ref is None and isinstance(chat_target, int) and target_clean == "-1004415957871":
             for fallback_name in ["chatbotsaved", "Yaarwinprofits"]:
                 try:
                     if main_app and getattr(main_app, "is_connected", False):
-                        delivered = await _dispatch_to_chat(
+                        ref = await _dispatch_to_chat_ref(
                             main_app,
                             fallback_name,
                             text=text,
                             sticker_file_id=sticker_file_id,
                             allow_text_only_if_sticker_fails=True,
                         )
-                        if delivered:
+                        if ref is not None:
                             break
                 except Exception:
                     pass
 
-        # Stop as soon as delivered to prevent duplicate logs across both channel and group
-        if delivered:
-            break
+        if ref is not None:
+            return ref
+    return None
+
+
+async def fetch_telegram_messages_by_ids(
+    chat_target: Any,
+    msg_ids: List[int],
+    *,
+    client: Optional[Client] = None,
+) -> List[Any]:
+    """
+    Retrieve specific stored messages directly from Telegram Cloud DB by exact message IDs.
+    Works for BOTH Bot accounts and Userbots (up to 200 messages per RPC call).
+    """
+    clean_ids = [int(mid) for mid in msg_ids if isinstance(mid, int) and mid > 0]
+    if not clean_ids or not chat_target:
+        return []
+
+    from nexichat import nexichat as main_app
+
+    target_peer = normalize_peer(chat_target)
+    candidates: List[Client] = []
+    if client and getattr(client, "get_messages", None):
+        candidates.append(client)
+    if main_app and main_app is not client and getattr(main_app, "is_connected", False):
+        candidates.append(main_app)
+
+    for cli in candidates:
+        try:
+            fetched: List[Any] = []
+            for start in range(0, len(clean_ids), 200):
+                chunk = clean_ids[start : start + 200]
+                res = await cli.get_messages(target_peer, message_ids=chunk)
+                if isinstance(res, list):
+                    fetched.extend(m for m in res if m and getattr(m, "empty", False) is not True)
+                elif res and getattr(res, "empty", False) is not True:
+                    fetched.append(res)
+            if fetched:
+                return fetched
+        except Exception as e:
+            logger.debug(f"get_messages from Telegram DB {target_peer} failed: {e}")
+    return []
+
+
+async def upload_memory_snapshot_to_telegram(
+    client: Optional[Client],
+    snapshot_payload: Dict[str, Any],
+    *,
+    label: str = "RAM Offload Snapshot",
+) -> Optional[Tuple[Any, int]]:
+    """
+    Upload a gzip-compressed JSON knowledge/memory snapshot directly to Telegram DB channel
+    so Koyeb RAM can be freed safely without losing learned chats or Q&A.
+    """
+    if not snapshot_payload:
+        return None
+
+    from nexichat import nexichat as main_app
+
+    raw_bytes = gzip.compress(json.dumps(snapshot_payload, ensure_ascii=False).encode("utf-8"))
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    caption = redact_secrets(
+        f"✦ **#DATABASE #MEMORY_SNAPSHOT** ✦\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷️ **Label:** {label}\n"
+        f"📦 **Items:** `replies={len(snapshot_payload.get('replies', []))}, qa={len(snapshot_payload.get('qa', {}))}, profiles={len(snapshot_payload.get('profiles', []))}`\n"
+        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    clients_to_try: List[Client] = []
+    if main_app and getattr(main_app, "is_connected", False) and hasattr(main_app, "send_document"):
+        clients_to_try.append(main_app)
+    if client and client is not main_app and hasattr(client, "send_document"):
+        clients_to_try.append(client)
+
+    for target_clean in get_db_chats():
+        peer = normalize_peer(target_clean)
+        for cli in clients_to_try:
+            try:
+                bio = io.BytesIO(raw_bytes)
+                bio.name = f"anshika_memory_{ts}.json.gz"
+                sent = await cli.send_document(peer, document=bio, caption=caption)
+                mid = getattr(sent, "id", None)
+                return (peer, mid if isinstance(mid, int) else 0)
+            except Exception as e:
+                logger.debug(f"Snapshot upload skipped on {peer}: {e}")
+    return None
 
 
 def _get_bot_source_label(client: Optional[Client]) -> str:
@@ -336,10 +450,10 @@ async def log_dm_chat_to_telegram(
     topics: Optional[List[str]] = None,
     facts: Optional[List[str]] = None,
     summary: str = "",
-) -> None:
-    """Upload a structured user DM chat transcript safely to Telegram DB channel."""
+) -> Optional[Tuple[Any, int]]:
+    """Upload a structured user DM chat transcript safely to Telegram DB channel and index msg_id."""
     if not user_id or not turns:
-        return
+        return None
 
     bot_label = _get_bot_source_label(client)
     dispatch_client = client
@@ -358,7 +472,14 @@ async def log_dm_chat_to_telegram(
         facts=facts,
         summary=summary,
     )
-    await send_to_telegram_db(dispatch_client, text)
+    ref = await send_to_telegram_db(dispatch_client, text)
+    if ref and ref[1] > 0:
+        try:
+            from nexichat.database.chatbot import register_dm_telegram_ref
+            await register_dm_telegram_ref(user_id, ref[0], ref[1], bot_id=bot_id)
+        except Exception:
+            pass
+    return ref
 
 
 async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
@@ -514,6 +635,55 @@ def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
     return parsed
 
 
+def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
+    """Shared parser for #DATABASE #DM_CHAT messages stored in Telegram DB channel."""
+    if not msg_text or "#dm_chat" not in msg_text.lower():
+        return None
+    fields = _parse_multiline_fields(
+        msg_text,
+        ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript"],
+    )
+    raw_uid = re.sub(r"[^0-9]", "", fields.get("userid") or "")
+    if not raw_uid:
+        return None
+    raw_bid = (fields.get("botid") or "").strip("` ").lower()
+    parsed_bid: Optional[Any] = None
+    if raw_bid and raw_bid not in ("main", "none"):
+        parsed_bid = int(raw_bid) if raw_bid.lstrip("-").isdigit() else raw_bid
+    transcript_raw = fields.get("transcript") or ""
+    parsed_turns: List[Dict[str, Any]] = []
+    for line in transcript_raw.split("\n"):
+        s = line.strip()
+        low = s.lower()
+        if low.startswith("user:"):
+            val = s[5:].strip()
+            if val:
+                parsed_turns.append({"role": "user", "text": val})
+        elif low.startswith("anshika:"):
+            val = s[8:].strip()
+            if val:
+                parsed_turns.append({"role": "anshika", "text": val})
+    if not parsed_turns:
+        return None
+    topics_list = [
+        t.strip() for t in (fields.get("topics") or "").split(",")
+        if t.strip() and t.strip().lower() != "general"
+    ]
+    facts_list = [
+        f.strip() for f in (fields.get("facts") or "").split(";")
+        if f.strip() and f.strip().lower() != "none"
+    ]
+    return {
+        "user_id": int(raw_uid),
+        "bot_id": parsed_bid,
+        "user_name": (fields.get("user") or "Friend").strip(),
+        "turns": parsed_turns,
+        "topics": topics_list,
+        "facts": facts_list,
+        "summary": (fields.get("summary") or "").strip(),
+    }
+
+
 async def sync_database_from_telegram(client: Client, limit: int = 200):
     """
     Synchronizes memories from Telegram Database group & channel into RAM:
@@ -571,45 +741,16 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
 
                     # Restoring backed-up DM chat history & user memory
                     if "#dm_chat" in text_lower:
-                        fields = _parse_multiline_fields(
-                            msg_text,
-                            ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript"],
-                        )
-                        raw_uid = re.sub(r"[^0-9]", "", fields.get("userid") or "")
-                        raw_bid = (fields.get("botid") or "").strip("` ").lower()
-                        parsed_bid: Optional[Any] = None
-                        if raw_bid and raw_bid not in ("main", "none"):
-                            parsed_bid = int(raw_bid) if raw_bid.lstrip("-").isdigit() else raw_bid
-                        transcript_raw = fields.get("transcript") or ""
-                        parsed_turns: List[Dict[str, Any]] = []
-                        for line in transcript_raw.split("\n"):
-                            s = line.strip()
-                            low = s.lower()
-                            if low.startswith("user:"):
-                                val = s[5:].strip()
-                                if val:
-                                    parsed_turns.append({"role": "user", "text": val})
-                            elif low.startswith("anshika:"):
-                                val = s[8:].strip()
-                                if val:
-                                    parsed_turns.append({"role": "anshika", "text": val})
-                        if raw_uid and parsed_turns:
-                            topics_list = [
-                                t.strip() for t in (fields.get("topics") or "").split(",")
-                                if t.strip() and t.strip().lower() != "general"
-                            ]
-                            facts_list = [
-                                f.strip() for f in (fields.get("facts") or "").split(";")
-                                if f.strip() and f.strip().lower() != "none"
-                            ]
+                        parsed_dm = parse_dm_chat_block(msg_text)
+                        if parsed_dm:
                             await restore_dm_chat_from_telegram(
-                                int(raw_uid),
-                                (fields.get("user") or "Friend").strip(),
-                                parsed_turns,
-                                topics=topics_list,
-                                facts=facts_list,
-                                summary=(fields.get("summary") or "").strip(),
-                                bot_id=parsed_bid,
+                                parsed_dm["user_id"],
+                                parsed_dm["user_name"],
+                                parsed_dm["turns"],
+                                topics=parsed_dm["topics"],
+                                facts=parsed_dm["facts"],
+                                summary=parsed_dm["summary"],
+                                bot_id=parsed_dm["bot_id"],
                             )
                             dm_count += 1
 
