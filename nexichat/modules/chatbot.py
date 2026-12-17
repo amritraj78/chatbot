@@ -75,6 +75,8 @@ from nexichat.database.chatbot import (
     purge_low_quality_db_entries,
     save_chat_reply,
     save_sticker,
+    detect_sticker_mood,
+    get_mood_sticker,
     get_random_sticker,
     save_user_nickname,
     get_user_nickname,
@@ -739,70 +741,105 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 if (
                     not is_abusive(prompt_t)
                     and not is_abusive(reply_t)
-                    and is_quality_db_reply(prompt_t, reply_t, "text")
+                    and is_quality_db_reply(prompt_t, reply_t, "text", require_girl_persona=True)
                 ):
-                    track_task(save_chat_reply(prompt_t, "text", reply_t, client=client), name="passive_learn")
+                    track_task(save_chat_reply(prompt_t, "text", reply_t, client=client, source="group"), name="passive_learn")
             if not is_mentioned:
                 return
 
     # ========================================================
-    # 1. HANDLE STICKERS (Sticker ka reply sticker se, per-bot file_id scope)
+    # 1. HANDLE STICKERS (Serialized turn + mood-matched sticker reply)
     # ========================================================
     if getattr(message, "sticker", None):
-        reply_stk = get_random_sticker(fallback=message.sticker.file_id, bot_id=bot_id, exclude_file_id=message.sticker.file_id)
-        await save_sticker(message.sticker.file_id, client=client, bot_id=bot_id)
-        await asyncio.sleep(random.uniform(1.5, 2.8))
-        await mark_as_read(client, message)
-        if reply_stk:
-            try:
-                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                await asyncio.sleep(random.uniform(1.8, 3.0))
-                if await deliver_sticker_reply(client, message, reply_stk):
-                    return
-            except Exception:
+        reply_hint = get_msg_text(getattr(message, "reply_to_message", None)) or ""
+        stk_mood = detect_sticker_mood(reply_hint or (getattr(message.sticker, "emoji", None) or ""))
+        await save_sticker(message.sticker.file_id, client=client, bot_id=bot_id, mood=stk_mood)
+        reply_stk = get_mood_sticker(
+            reply_hint or (getattr(message.sticker, "emoji", None) or ""),
+            fallback=message.sticker.file_id,
+            bot_id=bot_id,
+            exclude_file_id=message.sticker.file_id,
+        )
+
+        async def _handle_sticker():
+            await asyncio.sleep(random.uniform(1.5, 2.8))
+            await mark_as_read(client, message)
+            if reply_stk:
                 try:
-                    if is_private:
-                        await message.copy(chat_id)
-                    else:
-                        await message.copy(chat_id, reply_to_message_id=message.id)
-                    return
+                    await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+                    await asyncio.sleep(random.uniform(1.8, 3.0))
+                    if await deliver_sticker_reply(client, message, reply_stk):
+                        return
                 except Exception:
-                    pass
-        await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+                    try:
+                        if is_private:
+                            await message.copy(chat_id)
+                        else:
+                            await message.copy(chat_id, reply_to_message_id=message.id)
+                        return
+                    except Exception:
+                        pass
+            await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
         return
 
     # ========================================================
-    # 2. HANDLE VOICE NOTES & AUDIO (Reply with Text Message)
+    # 2. HANDLE VOICE NOTES & AUDIO (Serialized turn + Text Reply)
     # ========================================================
     if getattr(message, "voice", None) or getattr(message, "audio", None):
-        await send_natural_chat_reply(client, message, get_voice_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_voice_reply()),
+            bot_id=bot_id,
+        )
         return
 
     # ========================================================
-    # 3. HANDLE PHOTOS
+    # 3. HANDLE PHOTOS (Natural casual caption response, no robotic essays)
     # ========================================================
     if getattr(message, "photo", None):
-        if message.caption and len(message.caption.strip()) > 1:
-            await asyncio.sleep(random.uniform(1.5, 2.6))
-            await mark_as_read(client, message)
-            caption_reply = await generate_conversational_response(message.caption.strip(), user_name, is_question_mode=True, client=client, user_id=user_id)
-            await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
-        else:
-            await send_natural_chat_reply(client, message, get_photo_reply())
+        async def _handle_photo():
+            if message.caption and len(message.caption.strip()) > 1:
+                await asyncio.sleep(random.uniform(1.5, 2.6))
+                await mark_as_read(client, message)
+                caption_reply = await generate_conversational_response(
+                    f"[User sent a photo with caption]: {message.caption.strip()}",
+                    user_name,
+                    is_question_mode=False,
+                    client=client,
+                    user_id=user_id,
+                )
+                await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
+            else:
+                await send_natural_chat_reply(client, message, get_photo_reply())
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
         return
 
     # ========================================================
     # 4. HANDLE VIDEOS
     # ========================================================
     if getattr(message, "video", None):
-        await send_natural_chat_reply(client, message, get_video_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_video_reply()),
+            bot_id=bot_id,
+        )
         return
 
     # ========================================================
     # 5. HANDLE ANIMATIONS / GIFS
     # ========================================================
     if getattr(message, "animation", None):
-        await send_natural_chat_reply(client, message, get_animation_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_animation_reply()),
+            bot_id=bot_id,
+        )
         return
 
     # ========================================================

@@ -63,8 +63,11 @@ from nexichat.database.chatbot import (
     get_chatbot_mode,
     format_mode_dashboard,
     is_quality_db_reply,
+    purge_low_quality_db_entries,
     save_chat_reply,
     save_sticker,
+    detect_sticker_mood,
+    get_mood_sticker,
     get_random_sticker,
     save_user_nickname,
     get_user_nickname,
@@ -89,6 +92,11 @@ logger = logging.getLogger(__name__)
 
 _message_counts = {}
 _blocklist = {}
+
+_NICK_STOPWORDS = {
+    "baby", "babu", "shona", "yaar", "yrr", "later", "soon", "back",
+    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now"
+}
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -326,6 +334,51 @@ async def db_mode_cmd(client: Client, message: Message):
     text, btn = await format_mode_dashboard()
     me = await safe_get_me(client)
     await safe_reply_text(message, text, reply_markup=None if is_userbot_me(me) else btn)
+
+
+@Client.on_message(filters.command(["cleandb", "purgedb"]))
+async def clean_db_cmd(client: Client, message: Message):
+    """Owner/Sudo command to purge toxic, spam, duplicate, or low-quality learned DB entries."""
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+
+    status_msg = await safe_reply_text(message, "🧹 **Cleaning low-quality & duplicate database records...**")
+    res = await purge_low_quality_db_entries()
+    summary = (
+        f"✅ **Database Quality Cleanup Complete!**\n\n"
+        f"• **Removed Chat Replies:** `{res.get('chatai_removed', 0)}`\n"
+        f"• **Removed Q&A Entries:** `{res.get('qa_removed', 0)}`\n"
+        f"• **Clean Chat Replies Kept:** `{res.get('chatai_kept', 0)}`\n"
+        f"• **Clean Q&A Entries Kept:** `{res.get('qa_kept', 0)}`"
+    )
+    await safe_edit_text(status_msg, summary, fallback_message=message)
+
+
+@Client.on_message(filters.command(["syncdb", "dbsync"]))
+async def sync_db_cmd(client: Client, message: Message):
+    """Owner/Sudo command to re-sync learned replies, Q&A, and DM chats from Telegram DB channel."""
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+
+    from nexichat.database.telegram_db import sync_using_owner_userbot, sync_database_from_telegram
+    from nexichat.modules.clone import USER_CLONES
+
+    status_msg = await safe_reply_text(message, "🔄 **Syncing memories from Telegram Cloud Database...**")
+    if await sync_using_owner_userbot(USER_CLONES):
+        await safe_edit_text(
+            status_msg,
+            "✅ **Telegram Channel Sync Complete (via Owner Userbot)!**",
+            fallback_message=message,
+        )
+    else:
+        await sync_database_from_telegram(client)
+        await safe_edit_text(
+            status_msg,
+            "ℹ️ **Sync Notice:** MongoDB is active; connect Owner ID Clone to pull Telegram DB channel logs.",
+            fallback_message=message,
+        )
 
 
 async def mode_callback_handler(client: Client, query: CallbackQuery):
@@ -692,9 +745,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     if (
                         not is_abusive(prompt_t)
                         and not is_abusive(reply_t)
-                        and is_quality_db_reply(prompt_t, reply_t, "text")
+                        and is_quality_db_reply(prompt_t, reply_t, "text", require_girl_persona=True)
                     ):
-                        track_task(save_chat_reply(prompt_t, "text", reply_t, client=client))
+                        track_task(save_chat_reply(prompt_t, "text", reply_t, client=client, source="group"))
             if not is_mentioned:
                 return
 
@@ -736,63 +789,92 @@ async def auto_chatbot_listener(client: Client, message: Message):
     saved_name = await get_user_nickname(user_id, bot_id=bot_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
 
-    # 1. Stickers (per-bot file_id scope; seen first, unquoted in DM)
+    # 1. Stickers (per-bot file_id scope; serialized turn + mood-matched sticker reply)
     if message.sticker:
-        reply_stk = get_random_sticker(fallback=message.sticker.file_id, bot_id=bot_id, exclude_file_id=message.sticker.file_id)
-        await save_sticker(message.sticker.file_id, client=log_client, bot_id=bot_id)
-        await asyncio.sleep(random.uniform(1.5, 2.8))
-        await mark_as_read(client, message)
-        if reply_stk:
-            try:
-                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                await asyncio.sleep(random.uniform(1.8, 3.0))
-            except Exception:
-                pass
-            if await deliver_sticker_reply(client, message, reply_stk):
-                return
-            try:
-                if is_private:
-                    await message.copy(chat_id)
-                else:
-                    await message.copy(chat_id, reply_to_message_id=message.id)
-                return
-            except Exception:
-                pass
-        await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+        reply_hint = get_msg_text(getattr(message, "reply_to_message", None)) or ""
+        stk_mood = detect_sticker_mood(reply_hint or (getattr(message.sticker, "emoji", None) or ""))
+        await save_sticker(message.sticker.file_id, client=log_client, bot_id=bot_id, mood=stk_mood)
+        reply_stk = get_mood_sticker(
+            reply_hint or (getattr(message.sticker, "emoji", None) or ""),
+            fallback=message.sticker.file_id,
+            bot_id=bot_id,
+            exclude_file_id=message.sticker.file_id,
+        )
+
+        async def _handle_sticker():
+            await asyncio.sleep(random.uniform(1.5, 2.8))
+            await mark_as_read(client, message)
+            if reply_stk:
+                try:
+                    await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+                    await asyncio.sleep(random.uniform(1.8, 3.0))
+                except Exception:
+                    pass
+                if await deliver_sticker_reply(client, message, reply_stk):
+                    return
+                try:
+                    if is_private:
+                        await message.copy(chat_id)
+                    else:
+                        await message.copy(chat_id, reply_to_message_id=message.id)
+                    return
+                except Exception:
+                    pass
+            await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
         return
 
     # 2. Voice / Audio
     if message.voice or message.audio:
-        await send_natural_chat_reply(client, message, get_voice_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_voice_reply()),
+            bot_id=bot_id,
+        )
         return
 
-    # 3. Photos
+    # 3. Photos (Casual short reply instead of lecture mode)
     if message.photo:
-        caption = (message.caption or "").strip()
-        if len(caption) > 1:
-            await asyncio.sleep(random.uniform(1.5, 2.6))
-            await mark_as_read(client, message)
-            caption_reply = await generate_conversational_response(
-                caption,
-                user_name,
-                is_question_mode=True,
-                client=client,
-                user_id=user_id,
-                bot_id=bot_id,
-            )
-            await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
-        else:
-            await send_natural_chat_reply(client, message, get_photo_reply())
+        async def _handle_photo():
+            caption = (message.caption or "").strip()
+            if len(caption) > 1:
+                await asyncio.sleep(random.uniform(1.5, 2.6))
+                await mark_as_read(client, message)
+                caption_reply = await generate_conversational_response(
+                    f"[User sent a photo with caption]: {caption}",
+                    user_name,
+                    is_question_mode=False,
+                    client=client,
+                    user_id=user_id,
+                    bot_id=bot_id,
+                )
+                await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
+            else:
+                await send_natural_chat_reply(client, message, get_photo_reply())
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
         return
 
     # 4. Videos
     if message.video:
-        await send_natural_chat_reply(client, message, get_video_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_video_reply()),
+            bot_id=bot_id,
+        )
         return
 
     # 5. Animations / GIFs
     if message.animation:
-        await send_natural_chat_reply(client, message, get_animation_reply())
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: send_natural_chat_reply(client, message, get_animation_reply()),
+            bot_id=bot_id,
+        )
         return
 
     # 6. Text (debounced in DM, read-receipt BEFORE typing, unquoted DM send)
@@ -808,10 +890,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
     async def _build_reply(merged_text: str, latest_msg: Message) -> str:
         cur_name = user_name
-        name_match = re.search(r"(?:mera naam|my name is|call me)\s+([a-zA-Z\u0900-\u097F]+)", merged_text, re.IGNORECASE)
+        name_match = re.search(r"\b(?:mera naam|my name is)\s+([a-zA-Z\u0900-\u097F]+)\b", merged_text, re.IGNORECASE)
+        if not name_match:
+            name_match = re.search(r"\bcall me\s+([A-Z][a-zA-Z\u0900-\u097F]{1,18})\b", merged_text)
         if name_match:
             extracted = name_match.group(1).strip()
-            if 2 <= len(extracted) <= 20 and not is_abusive(extracted):
+            if 2 <= len(extracted) <= 20 and extracted.lower() not in _NICK_STOPWORDS and not is_abusive(extracted):
                 await save_user_nickname(user_id, extracted, bot_id=bot_id)
                 cur_name = extracted.title()
 

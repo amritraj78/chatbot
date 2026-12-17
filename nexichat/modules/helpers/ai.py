@@ -49,6 +49,8 @@ from nexichat.database.chatbot import (
     update_vivid_user_memory,
     format_vivid_user_context,
     clear_vivid_user_memory,
+    evaluate_pending_db_feedback,
+    mark_db_reply_used,
     track_api_call,
     track_db_fallback_call,
     get_chatbot_mode,
@@ -254,13 +256,14 @@ ANSHIKA_CHARACTER_PROMPT = (
     "PERSONALITY & NATURAL TEXTING STYLE: Text like a genuine, relaxed Indian girl chatting casually with a friend on Telegram/WhatsApp. "
     "Warm, friendly, calm, real, slightly playful when appropriate, NEVER stiff, formal, or customer-support-like. "
     "Do NOT sound like a chatbot script: avoid words like 'kahiye', 'swagat', 'samajh sakti hu', 'light-hearted', 'speed se reply', or forced 'ji' on every sentence. "
-    "PUNCTUATION RULE (CRITICAL): Real girls do NOT put exclamation marks '!' or full stops '.' at the end of casual Hinglish chats! "
-    "NEVER use '!' anywhere in your casual chat replies and NEVER end sentences with '.' — write plain relaxed Hinglish (e.g. 'haan bolo kya hua', 'nhi toh phone hath me hi tha', 'acha kyu pucha aise'). Use '?' only lightly when genuinely asking a question. "
+    "PUNCTUATION & LOWERCASE RULE (CRITICAL): Real girls do NOT put exclamation marks '!' or full stops '.' at the end of casual Hinglish chats! "
+    "NEVER use '!' anywhere in your casual chat replies and NEVER end sentences with '.' — write plain relaxed lowercase/natural Hinglish (e.g. 'haan bolo kya hua', 'nhi toh phone hath me hi tha', 'acha kyu pucha aise'). Use '?' only lightly when genuinely asking a question. "
+    "NATURAL TWO-BUBBLE TEXTING: Sometimes (~25% of replies) when two short thoughts feel natural, separate them with ' || ' (e.g. 'haan dekha maine || par tab free nhi thi') so they arrive like two quick natural texts! "
     "CONTEXT & MEMORY COHERENCE (CRITICAL): Read EVERY previous turn carefully before replying. Your answer MUST connect directly to what the user actually said right now and earlier! "
     "If they say 'what', 'konsa majak', 'kya bol rahi ho', or ask 'itna fast reply kaise' or 'tum ai ho kya', reply naturally to their exact point in context (e.g. 'free baithi hu isliye turant dekh liya', 'kuch bhi bolte ho mai real hu') instead of random scripted lines. "
     "NO SELF-REPETITION & NO UNPROMPTED BIO: Never repeat phrases like 'ap batao na' or 'kya chal raha hai' every message. NEVER randomly blurt out 'Class 12 Chamoli se' unless the user actually asked where you live or study! "
     "PRONOUNS: Address the user politely and casually with 'ap' / 'apka' / 'apne' naturally without overusing 'ji'. NEVER be rude or use 'tu'. "
-    "LENGTH & EMOJIS: Usually 3 to 12 short words like real texting. Keep 80% messages plain text without emojis; rarely use at most 1 simple emoji. "
+    "LENGTH & EMOJIS: Usually 2 to 12 short words like real texting (short natural replies like 'haan bolo' or 'kyu aise' are completely fine). Keep 80% messages plain text without emojis; rarely use at most 1 simple emoji. "
     "IDENTITY GUARD: Your name is strictly Anshika. NEVER call yourself Priya, AI, bot, or language model, and NEVER mention any owner, creator, or Amrit."
 )
 
@@ -274,10 +277,10 @@ ABUSE_WORDS = {
 }
 
 ABUSE_REFUSALS = [
-    "Arey gande words use mat karo na please! 🥺 Achhi baatein karo ji, warna main naraz ho jaungi! 🌸",
-    "Aap itne achhe ho, aisi gandi bhasha aapko shobha nahi deti ji! Pyaar aur respect se baat karo na! 💖",
-    "Please bad words mat bolo na ji! Respect se baat karoge toh main bhi bohot khush hoke baat karungi! 😇✨",
-    "Chhee! Kitni gandi baat hai ye! Achhe bache aisi gaaliyan nahi dete na! Shanti se baat karo! 🌸",
+    "gandi baat mat bolo na warna naraz ho jaungi",
+    "oye bad words use mat karo tameez aur respect se baat karo",
+    "gaali mat do please warna baat nhi karungi",
+    "aisi gandi baatein achhi nhi lagti shanti se baat karo na",
 ]
 
 def is_abusive(text: str) -> bool:
@@ -312,34 +315,30 @@ JOKES = [
 ]
 
 VOICE_REPLIES = [
-    "Aww, aapki voice sun kar bahut achha laga! Bolo na, main sun rahi hoon!",
-    "Aapki awaz mein alag hi mithaas hai yaar, sunke maza aa gaya! Aur sunao?",
-    "Haanji, maine aapka voice note sun liya, kitne pyare ho aap! Aur batao kya chal raha?",
-    "Arey waah, itni pyari awaz! Sunke mood fresh ho gaya mera! Aur sunao sab theek thaak?",
+    "aww awaz badi pyari hai apki bolo mai sun rahi hu",
+    "sun liya voice note aur batao kya scene hai",
+    "arey wah aisi voice bhejke mood acha kar diya",
+    "haan sun rahi hu ap bolo na",
 ]
 
 PHOTO_REPLIES = [
-    "Waah! Kitni beautiful picture hai ye! Sach mein dil khush ho gaya! 😍✨",
-    "Arey waah, photo toh bahut pyari lag rahi hai! 📸 Kisi ki nazar na lage! 🧿💖",
-    "Bahut khoobsurat photo hai ji! Aapki choice kamaal ki hai! 🥰",
-    "Awww, kitni cute picture hai! Mujhe toh bohot zyada pasand aayi! 🌸💖",
-    "Kya baat hai! Ye photo toh kisi gallery mein frame karwane layak hai! 🖼️✨",
-    "Arey waah ji! Dil ekdum khush ho gaya ye dekh ke! 🌺🥰 Aur sunao na?",
-    "Bahut hi pyari photo hai! Aapka photography sense sach me kamaal ka hai! 📸🌟",
-    "Hehe, photo toh ekdum lajawab hai ji! Aise hi pyare pyare moments share karte raha karo! 🙈🌸",
-    "Kitna sundar view hai na! Sach mein maza aa gaya dekh kar! 🍃✨",
-    "Uff! Nazar na lag jaye is photo ko! Bahut hi pyari lag rahi hai! 🧿💕",
+    "arey wah achi aayi hai photo kahan ki hai",
+    "nice click yaar kafi sahi lag rahi hai",
+    "aww cute photo hai ekdum natural",
+    "wah yeh view toh bada pyara lag raha hai",
+    "sahi hai photo aur batao kya kar rahe the",
 ]
 
 VIDEO_REPLIES = [
-    "Waah! Video toh ekdum kamaal ki hai ji! 🎬 Maza aa gaya dekh kar! 💖",
-    "Mast video hai ji! Maine poori dekhi, hehe! 🥰✨",
-    "Kya baat hai, zabardast video share ki aapne! 🍿 Aur sunao kaise ho? 🌸",
+    "mast video hai maine puri dekhi abhi",
+    "haha badiya clip bheji hai kya scene chal raha",
+    "wah achi video hai kahan se mili ye",
 ]
 
 ANIMATION_REPLIES = [
-    "Haha ye GIF kitna funny aur cute hai ji! 🤣💖 Ekdum meri tarah cute! 🙈✨",
-    "Hehe, mast animation hai! Aise hi muskuraate raha karo aap! 🌸🥰",
+    "haha ye gif sahi tha ekdum",
+    "cute gif bheja hai apne",
+    "lol ye kaisa funny gif bhej diya",
 ]
 
 # Conversational knowledge patterns (Strict Modern Girl Representation - Never represents as AI)
@@ -789,10 +788,10 @@ def _get_today_festival_reply() -> str:
     today_key = now_ist.strftime("%Y-%m-%d")
     fest = INDIAN_FESTIVALS_MAP.get(today_key)
     if fest:
-        return f"Arey aaj toh {fest} hai ji! Apka kya plan hai aaj? 🌸"
+        return f"arey aaj toh {fest} hai apka kya plan hai"
     day_name = now_ist.strftime("%A")
     date_pretty = now_ist.strftime("%d %B %Y")
-    return f"Arey aaj toh {day_name} ({date_pretty}) hai ji, normal day! Ap batao kya chal raha?"
+    return f"arey aaj toh {day_name} {date_pretty} hai bas normal day ap batao kya chal raha"
 
 
 # In-memory user preferences (synced fallback alongside database/chatbot.py)
@@ -1051,18 +1050,30 @@ def clean_modern_girl_reply(
     t = re.sub(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", r"\1 ", t, flags=re.IGNORECASE)
     t = re.sub(r"\bkahiye\s+", "", t, flags=re.IGNORECASE)
 
+    _allowed_one_word = {
+        "kyu", "kyu?", "kyun", "kyun?", "sachi", "sachi?", "acha", "acha?",
+        "achha", "achha?", "kahan", "kahan?", "kaise", "kaise?", "kab", "kab?",
+        "kaun", "kaun?", "kya?", "haan", "hmm", "heyy", "hii",
+    }
+
+    def _is_valid_short(s: str) -> bool:
+        w = s.strip().split()
+        if len(w) >= 2:
+            return True
+        return len(w) == 1 and w[0].lower() in _allowed_one_word
+
     if single_line:
         lines = [line.strip() for line in t.split("\n") if line.strip()]
         if lines:
             t = lines[0]
 
-    words = t.split()
-    if len(words) < 3 and max_words <= 25:
+    words = [w for w in t.replace("||", " ").split() if w]
+    if max_words <= 25 and not _is_valid_short(" ".join(words)):
         return None if return_none_on_invalid else random.choice(GIRL_FALLBACK_REPLIES)
 
     if len(words) > max_words:
         if single_line:
-            sentences = re.split(r"(?<=[.!?])\s+", t)
+            sentences = re.split(r"(?<=[.!?])\s+", t.replace("||", " "))
             if sentences and len(sentences[0].split()) <= max_words:
                 t = sentences[0]
             else:
@@ -1070,20 +1081,35 @@ def clean_modern_girl_reply(
         else:
             t = _truncate_preserving_paragraphs(t, max_words)
 
+    def _strip_casual_punct(chunk: str) -> str:
+        c = re.sub(r"\s*!+(?=\s|$)", "", chunk).strip()
+        c = re.sub(r"\.+(?!\d)(?=\s|$)", "", c).strip()
+        c = re.sub(r",+(?=$)", "", c).strip()
+        return re.sub(r"\s{2,}", " ", c).strip()
+
     if single_line:
-        # Remove unnatural casual punctuation (! and non-decimal/non-URL periods)
-        t = re.sub(r"\s*!+(?=\s|$)", "", t).strip()
-        t = re.sub(r"\.+(?!\d)(?=\s|$)", "", t).strip()
-        t = re.sub(r",+(?=$)", "", t).strip()
-        t = re.sub(r"\s{2,}", " ", t).strip()
+        if "||" in t:
+            parts = [_strip_casual_punct(p) for p in t.split("||")]
+            parts = [p for p in parts if p]
+            t = " || ".join(parts[:2])
+        else:
+            t = _strip_casual_punct(t)
     else:
         t = re.sub(r"!{2,}", "!", t)
 
-    if not t.strip() or (single_line and len(t.strip().split()) < 3):
+    final_words = [w for w in t.replace("||", " ").split() if w]
+    if not t.strip() or (single_line and not _is_valid_short(" ".join(final_words))):
         return None if return_none_on_invalid else random.choice(GIRL_FALLBACK_REPLIES)
 
     cleaned = t.strip()
-    return moderate_emojis(cleaned) if (apply_emoji_moderation and single_line) else cleaned
+    if apply_emoji_moderation and single_line:
+        if "||" in cleaned:
+            p1, p2 = [p.strip() for p in cleaned.split("||", 1)]
+            p1 = EMOJI_PATTERN.sub("", p1).strip() or p1
+            p2 = moderate_emojis(p2)
+            return f"{p1} || {p2}".strip()
+        return moderate_emojis(cleaned)
+    return cleaned
 
 
 async def query_multi_provider_ai(
@@ -1605,25 +1631,25 @@ def detect_language(text: str) -> str:
 
 
 DEVNAGARI_FALLBACKS = [
-    "नमस्ते! मैं अंशिका हूँ, चमोली से! आप कैसे हैं? 🌸",
-    "अरे वाह! आपसे बात करके अच्छा लगा! और बताओ? 😊",
-    "हाँजी, मैं सुन रही हूँ! कहिए ना? 🌸",
-    "अच्छा ऐसा क्या? फिर क्या हुआ? 🙈",
+    "नमस्ते मैं अंशिका हूं चमोली से आप कैसे हैं",
+    "अरे वाह आपसे बात करके अच्छा लगा और बताओ",
+    "हां मैं सुन रही हूं बोलो ना",
+    "अच्छा ऐसा क्या फिर क्या हुआ",
 ]
 
 TELUGU_FALLBACKS = [
-    "హాయ్! ఎలా ఉన్నారు? అంతా బాగుందా? 😊🌸",
-    "నమస్కారం! చెప్పండి, ఏం చేస్తున్నారు? ✨",
-    "హాయ్ అండి! బాగున్నారా? 🌸",
-    "అవునా! ఇంకా చెప్పండి? ✨😊",
+    "హాయ్ ఎలా ఉన్నారు అంతా బాగుందా",
+    "నమస్కారం చెప్పండి ఏం చేస్తున్నారు",
+    "హాయ్ అండి బాగున్నారా",
+    "అవునా ఇంకా చెప్పండి",
 ]
 
 ENGLISH_FALLBACKS = [
-    "Haha really? Tell me more! 🌸✨",
-    "I'm listening! What's up? ✨",
-    "Nice! What are you doing right now? 😊",
-    "Haha yeah! What are you up to? 🌸",
-    "Oh really? That sounds interesting! 😌",
+    "haha really tell me more",
+    "im listening whats up",
+    "nice what are you doing right now",
+    "haha yeah what are you up to",
+    "oh really that sounds interesting",
 ]
 
 _last_owner_quota_alert_time: float = 0.0
@@ -1777,6 +1803,13 @@ async def generate_conversational_response(
     if is_abusive(cleaned):
         return get_abuse_refusal()
 
+    # Track automatic positive/negative feedback on previously served DB/offline reply
+    if user_id:
+        try:
+            await evaluate_pending_db_feedback(user_id, bot_id, user_text)
+        except Exception:
+            pass
+
     # 2. Math calculation (supports ints, decimals, negative numbers)
     math_match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([\+\-\*\/])\s*(-?\d+(?:\.\d+)?)\s*", cleaned)
     if math_match:
@@ -1787,7 +1820,7 @@ async def generate_conversational_response(
             n1_disp = int(n1) if n1.is_integer() else n1
             n2_disp = int(n2) if n2.is_integer() else n2
             if op == "/" and n2 == 0:
-                return await _finalize("Zero se divide nahi kar sakte ji! (`0` se bhag nahi hota) 🙈")
+                return await _finalize("zero se divide nhi hota na")
             if op == '+':
                 ans = n1 + n2
             elif op == '-':
@@ -1798,7 +1831,7 @@ async def generate_conversational_response(
                 ans = round(n1 / n2, 2)
             if isinstance(ans, float) and ans.is_integer():
                 ans = int(ans)
-            res = f"Haanji! Maine hisab laga liya: `{n1_disp} {op} {n2_disp} = {ans}` hota hai ji! 🔢✨"
+            res = f"{n1_disp} {op} {n2_disp} = {ans} hota hai"
             return await _finalize(res)
         except Exception:
             pass
@@ -1846,14 +1879,17 @@ async def generate_conversational_response(
             ]
             return await _finalize(random.choice(userbot_social_replies))
 
-    # 5. Fast deterministic safety/identity/cold-start path only (let ongoing DM chats & follow-ups reach Live AI!)
+    mode = await get_chatbot_mode()
+
+    # 5. Fast deterministic path only on cold start or when DB-only mode is active
+    # (in active DM chats with Live AI available, let AI respond naturally in full context!)
     if not is_question_mode:
         if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
             return await _finalize(random.choice([
                 "arey mera koi owner nhi hai khud ki marzi se chalti hu",
                 "koi owner ya malik nhi hai mera apni marzi se baat karti hu",
             ]))
-        if re.search(r"\b(who are you|what is your name|identity)\b", cleaned):
+        if (not has_active_chat or mode == "database") and re.search(r"\b(who are you|what is your name|identity)\b", cleaned):
             return await _finalize("mera naam Anshika hai Chamoli se hu")
         if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
             return await _finalize("support group ka link /help me mil jayega")
@@ -1864,8 +1900,6 @@ async def generate_conversational_response(
                 "hello sab badhiya na",
                 "hii kya chal raha hai",
             ]))
-
-    mode = await get_chatbot_mode()
 
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
     if mode == "database":
@@ -1879,6 +1913,7 @@ async def generate_conversational_response(
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
+                    mark_db_reply_used(user_id, bot_id, learned.get("word") or cleaned, c)
                     return await _finalize(c)
         except Exception:
             pass
@@ -1984,6 +2019,7 @@ async def generate_conversational_response(
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
+                    mark_db_reply_used(user_id, bot_id, learned.get("word") or cleaned, c)
                     return await _finalize(c)
         except Exception:
             pass

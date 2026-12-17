@@ -36,6 +36,8 @@ TIMING_CONFIG: Dict[str, float] = {
     "typing_min": 4.2,
     "typing_max": 10.5,
     "typing_char_rate": 0.17,
+    "bubble_gap_min": 1.1,
+    "bubble_gap_max": 1.9,
 }
 
 _MAX_TRACKED_CHATS = 500
@@ -88,12 +90,65 @@ async def run_typing_indicator(client: Any, chat_id: Any, duration_s: float) -> 
         remaining -= chunk
 
 
+def split_human_bubbles(response_text: str) -> List[str]:
+    """Split 'part1 || part2' into up to 2 short casual texting bubbles for Private DM."""
+    raw = str(response_text or "").strip()
+    if not raw:
+        return []
+    if "||" not in raw:
+        return [raw]
+    parts = [p.strip() for p in raw.split("||") if p and p.strip()]
+    if len(parts) <= 1:
+        return [raw.replace("||", " ").strip()]
+    return [parts[0], " ".join(parts[1:]).strip()]
+
+
+async def maybe_react_dm(client: Any, message: Any, text: str) -> bool:
+    """Occasionally leave a natural human emoji reaction on an incoming DM message."""
+    if not client or not message or not is_private_chat(message):
+        return False
+    if not hasattr(client, "send_reaction"):
+        return False
+    low = (text or "").lower()
+    if not low or random.random() > 0.25:
+        return False
+    emoji = None
+    if any(k in low for k in ("haha", "hehe", "lol", "😂", "🤣")):
+        emoji = "😂"
+    elif any(k in low for k in ("sad", "udaas", "thak", "sorry", "🥺")):
+        emoji = "🥺"
+    elif any(k in low for k in ("love", "miss", "cute", "sweet", "aww", "❤️")):
+        emoji = "❤️"
+    if not emoji:
+        return False
+    try:
+        me = await safe_get_me(client)
+        if not is_userbot_me(me):
+            return False
+        await client.send_reaction(message.chat.id, message.id, emoji)
+        return True
+    except Exception:
+        return False
+
+
 async def deliver_chat_reply(client: Any, message: Any, response_text: str) -> Any:
-    """Send unquoted messages in Private DM (like real humans) and quoted replies in Groups."""
+    """Send unquoted messages in Private DM (supporting 2-bubble splits) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
-        return await safe_send_message(client, chat_id, response_text, silent_errors=True)
-    return await safe_reply_text(message, response_text, quote=True, silent_errors=True)
+        bubbles = split_human_bubbles(response_text)
+        if not bubbles:
+            return None
+        last_sent = None
+        for idx, bubble in enumerate(bubbles):
+            if idx > 0:
+                gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
+                await run_typing_indicator(client, chat_id, gap)
+            last_sent = await safe_send_message(client, chat_id, bubble, silent_errors=True)
+        return last_sent
+
+    combined = response_text.replace("||", " ").strip()
+    combined = " ".join(combined.split())
+    return await safe_reply_text(message, combined, quote=True, silent_errors=True)
 
 
 async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str) -> bool:
@@ -229,6 +284,7 @@ class ChatTurnCoordinator:
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
             await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
+            await maybe_react_dm(client, latest_msg, merged_text)
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
             await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]))
@@ -241,6 +297,22 @@ class ChatTurnCoordinator:
             # 5. Realistic typing duration + plain unquoted DM delivery (or quoted group reply)
             await send_natural_chat_reply(client, latest_msg, reply_text, skip_read_wait=True)
             return reply_text
+
+    async def process_media_turn(
+        self,
+        client: Any,
+        message: Any,
+        handler_coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        bot_id: Any = 0,
+    ) -> Any:
+        """Serialize stickers/photos/voice/GIFs under the same per-chat lock so media never overlaps text."""
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if chat_id is None:
+            return None
+        lock = self._get_lock((bot_id or 0, chat_id))
+        async with lock:
+            return await handler_coro_factory()
 
 
 chat_turn_coordinator = ChatTurnCoordinator()

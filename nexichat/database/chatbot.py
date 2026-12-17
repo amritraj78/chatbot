@@ -260,6 +260,20 @@ _QUALITY_SPAM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MASCULINE_GROUP_SLANG_RE = re.compile(
+    r"\b(bro+|bhai+|bhaiya|laund[ae]|ladka\s+hu|karunga|bolunga|jaunga|aaunga|rahunga|"
+    r"khelunga|so\s+jaunga|gaya\s+tha|aa\s+raha\s+hu|raha\s+hoon|raha\s+hu|baitha\s+hu|"
+    r"chal\s+be|nikal\s+be|mc|bc|bkl)\b",
+    re.IGNORECASE,
+)
+
+
+def is_girl_persona_appropriate(text: str) -> bool:
+    """Reject masculine first-person verbs and bro-slang when learning passive group replies."""
+    if not text:
+        return False
+    return not bool(_MASCULINE_GROUP_SLANG_RE.search(text))
+
 
 def is_toxic_or_canned_reply(text: str, allow_short: bool = False) -> bool:
     """Check if the text is robotic, search engine dump, contains third-party names, or mentions Priya / AI assistant."""
@@ -276,7 +290,13 @@ def is_toxic_or_canned_reply(text: str, allow_short: bool = False) -> bool:
     return any(marker in lower for marker in _TOXIC_PHRASES)
 
 
-def is_quality_db_reply(prompt: str, reply: str, reply_type: str = "text") -> bool:
+def is_quality_db_reply(
+    prompt: str,
+    reply: str,
+    reply_type: str = "text",
+    *,
+    require_girl_persona: bool = False,
+) -> bool:
     """
     Strict quality gate before persisting replies into chatai / qa_memory / Telegram DB:
     Blocks toxic/AI-canned lines, URLs/handles, spam/promo, error dumps, gibberish, and command echoes.
@@ -301,6 +321,8 @@ def is_quality_db_reply(prompt: str, reply: str, reply_type: str = "text") -> bo
     if p.lower() == r.lower():
         return False
     if _QUALITY_SPAM_RE.search(p) or _QUALITY_SPAM_RE.search(r):
+        return False
+    if require_girl_persona and not is_girl_persona_appropriate(r):
         return False
     if re.search(r"(.)\1{5,}", r):
         return False
@@ -463,6 +485,24 @@ async def ensure_database_indexes():
 
 
 _bot_stickers_cache: Dict[int, List[str]] = {}
+_sticker_mood_map: Dict[str, str] = {}
+_last_db_reply_used: Dict[tuple, tuple] = {}
+
+
+def detect_sticker_mood(text: str) -> str:
+    """Infer coarse mood bucket from surrounding text for smart learned sticker replies."""
+    low = (text or "").lower()
+    if re.search(r"\b(haha+|hehe+|lol+|lmao|funny|joke|mazak|hasi)\b|😂|🤣", low):
+        return "laugh"
+    if re.search(r"\b(sad|udaas|miss|sorry|hurt|rona|cry|akele)\b|🥺|😭|😔", low):
+        return "sad"
+    if re.search(r"\b(love|pyar|cute|pyari|sweet|dil|hug|kiss|bestie)\b|❤️|💖|🌸", low):
+        return "love"
+    if re.search(r"\b(bye|good\s*night|gn|tata|sone|sleep)\b", low):
+        return "bye"
+    if re.search(r"\b(hi+|hey+|hello|good\s*morning|gm|namaste)\b", low):
+        return "hi"
+    return "general"
 
 
 async def load_replies_cache():
@@ -475,7 +515,7 @@ async def load_replies_cache():
         try:
             track_task(ensure_database_indexes(), name="ensure_db_indexes")
 
-            cursor = chatai_db.find().sort([("priority", -1), ("_id", -1)]).limit(2500)
+            cursor = chatai_db.find().sort([("priority", -1), ("score", -1), ("_id", -1)]).limit(2500)
             loaded_replies = await cursor.to_list(length=2500)
             _replies_cache = [
                 r for r in loaded_replies
@@ -502,7 +542,10 @@ async def load_replies_cache():
             for doc in stk_list[-500:]:
                 fid = doc.get("file_id")
                 bid = doc.get("bot_id")
+                mood = doc.get("mood")
                 if fid:
+                    if mood:
+                        _sticker_mood_map[fid] = str(mood)
                     if bid is not None:
                         lst = _bot_stickers_cache.setdefault(bid, [])
                         if fid not in lst:
@@ -541,12 +584,19 @@ async def save_chat_reply(
     """
     Save quality-validated learned reply data into chatai collection AND Telegram Database.
     Priority tiers: 'manual' (3) > 'ai' (2) > 'group' (1).
+    Passive 'group' learning rejects masculine slang/verbs so Anshika stays natural.
     """
     global _replies_cache
     if not word or not content:
         return
 
-    if not is_quality_db_reply(word, content, reply_type=reply_type):
+    src_key = source if source in _SOURCE_PRIORITY else "group"
+    if not is_quality_db_reply(
+        word,
+        content,
+        reply_type=reply_type,
+        require_girl_persona=(src_key == "group"),
+    ):
         return
 
     word_clean = word.strip().lower()
@@ -555,13 +605,11 @@ async def save_chat_reply(
     if not word_clean or not content_clean:
         return
 
-    src_key = source if source in _SOURCE_PRIORITY else "group"
     prio = _SOURCE_PRIORITY[src_key]
 
     same_word_variants = [r for r in _replies_cache if r.get("word") == word_clean]
     if len(same_word_variants) >= 3 and all(r.get("content") != content_clean for r in same_word_variants):
-        # Allow a higher-priority source to displace the lowest-priority group variant
-        lowest = min(same_word_variants, key=lambda r: int(r.get("priority", 1)))
+        lowest = min(same_word_variants, key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))))
         if prio <= int(lowest.get("priority", 1)):
             return
         try:
@@ -576,6 +624,7 @@ async def save_chat_reply(
         "content": content_clean,
         "source": src_key,
         "priority": prio,
+        "score": 0,
     }
 
     try:
@@ -611,8 +660,16 @@ def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
     word = r.get("word", "")
     if not content:
         return False
+    src = r.get("source", "group")
+    if src != "manual" and int(r.get("score", 0)) <= -3:
+        return False
     if rtype == "text":
-        return is_quality_db_reply(word or "chat", content, "text")
+        return is_quality_db_reply(
+            word or "chat",
+            content,
+            "text",
+            require_girl_persona=(src == "group"),
+        )
     return True
 
 
@@ -628,9 +685,66 @@ def _pick_highest_priority_unseen(
         if re.sub(r"[^\w\s]", "", str(r.get("content", "")).strip().lower()) not in excl
     ]
     pool = fresh or candidates
-    max_prio = max(int(r.get("priority", 1)) for r in pool)
-    top_tier = [r for r in pool if int(r.get("priority", 1)) == max_prio]
+    best_rank = max((int(r.get("priority", 1)), int(r.get("score", 0))) for r in pool)
+    top_tier = [r for r in pool if (int(r.get("priority", 1)), int(r.get("score", 0))) == best_rank]
     return random.choice(top_tier)
+
+
+def mark_db_reply_used(user_id: Optional[int], bot_id: Optional[Any], word: str, content: str) -> None:
+    """Remember which DB learned reply was just served to user so next turn can adjust feedback score."""
+    if not user_id or not content:
+        return
+    if len(_last_db_reply_used) > 500:
+        try:
+            _last_db_reply_used.pop(next(iter(_last_db_reply_used)), None)
+        except Exception:
+            pass
+    _last_db_reply_used[(bot_id, int(user_id))] = (word, content.strip(), time.time())
+
+
+async def record_reply_feedback(word: str, content: str, delta: int) -> None:
+    """Increment/decrement usefulness score of a learned chatai entry in RAM & MongoDB."""
+    if not content or not delta:
+        return
+    c_clean = content.strip()
+    for item in _replies_cache:
+        if item.get("content") == c_clean and (not word or item.get("word") == word):
+            item["score"] = max(-10, min(50, int(item.get("score", 0)) + delta))
+    try:
+        filt: Dict[str, Any] = {"content": c_clean}
+        if word:
+            filt["word"] = word
+        await chatai_db.update_one(filt, {"$inc": {"score": delta}})
+    except Exception:
+        pass
+
+
+_NEG_FEEDBACK_RE = re.compile(
+    r"^(?:what\??|kya\??|hain\??|huh\??)$|"
+    r"\b(kya\s+bol\s+rahi|bakwas|pagal\s+hai|galat|sense\s+nhi|samajh\s+nhi|kuch\s+bhi|bot\s+jaisa)\b",
+    re.IGNORECASE,
+)
+
+
+async def evaluate_pending_db_feedback(
+    user_id: Optional[int],
+    bot_id: Optional[Any],
+    user_reply_text: str,
+) -> None:
+    """Automatically score the last served DB reply based on user's immediate follow-up."""
+    if not user_id or not user_reply_text:
+        return
+    entry = _last_db_reply_used.pop((bot_id, int(user_id)), None)
+    if not entry:
+        return
+    word, content, ts = entry
+    if (time.time() - ts) > 300:
+        return
+    t = user_reply_text.strip()
+    if _NEG_FEEDBACK_RE.search(t):
+        await record_reply_feedback(word, content, -2)
+    elif len(t.split()) >= 2:
+        await record_reply_feedback(word, content, 1)
 
 
 async def get_chat_reply(
@@ -889,7 +1003,7 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
             c = str(doc.get("content") or "").strip()
             rtype = doc.get("type", "text")
             is_dup = (w, c) in seen_db_pairs
-            if is_dup or not is_quality_db_reply(w, c, reply_type=rtype):
+            if is_dup or (src := doc.get("source", "group")) != "manual" and int(doc.get("score", 0)) <= -3 or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=(src == "group")):
                 if "_id" in doc:
                     await chatai_db.delete_one({"_id": doc["_id"]})
                 else:
@@ -918,11 +1032,25 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
 
 
 
-async def save_sticker(file_id: str, client: Optional[Any] = None, bot_id: Optional[int] = None):
-    """Learn and store a sticker file ID in RAM, MongoDB, and Telegram Database."""
+async def save_sticker(
+    file_id: str,
+    client: Optional[Any] = None,
+    bot_id: Optional[int] = None,
+    *,
+    mood: Optional[str] = None,
+):
+    """Learn and store a sticker file ID (with optional mood tag) in RAM, MongoDB, and Telegram DB."""
     global _stickers_cache
     if not file_id:
         return
+    clean_mood = (mood or _sticker_mood_map.get(file_id) or "general").strip().lower()
+    _sticker_mood_map[file_id] = clean_mood
+    if len(_sticker_mood_map) > 1000:
+        try:
+            _sticker_mood_map.pop(next(iter(_sticker_mood_map)), None)
+        except Exception:
+            pass
+
     if bot_id is not None:
         lst = _bot_stickers_cache.setdefault(bot_id, [])
         if file_id not in lst:
@@ -936,10 +1064,13 @@ async def save_sticker(file_id: str, client: Optional[Any] = None, bot_id: Optio
                 _stickers_cache.pop(0)
     try:
         query = {"file_id": file_id, "bot_id": bot_id} if bot_id is not None else {"file_id": file_id}
+        update_fields = dict(query)
+        if clean_mood != "general":
+            update_fields["mood"] = clean_mood
         await stickers_db.update_one(
             query,
-            {"$set": query},
-            upsert=True
+            {"$set": update_fields},
+            upsert=True,
         )
     except Exception:
         pass
@@ -962,6 +1093,26 @@ def get_random_sticker(fallback: Optional[str] = None, bot_id: Optional[int] = N
                 return random.choice(choices)
         return random.choice(pool)
     return fallback
+
+
+def get_mood_sticker(
+    hint_text: str = "",
+    *,
+    fallback: Optional[str] = None,
+    bot_id: Optional[int] = None,
+    exclude_file_id: Optional[str] = None,
+) -> Optional[str]:
+    """Prefer a learned sticker matching the conversation's mood before falling back randomly."""
+    target_mood = detect_sticker_mood(hint_text)
+    pool = _bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache
+    if pool and target_mood != "general":
+        mood_hits = [
+            s for s in pool
+            if _sticker_mood_map.get(s) == target_mood and s != exclude_file_id
+        ]
+        if mood_hits:
+            return random.choice(mood_hits)
+    return get_random_sticker(fallback=fallback, bot_id=bot_id, exclude_file_id=exclude_file_id)
 
 
 async def save_user_nickname(user_id: int, nickname: str, bot_id: Optional[Any] = None):
@@ -1346,7 +1497,13 @@ _FACT_PATTERNS = [
     re.compile(r"\b(?:mai|main|i am from|im from)\s+([A-Za-z\u0900-\u097F\s]{2,22})\s+(?:se hu|se hoon|rehta|rehti|from)\b", re.IGNORECASE),
     re.compile(r"\b(?:mujhe|i like|i love)\s+([A-Za-z\u0900-\u097F\s]{3,28}?)\s+(?:pasand hai|bohot pasand)\b", re.IGNORECASE),
     re.compile(r"\b(?:kal mera|mera)\s+([A-Za-z0-9\s]{3,28}?\b(?:exam|paper|interview|birthday|trip))\b", re.IGNORECASE),
+    re.compile(r"\b(?:mai|main)\s+([A-Za-z\u0900-\u097F\s]{2,24})\s+(?:me padhta|me padhti|kaam karta|kaam karti|job karta)\b", re.IGNORECASE),
 ]
+
+_PET_NAME_RE = re.compile(
+    r"\b(?:anshika|cutie|bestie|pagli|jaan|sweetheart|madam|ji|dost)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_user_facts(text: str) -> List[str]:
@@ -1374,6 +1531,17 @@ def _detect_user_mood(text: str) -> Optional[str]:
     return None
 
 
+def _detect_chat_vibe(text: str) -> Optional[str]:
+    low = (text or "").lower()
+    if re.search(r"\b(haha|hehe|lol|mazak|funny|pagal)\b|😂", low):
+        return "playful/teasing"
+    if re.search(r"\b(exam|interview|job|career|help|problem|tension)\b", low):
+        return "serious/supportive"
+    if re.search(r"\b(aww|sweet|cute|dost|bestie|yaar)\b", low):
+        return "warm/friendly"
+    return None
+
+
 async def update_vivid_user_memory(
     user_id: int,
     role: str,
@@ -1384,7 +1552,7 @@ async def update_vivid_user_memory(
 ) -> Dict[str, Any]:
     """
     Store vivid, personalized interaction context in RAM and MongoDB.
-    Records past conversations, extracted facts, mood, detected topics, and rolling summary.
+    Records past conversations, extracted facts, mood, vibe, call-names, topics, and rolling summary.
     """
     global _user_vivid_memory
     if not user_id or not text:
@@ -1411,7 +1579,9 @@ async def update_vivid_user_memory(
             "last_seen": now,
             "topics": [],
             "facts": [],
+            "call_names": [],
             "mood": "chill",
+            "chat_vibe": "warm/friendly",
             "last_summary": "",
             "dialogue": [],
         }
@@ -1437,9 +1607,15 @@ async def update_vivid_user_memory(
         if new_facts:
             existing_facts = list(dict.fromkeys([*(mem.get("facts") or []), *new_facts]))
             mem["facts"] = existing_facts[-8:]
+        pet_hits = [p.lower() for p in _PET_NAME_RE.findall(text)]
+        if pet_hits:
+            mem["call_names"] = list(dict.fromkeys([*(mem.get("call_names") or []), *pet_hits]))[-5:]
         detected_mood = _detect_user_mood(text)
         if detected_mood:
             mem["mood"] = detected_mood
+        vibe = _detect_chat_vibe(text)
+        if vibe:
+            mem["chat_vibe"] = vibe
         if len(text.strip().split()) >= 4:
             mem["last_summary"] = " ".join(text.strip().split())[:140]
 
@@ -1467,7 +1643,9 @@ async def update_vivid_user_memory(
                 "last_seen": mem.get("last_seen"),
                 "topics": mem.get("topics", []),
                 "facts": mem.get("facts", []),
+                "call_names": mem.get("call_names", []),
                 "mood": mem.get("mood", "chill"),
+                "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
                 "last_summary": mem.get("last_summary", ""),
                 "dialogue": mem.get("dialogue", []),
             }},
@@ -1521,6 +1699,8 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
             facts_str = f" Key facts remembered: {'; '.join(facts[:5])}."
         if mem.get("mood") and mem.get("mood") != "chill":
             mood_str = f" Recent user mood: {mem['mood']}."
+        if mem.get("chat_vibe"):
+            mood_str += f" Vibe: {mem['chat_vibe']}."
 
     # Summarize turns older than the 14 recent turns sent verbatim to the LLM
     try:

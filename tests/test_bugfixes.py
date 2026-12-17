@@ -861,6 +861,77 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_girl_learning_feedback_stickers_two_words_and_multi_bubble(self):
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        # 1. Natural 1-2 word replies allowed; gibberish single word blocked
+        self.assertEqual(ai.clean_modern_girl_reply("Haan bolo!", single_line=True, apply_emoji_moderation=False), "Haan bolo")
+        self.assertEqual(ai.clean_modern_girl_reply("Kyu?", single_line=True, apply_emoji_moderation=False), "Kyu?")
+        self.assertIsNone(ai.clean_modern_girl_reply("main", single_line=True, return_none_on_invalid=True))
+
+        # Two-bubble cleaning preserves ' || ' cleanly without punctuation
+        bubbles_clean = ai.clean_modern_girl_reply(
+            "Haan dekha maine! || Par abhi free nhi thi.",
+            single_line=True,
+            apply_emoji_moderation=False,
+        )
+        self.assertEqual(bubbles_clean, "Haan dekha maine || Par abhi free nhi thi")
+
+        # 2. Girl-persona filter rejects masculine slang from passive group learning
+        self.assertFalse(cb.is_girl_persona_appropriate("aa raha hu bro bas 5 min"))
+        self.assertTrue(cb.is_girl_persona_appropriate("bas reels dekh rahi hu abhi"))
+
+        # 3. DM multi-bubble sends 2 messages; group merges into 1 quoted reply
+        sent_dm = []
+        sent_grp = []
+        dm_cli = MagicMock()
+        dm_cli.send_message = AsyncMock(side_effect=lambda cid, txt, **kw: sent_dm.append(txt))
+        dm_cli.send_chat_action = AsyncMock()
+        dm_msg = MagicMock(chat=MagicMock(id=555, type=ChatType.PRIVATE))
+
+        grp_msg = MagicMock(chat=MagicMock(id=-100555, type=ChatType.SUPERGROUP))
+        grp_msg.reply_text = AsyncMock(side_effect=lambda txt, **kw: sent_grp.append(txt))
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+            cb.chatai_db._data.clear()
+
+            # Group masculine reply should be rejected
+            await cb.save_chat_reply("kahan ho aaj", "text", "aa raha hu bro wait", source="group")
+            self.assertIsNone(await cb.get_chat_reply("kahan ho aaj"))
+
+            # Valid girl-style group reply saved & scored via feedback loop
+            await cb.save_chat_reply("kahan ho aaj", "text", "ghar pe hi hu bas", source="group")
+            hit1 = await cb.get_chat_reply("kahan ho aaj")
+            self.assertEqual(hit1["content"], "ghar pe hi hu bas")
+
+            # Mark used & simulate 2 negative user reactions -> score drops to -4 -> hidden
+            cb.mark_db_reply_used(9876, None, "kahan ho aaj", "ghar pe hi hu bas")
+            await cb.evaluate_pending_db_feedback(9876, None, "kya bol rahi ho pagal")
+            cb.mark_db_reply_used(9876, None, "kahan ho aaj", "ghar pe hi hu bas")
+            await cb.evaluate_pending_db_feedback(9876, None, "bakwas jawab hai")
+            self.assertIsNone(await cb.get_chat_reply("kahan ho aaj"))
+
+            # Mood-tagged stickers
+            cb._stickers_cache.clear()
+            cb._sticker_mood_map.clear()
+            await cb.save_sticker("STK_SAD", mood="sad")
+            await cb.save_sticker("STK_LAUGH", mood="laugh")
+            self.assertEqual(cb.get_mood_sticker("haha funny joke 😂"), "STK_LAUGH")
+
+            # Multi-bubble delivery
+            with patch.dict(cf.TIMING_CONFIG, {"bubble_gap_min": 0.01, "bubble_gap_max": 0.01}):
+                await cf.deliver_chat_reply(dm_cli, dm_msg, bubbles_clean)
+                await cf.deliver_chat_reply(dm_cli, grp_msg, bubbles_clean)
+            self.assertEqual(sent_dm, ["Haan dekha maine", "Par abhi free nhi thi"])
+            self.assertEqual(sent_grp, ["Haan dekha maine Par abhi free nhi thi"])
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

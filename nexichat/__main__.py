@@ -135,6 +135,12 @@ async def anony_boot():
                     await sync_database_from_telegram(nexichat)
             except Exception:
                 await sync_database_from_telegram(nexichat)
+            try:
+                await asyncio.sleep(14)
+                from nexichat.database.chatbot import purge_low_quality_db_entries
+                await purge_low_quality_db_entries()
+            except Exception:
+                pass
 
         track_task(_initial_tg_sync(), name="tg_db_initial_sync")
         track_task(start_periodic_telegram_sync(nexichat, interval_seconds=600), name="tg_db_periodic_sync")
