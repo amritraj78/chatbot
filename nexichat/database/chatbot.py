@@ -210,7 +210,13 @@ _TOXIC_PHRASES = (
     "as an ai",
     "i am an ai",
     "i'm an ai",
+    "i am a chatbot",
+    "i'm a chatbot",
     "language model",
+    "virtual assistant",
+    "artificial intelligence",
+    "cannot assist",
+    "how can i assist",
     "created by amrit",
     "maine is baare me search kiya",
     "maine is baare me pata lagaya",
@@ -234,10 +240,24 @@ _TOXIC_PHRASES = (
     "plain text with zero emojis",
     "emoji rule",
     "character prompt",
+    "system prompt",
     "internal thought",
     "thinking process",
     "anshika_character_prompt",
     "maximum 3 to 12",
+    "openai",
+    "chatgpt",
+    "gemini api",
+    "groq api",
+    "http 429",
+    "rate limit reached",
+    "traceback",
+)
+
+_QUALITY_SPAM_RE = re.compile(
+    r"(https?://|t\.me/|www\.|@\w{3,}|usdt|crypto|binance|aviator|betting|"
+    r"join\s+channel|dm\s+for\s+paid|otp\s+send|\b\d{10,}\b)",
+    re.IGNORECASE,
 )
 
 
@@ -254,6 +274,40 @@ def is_toxic_or_canned_reply(text: str, allow_short: bool = False) -> bool:
     if _TOXIC_WORD_RE.search(lower):
         return True
     return any(marker in lower for marker in _TOXIC_PHRASES)
+
+
+def is_quality_db_reply(prompt: str, reply: str, reply_type: str = "text") -> bool:
+    """
+    Strict quality gate before persisting replies into chatai / qa_memory / Telegram DB:
+    Blocks toxic/AI-canned lines, URLs/handles, spam/promo, error dumps, gibberish, and command echoes.
+    """
+    if not prompt or not reply:
+        return False
+    p = str(prompt).strip()
+    r = str(reply).strip()
+    if not p or not r:
+        return False
+
+    if p.startswith(("/", "!", ".")) or len(p) < 2 or len(p) > 200:
+        return False
+
+    if reply_type != "text":
+        return bool(r)
+
+    if is_toxic_or_canned_reply(r):
+        return False
+    if r.startswith(("/", "!", ".")) or len(r) > 350 or len(r.split()) > 60:
+        return False
+    if p.lower() == r.lower():
+        return False
+    if _QUALITY_SPAM_RE.search(p) or _QUALITY_SPAM_RE.search(r):
+        return False
+    if re.search(r"(.)\1{5,}", r):
+        return False
+    # Require at least 2 meaningful alphabetic / Indic words
+    if len(re.findall(r"[A-Za-z\u0900-\u0CFF]{2,}", r)) < 2:
+        return False
+    return True
 
 
 async def ensure_database_indexes():
@@ -344,7 +398,7 @@ async def load_replies_cache():
 
 async def save_chat_reply(word: str, reply_type: str, content: str, client: Optional[Any] = None):
     """
-    Save learned reply data into chatai collection AND Telegram Database.
+    Save quality-validated learned reply data into chatai collection AND Telegram Database.
     reply_type: 'text', 'sticker', 'photo', 'video', 'animation', 'voice'
     content: text message or Telegram file_id
     """
@@ -352,24 +406,27 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
     if not word or not content:
         return
 
-    is_text_reply = (reply_type == "text")
-    if is_text_reply:
-        if is_toxic_or_canned_reply(content):
-            return
-    elif not str(content).strip():
+    if not is_quality_db_reply(word, content, reply_type=reply_type):
         return
 
     word_clean = word.strip().lower()
-    if not word_clean or any(m in word_clean for m in ["as an ai", "language model"]):
+    content_clean = str(content).strip()
+    if not word_clean or not content_clean:
         return
+
+    # Cap stored variants per trigger to prevent spam accumulation
+    same_word_variants = [r for r in _replies_cache if r.get("word") == word_clean]
+    if len(same_word_variants) >= 3 and all(r.get("content") != content_clean for r in same_word_variants):
+        return
+
     doc = {
         "word": word_clean,
         "type": reply_type,
-        "content": content
+        "content": content_clean,
     }
 
     try:
-        existing = await chatai_db.find_one({"word": word_clean, "content": content})
+        existing = await chatai_db.find_one({"word": word_clean, "content": content_clean})
         if not existing:
             await chatai_db.insert_one(doc)
             _replies_cache.append(doc)
@@ -381,7 +438,7 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
 
     if client:
         try:
-            await log_reply_to_telegram(client, word_clean, reply_type, content)
+            await log_reply_to_telegram(client, word_clean, reply_type, content_clean)
         except Exception:
             pass
 
@@ -389,15 +446,16 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
 def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
     rtype = r.get("type", "text")
     content = r.get("content", "")
+    word = r.get("word", "")
     if not content:
         return False
     if rtype == "text":
-        return not is_toxic_or_canned_reply(content)
+        return is_quality_db_reply(word or "chat", content, "text")
     return True
 
 
 async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Search for a learned reply matching the given word/phrase."""
+    """Search for a quality-validated learned reply matching the given phrase or high-overlap query."""
     global _replies_cache, _cache_loaded
     if not _cache_loaded:
         await load_replies_cache()
@@ -407,33 +465,47 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
         return None
 
     word_clean = target_text.strip().lower()
+    word_norm = re.sub(r"[^\w\s]", "", word_clean).strip()
 
     exact_matches = [
         r for r in _replies_cache
-        if r.get("word") == word_clean and _is_valid_cached_reply(r)
+        if (r.get("word") == word_clean or (word_norm and re.sub(r"[^\w\s]", "", r.get("word", "")).strip() == word_norm))
+        and _is_valid_cached_reply(r)
     ]
     if exact_matches:
         return random.choice(exact_matches)
 
-    # Word-level token match (must match complete words, not arbitrary substrings)
-    tokens = set(word_clean.split())
-    token_matches = [
-        r for r in _replies_cache
-        if r.get("word") in tokens and len(r.get("word", "")) >= 3 and _is_valid_cached_reply(r)
-    ]
-    if token_matches:
-        return random.choice(token_matches)
+    # High-precision similarity match for multi-word phrases (avoid false 1-word hits like 'kya')
+    q_tokens = set(word_norm.split())
+    if len(q_tokens) >= 2:
+        best_sim = 0.0
+        best_candidates: List[Dict[str, Any]] = []
+        for r in _replies_cache:
+            if not _is_valid_cached_reply(r):
+                continue
+            cand_w = r.get("word", "")
+            cand_tokens = set(re.sub(r"[^\w\s]", "", cand_w.lower()).split())
+            if len(cand_tokens) < 2 or len(q_tokens & cand_tokens) < 2:
+                continue
+            sim = _jaccard_token_similarity(word_clean, cand_w)
+            if sim >= 0.65:
+                if sim > best_sim:
+                    best_sim = sim
+                    best_candidates = [r]
+                elif sim == best_sim:
+                    best_candidates.append(r)
+        if best_candidates:
+            return random.choice(best_candidates)
 
-    # Fallback directly to MongoDB chatai collection if not found in RAM cache
+    # Fallback directly to MongoDB chatai collection
     try:
         db_exact = await chatai_db.find_one({"word": word_clean})
         if db_exact and _is_valid_cached_reply(db_exact):
             return db_exact
-        for tok in tokens:
-            if len(tok) >= 3:
-                db_tok = await chatai_db.find_one({"word": tok})
-                if db_tok and _is_valid_cached_reply(db_tok):
-                    return db_tok
+        if word_norm and word_norm != word_clean:
+            db_norm = await chatai_db.find_one({"word": word_norm})
+            if db_norm and _is_valid_cached_reply(db_norm):
+                return db_norm
     except Exception:
         pass
 
@@ -441,13 +513,9 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
 
 
 async def save_qa_pair(question: str, answer: str, client: Optional[Any] = None):
-    """Save an answered question to memory, MongoDB, and Telegram Database."""
+    """Save a quality-validated answered question to memory, MongoDB, and Telegram Database."""
     global _qa_cache
-    if not question or not answer:
-        return
-
-    # Never save toxic, robotic, or Priya/Amrit canned replies into cache
-    if is_toxic_or_canned_reply(answer):
+    if not is_quality_db_reply(question, answer, "text"):
         return
 
     q_raw = question.strip().lower()
@@ -455,7 +523,7 @@ async def save_qa_pair(question: str, answer: str, client: Optional[Any] = None)
     q_key = q_norm or q_raw
     if not q_key:
         return
-    _qa_cache[q_key] = answer
+    _qa_cache[q_key] = answer.strip()
 
     # Koyeb Free Tier RAM Guard: Cap in-memory Q&A cache to 2500 items
     if len(_qa_cache) > 2500:
@@ -756,10 +824,19 @@ def clear_user_context(user_id: int, bot_id: Optional[Any] = None):
     _conversation_context.pop(_scoped_key(user_id, bot_id), None)
 
 
-async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "", bot_id: Optional[Any] = None):
+async def save_dm_message(
+    user_id: int,
+    role: str,
+    text: str,
+    user_name: str = "",
+    bot_id: Optional[Any] = None,
+    *,
+    client: Optional[Any] = None,
+    upload_to_channel: bool = True,
+):
     """
-    Persistently save user and Anshika messages in MongoDB Atlas for long-term recall.
-    Caps history at 40 messages to maintain clean performance while remembering extensive context.
+    Persistently save user and Anshika messages in MongoDB Atlas + Telegram DB channel queue.
+    Caps history at 100 messages for rich long-term returning-user analysis.
     """
     global _dm_history_cache
     if not user_id or not text:
@@ -767,13 +844,14 @@ async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "
 
     ckey = _scoped_key(user_id, bot_id)
     now = time.time()
-    turn = {"role": role, "text": text.strip(), "time": now}
+    clean_msg = text.strip()
+    turn = {"role": role, "text": clean_msg, "time": now}
 
     if ckey not in _dm_history_cache:
         _dm_history_cache[ckey] = []
     _dm_history_cache[ckey].append(turn)
-    if len(_dm_history_cache[ckey]) > 40:
-        _dm_history_cache[ckey] = _dm_history_cache[ckey][-40:]
+    if len(_dm_history_cache[ckey]) > 100:
+        _dm_history_cache[ckey] = _dm_history_cache[ckey][-100:]
 
     if len(_dm_history_cache) > 500:
         try:
@@ -787,7 +865,7 @@ async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "
             "$push": {
                 "messages": {
                     "$each": [turn],
-                    "$slice": -40
+                    "$slice": -100
                 }
             },
             "$set": {
@@ -805,8 +883,22 @@ async def save_dm_message(user_id: int, role: str, text: str, user_name: str = "
     except Exception as e:
         logger.debug(f"Failed to save DM message to MongoDB: {e}")
 
+    if upload_to_channel and client is not None:
+        try:
+            from nexichat.database.telegram_db import queue_dm_chat_upload
+            queue_dm_chat_upload(
+                user_id,
+                role,
+                clean_msg,
+                user_name=user_name,
+                bot_id=bot_id,
+                client=client,
+            )
+        except Exception:
+            pass
 
-async def get_dm_history(user_id: int, limit: int = 14, bot_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+
+async def get_dm_history(user_id: int, limit: int = 20, bot_id: Optional[Any] = None) -> List[Dict[str, Any]]:
     """
     Fetch persistent DM conversation history for a user from in-memory cache or MongoDB.
     Returns chronologically ordered list of conversation turns.
@@ -816,21 +908,107 @@ async def get_dm_history(user_id: int, limit: int = 14, bot_id: Optional[Any] = 
         return []
 
     ckey = _scoped_key(user_id, bot_id)
-    # Check cache first
     if ckey in _dm_history_cache and _dm_history_cache[ckey]:
         return _dm_history_cache[ckey][-limit:]
 
-    # Fetch from MongoDB Atlas
     try:
         doc = await dm_history_db.find_one(_scoped_filter("user_id", user_id, bot_id))
-        if doc and "messages" in doc and isinstance(doc["messages"], list):
-            _dm_history_cache[ckey] = doc["messages"][-40:]
+        if doc and "messages" in doc and isinstance(doc["messages"], list) and doc["messages"]:
+            _dm_history_cache[ckey] = doc["messages"][-100:]
             return _dm_history_cache[ckey][-limit:]
     except Exception as e:
         logger.debug(f"Failed to fetch DM history from MongoDB: {e}")
 
-    # Fallback to local user context if available
+    mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
+    if mem and isinstance(mem.get("dialogue"), list) and mem["dialogue"]:
+        return mem["dialogue"][-limit:]
+
     return get_user_context(user_id, bot_id=bot_id)[-limit:]
+
+
+async def restore_dm_chat_from_telegram(
+    user_id: int,
+    user_name: str,
+    turns: List[Dict[str, Any]],
+    *,
+    topics: Optional[List[str]] = None,
+    facts: Optional[List[str]] = None,
+    summary: str = "",
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Restore historical DM chat & memory analysis from Telegram DB channel without duplicates."""
+    global _dm_history_cache, _user_vivid_memory
+    if not user_id or not turns:
+        return
+
+    ckey = _scoped_key(user_id, bot_id)
+    existing = await get_dm_history(user_id, limit=100, bot_id=bot_id)
+    seen_pairs = {(m.get("role"), str(m.get("text") or "").strip()) for m in existing}
+    now = time.time()
+    merged = list(existing)
+    added = False
+    for t in turns:
+        role = t.get("role", "user")
+        txt = str(t.get("text") or "").strip()
+        if txt and (role, txt) not in seen_pairs:
+            seen_pairs.add((role, txt))
+            merged.append({"role": role, "text": txt, "time": float(t.get("time") or now)})
+            added = True
+
+    if merged:
+        merged = merged[-100:]
+        _dm_history_cache[ckey] = merged
+        if added:
+            try:
+                await dm_history_db.update_one(
+                    _scoped_filter("user_id", user_id, bot_id),
+                    {"$set": {"messages": merged, "user_name": user_name or "Friend", "updated_at": now}},
+                    upsert=True,
+                )
+            except Exception:
+                pass
+
+    mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
+    if not mem:
+        mem = {
+            "user_id": user_id,
+            "name": user_name or "Friend",
+            "username": "",
+            "interactions": len(merged),
+            "created_at": now,
+            "last_seen": now,
+            "topics": list(topics or [])[:8],
+            "facts": list(facts or [])[:8],
+            "mood": "chill",
+            "last_summary": summary or "",
+            "dialogue": merged[-10:],
+        }
+    else:
+        if user_name and mem.get("name") in ("", "Friend", "None"):
+            mem["name"] = user_name
+        mem["topics"] = list(dict.fromkeys([*(mem.get("topics") or []), *(topics or [])]))[:8]
+        mem["facts"] = list(dict.fromkeys([*(mem.get("facts") or []), *(facts or [])]))[:8]
+        if summary and not mem.get("last_summary"):
+            mem["last_summary"] = summary[:240]
+        if merged and len(mem.get("dialogue") or []) < len(merged[-10:]):
+            mem["dialogue"] = merged[-10:]
+
+    _user_vivid_memory[ckey] = mem
+    try:
+        await user_vivid_memory_db.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {"$set": {
+                "name": mem.get("name"),
+                "interactions": max(mem.get("interactions", 0), len(merged)),
+                "topics": mem.get("topics", []),
+                "facts": mem.get("facts", []),
+                "last_summary": mem.get("last_summary", ""),
+                "dialogue": mem.get("dialogue", []),
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
 
 
 async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
@@ -849,13 +1027,48 @@ async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
 # VIVID PERSONALIZED USER MEMORY DATABASE
 # ==============================================================================
 TOPIC_KEYWORDS = {
-    "studies": ["padhai", "study", "studies", "class", "12th", "school", "college", "exam", "marks", "books"],
-    "coding": ["python", "code", "bot", "developer", "server", "github", "coding", "programming"],
+    "studies": ["padhai", "study", "studies", "class", "12th", "school", "college", "exam", "marks", "books", "btech"],
+    "coding": ["python", "code", "bot", "developer", "server", "github", "coding", "programming", "koyeb", "app"],
     "music": ["music", "song", "gana", "singer", "listen", "playlist"],
     "mountains": ["uttarakhand", "chamoli", "pahad", "nature", "mountains", "weather", "snow"],
-    "emotions": ["udaas", "sad", "khush", "happy", "breakup", "love", "friend", "dost", "alone"],
-    "food": ["khana", "dinner", "lunch", "food", "maggi", "chai", "coffee", "roti"]
+    "emotions": ["udaas", "sad", "khush", "happy", "breakup", "love", "friend", "dost", "alone", "miss"],
+    "food": ["khana", "dinner", "lunch", "food", "maggi", "chai", "coffee", "roti", "pizza"],
+    "gaming": ["game", "bgmi", "pubg", "freefire", "valorant", "cricket", "gaming"],
+    "movies": ["movie", "film", "series", "anime", "netflix", "show"],
+    "work": ["office", "job", "kaam", "work", "busy", "meeting", "project"],
 }
+
+_FACT_PATTERNS = [
+    re.compile(r"\b(?:mera naam|my name is)\s+([A-Za-z\u0900-\u097F]{2,20})\b", re.IGNORECASE),
+    re.compile(r"\b(?:mai|main|i am from|im from)\s+([A-Za-z\u0900-\u097F\s]{2,22})\s+(?:se hu|se hoon|rehta|rehti|from)\b", re.IGNORECASE),
+    re.compile(r"\b(?:mujhe|i like|i love)\s+([A-Za-z\u0900-\u097F\s]{3,28}?)\s+(?:pasand hai|bohot pasand)\b", re.IGNORECASE),
+    re.compile(r"\b(?:kal mera|mera)\s+([A-Za-z0-9\s]{3,28}?\b(?:exam|paper|interview|birthday|trip))\b", re.IGNORECASE),
+]
+
+
+def _extract_user_facts(text: str) -> List[str]:
+    """Extract concise personal user facts from DM messages for returning-user recall."""
+    if not text or len(text.strip()) < 4:
+        return []
+    found: List[str] = []
+    for rx in _FACT_PATTERNS:
+        m = rx.search(text)
+        if m:
+            snippet = " ".join(m.group(0).split())[:60]
+            if snippet and snippet not in found:
+                found.append(snippet)
+    return found[:3]
+
+
+def _detect_user_mood(text: str) -> Optional[str]:
+    low = (text or "").lower()
+    if re.search(r"\b(sad|udaas|depressed|mood\s+kharab|thak\s+gaya|bore|akela|hurt)\b", low):
+        return "low/sad"
+    if re.search(r"\b(gussa|angry|irritate|dimag\s+kharab|bakwas|fake)\b", low):
+        return "annoyed"
+    if re.search(r"\b(haha|hehe|lol|khush|happy|maza|excited|badiya)\b", low):
+        return "playful/happy"
+    return None
 
 
 async def update_vivid_user_memory(
@@ -868,7 +1081,7 @@ async def update_vivid_user_memory(
 ) -> Dict[str, Any]:
     """
     Store vivid, personalized interaction context in RAM and MongoDB.
-    Records past conversations, user nicknames, detected topics, and dialogue history.
+    Records past conversations, extracted facts, mood, detected topics, and rolling summary.
     """
     global _user_vivid_memory
     if not user_id or not text:
@@ -894,10 +1107,12 @@ async def update_vivid_user_memory(
             "created_at": now,
             "last_seen": now,
             "topics": [],
-            "dialogue": []
+            "facts": [],
+            "mood": "chill",
+            "last_summary": "",
+            "dialogue": [],
         }
 
-    # Update metadata
     if user_name and mem.get("name") in ["", "Friend", "None"]:
         mem["name"] = user_name
     if username and not mem.get("username"):
@@ -906,19 +1121,29 @@ async def update_vivid_user_memory(
     mem["interactions"] = mem.get("interactions", 0) + 1
     mem["last_seen"] = now
 
-    # Detect topics dynamically using word boundaries
     text_lower = text.lower()
-    current_topics = set(mem.get("topics", []))
+    current_topics = list(dict.fromkeys(mem.get("topics", [])))
     for topic, keywords in TOPIC_KEYWORDS.items():
         if any(re.search(rf"\b{re.escape(kw)}\b", text_lower) for kw in keywords):
-            current_topics.add(topic)
-    mem["topics"] = list(current_topics)[:6]
+            if topic not in current_topics:
+                current_topics.append(topic)
+    mem["topics"] = current_topics[:8]
 
-    # Append dialogue turn (sliding window of 10 recent messages)
+    if role == "user":
+        new_facts = _extract_user_facts(text)
+        if new_facts:
+            existing_facts = list(dict.fromkeys([*(mem.get("facts") or []), *new_facts]))
+            mem["facts"] = existing_facts[-8:]
+        detected_mood = _detect_user_mood(text)
+        if detected_mood:
+            mem["mood"] = detected_mood
+        if len(text.strip().split()) >= 4:
+            mem["last_summary"] = " ".join(text.strip().split())[:140]
+
     dialogue = mem.get("dialogue", [])
-    dialogue.append({"role": role, "text": text.strip()[:150], "time": now})
-    if len(dialogue) > 10:
-        dialogue = dialogue[-10:]
+    dialogue.append({"role": role, "text": text.strip()[:160], "time": now})
+    if len(dialogue) > 12:
+        dialogue = dialogue[-12:]
     mem["dialogue"] = dialogue
 
     _user_vivid_memory[ckey] = mem
@@ -929,7 +1154,6 @@ async def update_vivid_user_memory(
         except Exception:
             pass
 
-    # Asynchronously persist to MongoDB
     try:
         await user_vivid_memory_db.update_one(
             _scoped_filter("user_id", user_id, bot_id),
@@ -938,10 +1162,13 @@ async def update_vivid_user_memory(
                 "username": mem.get("username"),
                 "interactions": mem.get("interactions"),
                 "last_seen": mem.get("last_seen"),
-                "topics": mem.get("topics"),
-                "dialogue": mem.get("dialogue")
+                "topics": mem.get("topics", []),
+                "facts": mem.get("facts", []),
+                "mood": mem.get("mood", "chill"),
+                "last_summary": mem.get("last_summary", ""),
+                "dialogue": mem.get("dialogue", []),
             }},
-            upsert=True
+            upsert=True,
         )
     except Exception:
         pass
@@ -969,13 +1196,16 @@ async def get_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> D
 
 async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: Optional[Any] = None) -> str:
     """
-    Generate rich conversational context summary for AI prompt.
-    Enables Anshika to naturally recall user's name, previous topics, and past friendship details.
+    Analyze long-term returning-user history, extracted personal facts, mood, and past topics
+    so Anshika replies with true continuity across sessions.
     """
     mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
     name = user_name or "Friend"
     interactions = 1
-    topics_str = "general conversation"
+    topics_str = "general chat"
+    facts_str = ""
+    mood_str = ""
+    older_highlights = ""
 
     if mem:
         name = mem.get("name") or name
@@ -983,11 +1213,31 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
         topics = mem.get("topics", [])
         if topics:
             topics_str = ", ".join(topics)
+        facts = mem.get("facts", [])
+        if facts:
+            facts_str = f" Key facts remembered: {'; '.join(facts[:5])}."
+        if mem.get("mood") and mem.get("mood") != "chill":
+            mood_str = f" Recent user mood: {mem['mood']}."
 
+    # Summarize turns older than the 14 recent turns sent verbatim to the LLM
+    try:
+        all_turns = await get_dm_history(user_id, limit=40, bot_id=bot_id)
+        if len(all_turns) > 14:
+            older_user_msgs = [
+                str(t.get("text") or "").strip()[:80]
+                for t in all_turns[:-14]
+                if t.get("role") == "user" and len(str(t.get("text") or "").split()) >= 3
+            ]
+            if older_user_msgs:
+                older_highlights = " Earlier past messages from them: " + " | ".join(older_user_msgs[-5:]) + "."
+    except Exception:
+        pass
+
+    status_label = "Returning friend" if interactions > 4 else "New/recent chat"
     context_str = (
-        f"[DM Personal Memory with {name}: You have chatted {interactions} times previously. "
-        f"Topics previously discussed: {topics_str}. You remember everything from your past conversations. "
-        f"Always keep their previous chat history and context in mind so your response connects naturally to past talks!]"
+        f"[DM Memory Analysis — {name} ({status_label}, {interactions} past turns): "
+        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{older_highlights} "
+        f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
     return context_str
 

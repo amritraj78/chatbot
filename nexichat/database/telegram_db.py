@@ -28,12 +28,19 @@ import re
 import logging
 import asyncio
 from datetime import datetime
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Dict, Tuple
 from pyrogram import Client
 from pyrogram.errors import FloodWait
 from pyrogram.types import User, Chat
 import config
-from nexichat.core.tg_compat import clean_handle, normalize_peer, safe_send_message
+from nexichat.core.tg_compat import (
+    clean_handle,
+    is_userbot_me,
+    normalize_peer,
+    redact_secrets,
+    safe_send_message,
+    track_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -229,12 +236,14 @@ async def log_qa_to_telegram(client: Optional[Client], question: str, answer: st
     if not question or not answer:
         return
     bot_label = _get_bot_source_label(client)
+    q_safe = redact_secrets(question)
+    a_safe = redact_secrets(answer)
     text = (
         f"✦ **#DATABASE #QA_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 **Bot:** {bot_label}\n"
-        f"❓ **Question:** {question}\n"
-        f"💡 **Answer:** {answer}\n"
+        f"❓ **Question:** {q_safe}\n"
+        f"💡 **Answer:** {a_safe}\n"
         f"🧠 **Learned By:** AI Collective Memory\n"
         f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
@@ -247,17 +256,200 @@ async def log_reply_to_telegram(client: Optional[Client], word: str, reply_type:
     if not word or not content:
         return
     bot_label = _get_bot_source_label(client)
+    w_safe = redact_secrets(word)
+    c_safe = redact_secrets(content)
     text = (
         f"✦ **#DATABASE #REPLY_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 **Bot:** {bot_label}\n"
-        f"💬 **Trigger:** {word}\n"
+        f"💬 **Trigger:** {w_safe}\n"
         f"🔁 **Type:** {reply_type}\n"
-        f"📝 **Content:** {content}\n"
+        f"📝 **Content:** {c_safe}\n"
         f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
+
+
+_DM_UPLOAD_BUFFERS: Dict[Tuple[Any, int], Dict[str, Any]] = {}
+_DM_UPLOAD_TIMERS: Dict[Tuple[Any, int], asyncio.Task] = {}
+
+
+def _format_dm_transcript_block(
+    user_id: int,
+    user_name: str,
+    turns: List[Dict[str, Any]],
+    *,
+    bot_id: Optional[Any] = None,
+    bot_label: str = "Anshika",
+    topics: Optional[List[str]] = None,
+    facts: Optional[List[str]] = None,
+    summary: str = "",
+) -> str:
+    """Format a compact, parseable DM transcript entry for Telegram DB channel backup."""
+    safe_name = redact_secrets((user_name or "Friend").replace("\n", " ").strip())[:60]
+    bot_id_str = str(bot_id) if bot_id is not None else "main"
+    topics_str = ", ".join(topics[:6]) if topics else "general"
+    facts_str = "; ".join(redact_secrets(f) for f in (facts or [])[:5]) or "none"
+    summary_str = redact_secrets((summary or "").replace("\n", " ").strip())[:240]
+
+    lines = []
+    for turn in turns[-12:]:
+        speaker = "User" if turn.get("role") == "user" else "Anshika"
+        raw_t = str(turn.get("text") or "").replace("\n", " ").strip()
+        if not raw_t:
+            continue
+        lines.append(f"{speaker}: {redact_secrets(raw_t)[:220]}")
+
+    transcript_body = "\n".join(lines)
+    if len(transcript_body) > 2600:
+        transcript_body = transcript_body[-2600:]
+
+    header = (
+        f"✦ **#DATABASE #DM_CHAT** ✦\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 **Bot:** {bot_label}\n"
+        f"🆔 **BotID:** `{bot_id_str}`\n"
+        f"👤 **User:** {safe_name}\n"
+        f"🆔 **UserID:** `{user_id}`\n"
+        f"🏷️ **Topics:** {topics_str}\n"
+        f"📌 **Facts:** {facts_str}\n"
+    )
+    if summary_str:
+        header += f"🧠 **Summary:** {summary_str}\n"
+    header += (
+        f"💬 **Transcript:**\n"
+        f"{transcript_body}\n"
+        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━"
+    )
+    return header
+
+
+async def log_dm_chat_to_telegram(
+    client: Optional[Client],
+    user_id: int,
+    user_name: str,
+    turns: List[Dict[str, Any]],
+    *,
+    bot_id: Optional[Any] = None,
+    topics: Optional[List[str]] = None,
+    facts: Optional[List[str]] = None,
+    summary: str = "",
+) -> None:
+    """Upload a structured user DM chat transcript safely to Telegram DB channel."""
+    if not user_id or not turns:
+        return
+
+    bot_label = _get_bot_source_label(client)
+    dispatch_client = client
+    me = getattr(client, "me", None) if client else None
+    if is_userbot_me(me):
+        # Use main bot via send_to_telegram_db fallback so ID clones never fail channel write permissions
+        dispatch_client = None
+
+    text = _format_dm_transcript_block(
+        user_id,
+        user_name,
+        turns,
+        bot_id=bot_id,
+        bot_label=bot_label,
+        topics=topics,
+        facts=facts,
+        summary=summary,
+    )
+    await send_to_telegram_db(dispatch_client, text)
+
+
+async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
+    """Flush one buffered user's DM transcript to Telegram DB channel."""
+    timer = _DM_UPLOAD_TIMERS.pop(key, None)
+    if timer and not timer.done() and timer is not asyncio.current_task():
+        timer.cancel()
+
+    buf = _DM_UPLOAD_BUFFERS.pop(key, None)
+    if not buf or not buf.get("turns"):
+        return
+
+    bot_id, user_id = key
+    try:
+        from nexichat.database.chatbot import get_vivid_user_memory
+        mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
+        await log_dm_chat_to_telegram(
+            buf.get("client"),
+            user_id,
+            buf.get("user_name") or mem.get("name") or "Friend",
+            buf["turns"],
+            bot_id=bot_id,
+            topics=mem.get("topics") or [],
+            facts=mem.get("facts") or [],
+            summary=mem.get("last_summary") or "",
+        )
+    except Exception as e:
+        logger.debug(f"DM chat upload flush notice: {e}")
+
+
+async def flush_all_dm_chat_uploads() -> None:
+    """Flush all pending DM chat upload buffers cleanly."""
+    for key in list(_DM_UPLOAD_BUFFERS.keys()):
+        await flush_dm_chat_upload(key)
+
+
+def queue_dm_chat_upload(
+    user_id: int,
+    role: str,
+    text: str,
+    *,
+    user_name: str = "",
+    bot_id: Optional[Any] = None,
+    client: Optional[Client] = None,
+    idle_seconds: float = 60.0,
+    batch_limit: int = 6,
+) -> None:
+    """
+    Buffer DM turns per (bot_id, user_id) and upload clean transcripts to Telegram DB channel
+    every batch_limit turns or after idle_seconds without causing Telegram FloodWait.
+    """
+    if not user_id or not text or not text.strip():
+        return
+
+    key = (bot_id, int(user_id))
+    if len(_DM_UPLOAD_BUFFERS) > 300 and key not in _DM_UPLOAD_BUFFERS:
+        try:
+            oldest = next(iter(_DM_UPLOAD_BUFFERS))
+            _DM_UPLOAD_BUFFERS.pop(oldest, None)
+        except Exception:
+            pass
+
+    buf = _DM_UPLOAD_BUFFERS.setdefault(
+        key,
+        {"turns": [], "user_name": user_name or "Friend", "client": client},
+    )
+    if user_name:
+        buf["user_name"] = user_name
+    if client is not None:
+        buf["client"] = client
+    buf["turns"].append({"role": role, "text": text.strip()})
+
+    if len(buf["turns"]) >= batch_limit:
+        track_task(flush_dm_chat_upload(key), name=f"dm_upload_{user_id}")
+        return
+
+    prev_timer = _DM_UPLOAD_TIMERS.pop(key, None)
+    if prev_timer and not prev_timer.done():
+        prev_timer.cancel()
+
+    async def _delayed_flush(target_key=key, wait_s=idle_seconds):
+        try:
+            await asyncio.sleep(wait_s)
+            await flush_dm_chat_upload(target_key)
+        except asyncio.CancelledError:
+            return
+
+    try:
+        _DM_UPLOAD_TIMERS[key] = track_task(_delayed_flush(), name=f"dm_idle_{user_id}")
+    except RuntimeError:
+        pass
 
 
 async def log_sticker_to_telegram(client: Optional[Client], sticker_file_id: str):
@@ -294,6 +486,13 @@ def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
         if line_s.startswith("━") or line_s.startswith("✦"):
             current_key = None
             continue
+        if current_key == "transcript":
+            meta_prefix = line_s.lstrip("🤖🧠📅*• \t").lower()
+            if meta_prefix.startswith(("date:", "**date:", "learned by:", "bot:")):
+                current_key = None
+            elif line_s:
+                parsed[current_key] = (parsed.get(current_key, "") + "\n" + line_s).strip()
+            continue
         matched_key = None
         for fname in field_names:
             # Matches e.g. '❓ **Question:** foo' or 'Question: foo' or 'Q: foo'
@@ -315,7 +514,7 @@ def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
     return parsed
 
 
-async def sync_database_from_telegram(client: Client):
+async def sync_database_from_telegram(client: Client, limit: int = 200):
     """
     Synchronizes memories from Telegram Database group & channel into RAM:
     Restores Q&A cache, word replies, stickers, and served users/chats.
@@ -325,7 +524,12 @@ async def sync_database_from_telegram(client: Client):
     if not client:
         return
 
-    from nexichat.database.chatbot import save_qa_pair, save_chat_reply, save_sticker
+    from nexichat.database.chatbot import (
+        save_qa_pair,
+        save_chat_reply,
+        save_sticker,
+        restore_dm_chat_from_telegram,
+    )
     from nexichat.database.users import add_served_user
     from nexichat.database.chats import add_served_chat
 
@@ -340,6 +544,7 @@ async def sync_database_from_telegram(client: Client):
     qa_count = 0
     replies_count = 0
     stickers_count = 0
+    dm_count = 0
 
     targets = get_db_chats()
     for target in targets:
@@ -349,7 +554,7 @@ async def sync_database_from_telegram(client: Client):
                 continue
 
             history_msgs = []
-            async for msg in sync_client.get_chat_history(chat_target, limit=200):
+            async for msg in sync_client.get_chat_history(chat_target, limit=limit):
                 history_msgs.append(msg)
 
             # Process oldest-to-newest so latest entries take precedence
@@ -364,8 +569,52 @@ async def sync_database_from_telegram(client: Client):
                 if msg_text:
                     text_lower = msg_text.lower()
 
+                    # Restoring backed-up DM chat history & user memory
+                    if "#dm_chat" in text_lower:
+                        fields = _parse_multiline_fields(
+                            msg_text,
+                            ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript"],
+                        )
+                        raw_uid = re.sub(r"[^0-9]", "", fields.get("userid") or "")
+                        raw_bid = (fields.get("botid") or "").strip("` ").lower()
+                        parsed_bid: Optional[Any] = None
+                        if raw_bid and raw_bid not in ("main", "none"):
+                            parsed_bid = int(raw_bid) if raw_bid.lstrip("-").isdigit() else raw_bid
+                        transcript_raw = fields.get("transcript") or ""
+                        parsed_turns: List[Dict[str, Any]] = []
+                        for line in transcript_raw.split("\n"):
+                            s = line.strip()
+                            low = s.lower()
+                            if low.startswith("user:"):
+                                val = s[5:].strip()
+                                if val:
+                                    parsed_turns.append({"role": "user", "text": val})
+                            elif low.startswith("anshika:"):
+                                val = s[8:].strip()
+                                if val:
+                                    parsed_turns.append({"role": "anshika", "text": val})
+                        if raw_uid and parsed_turns:
+                            topics_list = [
+                                t.strip() for t in (fields.get("topics") or "").split(",")
+                                if t.strip() and t.strip().lower() != "general"
+                            ]
+                            facts_list = [
+                                f.strip() for f in (fields.get("facts") or "").split(";")
+                                if f.strip() and f.strip().lower() != "none"
+                            ]
+                            await restore_dm_chat_from_telegram(
+                                int(raw_uid),
+                                (fields.get("user") or "Friend").strip(),
+                                parsed_turns,
+                                topics=topics_list,
+                                facts=facts_list,
+                                summary=(fields.get("summary") or "").strip(),
+                                bot_id=parsed_bid,
+                            )
+                            dm_count += 1
+
                     # Standard #QA_LEARNED format
-                    if "#qa_learned" in text_lower:
+                    elif "#qa_learned" in text_lower:
                         fields = _parse_multiline_fields(msg_text, ["question", "answer"])
                         q_match = fields.get("question")
                         a_match = fields.get("answer")
@@ -417,7 +666,9 @@ async def sync_database_from_telegram(client: Client):
         except Exception as e:
             logger.debug(f"Sync from Telegram DB {target} skipped: {e}")
 
-    logger.info(f"Telegram Cloud DB sync finished. Synced {qa_count} QA pairs, {replies_count} replies, {stickers_count} stickers.")
+    logger.info(
+        f"Telegram Cloud DB sync finished. Synced {qa_count} QA pairs, {replies_count} replies, {stickers_count} stickers, {dm_count} DM sessions."
+    )
 
 
 async def start_periodic_telegram_sync(client: Client, interval_seconds: int = 600):

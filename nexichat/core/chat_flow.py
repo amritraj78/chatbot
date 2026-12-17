@@ -1,0 +1,246 @@
+# ---------------------------------------------------------------------------------
+#  VIP REACTION & AI CHATBOT
+#  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
+#  Support Group : https://t.me/amrit_feel
+#  Updates Channel: https://t.me/privatethink
+#  Licensed under Proprietary Terms. Unauthorized copying is strictly prohibited.
+# ---------------------------------------------------------------------------------
+"""Human-like read receipts, per-chat debouncing/serialization, typing delays, and delivery."""
+
+import asyncio
+import logging
+import random
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+from pyrogram.enums import ChatAction, ChatType
+
+from nexichat.core.tg_compat import (
+    is_userbot_me,
+    safe_get_me,
+    safe_reply_sticker,
+    safe_reply_text,
+    safe_send_message,
+)
+
+logger = logging.getLogger(__name__)
+
+# Tunable natural human timing profile (seconds). Tests may adjust values locally.
+TIMING_CONFIG: Dict[str, float] = {
+    "debounce_quiet_s": 1.8,
+    "debounce_max_wait_s": 3.4,
+    "read_delay_min": 1.5,
+    "read_delay_max": 2.8,
+    "post_read_min": 0.9,
+    "post_read_max": 1.6,
+    "typing_min": 4.2,
+    "typing_max": 10.5,
+    "typing_char_rate": 0.17,
+}
+
+_MAX_TRACKED_CHATS = 500
+
+
+def is_private_chat(message: Any) -> bool:
+    """Return True when the incoming Telegram message belongs to a Private DM."""
+    chat = getattr(message, "chat", None)
+    return getattr(chat, "type", None) == ChatType.PRIVATE
+
+
+async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = None) -> bool:
+    """
+    Mark incoming message(s) as read on userbot accounts so sender sees double tick (✓✓).
+    Returns True if read receipt RPC succeeded.
+    """
+    if not client or not message:
+        return False
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        return False
+
+    try:
+        me = await safe_get_me(client)
+        if not is_userbot_me(me):
+            return False
+        target_id = int(getattr(message, "id", 0) or 0) if max_id is None else int(max_id)
+        try:
+            await client.read_chat_history(chat_id, max_id=target_id)
+        except TypeError:
+            await client.read_chat_history(chat_id)
+        return True
+    except Exception as e:
+        logger.warning(f"mark_as_read failed for chat {chat_id}: {e}")
+        return False
+
+
+async def run_typing_indicator(client: Any, chat_id: Any, duration_s: float) -> None:
+    """Emit periodic TYPING chat actions across duration_s to mimic real typing."""
+    remaining = max(0.0, float(duration_s))
+    while remaining > 0.0:
+        if client and hasattr(client, "send_chat_action"):
+            try:
+                await client.send_chat_action(chat_id, ChatAction.TYPING)
+            except Exception:
+                pass
+        chunk = min(2.6, remaining)
+        await asyncio.sleep(chunk)
+        remaining -= chunk
+
+
+async def deliver_chat_reply(client: Any, message: Any, response_text: str) -> Any:
+    """Send unquoted messages in Private DM (like real humans) and quoted replies in Groups."""
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
+        return await safe_send_message(client, chat_id, response_text, silent_errors=True)
+    return await safe_reply_text(message, response_text, quote=True, silent_errors=True)
+
+
+async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str) -> bool:
+    """Send sticker without quoting in Private DM, and quoted in Groups."""
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if is_private_chat(message) and client and hasattr(client, "send_sticker") and chat_id is not None:
+        try:
+            await client.send_sticker(chat_id, sticker_file_id)
+            return True
+        except Exception:
+            pass
+    res = await safe_reply_sticker(message, sticker_file_id, quote=not is_private_chat(message))
+    return bool(res)
+
+
+def _compute_typing_duration(response_text: str) -> float:
+    t_min = TIMING_CONFIG["typing_min"]
+    t_max = TIMING_CONFIG["typing_max"]
+    rate = TIMING_CONFIG["typing_char_rate"]
+    base = max(len(response_text or "") * rate + 2.0, t_min)
+    return min(base, t_max)
+
+
+async def send_natural_chat_reply(
+    client: Any,
+    message: Any,
+    response_text: str,
+    *,
+    skip_read_wait: bool = False,
+) -> Any:
+    """
+    Send a reply with natural human cadence:
+    1. Brief notice delay -> mark message read (✓✓) BEFORE typing starts
+    2. Short pause so user sees ✓✓ prior to typing indicator
+    3. Length-scaled TYPING chat action
+    4. Plain unquoted delivery in DM, quoted delivery in Groups
+    """
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    try:
+        if not skip_read_wait:
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]))
+            await mark_as_read(client, message)
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]))
+
+        typing_s = _compute_typing_duration(response_text)
+        if chat_id is not None:
+            await run_typing_indicator(client, chat_id, typing_s)
+        return await deliver_chat_reply(client, message, response_text)
+    except Exception as e:
+        logger.debug(f"Natural chat reply delivery failed: {e}")
+        return None
+
+
+class ChatTurnCoordinator:
+    """
+    Coordinates per-chat incoming turns so:
+    - Rapid consecutive DM messages are debounced & merged cleanly into 1 contextual reply.
+    - All incoming messages in a chat are processed strictly sequentially per lock:
+      Pause -> Mark Read (✓✓) FIRST -> Pause & Generate -> Typing -> Unquoted DM Send.
+    """
+
+    def __init__(self) -> None:
+        self._locks: Dict[Tuple[Any, Any], asyncio.Lock] = {}
+        self._batches: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
+
+    def _get_lock(self, key: Tuple[Any, Any]) -> asyncio.Lock:
+        if len(self._locks) > _MAX_TRACKED_CHATS:
+            idle_keys = [k for k, lk in self._locks.items() if not lk.locked() and k not in self._batches]
+            for k in idle_keys[: max(1, len(self._locks) - _MAX_TRACKED_CHATS + 50)]:
+                self._locks.pop(k, None)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def process_text_turn(
+        self,
+        client: Any,
+        message: Any,
+        clean_text: str,
+        response_factory: Callable[[str, Any], Awaitable[Optional[str]]],
+        *,
+        bot_id: Any = 0,
+    ) -> Optional[str]:
+        """Queue/debounce in DM, serialize per chat, mark read before typing, and deliver naturally."""
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if chat_id is None:
+            return None
+
+        private_dm = is_private_chat(message)
+        key = (bot_id or 0, chat_id)
+        lock = self._get_lock(key)
+
+        if private_dm:
+            batch = self._batches.get(key)
+            now = time.monotonic()
+            if batch is None:
+                batch = {"items": [], "seq": 0, "started_at": now}
+                self._batches[key] = batch
+
+            batch["items"].append((getattr(message, "id", 0) or 0, clean_text, message))
+            batch["seq"] += 1
+            my_seq = batch["seq"]
+
+            quiet_s = TIMING_CONFIG["debounce_quiet_s"]
+            max_wait_s = TIMING_CONFIG["debounce_max_wait_s"]
+            while quiet_s > 0:
+                await asyncio.sleep(quiet_s)
+                current_batch = self._batches.get(key)
+                if not current_batch or current_batch["seq"] != my_seq:
+                    # A newer message took over leadership of this DM burst
+                    return None
+                if (time.monotonic() - current_batch["started_at"]) >= max_wait_s or current_batch["seq"] == my_seq:
+                    break
+
+        async with lock:
+            if private_dm:
+                batch = self._batches.pop(key, None)
+                if not batch or not batch["items"]:
+                    return None
+                items: List[Tuple[int, str, Any]] = batch["items"]
+                latest_msg = items[-1][2]
+                texts = [t.strip() for _, t, _ in items if t and t.strip()]
+                merged_text = "\n".join(texts) if texts else clean_text
+            else:
+                latest_msg = message
+                merged_text = clean_text
+
+            # 1. Human reading notice pause before opening the chat
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]))
+
+            # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
+            latest_id = getattr(latest_msg, "id", None)
+            await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
+
+            # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]))
+
+            # 4. Generate context-aware reply
+            reply_text = await response_factory(merged_text, latest_msg)
+            if not reply_text:
+                return None
+
+            # 5. Realistic typing duration + plain unquoted DM delivery (or quoted group reply)
+            await send_natural_chat_reply(client, latest_msg, reply_text, skip_read_wait=True)
+            return reply_text
+
+
+chat_turn_coordinator = ChatTurnCoordinator()

@@ -44,7 +44,14 @@ from nexichat.core.tg_compat import (
     safe_get_me,
     safe_reply_sticker,
     safe_reply_text,
+    safe_send_message,
     track_task,
+)
+from nexichat.core.chat_flow import (
+    chat_turn_coordinator,
+    deliver_sticker_reply,
+    mark_as_read,
+    send_natural_chat_reply,
 )
 from nexichat.mplugin.helpers import is_owner
 from nexichat.database.chatbot import (
@@ -55,6 +62,7 @@ from nexichat.database.chatbot import (
     set_chatbot_mode,
     get_chatbot_mode,
     format_mode_dashboard,
+    is_quality_db_reply,
     save_chat_reply,
     save_sticker,
     get_random_sticker,
@@ -590,46 +598,6 @@ async def setname_command(client: Client, message: Message):
     await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
 
 
-async def mark_as_read(client: Client, message: Message):
-    """Mark incoming message as read so the sender sees double tick (seen ✓✓)."""
-    try:
-        me = await safe_get_me(client)
-        if is_userbot_me(me):
-            await client.read_chat_history(message.chat.id, max_id=message.id)
-    except Exception as e:
-        logger.debug(f"read_chat_history notice: {e}")
-
-
-async def send_natural_chat_reply(client: Client, message: Message, response_text: str):
-    """
-    Sends conversational reply with natural human girl timing for cloned bots:
-    - 2.0s to 3.5s realistic reading pause
-    - Marks message as read (Seen -> Double Tick ✓✓)
-    - 4.0s to 8.5s active typing indicator ('typing...')
-    - Eliminates robotic instantaneous machine-speed replies!
-    """
-    chat_id = message.chat.id
-    try:
-        await asyncio.sleep(random.uniform(2.0, 3.5))
-        await mark_as_read(client, message)
-
-        typing_duration = min(max(len(response_text) * 0.18, 4.0), 8.5)
-        elapsed = 0.0
-        while elapsed < typing_duration:
-            try:
-                await client.send_chat_action(chat_id, ChatAction.TYPING)
-            except Exception:
-                pass
-            chunk = min(2.5, typing_duration - elapsed)
-            await asyncio.sleep(chunk)
-            elapsed += chunk
-
-        await safe_reply_text(message, response_text, quote=True)
-    except Exception as e:
-        logger.debug(f"Cloned bot failed to send natural chatbot reply: {e}")
-
-
-# Automatic conversational listener for cloned bots
 @Client.on_message(
     (filters.incoming & (filters.group | filters.private)),
     group=3
@@ -718,15 +686,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
         replied_u = message.reply_to_message.from_user
         if not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_userbot:
-                prompt_t = get_msg_text(message.reply_to_message)
-                reply_t = get_msg_text(message)
-                if prompt_t and reply_t and 2 <= len(prompt_t) <= 200 and 2 <= len(reply_t) <= 300:
+                prompt_t = get_msg_text(message.reply_to_message).strip()
+                reply_t = get_msg_text(message).strip()
+                if prompt_t and reply_t and len(prompt_t.split()) >= 2 and 3 <= len(prompt_t) <= 200 and 3 <= len(reply_t) <= 300:
                     if (
-                        not prompt_t.startswith(("/", "!", "."))
-                        and not reply_t.startswith(("/", "!", "."))
-                        and not is_abusive(prompt_t)
+                        not is_abusive(prompt_t)
                         and not is_abusive(reply_t)
-                        and not re.search(r"(https?://|t\.me/|@\w+)", prompt_t + " " + reply_t, re.IGNORECASE)
+                        and is_quality_db_reply(prompt_t, reply_t, "text")
                     ):
                         track_task(save_chat_reply(prompt_t, "text", reply_t, client=client))
             if not is_mentioned:
@@ -756,37 +722,43 @@ async def auto_chatbot_listener(client: Client, message: Message):
         if _message_counts[flood_key]["count"] >= flood_threshold:
             _blocklist[flood_key] = current_time + timedelta(seconds=8)
             _message_counts.pop(flood_key, None)
-            await safe_reply_text(
-                message,
-                f"⚠️ Arey {message.from_user.mention}! Thoda sa aaram se na please! 🙈\n"
-                "Anshika thak jayegi! Thoda ruk ke baat karo na! 🌸✨",
-                quote=True,
-            )
+            warn_text = "arey thoda aaram se bhejo na ek sath itne msg 😅"
+            if is_private:
+                await safe_send_message(client, chat_id, warn_text, silent_errors=True)
+            else:
+                await safe_reply_text(
+                    message,
+                    f"arey {message.from_user.mention} thoda aaram se bhejo na ek sath 😅",
+                    quote=True,
+                )
             return
 
     saved_name = await get_user_nickname(user_id, bot_id=bot_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
 
-    # 1. Stickers (per-bot file_id scope)
+    # 1. Stickers (per-bot file_id scope; seen first, unquoted in DM)
     if message.sticker:
         reply_stk = get_random_sticker(fallback=message.sticker.file_id, bot_id=bot_id, exclude_file_id=message.sticker.file_id)
         await save_sticker(message.sticker.file_id, client=log_client, bot_id=bot_id)
-        await asyncio.sleep(random.uniform(2.0, 3.5))
+        await asyncio.sleep(random.uniform(1.5, 2.8))
         await mark_as_read(client, message)
         if reply_stk:
             try:
                 await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                await asyncio.sleep(random.uniform(2.0, 3.5))
+                await asyncio.sleep(random.uniform(1.8, 3.0))
             except Exception:
                 pass
-            if await safe_reply_sticker(message, reply_stk, quote=True):
+            if await deliver_sticker_reply(client, message, reply_stk):
                 return
             try:
-                await message.copy(chat_id, reply_to_message_id=message.id)
+                if is_private:
+                    await message.copy(chat_id)
+                else:
+                    await message.copy(chat_id, reply_to_message_id=message.id)
                 return
             except Exception:
                 pass
-        await send_natural_chat_reply(client, message, "Hehe kitna cute sticker hai na ji!")
+        await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
         return
 
     # 2. Voice / Audio
@@ -798,6 +770,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if message.photo:
         caption = (message.caption or "").strip()
         if len(caption) > 1:
+            await asyncio.sleep(random.uniform(1.5, 2.6))
+            await mark_as_read(client, message)
             caption_reply = await generate_conversational_response(
                 caption,
                 user_name,
@@ -806,7 +780,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 user_id=user_id,
                 bot_id=bot_id,
             )
-            await send_natural_chat_reply(client, message, caption_reply)
+            await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
         else:
             await send_natural_chat_reply(client, message, get_photo_reply())
         return
@@ -821,7 +795,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         await send_natural_chat_reply(client, message, get_animation_reply())
         return
 
-    # 6. Text
+    # 6. Text (debounced in DM, read-receipt BEFORE typing, unquoted DM send)
     if not message.text:
         return
 
@@ -832,33 +806,35 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if not clean_text:
         clean_text = "hello"
 
-    name_match = re.search(r"(?:mera naam|my name is|call me)\s+([a-zA-Z\u0900-\u097F]+)", clean_text, re.IGNORECASE)
-    if name_match:
-        extracted = name_match.group(1).strip()
-        if 2 <= len(extracted) <= 20 and not is_abusive(extracted):
-            await save_user_nickname(user_id, extracted, bot_id=bot_id)
-            user_name = extracted.title()
+    async def _build_reply(merged_text: str, latest_msg: Message) -> str:
+        cur_name = user_name
+        name_match = re.search(r"(?:mera naam|my name is|call me)\s+([a-zA-Z\u0900-\u097F]+)", merged_text, re.IGNORECASE)
+        if name_match:
+            extracted = name_match.group(1).strip()
+            if 2 <= len(extracted) <= 20 and not is_abusive(extracted):
+                await save_user_nickname(user_id, extracted, bot_id=bot_id)
+                cur_name = extracted.title()
 
-    if is_abusive(clean_text):
-        await send_natural_chat_reply(client, message, get_abuse_refusal())
-        return
+        if is_abusive(merged_text):
+            return get_abuse_refusal()
 
-    # Generate girl-style AI conversational response with vivid user memory scoped per bot
-    try:
-        response_text = await generate_conversational_response(
-            clean_text,
-            user_name,
-            client=client,
-            user_id=user_id,
-            bot_id=bot_id,
-        )
-        if response_text:
-            await send_natural_chat_reply(client, message, response_text)
-        else:
-            await send_natural_chat_reply(client, message, "Hii! Kahiye kya chal raha hai apka? 🌸")
-    except Exception as e:
-        logger.error(f"Error generating conversational reply: {e}", exc_info=True)
         try:
-            await send_natural_chat_reply(client, message, "Hii! Aur sunao kaise ho ap? 🌸")
-        except Exception:
-            pass
+            response_text = await generate_conversational_response(
+                merged_text,
+                cur_name,
+                client=client,
+                user_id=user_id,
+                bot_id=bot_id,
+            )
+            return response_text or "hii kya chal raha hai aaj"
+        except Exception as e:
+            logger.error(f"Error generating conversational reply: {e}", exc_info=True)
+            return "hii kaise ho ap"
+
+    await chat_turn_coordinator.process_text_turn(
+        client,
+        message,
+        clean_text,
+        _build_reply,
+        bot_id=bot_id,
+    )

@@ -567,6 +567,203 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertTrue(len(node.args) >= 1)
                 self.assertIsInstance(node.args[0], ast.Call)
 
+    def test_human_punctuation_cleanup_and_context_routing(self):
+        import nexichat.modules.helpers.ai as ai
+        from nexichat.database.chatbot import save_dm_message, clear_dm_history, clear_vivid_user_memory
+
+        # Casual mode strips ! and ending/mid periods while keeping decimals & URLs
+        casual = ai.clean_modern_girl_reply("Hii! Kahiye kaise ho ap. Mere pas 3.5 gb hai t.me/test!", single_line=True)
+        self.assertNotIn("!", casual)
+        self.assertNotIn("Kahiye", casual)
+        self.assertIn("3.5", casual)
+        self.assertIn("t.me/test", casual)
+        self.assertNotIn("ap.", casual)
+
+        # /ask question mode preserves multi-line structure & punctuation
+        ask_txt = ai.clean_modern_girl_reply("Haanji! Bilkul sahi hai.\nLine 2.", max_words=60, single_line=False)
+        self.assertIn(".", ask_txt)
+
+        # Ongoing DM chat MUST pass follow-ups like 'Ap kya kya bol rahi ho' to AI with history (never canned jokes)
+        uid = 5566778899
+
+        async def run():
+            await clear_dm_history(uid)
+            await clear_vivid_user_memory(uid)
+            await save_dm_message(uid, "user", "hey anshika", user_name="Rohan", upload_to_channel=False)
+            await save_dm_message(uid, "anshika", "hii rohan kaise ho", user_name="Rohan", upload_to_channel=False)
+            mock_gem = AsyncMock(return_value="arey bas aise hi puch rahi thi kuch khas nhi")
+            with patch.object(ai.config, "GEMINI_API_KEYS", ["AQ.dummykey12345678901234567890"]), \
+                 patch.object(ai, "query_gemini_api", mock_gem), \
+                 patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")):
+                ans = await ai.generate_conversational_response("Ap kya kya bol rahi ho", "Rohan", user_id=uid)
+            mock_gem.assert_awaited()
+            self.assertNotIn("mazak", ans.lower())
+            self.assertIn("puch rahi thi", ans.lower())
+            await clear_dm_history(uid)
+            await clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
+    def test_chat_flow_read_before_typing_debounce_and_unquoted_dm(self):
+        from pyrogram.enums import ChatType, ChatAction
+        import nexichat.core.chat_flow as cf
+
+        events = []
+        client = MagicMock()
+        client.me = MagicMock(id=777, is_bot=False)
+
+        async def fake_read(chat_id, max_id=0):
+            events.append(("read", chat_id, max_id))
+            return True
+
+        async def fake_action(chat_id, action):
+            events.append(("action", action))
+
+        async def fake_send(chat_id, text, **kwargs):
+            events.append(("send_dm", chat_id, text))
+            return MagicMock()
+
+        client.read_chat_history = AsyncMock(side_effect=fake_read)
+        client.send_chat_action = AsyncMock(side_effect=fake_action)
+        client.send_message = AsyncMock(side_effect=fake_send)
+
+        def make_msg(mid, text, ctype=ChatType.PRIVATE):
+            m = MagicMock()
+            m.id = mid
+            m.text = text
+            m.chat = MagicMock(id=9999 if ctype == ChatType.PRIVATE else -10099, type=ctype)
+            m.reply_text = AsyncMock(side_effect=lambda t, **kw: events.append(("reply_group", t, kw)))
+            return m
+
+        m1 = make_msg(101, "Tum kon ho")
+        m2 = make_msg(102, "Or itna fast reply kase dai rahi ho")
+        grp = make_msg(201, "hello group", ChatType.SUPERGROUP)
+
+        captured_prompts = []
+
+        async def factory(merged_text, latest_msg):
+            captured_prompts.append(merged_text)
+            events.append(("generate", merged_text))
+            return "phone hath me hi tha isliye dekh liya"
+
+        fast_cfg = {
+            "debounce_quiet_s": 0.03,
+            "debounce_max_wait_s": 0.06,
+            "read_delay_min": 0.01,
+            "read_delay_max": 0.01,
+            "post_read_min": 0.01,
+            "post_read_max": 0.01,
+            "typing_min": 0.02,
+            "typing_max": 0.02,
+            "typing_char_rate": 0.001,
+        }
+
+        async def run():
+            coord = cf.ChatTurnCoordinator()
+            with patch.dict(cf.TIMING_CONFIG, fast_cfg):
+                await asyncio.gather(
+                    coord.process_text_turn(client, m1, m1.text, factory, bot_id=777),
+                    coord.process_text_turn(client, m2, m2.text, factory, bot_id=777),
+                )
+                await coord.process_text_turn(client, grp, grp.text, factory, bot_id=777)
+
+        self.loop.run_until_complete(run())
+
+        # Both rapid DM messages merged into 1 turn, marked read BEFORE typing/reply, delivered via send_message (unquoted)
+        self.assertEqual(len(captured_prompts), 2)
+        self.assertIn("Tum kon ho", captured_prompts[0])
+        self.assertIn("fast reply", captured_prompts[0])
+        dm_read_idx = next(i for i, e in enumerate(events) if e[0] == "read" and e[1] == 9999)
+        dm_gen_idx = next(i for i, e in enumerate(events) if e[0] == "generate")
+        dm_type_idx = next(i for i, e in enumerate(events) if e == ("action", ChatAction.TYPING))
+        dm_send_idx = next(i for i, e in enumerate(events) if e[0] == "send_dm")
+        self.assertLess(dm_read_idx, dm_gen_idx)
+        self.assertLess(dm_gen_idx, dm_type_idx)
+        self.assertLess(dm_type_idx, dm_send_idx)
+        self.assertEqual(events[dm_read_idx][2], 102)
+        m1.reply_text.assert_not_called()
+        m2.reply_text.assert_not_called()
+        # Group message still uses quoted reply_text
+        self.assertTrue(any(e[0] == "reply_group" for e in events))
+
+    def test_db_quality_gate_and_fuzzy_reply_precision(self):
+        import nexichat.database.chatbot as cb
+
+        self.assertFalse(cb.is_quality_db_reply("hello", "https://t.me/spamlink join fast", "text"))
+        self.assertFalse(cb.is_quality_db_reply("hi", "ok", "text"))
+        self.assertFalse(cb.is_quality_db_reply("error", "Traceback most recent call last failed", "text"))
+        self.assertTrue(cb.is_quality_db_reply("kaise ho ap", "mai badhiya hu ap sunao", "text"))
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+            await cb.save_chat_reply("kya", "text", "ye random one word jawab hai")
+            await cb.save_chat_reply("kaise ho ap", "text", "mai badhiya hu ap sunao")
+            bad_hit = await cb.get_chat_reply("ap kya bol rahe ho aaj")
+            self.assertIsNone(bad_hit)
+            good_hit = await cb.get_chat_reply("ap kaise ho")
+            self.assertIsNotNone(good_hit)
+
+        self.loop.run_until_complete(run())
+
+    def test_dm_chat_channel_upload_restore_and_user_analysis(self):
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+
+        uid = 4455667788
+        sent_messages = []
+        mock_main_bot = MagicMock(is_connected=True)
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            sent_messages.append(text)
+            return MagicMock()
+
+        mock_main_bot.send_message = AsyncMock(side_effect=fake_send_msg)
+        mock_userbot = MagicMock()
+        mock_userbot.me = MagicMock(id=8888, first_name="Anshika", username=None, is_bot=False)
+
+        async def run():
+            await cb.clear_dm_history(uid, bot_id=8888)
+            await cb.clear_vivid_user_memory(uid, bot_id=8888)
+            tg_db._DM_UPLOAD_BUFFERS.clear()
+            tg_db._DM_UPLOAD_TIMERS.clear()
+
+            with patch("nexichat.nexichat", mock_main_bot):
+                await cb.update_vivid_user_memory(uid, "user", "mera naam Amit hai mai coding karta hu", user_name="Amit", bot_id=8888)
+                await cb.save_dm_message(uid, "user", "mera naam Amit hai mai coding karta hu", user_name="Amit", bot_id=8888, client=mock_userbot, upload_to_channel=True)
+                await cb.save_dm_message(uid, "anshika", "acha Amit kis language me code karte ho", user_name="Amit", bot_id=8888, client=mock_userbot, upload_to_channel=True)
+                await tg_db.flush_all_dm_chat_uploads()
+
+                self.assertTrue(sent_messages)
+                uploaded = sent_messages[-1]
+                self.assertIn("#DM_CHAT", uploaded)
+                self.assertIn("User: mera naam Amit hai", uploaded)
+                self.assertIn("Anshika: acha Amit kis language", uploaded)
+
+                # Clear local RAM & DB cache, then restore from Telegram DB channel sync
+                await cb.clear_dm_history(uid, bot_id=8888)
+                await cb.clear_vivid_user_memory(uid, bot_id=8888)
+
+                msg_obj = MagicMock(sticker=None, text=uploaded)
+                async def fake_hist(chat_id, limit=200):
+                    yield msg_obj
+
+                reader_client = MagicMock(me=None)
+                reader_client.get_chat_history = fake_hist
+                await tg_db.sync_database_from_telegram(reader_client)
+
+                restored = await cb.get_dm_history(uid, limit=10, bot_id=8888)
+                self.assertEqual(len(restored), 2)
+                self.assertEqual(restored[0]["text"], "mera naam Amit hai mai coding karta hu")
+                ctx = await cb.format_vivid_user_context(uid, "Amit", bot_id=8888)
+                self.assertIn("coding", ctx)
+                self.assertIn("mera naam Amit", ctx)
+
+                await cb.clear_dm_history(uid, bot_id=8888)
+                await cb.clear_vivid_user_memory(uid, bot_id=8888)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ from html import unescape
 from typing import Optional, Any, Dict, List, Union
 from nexichat.database.chatbot import (
     save_qa_pair,
+    save_chat_reply,
     get_qa_answer,
     get_chat_reply,
     append_user_context,
@@ -53,6 +54,7 @@ from nexichat.database.chatbot import (
     get_chatbot_mode,
     set_chatbot_mode,
     notify_owner_api_switch,
+    is_quality_db_reply,
     is_toxic_or_canned_reply,
     get_api_usage_stats
 )
@@ -228,14 +230,14 @@ def get_current_indian_context() -> str:
         fest_note = f"UPCOMING FESTIVAL TOMORROW: {tomorrow_festival}. If asked, mention tomorrow's festival with excitement!"
     else:
         fest_note = (
-            f"Today is a normal regular day ({now_ist.strftime('%A')}). "
-            f"If asked 'aaj kya hai?', state today's day casually (e.g. 'Arey aaj toh {now_ist.strftime('%A')} hai ji, normal day!') and ask about their day."
+            f"Today is a regular day ({now_ist.strftime('%A')}). "
+            f"If asked 'aaj kya hai', answer casually like 'arey aaj {now_ist.strftime('%A')} hai bas normal day' without exclamation marks."
         )
 
     return (
         f"CURRENT REAL-WORLD DATE & TIME: {date_str}.\n"
-        f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a real sweet 17-year-old Hindu girl from Chamoli, Uttarakhand. "
-        f"If asked 'tum Hindu ho ya Muslim?', answer sweetly: 'Main Hindu hoon ji, ap batao na? 🌸'. You love celebrating Diwali, Holi, Raksha Bandhan, Shivratri, etc. with rangoli, diyas, and sweets, and you warmly respect all religions and festivals!\n"
+        f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Hindu girl from Chamoli, Uttarakhand (ONLY mention Chamoli, Uttarakhand, or Class 12 if someone specifically asks where you live or study). "
+        f"If asked 'tum Hindu ho ya Muslim', reply casually like 'main hindu hu ap batao'.\n"
         f"{fest_note}"
     )
 
@@ -247,18 +249,18 @@ def get_base_system_prompt(vivid_context: Optional[str] = None) -> str:
     return prompt
 
 ANSHIKA_CHARACTER_PROMPT = (
-    "You are Anshika, a real, sweet 17-year-old modern Indian girl from Chamoli, Uttarakhand, studying in Class 12. "
-    "Tone & Personality: Extremely sweet, warm, affectionate, caring, polite, soft-spoken, and friendly (pure sweety girl vibes). "
-    "NO ATTITUDE, NO ARROGANCE, NO SARCASM, NO RUDENESS! Never be sassy, blunt, or dismissive. Always speak warmly with love, sweetness, and care. "
-    "RESPECT & PRONOUN RULE: Always address the user politely as 'ap' / 'apka' / 'apne' / 'ji' (e.g., 'ap batao na?', 'ap kya kar rahe ho?', 'ap kahan se ho waise?', 'apne khana khaya ji?'). Real girls text 'ap' casually and respectfully. NEVER use 'tu', 'tum', or disrespectful words! "
-    "MEMORY & PAST CONVERSATION CONTINUITY: You remember your past conversations with this person in DM. "
-    "Always pay close attention to previous chat messages and topics (their mood, work, day, food, studies). Connect your replies naturally to what was discussed before like a real caring close friend! "
-    "CURIOSITY & TWO-WAY CHAT: In 60% of your replies, ask a sweet, casual follow-up question using 'ap' (e.g. 'ap batao na?', 'apne khana khaya?', 'apka din kaisa gaya?', 'ap kya kar rahe ho aaj?') so conversation feels like a real two-way chat and not a one-way robot. "
-    "STRICT LENGTH RULE: Maximum 4 to 12 words per reply! Real girls text short, natural, sweet lines. NEVER write paragraphs, essays, or bullet points. "
-    "EMOJI RULE: Keep it natural! 75% to 80% plain text with no emojis. Only rarely (in 20% of messages) use at most 1 sweet emoji (like 🌸, ✨, 😊, 🙈). Never spam emojis. "
-    "Language: Natural sweet conversational Hinglish / Hindi as a sweet Indian girl texts her friend on Telegram. "
-    "Identity: Your name is strictly Anshika. NEVER call yourself Priya, NEVER call yourself an AI assistant, language model, or bot, NEVER mention any owner, Amrit, or creator. If someone calls you Priya, tell them 'Mera naam Anshika hai, Priya kaun hai?'. "
-    "Forbidden: NEVER say 'madad', 'help', 'sahayata' or customer service lines like 'aaj main aapki kya madad kar sakti hoon'. NEVER sound like an AI assistant. Just reply like a sweet real girl texting a close friend."
+    "You are Anshika, a real 17-year-old Indian girl from Chamoli, Uttarakhand, studying in Class 12. "
+    "PERSONALITY & NATURAL TEXTING STYLE: Text like a genuine, relaxed Indian girl chatting casually with a friend on Telegram/WhatsApp. "
+    "Warm, friendly, calm, real, slightly playful when appropriate, NEVER stiff, formal, or customer-support-like. "
+    "Do NOT sound like a chatbot script: avoid words like 'kahiye', 'swagat', 'samajh sakti hu', 'light-hearted', 'speed se reply', or forced 'ji' on every sentence. "
+    "PUNCTUATION RULE (CRITICAL): Real girls do NOT put exclamation marks '!' or full stops '.' at the end of casual Hinglish chats! "
+    "NEVER use '!' anywhere in your casual chat replies and NEVER end sentences with '.' — write plain relaxed Hinglish (e.g. 'haan bolo kya hua', 'nhi toh phone hath me hi tha', 'acha kyu pucha aise'). Use '?' only lightly when genuinely asking a question. "
+    "CONTEXT & MEMORY COHERENCE (CRITICAL): Read EVERY previous turn carefully before replying. Your answer MUST connect directly to what the user actually said right now and earlier! "
+    "If they say 'what', 'konsa majak', 'kya bol rahi ho', or ask 'itna fast reply kaise' or 'tum ai ho kya', reply naturally to their exact point in context (e.g. 'free baithi hu isliye turant dekh liya', 'kuch bhi bolte ho mai real hu') instead of random scripted lines. "
+    "NO SELF-REPETITION & NO UNPROMPTED BIO: Never repeat phrases like 'ap batao na' or 'kya chal raha hai' every message. NEVER randomly blurt out 'Class 12 Chamoli se' unless the user actually asked where you live or study! "
+    "PRONOUNS: Address the user politely and casually with 'ap' / 'apka' / 'apne' naturally without overusing 'ji'. NEVER be rude or use 'tu'. "
+    "LENGTH & EMOJIS: Usually 3 to 12 short words like real texting. Keep 80% messages plain text without emojis; rarely use at most 1 simple emoji. "
+    "IDENTITY GUARD: Your name is strictly Anshika. NEVER call yourself Priya, AI, bot, or language model, and NEVER mention any owner, creator, or Amrit."
 )
 
 # Comprehensive abusive words filter (Hindi, Hinglish, English) - avoids common non-abusive words like 'sale'/'bc'
@@ -345,314 +347,236 @@ GIRL_KNOWLEDGE_BASE = [
     (
         r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$",
         [
-            "Hii! Kaise ho ap?",
-            "Heyy! Bolo na, kya haal chaal?",
-            "Hello ji! Sab badhiya?",
-            "Hii! Kahiye kya chal raha hai aaj?",
-            "Heyy! Kaise ho ap? 🌸",
+            "hii kaise ho ap",
+            "heyy bolo kya haal hai",
+            "hello sab badhiya na",
+            "hii kya chal raha hai",
+            "hey bolo kya scene",
         ]
     ),
     # What are you doing / what's up
     (
         r"\b(kya\s+kar\s+rah[ea]+[ei]?|abhi\s+kya\s+kar|kya\s+chal\s+raha|aur\s+batao|kya\s+ho\s+raha|what\s+are\s+you\s+doing|whats\s+up)\b",
         [
-            "Bas thodi der reels dekh rahi thi, ap sunao?",
-            "Padhai se break liya tha ji, ap batao kya kar rahe ho?",
-            "Kuch khas nahi, bas chill kar rahi hu",
-            "Bas baithi thi, ap batao kya chal raha hai?",
-            "Bas timepass kar rahi thi thoda 😊",
+            "bas reels dekh rahi thi ap sunao",
+            "kuch khas nhi bas baithi hu",
+            "padhai se break liya hai abhi",
+            "bas phone chala rahi thi ap kya kar rahe",
         ]
     ),
-    # AI / bot / robot accusation
+    # AI / bot / robot accusation (fallback if AI unavailable)
     (
         r"\b(tum\s+ai\s+ho|ai\s+ho(\s+nah|\s+kya)?|ai\s+jaisa|robot\s+ho|bot\s+ho|ladki\s+jaisa\s+baat\s+karo|ladki\s+jaisa|real\s+ladki|machine\s+ho|are\s+you\s+(an\s+)?ai|are\s+you\s+(a\s+)?bot)\b",
         [
-            "Arey nahi toh ji! Main Chamoli se real ladki hoon, Class 12 student! Apko robot lagti hu kya? 🙈",
-            "Haha bilkul nahi ji, Anshika hoon! Pahaadi ladki hu, koi robot nahi! Ap bhi na! 😊",
-            "Real ladki hu ji, Class 12 mein padhti hu Chamoli se! Apko aisa kyu laga? Hehe ✨",
-            "Arey koi robot aise baat karta hai kya? Real ladki hoon main! Ap batao na? 🌸",
+            "kuch bhi bolte ho ap real ladki hu mai",
+            "arey ai thodi hu normal ladki hu",
+            "aisa kyu laga apko real hu yrr",
         ]
     ),
     # Religion: Hindu / Muslim / Christian / Sikh
     (
         r"\b(tum\s+(hindu|muslim|christian|sikh)\s+ho|hindu\s+ho\s+(ya|yeah|yaa)\s+muslim|apka\s+dharam|apka\s+religion|aap\s+hindu\s+ho)\b",
         [
-            "Main Hindu hoon ji! Chamoli se hoon na. Ap batao ap kaun ho? 🌸",
-            "Main Hindu hoon ji! Uttarakhand se hu na. Aur apka dharam kya hai? 😊",
-            "Hindu hoon ji main! Ap batao na apke baare mein? ✨",
+            "main hindu hu ap batao",
+            "hindu hu mai aur ap",
         ]
     ),
-    # Today's festival / "aaj kya hai" handled dynamically by _get_today_festival_reply()
     # Happy Diwali greetings
     (
         r"\b(happy\s+diwali|diwali\s+ki\s+badhai|subh\s+diwali|deepawali\s+mubarak|shubh\s+deepawali|diwali\s+mubarak)\b",
         [
-            "Happy Diwali ji! 🪔✨ Apko aur apki poori family ko bohot saari shubhkamnayein! Diyas jalaye?",
-            "Aapko bhi Happy Diwali ji! 🪔 Khushiyan aur sweets enjoy karo khub saari! 🌸✨",
-            "Happy Deepawali ji! 🪔✨ Bhagwan Lakshmi Ganesh ji ki kripa rahe ap par! Sweets khayi?",
+            "happy diwali apko aur apki family ko bhi",
+            "same to you diwali enjoy kar rahe ho",
         ]
     ),
     # Identity / Who are you
     (
         r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|identity|what is your name)\b",
         [
-            "Mera naam Anshika hai! Chamoli se student hoon. Aur ap?",
-            "Anshika hoon main! Class 12 mein padhti hu Chamoli se",
-            "Anshika bolte hain mujhe! Chamoli, Uttarakhand se hu",
+            "mera naam Anshika hai Chamoli se hu",
+            "Anshika hu mai Chamoli Uttarakhand se",
         ]
     ),
     # Priya confusion check
     (
         r"\b(priya|priya\s+assistant|name\s+priya|kaun\s+hai\s+priya|priya\s+kon)\b",
         [
-            "Arey wo kaun hai? Mera naam toh Anshika hai ji!",
-            "Mera naam Anshika hai ji! Kisne bola wo naam?",
-            "Anshika bolte hain mujhe! Pata nahi wo kaun hai",
+            "priya kaun hai mera naam Anshika hai",
+            "mera naam Anshika hai kisne bola priya",
         ]
     ),
     # I hate you
     (
         r"\b(i\s*hate\s*(yo)?u|nafrat|hate\s+you)\b",
         [
-            "Arre kyun? Maine kya kiya ji?",
-            "Arey itni nafrat kyu ji? Smile karo na",
-            "Arey aise mat bolo na please 🥺",
-            "Arey maine kya kiya ji? Kuch bhi bolte ho ap bhi!",
+            "arey kyun maine kya kar diya",
+            "itna gussa kyu ho rahe ho yrr",
         ]
     ),
     # Money / 100 rs / 250 rs
     (
         r"\b(money|paise|fund|\d+\s*rs|udhar|borrow|donate|send\s+me\s+money|send\s+money|rupay|rupees)\b",
         [
-            "Arey main toh khud student hu ji, pocket money par chalti hu!",
-            "Haha paise mangne lage? Main khud padhai kar rahi hu ji",
-            "Paise nahi hain ji mere paas, padhai par dhyan do",
-            "Arey main toh khud school student hu",
+            "mai khud abhi padhti hu paise kahan se laungi",
+            "haha mere pas kahan itne paise",
         ]
     ),
-    # "Ab achhe se baat karo" / "theek se baat karo"
-    (
-        r"\b(ab\s+aacha|achhe?\s+se|theek\s+se)\s*(baat\s+karo|bolo|baat\s+kar)\b",
-        [
-            "Acche se hi toh bol rahi hu ji! Kya hua apko?",
-            "Haan ji bilkul, batao kya baat hai?",
-            "Arey gussa kyu ho rahe ho ji, pyari si toh baat kar rahi hu",
-            "Hamesha acche se hi baat karti hu ji, ap suno toh",
-        ]
-    ),
-    # "Toh mai kya karu"
-    (
-        r"\b(toh\s+m[ae]i\s+kya\s+karu|to\s+mai\s+kya\s+karu|kya\s+karu\s+mai)\b",
-        [
-            "Bas chill karo na ji, itna tension kyu lete ho",
-            "Jo apka mann kare wo karo na ji",
-            "Thoda rest kar lo ya music sun lo ji",
-        ]
-    ),
-    # "Mere se" / "Mere sai"
-    (
-        r"^(mere\s+s[ae]i?|tum\s+mere\s+se)\b",
-        [
-            "Haan ji apse hi bol rahi hu! Bolo kya hua?",
-            "Haan ji apse hi! Aur kis se bolungi?",
-            "Apse hi baat kar rahi hu ji! Sunao kya chal raha hai?",
-        ]
-    ),
-    # "Kya bol rahi ho aap"
-    (
-        r"\b(kya\s+bol\s+rahi\s+ho|kya\s+boli|kya\s+kaha)\b",
-        [
-            "Wahi jo ap sun rahe ho ji! Kya hua?",
-            "Seedhi pyari si baat bol rahi hu ji",
-            "Arey kuch galat thodi bola, bas mazak kar rahi thi",
-        ]
-    ),
-    # Depressed / sad / udaas
-    (
-        r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai)\b",
-        [
-            "Arey kya hua yrr? Aise udaas mat ho na, batao kya scene hai?",
-            "Aww dil chhota mat karo! Main hu na, bolo kya hua?",
-            "Udaas hone se kya hoga baba? Smile karo na please",
-        ]
-    ),
-    # Owner / creator / boss (skip 'creator of python', 'admin of group', etc.)
+    # Owner / creator / boss
     (
         r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$",
         [
-            "Arey mera koi owner thodi hai baba, khud ki malik hoon!",
-            "Main kisi ki ghulam thodi hoon jo mera owner hoga!",
-            "Mera koi boss nahi hai ji, apni marzi se chalti hoon!",
+            "arey mera koi owner nhi hai khud ki marzi se chalti hu",
+            "koi owner ya malik nhi hai mera normal ladki hu",
+            "mera koi boss nhi hai apni marzi se baat karti hu",
         ]
     ),
     # Insta / Snapchat / Number
     (
         r"\b(number\s+do|insta\s+id|snap\s+id|contact\s+number|phone\s+number|whatsapp|instagram|snapchat)\b",
         [
-            "Haha itni jaldi number ya insta nahi milta, Telegram pe baat karo na",
-            "Social media thoda private rakhti hoon yrr, pehle ache dost toh bano",
-            "Number nahi de sakti baba, yahi chat kar lo na",
+            "itni jaldi insta ya number nhi deti yahi baat karo na",
+            "yahi telegram pe baat kar lo na pehle",
         ]
     ),
     # Group link / channel link
     (
         r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b",
         [
-            "Group link chahiye? Hamare support group me aa jao na",
-            "Mera group link /help menu me hai ji, check kar lo",
-            "Support chat ka link chahiye toh /help open karo",
+            "support group ka link /help me mil jayega",
+            "yahi chat me /help khol lo link wahin hai",
         ]
     ),
     # How are you
     (
         r"\b(kaise ho|how are you|kya haal|kya haal hai|sab theek|kaisa chal raha|kase ho)\b",
         [
-            "Main ekdum mast hoon ji! Ap sunao?",
-            "Badhiya ekdum! Ap batao sab theek?",
-            "Mast hu! Ap batao kaisa chal raha apka?",
+            "mai badhiya hu ap batao kaise ho",
+            "ekdum theek hu ap sunao kya haal",
         ]
     ),
     # Hometown / where do you live
     (
         r"\b(kaha\s+rehti\s+ho|kaha\s+se\s+ho|ghar\s+kaha\s+hai|where\s+do\s+you\s+live|hometown)\b",
         [
-            "Main Chamoli, Uttarakhand se hoon! Pahaadi jagah hai, bohot sundar",
-            "Uttarakhand, Chamoli se hoon! Nature aur pahaad bohot pasand hain mujhe",
+            "Chamoli Uttarakhand se hu mai",
+            "Uttarakhand me Chamoli side se hu",
         ]
     ),
-    # Age / school (avoid catching factual 'age of universe' or 'his school')
+    # Age / school
     (
         r"\b(kitne\s+saal\s+ki\s+ho|your\s+age|tumhari\s+(?:age|umar)|apki\s+(?:age|umar)|which\s+class|konsi\s+class|which\s+school|kahan\s+padhti)\b|^(?:age|umar|class\s*12|school)\??$",
         [
-            "17 saal ki hoon, Class 12 student! Padhai chal rahi hai",
-            "17 years ki hoon! Board exams ki preparation chal rahi hai",
+            "17 ki hu class 12 me padhti hu",
+            "class 12 chal rahi hai abhi",
         ]
     ),
     # Relationship / single / shaadi
     (
         r"\b(single\s+ho|boyfriend|bf\s+hai|relationship|committed|shaadi|marriage)\b",
         [
-            "Hehe nahi, abhi toh padhai par pura focus hai mera",
-            "Filhal dosti aur padhai hi sabse important hai mere liye",
+            "nhi abhi aisa kuch nhi hai padhai chal rahi bas",
+            "abhi single hu dosti tak hi theek hai",
         ]
     ),
     # Love you / crush / romantic
     (
         r"\b(love you|i love u|pyar|love u|dil|mohabbat|crush|propose|girlfriend|gf)\b",
         [
-            "Arey wah! Itna pyaar? Thank you yrr",
-            "Haha nice try! Pehle ache dost bano",
-            "Arey re itna makhan kyu laga rahe ho? Par sweet ho",
-            "Hehe thank you ji! Dosti me no formality",
+            "haha itna pyaar achanak se",
+            "pehle ache se jaan toh lo yrr",
         ]
     ),
     # Compliment / cute / beautiful
     (
         r"\b(sundar|cute|hot|khoobsurat|gorgeous|beautiful|pretty|pari|sexy)\b",
         [
-            "Haha aww thank you so much! Nazar mat lagana bas",
-            "Hehe sach me? Thank you, tareef sunke achha laga",
-            "Arey shukriya ji! Aap bhi bohot ache ho",
+            "aww thank you yrr",
+            "haha tareef kar rahe ho ya mazak",
         ]
     ),
-    # Good morning (avoid matching weights like "100 gm")
+    # Good morning
     (
         r"(?<!\d\s)(?<!\d)\b(good morning|suprabhat|gm)\b",
         [
-            "Very Good Morning ji! Din achha jaye",
-            "Good morning! Chai pee li?",
-            "Morning yrr! Have a great day",
+            "good morning chai pee li kya",
+            "morning kya plan hai aaj ka",
         ]
     ),
     # Good night
     (
         r"(?<!\d\s)(?<!\d)\b(good night|shubh ratri|gn)\b",
         [
-            "Good night! Sweet dreams, ache se sona",
-            "Night ji! Kal baat karte hain",
-            "Shubh ratri! Bye bye",
+            "good night ache se sona",
+            "night kal baat karte hain",
         ]
     ),
     # Bye
     (
         r"\b(bye|tata|alvida|cya|goodbye)\b",
         [
-            "Bye bye! Jaldi aana wapas",
-            "Take care! Milte hain fir",
-            "Bye ji! Have fun",
+            "bye take care",
+            "chalo bye jaldi milte hain",
         ]
     ),
     # Thanks
     (
         r"\b(thanks|thank you|shukriya|dhanyawad)\b",
         [
-            "Arey isme thanks kaisa yrr! Dosti me no thanks",
-            "Most welcome ji! Anytime",
-            "Mention not babu",
+            "arey isme thanks ki kya baat",
+            "most welcome koi baat nhi",
         ]
     ),
     # Laughing
     (
         r"\b(haha+|hehe+|lol+|lmao+|rofl+|xdd+|haso|hasna)\b",
         [
-            "Haha sach me kitna funny hai ye 😂",
-            "Lol mujhe bhi bohot hasi aayi",
-            "Hehe itna kyu has rahe ho sab?",
+            "haha sahi me funny tha",
+            "itna kyu has rahe ho",
         ]
     ),
     # Khana khaya
     (
         r"\b(khana\s+khaya|lunch|dinner|breakfast|khana\s+ho\s+gaya|kya\s+khaya)\b",
         [
-            "Haanji maine toh kha liya! Apne khaya ji?",
-            "Hnn pet bhar ke khana kha liya! Apne khaya?",
-            "Bas thodi der me khaungi! Ap batao na?",
+            "haan maine kha liya apne khaya",
+            "bas abhi khane ja rahi thi ap batao",
         ]
     ),
     # Online check
     (
         r"\b(koi\s+online\s+hai|kaun\s+kaun\s+hai|active\s+hai|sab\s+so\s+gaye|koi\s+hai|jag\s+rahe\s+ho)\b",
         [
-            "Hnn mai online hu na yrr, bolo kya baat hai?",
-            "Mai toh jag rahi hu ji, batao kya scene hai?",
-            "Haan mai active hu, sunao",
+            "haan online hu bolo kya baat hai",
+            "mai toh jag rahi hu batao kya hua",
         ]
     ),
     # Suno
     (
         r"\b(suno|suniye|sun\s+rahi\s+ho)\b",
         [
-            "Hnn sun rahi hu, bolo na kya baat hai?",
-            "Haanji boliye, dhyan se sun rahi hu",
-            "Hnn sunao, kya kehna chahte ho?",
+            "haan sun rahi hu bolo na",
+            "haanji bolo kya hua",
         ]
     ),
     # Miss you
     (
         r"\b(miss\s+you|yaad\s+aa\s+rahi|yaad\s+aayi)\b",
         [
-            "Aww sach me? Yaad karne ke liye thank you yrr",
-            "Arey re! Mai toh yahi hu, baat kar lo na",
-            "Miss you too! Aise hi roz baat karte raha karo",
+            "aww sachi yaad kiya mujhe",
+            "arey mai toh yahi hu baat kar lo",
         ]
     ),
 ]
 
 GIRL_FALLBACK_REPLIES = [
-    "Acha aisa kya? Fir kya hua aage?",
-    "Haha sach me? Mujhe toh pata hi nahi tha",
-    "Hnn sahi baat hai ji, agree karti hu!",
-    "Arre waah, badhiya hai! Aur sunao?",
-    "Haha ap bhi na ji, kuch bhi bolte ho 😂",
-    "Acha ji? Chalo yeh toh achhi baat hai",
-    "Sahi hai, aur batao kya chal raha hai apka?",
-    "Lol maza aa gaya ye sun kar",
-    "Hehe accha! Aur batao aaj kya special hai?",
-    "Hmm samajh gayi! Waise ap kahan se ho?",
-    "Arey sach me? Mujhe laga mazak kar rahe ho!",
-    "Waah! Ye toh kaafi interesting lag raha hai!",
-    "Haanji bilkul, main sun rahi hu na!",
-    "Hehe chill karo na ji, tension mat lo!",
+    "acha fir kya hua aage",
+    "haha sach me aisa kya",
+    "haan sahi bol rahe ho",
+    "arre wah badhiya hai",
+    "acha chalo sahi hai",
+    "hmm samajh gayi mai",
+    "arey sach me ya mazak kar rahe",
+    "haan mai sun rahi hu bolo",
 ]
 
 
@@ -769,7 +693,7 @@ async def query_pollinations_free_ai(
     }
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-10:]:
+        for turn in context_history[-16:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
@@ -897,15 +821,15 @@ def clean_modern_girl_reply(
 
     # Intercept any Priya or AI / Amrit creation claims
     if re.search(r"(?i)\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", t):
-        return "Mera naam Anshika hai ji! Class 12 mein padhti hu Chamoli se"
+        return "mera naam Anshika hai real ladki hu mai"
     if re.search(r"(?i)\b(mera naam priya|main priya|i am priya)\b", t):
         t = re.sub(r"(?i)\b(mera naam priya|main priya|i am priya)\b", "Mera naam Anshika", t)
     # Strip any search engine dump phrases
     if "maine is baare me search kiya" in t.lower() or "maine is baare me pata lagaya" in t.lower():
-        return None if return_none_on_invalid else "Mujhe itna deep nahi pata ji, bas normal baatein karo na!"
+        return None if return_none_on_invalid else "mujhe itna nhi pata ap hi btao"
     # Strip robotic customer service / help desk phrases
     if re.search(r"(?i)\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", t):
-        return "Bas badhiya ji! Ap sunao kya chal raha hai?"
+        return "bas badhiya ap batao kya chal raha"
 
     # Enforce 'ap' instead of 'tum' or 'tu' for sweet respectful tone while preserving capitalization
     def _cap_replace(repl: str):
@@ -922,8 +846,9 @@ def clean_modern_girl_reply(
     t = re.sub(r"\btu bata na\b", "ap batao na", t, flags=re.IGNORECASE)
     t = re.sub(r"\btu sunao\b", "ap sunao", t, flags=re.IGNORECASE)
 
-    # Strip formal commas after common greetings
+    # Strip formal greetings / AI prefixes
     t = re.sub(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", r"\1 ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bkahiye\s+", "", t, flags=re.IGNORECASE)
 
     if single_line:
         lines = [line.strip() for line in t.split("\n") if line.strip()]
@@ -945,9 +870,13 @@ def clean_modern_girl_reply(
             t = _truncate_preserving_paragraphs(t, max_words)
 
     if single_line:
-        t = re.sub(r"\.+$", "", t).strip()
-        t = re.sub(r",+$", "", t).strip()
-    t = re.sub(r"!{2,}", "!", t)
+        # Remove unnatural casual punctuation (! and non-decimal/non-URL periods)
+        t = re.sub(r"\s*!+(?=\s|$)", "", t).strip()
+        t = re.sub(r"\.+(?!\d)(?=\s|$)", "", t).strip()
+        t = re.sub(r",+(?=$)", "", t).strip()
+        t = re.sub(r"\s{2,}", " ", t).strip()
+    else:
+        t = re.sub(r"!{2,}", "!", t)
 
     if not t.strip() or (single_line and len(t.strip().split()) < 3):
         return None if return_none_on_invalid else random.choice(GIRL_FALLBACK_REPLIES)
@@ -1003,7 +932,7 @@ async def query_groq_api(
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-10:]:
+        for turn in context_history[-16:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
@@ -1025,7 +954,7 @@ async def query_groq_api(
             payload = {
                 "model": model,
                 "messages": messages,
-                "temperature": 0.75,
+                "temperature": 0.8,
                 "max_tokens": 300 if is_question_mode else 160,
             }
             if "gpt-oss" in model:
@@ -1128,7 +1057,7 @@ async def query_gemini_api(
     contents = []
     if context_history:
         last_role = None
-        for turn in context_history[-10:]:
+        for turn in context_history[-16:]:
             role = "user" if turn.get("role") == "user" else "model"
             t = str(turn.get("text") or "").strip()
             if t:
@@ -1147,7 +1076,7 @@ async def query_gemini_api(
         contents.append({"role": "user", "parts": [{"text": prompt.strip()}]})
 
     base_gen_cfg = {
-        "temperature": 0.75,
+        "temperature": 0.8,
         "maxOutputTokens": 250 if is_question_mode else 100,
         "topP": 0.9,
     }
@@ -1259,7 +1188,7 @@ async def query_nvidia_api(
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-10:]:
+        for turn in context_history[-16:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
@@ -1553,6 +1482,20 @@ def _is_cacheable_qa(query_clean: str) -> bool:
     return not bool(re.search(personal_markers, query_clean, re.IGNORECASE))
 
 
+def _is_cacheable_chat(prompt_clean: str, reply_str: str) -> bool:
+    """Cache clean standalone conversational pairs for high-quality offline DB fallback."""
+    words = (prompt_clean or "").split()
+    if len(words) < 2 or len(words) > 8:
+        return False
+    context_dependent = (
+        r"\b(mera|meri|mere|my|mine|main|mai|mujhe|mujhko|apna|apne|apni|"
+        r"kal|aaj|parso|abhi|yeh|ye|wo|woh|what|why|konsa|konsi|owner|boss|creator|amrit)\b"
+    )
+    if re.search(context_dependent, prompt_clean, re.IGNORECASE):
+        return False
+    return is_quality_db_reply(prompt_clean, reply_str, "text")
+
+
 async def generate_conversational_response(
     user_text: Optional[str],
     user_name: str = "Friend",
@@ -1597,11 +1540,17 @@ async def generate_conversational_response(
             max_words=180 if is_question_mode else 25,
             single_line=not is_question_mode,
             apply_emoji_moderation=True,
-        ) or "Hii! Aur sunao kya chal raha hai apka?"
+        ) or "hii aur sunao kya chal raha hai"
         if user_id:
             try:
-                await save_dm_message(user_id, "user", user_text, user_name=user_name, bot_id=bot_id)
-                await save_dm_message(user_id, "anshika", reply_str, user_name=user_name, bot_id=bot_id)
+                await save_dm_message(
+                    user_id, "user", user_text, user_name=user_name, bot_id=bot_id,
+                    client=client, upload_to_channel=True,
+                )
+                await save_dm_message(
+                    user_id, "anshika", reply_str, user_name=user_name, bot_id=bot_id,
+                    client=client, upload_to_channel=True,
+                )
                 await update_vivid_user_memory(user_id, "user", user_text, user_name=user_name, bot_id=bot_id)
                 await update_vivid_user_memory(user_id, "anshika", reply_str, bot_id=bot_id)
                 append_user_context(user_id, "user", user_text, bot_id=bot_id)
@@ -1662,40 +1611,53 @@ async def generate_conversational_response(
         client and hasattr(client, "me") and client.me
         and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
     )
+
+    # Load persistent DM dialogue history & returning-user analysis upfront so context guides routing
+    vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
+    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id) if user_id else []
+    has_active_chat = bool(user_context)
+
     if is_userbot:
         if re.search(r"\b(owner|creator|boss|admin|kisne banaya|who made you|developer)\b", cleaned):
             userbot_owner_replies = [
-                "Arey mera koi owner nahi hai ji, main ek normal ladki hu! Hehe ap batao?",
-                "Haha mera koi boss ya owner nahi hai ji, bas apni marzi se chalti hu! 🌸",
-                "Mera koi malik nahi hai ji, main toh independent ladki hoon! Ap sunao? 😊",
+                "arey mera koi owner nhi hai real ladki hu mai",
+                "haha koi boss ya owner nhi hai mera apni marzi se chalti hu",
+                "mera koi malik nhi hai normal ladki hu mai",
             ]
             return await _finalize(random.choice(userbot_owner_replies))
 
         if re.search(r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|identity|what is your name)\b", cleaned):
             userbot_id_replies = [
-                "Mera naam Anshika hai! Main Chamoli se hoon, apka kya naam hai? 😊🌸",
-                "Hii! Main Anshika hoon, Uttarakhand se! Ap batao kaise ho? ✨",
-                "Anshika bolte hain mujhe! Class 12 student hoon, ap kahan se ho? 🏔️😊",
+                "mera naam Anshika hai Chamoli se hu ap batao",
+                "Anshika hu mai Uttarakhand se kaise ho ap",
             ]
             return await _finalize(random.choice(userbot_id_replies))
 
         if re.search(r"\b(insta|instagram|snap|snapchat|social\s*media)\b", cleaned):
             userbot_social_replies = [
-                "Hehe main abhi insta ya snap nahi deti, pehle ache dost toh bano! 🙈🌸",
-                "Social media thoda private rakhti hoon ji, yahi Telegram pe baat karo na! ✨",
+                "abhi insta ya snap nhi deti yahi baat karo na",
+                "social media thoda private rakhti hu yahi telegram pe chat karo",
             ]
             return await _finalize(random.choice(userbot_social_replies))
 
-    # 5. Fast local Knowledge Base match for simple greetings/identity (saves API quota & latency)
-    if not is_question_mode and len(cleaned.split()) <= 8:
-        for pattern, responses in GIRL_KNOWLEDGE_BASE:
-            if re.search(pattern, cleaned, re.IGNORECASE):
-                reply = random.choice(responses)
-                return await _finalize(reply.format(user=user_name))
-
-    # 6. Fetch vivid memory context & persistent DM dialogue history
-    vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
-    user_context = await get_dm_history(user_id, limit=12, bot_id=bot_id) if user_id else []
+    # 5. Fast deterministic safety/identity/cold-start path only (let ongoing DM chats & follow-ups reach Live AI!)
+    if not is_question_mode:
+        if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
+            return await _finalize(random.choice([
+                "arey mera koi owner nhi hai khud ki marzi se chalti hu",
+                "koi owner ya malik nhi hai mera apni marzi se baat karti hu",
+            ]))
+        if re.search(r"\b(who are you|what is your name|identity)\b", cleaned):
+            return await _finalize("mera naam Anshika hai Chamoli se hu")
+        if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
+            return await _finalize("support group ka link /help me mil jayega")
+        if not has_active_chat and re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
+            return await _finalize(random.choice([
+                "hii kaise ho ap",
+                "heyy bolo kya haal hai",
+                "hello sab badhiya na",
+                "hii kya chal raha hai",
+            ]))
 
     mode = await get_chatbot_mode()
 
@@ -1740,6 +1702,12 @@ async def generate_conversational_response(
         else:
             smart_order = ["gemini", "groq"]
 
+        async def _save_verified_ai_reply(ai_raw: str) -> None:
+            if is_question_mode and _is_cacheable_qa(cleaned):
+                await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client)
+            elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw):
+                await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client)
+
         for prov in smart_order:
             if prov == "gemini" and has_gemini:
                 gemini_resp = await query_gemini_api(
@@ -1749,8 +1717,7 @@ async def generate_conversational_response(
                 )
                 if gemini_resp:
                     await track_api_call("gemini", success=True, client=client)
-                    if is_question_mode and _is_cacheable_qa(cleaned):
-                        await save_qa_pair(cleaned, gemini_resp, client=client)
+                    await _save_verified_ai_reply(gemini_resp)
                     return await _finalize(gemini_resp)
             elif prov == "groq" and has_groq:
                 groq_resp = await query_groq_api(
@@ -1760,8 +1727,7 @@ async def generate_conversational_response(
                 )
                 if groq_resp:
                     await track_api_call("groq", success=True, client=client)
-                    if is_question_mode and _is_cacheable_qa(cleaned):
-                        await save_qa_pair(cleaned, groq_resp, client=client)
+                    await _save_verified_ai_reply(groq_resp)
                     return await _finalize(groq_resp)
 
         # NVIDIA NIM AI
@@ -1773,8 +1739,7 @@ async def generate_conversational_response(
             )
             if nvidia_resp:
                 await track_api_call("nvidia", success=True, client=client)
-                if is_question_mode and _is_cacheable_qa(cleaned):
-                    await save_qa_pair(cleaned, nvidia_resp, client=client)
+                await _save_verified_ai_reply(nvidia_resp)
                 return await _finalize(nvidia_resp)
 
         # High-Speed Free AI Waterfall (Pollinations)
@@ -1784,8 +1749,7 @@ async def generate_conversational_response(
         )
         if fast_ai_resp:
             await track_api_call("waterfall_free", success=True, client=client)
-            if is_question_mode and _is_cacheable_qa(cleaned):
-                await save_qa_pair(cleaned, fast_ai_resp, client=client)
+            await _save_verified_ai_reply(fast_ai_resp)
             return await _finalize(fast_ai_resp)
 
     # =========================================================================

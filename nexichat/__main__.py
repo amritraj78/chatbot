@@ -205,6 +205,11 @@ async def anony_boot():
     finally:
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
         try:
+            from nexichat.database.telegram_db import flush_all_dm_chat_uploads
+            await asyncio.wait_for(flush_all_dm_chat_uploads(), timeout=5.0)
+        except Exception as e:
+            LOGGER.debug(f"DM upload flush notice: {e}")
+        try:
             await cancel_tracked_tasks()
         except Exception as e:
             LOGGER.debug(f"Background task cancellation notice: {e}")
