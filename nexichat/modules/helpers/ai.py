@@ -56,6 +56,7 @@ from nexichat.database.chatbot import (
     notify_owner_api_switch,
     is_quality_db_reply,
     is_toxic_or_canned_reply,
+    normalize_hinglish,
     get_api_usage_stats
 )
 import config
@@ -578,6 +579,206 @@ GIRL_FALLBACK_REPLIES = [
     "arey sach me ya mazak kar rahe",
     "haan mai sun rahi hu bolo",
 ]
+
+# Rich natural Indian girl offline chat bank (zero '.', zero '!')
+OFFLINE_NATURAL_BANK = [
+    (
+        r"\b(bore|boring|timepass|man nhi|mann nhi|kuch nhi kr|kuch nahi kar)\b",
+        [
+            "same yrr mai bhi bore ho rahi thi chalo kuch baat karte hain",
+            "bore ho rahe ho toh koi mast kissa sunao na",
+            "haha reels dekh lo ya mujhse gup shup kar lo",
+        ]
+    ),
+    (
+        r"\b(neend|nind|so jao|sona|sone ja|thak gaya|thak gayi|tired|sleepy)\b",
+        [
+            "acha agar neend aa rahi hai toh so jao rest zaroori hai",
+            "itni neend aa rahi toh phone side rakh ke so jao na",
+            "thak gaye hoge pure din ke kaam se thoda aaram kar lo",
+        ]
+    ),
+    (
+        r"\b(chai|coffee|tea|maggi|pizza|burger|momos|bhook|hungry)\b",
+        [
+            "oye chai ka naam mat lo abhi mera bhi man kar jayega",
+            "wah maggi aur chai ka combo toh best hota hai",
+            "bhook lagi hai toh kuch acha sa kha lo jaldi",
+        ]
+    ),
+    (
+        r"\b(exam|padhai|paper|result|test|syllabus|assignment|homework)\b",
+        [
+            "tension mat lo ache se padho sab badhiya ho jayega",
+            "exams ka pressure toh rehta hi hai par ap kar loge",
+            "thoda break leke padha karo dimag fresh rehta hai",
+        ]
+    ),
+    (
+        r"\b(office|job|kaam|work|busy|meeting|salary)\b",
+        [
+            "kaam zaroori hai par thoda break bhi le liya karo beech me",
+            "aaj kaam zyada tha kya kaafi busy lag rahe ho",
+            "chalo kaam nipat jaye fir aaram se baat karna",
+        ]
+    ),
+    (
+        r"\b(gussa|naraz|angry|sorry|maaf|galti)\b",
+        [
+            "arey gussa mat ho na chill karo sab theek ho jayega",
+            "isme sorry bolne ki kya baat hai koi dikkat nhi",
+            "chhodo na purani baat ab mood fresh karo",
+        ]
+    ),
+    (
+        r"\b(gaana|song|music|playlist|singer|reels|movie|film|series)\b",
+        [
+            "kaunsa gaana sun rahe ho aajkal mujhe bhi batao",
+            "waise mujhe bhi soft romantic aur pahadi gaane pasand hain",
+            "koi achi movie ya series ho toh recommend karo na",
+        ]
+    ),
+    (
+        r"\b(dost|friend|friendship|best friend|akela|alone|lonely)\b",
+        [
+            "akela kyu feel kar rahe ho mai hu na baat karne ke liye",
+            "sahi dost milna mushkil hota hai par mai hamesha friendly hu",
+            "jab bhi akela lage message kar diya karo",
+        ]
+    ),
+    (
+        r"\b(mausam|weather|thand|garmi|barish|rain|snow|pahad)\b",
+        [
+            "yahan pahadon me toh subah shaam thand rehti hai",
+            "barish aur thand wala mausam bada pyara lagta hai na",
+            "apki side mausam kaisa chal raha hai aajkal",
+        ]
+    ),
+    (
+        r"\b(kahan gaye|busy ho|ignore|reply late|late reply|bhool gaye)\b",
+        [
+            "arey ignore nhi kar rahi thi bas thodi der phone rakh diya tha",
+            "nhi bhooli hu apko bas thoda kaam me lag gayi thi",
+            "ab aa gayi na wapas bolo kya baat chal rahi thi",
+        ]
+    ),
+    (
+        r"\b(batao|aur sunao|kuch naya|naya batao|special)\b",
+        [
+            "sab wahi purana chal raha hai ap batao aaj kya naya kiya",
+            "kuch khas nhi bas normal din hai ap apna sunao",
+            "mai toh mast hu apke side kya scene chal raha aajkal",
+        ]
+    ),
+]
+
+
+def _pick_unseen_candidate(candidates: List[str], exclude_replies: Optional[List[str]] = None) -> Optional[str]:
+    if not candidates:
+        return None
+    excl = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
+    fresh = [
+        c for c in candidates
+        if re.sub(r"[^\w\s]", "", c.strip().lower()) not in excl
+    ]
+    return random.choice(fresh or candidates)
+
+
+def _generate_smart_offline_reply(
+    cleaned_text: str,
+    user_name: str,
+    user_context: Optional[List[Dict[str, str]]] = None,
+    exclude_replies: Optional[List[str]] = None,
+) -> Optional[str]:
+    """
+    Context-, time-, and anti-repeat-aware offline Hinglish conversational brain
+    used when DB cache misses or AI providers are unavailable.
+    """
+    norm_text = normalize_hinglish(cleaned_text)
+    words = norm_text.split()
+
+    # 1. Context continuation for ultra-short follow-ups ('haan', 'hmm', 'acha', 'kyu', 'what', 'kuch nhi')
+    last_bot = ""
+    if user_context:
+        for turn in reversed(user_context):
+            if turn.get("role") != "user" and turn.get("text"):
+                last_bot = str(turn["text"]).lower()
+                break
+
+    if len(words) <= 2:
+        if any(w in words for w in ("kyun", "what", "matlab", "kaise", "konsa", "kaun")):
+            return _pick_unseen_candidate(
+                [
+                    "arey aise hi puch rahi thi kuch khas baat nhi",
+                    "kuch nhi bas normal baat kar rahi thi apse",
+                    "haha kuch galat thodi bola bas aise hi pucha",
+                ],
+                exclude_replies,
+            )
+        if any(w in words for w in ("haan", "hmm", "acha", "theek", "ok")):
+            if any(k in last_bot for k in ("khana", "chai", "khaya", "maggi")):
+                return _pick_unseen_candidate(
+                    [
+                        "acha time pe kha liya karo varna health kharab hoti hai",
+                        "badhiya aur batao aaj din kaisa gaya",
+                    ],
+                    exclude_replies,
+                )
+            if any(k in last_bot for k in ("padhai", "exam", "school", "class")):
+                return _pick_unseen_candidate(
+                    [
+                        "sahi hai dhyan se padhna aur zyada stress mat lena",
+                        "aur kaunsa subject chal raha hai aajkal",
+                    ],
+                    exclude_replies,
+                )
+            return _pick_unseen_candidate(
+                [
+                    "aur batao aajkal kya chal raha hai life me",
+                    "hmm aur sab ghar pe badhiya na",
+                    "acha apka din kaisa gaya aaj",
+                ],
+                exclude_replies,
+            )
+        if cleaned_text.strip().lower() in ("kuch nhi", "kuch nahi", "nothing", "nthng"):
+            return _pick_unseen_candidate(
+                [
+                    "kuch nhi toh thoda music sun lo ya mere se baat karo",
+                    "arey aise hi chup baithne se bore ho jaoge kuch batao na",
+                ],
+                exclude_replies,
+            )
+
+    # 2. Time-of-day aware IST check (late night / morning)
+    ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+    if (ist_hour >= 23 or ist_hour < 5) and re.search(r"\b(raat|jag|jaga|online|neend|sleep|late)\b", norm_text):
+        return _pick_unseen_candidate(
+            [
+                "itni raat ho gayi ap abhi tak jag rahe ho neend nhi aa rahi kya",
+                "raat ke waqt phone kam chalaya karo sone ka time ho gaya",
+                "mai bhi bas sone hi wali thi thodi der baat karke",
+            ],
+            exclude_replies,
+        )
+
+    # 3. Match normalized Hinglish against Offline Natural Bank & Core Knowledge Base
+    for pattern, responses in OFFLINE_NATURAL_BANK:
+        if re.search(pattern, norm_text, re.IGNORECASE) or re.search(pattern, cleaned_text, re.IGNORECASE):
+            picked = _pick_unseen_candidate(responses, exclude_replies)
+            if picked:
+                return picked
+
+    for pattern, responses in GIRL_KNOWLEDGE_BASE:
+        if re.search(pattern, cleaned_text, re.IGNORECASE) or re.search(pattern, norm_text, re.IGNORECASE):
+            formatted = [r.format(user=user_name) for r in responses]
+            picked = _pick_unseen_candidate(formatted, exclude_replies)
+            if picked:
+                return picked
+
+    return None
 
 
 
@@ -1616,6 +1817,11 @@ async def generate_conversational_response(
     vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id) if user_id else []
     has_active_chat = bool(user_context)
+    recent_bot_replies = [
+        str(t.get("text") or "").strip()
+        for t in (user_context or [])[-8:]
+        if t.get("role") != "user" and t.get("text")
+    ]
 
     if is_userbot:
         if re.search(r"\b(owner|creator|boss|admin|kisne banaya|who made you|developer)\b", cleaned):
@@ -1664,18 +1870,22 @@ async def generate_conversational_response(
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
     if mode == "database":
         await track_db_fallback_call()
-        cached_answer = await get_qa_answer(cleaned)
+        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
         try:
-            learned = await get_chat_reply(cleaned)
+            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
                     return await _finalize(c)
         except Exception:
             pass
+
+        smart_offline = _generate_smart_offline_reply(cleaned, user_name, user_context, recent_bot_replies)
+        if smart_offline:
+            return await _finalize(smart_offline)
 
     # If mode is 'auto' or 'api', query live external APIs with SMART DYNAMIC QUOTA ROUTING
     rate_limit_tracker = {"hit": False}
@@ -1704,9 +1914,9 @@ async def generate_conversational_response(
 
         async def _save_verified_ai_reply(ai_raw: str) -> None:
             if is_question_mode and _is_cacheable_qa(cleaned):
-                await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client)
+                await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
             elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw):
-                await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client)
+                await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client, source="ai")
 
         for prov in smart_order:
             if prov == "gemini" and has_gemini:
@@ -1765,12 +1975,12 @@ async def generate_conversational_response(
             ), name="all_api_exhausted_alert")
         await track_db_fallback_call()
 
-        cached_answer = await get_qa_answer(cleaned)
+        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
         try:
-            learned = await get_chat_reply(cleaned)
+            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
@@ -1793,38 +2003,37 @@ async def generate_conversational_response(
         except Exception:
             pass
 
-    # 8. Core greetings / Identity knowledge base fallback (also covers question mode)
-    for pattern, responses in GIRL_KNOWLEDGE_BASE:
-        if re.search(pattern, cleaned, re.IGNORECASE):
-            reply = random.choice(responses)
-            return await _finalize(reply.format(user=user_name))
+    # 8. Context- & anti-repeat-aware Offline Natural Hinglish Brain + Core Knowledge Base
+    smart_offline = _generate_smart_offline_reply(cleaned, user_name, user_context, recent_bot_replies)
+    if smart_offline:
+        return await _finalize(smart_offline)
 
-    # 9. Sentiment & Mood Detection
+    # 9. Sentiment & Mood Detection (non-repeating)
     sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai)\b", cleaned)
     if sad_match:
         sad_replies = [
-            f"Arey {user_name}! Aise udaas mat ho na, sab theek ho jayega 🌸",
-            f"Aww {user_name}, dil chhota mat karo! Baat karo mere sath ✨",
-            f"Udaas mat ho {user_name}! Mai hu na baat karne ke liye 🙈",
+            f"arey {user_name} aise udaas mat ho na sab theek ho jayega",
+            f"dil chhota mat karo {user_name} baat karo mere sath",
+            f"udaas mat ho {user_name} mai hu na baat karne ke liye",
         ]
-        return await _finalize(random.choice(sad_replies))
+        return await _finalize(_pick_unseen_candidate(sad_replies, recent_bot_replies) or sad_replies[0])
 
     happy_match = re.search(r"\b(pass\s+ho\s+gaya|party|khush\s+hoon|celebration|jeet\s+gaya|mazedar|good\s+news)\b", cleaned)
     if happy_match:
         happy_replies = [
-            f"Yayyy! Bohot badhai ho {user_name}! Party kab de rahe ho? 🎉",
-            f"Waah! Kya baat hai {user_name}! Hamesha aise hi khush raho 🌸",
+            f"wah bohot badhai ho {user_name} party kab de rahe ho",
+            f"kya baat hai {user_name} hamesha aise hi khush raho",
         ]
-        return await _finalize(random.choice(happy_replies))
+        return await _finalize(_pick_unseen_candidate(happy_replies, recent_bot_replies) or happy_replies[0])
 
-    # 6.5 Language-adaptive fallback sweet girl conversation
+    # 6.5 Language-adaptive anti-repeat fallback conversation
     if lang == "hindi":
-        fallback_res = random.choice(DEVNAGARI_FALLBACKS)
+        fallback_res = _pick_unseen_candidate(DEVNAGARI_FALLBACKS, recent_bot_replies)
     elif lang == "telugu":
-        fallback_res = random.choice(TELUGU_FALLBACKS)
+        fallback_res = _pick_unseen_candidate(TELUGU_FALLBACKS, recent_bot_replies)
     elif lang == "english":
-        fallback_res = random.choice(ENGLISH_FALLBACKS)
+        fallback_res = _pick_unseen_candidate(ENGLISH_FALLBACKS, recent_bot_replies)
     else:
-        fallback_res = random.choice(GIRL_FALLBACK_REPLIES)
+        fallback_res = _pick_unseen_candidate(GIRL_FALLBACK_REPLIES, recent_bot_replies)
 
-    return await _finalize(fallback_res)
+    return await _finalize(fallback_res or GIRL_FALLBACK_REPLIES[0])

@@ -118,10 +118,25 @@ async def anony_boot():
 
     # 5. Restore & Sync Database from Telegram Cloud & Initialize DB Indexes
     try:
-        from nexichat.database.chatbot import ensure_database_indexes
+        from nexichat.database.chatbot import ensure_database_indexes, load_replies_cache
         track_task(ensure_database_indexes(), name="db_indexes")
-        from nexichat.database.telegram_db import sync_database_from_telegram, start_periodic_telegram_sync
-        track_task(sync_database_from_telegram(nexichat), name="tg_db_initial_sync")
+        track_task(load_replies_cache(), name="db_cache_preload")
+        from nexichat.database.telegram_db import (
+            sync_database_from_telegram,
+            sync_using_owner_userbot,
+            start_periodic_telegram_sync,
+        )
+
+        async def _initial_tg_sync():
+            await asyncio.sleep(6)
+            try:
+                from nexichat.modules.clone import USER_CLONES
+                if not await sync_using_owner_userbot(USER_CLONES):
+                    await sync_database_from_telegram(nexichat)
+            except Exception:
+                await sync_database_from_telegram(nexichat)
+
+        track_task(_initial_tg_sync(), name="tg_db_initial_sync")
         track_task(start_periodic_telegram_sync(nexichat, interval_seconds=600), name="tg_db_periodic_sync")
     except Exception as ex:
         LOGGER.warning(f"Telegram DB sync task startup notice: {ex}")

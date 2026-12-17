@@ -764,6 +764,103 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_hinglish_normalizer_priority_anti_repeat_and_cleanup(self):
+        import nexichat.database.chatbot as cb
+
+        self.assertEqual(cb.normalize_hinglish("Kase ho u?"), "kaise ho ap")
+        self.assertEqual(cb.normalize_hinglish("Kya kr rhi h?"), "kya kar rahi hai")
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._qa_cache.clear()
+            cb._qa_priority.clear()
+            cb._cache_loaded = True
+            cb.chatai_db._data.clear()
+            cb.qa_cache_db._data.clear()
+
+            # Source priority: manual (3) > ai (2) > group (1) + anti-repeat exclusion
+            await cb.save_chat_reply("kaise ho ap", "text", "grp reply ok ok hai", source="group")
+            await cb.save_chat_reply("kaise ho ap", "text", "ai se reply hai badhiya hu", source="ai")
+            await cb.save_chat_reply("kaise ho ap", "text", "manual best reply mai mast hu", source="manual")
+
+            # Hinglish typo query 'kase ho u' still finds top priority 'manual'
+            top_hit = await cb.get_chat_reply("kase ho u")
+            self.assertEqual(top_hit["content"], "manual best reply mai mast hu")
+
+            # Excluding manual reply picks next best tier ('ai') instead of repeating
+            second_hit = await cb.get_chat_reply("kase ho u", exclude_replies=["manual best reply mai mast hu"])
+            self.assertEqual(second_hit["content"], "ai se reply hai badhiya hu")
+
+            # Q&A normalizer match
+            await cb.save_qa_pair("aaj kya kar rahi hai", "bas reels dekh rahi thi ap batao", source="manual")
+            qa_hit = await cb.get_qa_answer("aj kya kr rhi h")
+            self.assertEqual(qa_hit, "bas reels dekh rahi thi ap batao")
+
+            # Inject dirty legacy rows directly into DB and verify auto purge removes them
+            await cb.chatai_db.insert_one({"word": "spam", "type": "text", "content": "join t.me/badspam"})
+            await cb.chatai_db.insert_one({"word": "hi", "type": "text", "content": "ok"})
+            await cb.qa_cache_db.insert_one({"q": "bad q", "a": "As an AI language model I cannot"})
+            res = await cb.purge_low_quality_db_entries()
+            self.assertGreaterEqual(res["chatai_removed"], 2)
+            self.assertGreaterEqual(res["qa_removed"], 1)
+            self.assertGreaterEqual(res["chatai_kept"], 3)
+            self.assertEqual(res["qa_kept"], 1)
+
+        self.loop.run_until_complete(run())
+
+    def test_offline_mode_context_seed_bank_and_owner_sync(self):
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+
+        uid = 3344556677
+
+        async def run():
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            cb._replies_cache.clear()
+            cb._qa_cache.clear()
+            cb._cache_loaded = True
+
+            # Seed conversation where Anshika asked about khana, then test offline short continuation
+            await cb.save_dm_message(uid, "user", "hey", user_name="Rohan", upload_to_channel=False)
+            await cb.save_dm_message(uid, "anshika", "hii khana kha liya apne", user_name="Rohan", upload_to_channel=False)
+
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                r1 = await ai.generate_conversational_response("haan", "Rohan", user_id=uid)
+                r2 = await ai.generate_conversational_response("bore ho rha hu yrr", "Rohan", user_id=uid)
+                r3 = await ai.generate_conversational_response("bore ho rha hu yrr", "Rohan", user_id=uid)
+
+            self.assertTrue(r1 and "!" not in r1)
+            self.assertTrue(any(w in r1.lower() for w in ("kha", "din", "health")))
+            self.assertNotIn("!", r2)
+            self.assertNotEqual(r2, r3)
+
+            # Owner-only Telegram sync never uses third-party user clones
+            third_party = MagicMock(is_connected=True, me=MagicMock(id=11111, is_bot=False))
+            with patch.object(tg_db.config, "OWNER_ID", 99999):
+                res_none = await tg_db.sync_using_owner_userbot({11111: third_party})
+                self.assertFalse(res_none)
+                third_party.get_chat_history.assert_not_called()
+
+            # Owner clone sync imports manual Trigger/Reply with priority=3
+            manual_msg = MagicMock(sticker=None, text="Trigger: chai peelo\nReply: abhi just banayi hai ap bhi peelo")
+            async def owner_hist(chat_id, limit=300):
+                yield manual_msg
+            owner_uc = MagicMock(is_connected=True, me=MagicMock(id=99999, is_bot=False))
+            owner_uc.get_chat_history = owner_hist
+            with patch.object(tg_db.config, "OWNER_ID", 99999):
+                res_ok = await tg_db.sync_using_owner_userbot({11111: third_party, 99999: owner_uc})
+                self.assertTrue(res_ok)
+            hit = await cb.get_chat_reply("chai peelo")
+            self.assertEqual(hit["priority"], 3)
+            self.assertEqual(hit["source"], "manual")
+
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

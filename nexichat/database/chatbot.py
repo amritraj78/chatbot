@@ -310,6 +310,133 @@ def is_quality_db_reply(prompt: str, reply: str, reply_type: str = "text") -> bo
     return True
 
 
+_SOURCE_PRIORITY = {"manual": 3, "ai": 2, "group": 1}
+
+_HINGLISH_CANON_MAP = {
+    "kase": "kaise",
+    "kese": "kaise",
+    "kaisa": "kaisa",
+    "kaise": "kaise",
+    "kr": "kar",
+    "kro": "karo",
+    "krna": "karna",
+    "krte": "karte",
+    "krti": "karti",
+    "krta": "karta",
+    "rha": "raha",
+    "rhi": "rahi",
+    "rhe": "rahe",
+    "nhi": "nahi",
+    "nai": "nahi",
+    "hn": "haan",
+    "hnn": "haan",
+    "haa": "haan",
+    "ha": "haan",
+    "h": "hai",
+    "ho": "ho",
+    "hu": "hu",
+    "hoon": "hu",
+    "btao": "batao",
+    "bta": "bata",
+    "btaiye": "batao",
+    "smjh": "samajh",
+    "smjhi": "samjhi",
+    "yrr": "yaar",
+    "yar": "yaar",
+    "yr": "yaar",
+    "u": "ap",
+    "r": "ho",
+    "aap": "ap",
+    "aapko": "apko",
+    "aapka": "apka",
+    "aapne": "apne",
+    "aapse": "apse",
+    "tum": "ap",
+    "tumhe": "apko",
+    "tumko": "apko",
+    "tumhara": "apka",
+    "tumhari": "apki",
+    "tumne": "apne",
+    "kyu": "kyun",
+    "ky": "kya",
+    "q": "kyun",
+    "okk": "ok",
+    "oky": "ok",
+    "okie": "ok",
+    "thx": "thanks",
+    "tnx": "thanks",
+    "ty": "thanks",
+    "pls": "please",
+    "plz": "please",
+    "gm": "good morning",
+    "gn": "good night",
+    "tc": "take care",
+    "clg": "college",
+    "schl": "school",
+    "clss": "class",
+    "msg": "message",
+    "rply": "reply",
+    "frnd": "friend",
+    "frndz": "friend",
+    "tym": "time",
+    "khna": "khana",
+    "kaha": "kahan",
+    "khaan": "kahan",
+    "mrng": "morning",
+    "nght": "night",
+    "bdy": "birthday",
+    "bday": "birthday",
+    "sachi": "sach",
+    "thk": "theek",
+    "thik": "theek",
+    "bdhiya": "badhiya",
+    "badiya": "badhiya",
+    "mza": "maza",
+    "aj": "aaj",
+    "kl": "kal",
+    "kch": "kuch",
+    "mjhe": "mujhe",
+    "muze": "mujhe",
+    "bht": "bohot",
+    "bhut": "bohot",
+    "bahut": "bohot",
+    "sb": "sab",
+    "abi": "abhi",
+    "wht": "what",
+    "wt": "what",
+    "hw": "how",
+    "whr": "where",
+    "kn": "kaun",
+    "kon": "kaun",
+}
+
+_qa_priority: Dict[str, int] = {}
+
+
+def _canon_token(tok: str) -> str:
+    if tok in _HINGLISH_CANON_MAP:
+        return _HINGLISH_CANON_MAP[tok]
+    s2 = re.sub(r"(.)\1{2,}", r"\1\1", tok)
+    if s2 in _HINGLISH_CANON_MAP:
+        return _HINGLISH_CANON_MAP[s2]
+    s1 = re.sub(r"(.)\1+", r"\1", tok)
+    if s1 in _HINGLISH_CANON_MAP:
+        return _HINGLISH_CANON_MAP[s1]
+    return s2
+
+
+def normalize_hinglish(text: str) -> str:
+    """Canonicalize common Hinglish spelling variants & SMS abbreviations for smarter DB recall."""
+    if not text:
+        return ""
+    clean = re.sub(r"[^\w\s]", " ", str(text).strip().lower())
+    out: List[str] = []
+    for raw_tok in clean.split():
+        mapped = _canon_token(raw_tok)
+        out.extend(mapped.split())
+    return " ".join(out)
+
+
 async def ensure_database_indexes():
     """Create essential MongoDB indexes asynchronously to guarantee ultra-fast, lag-free queries."""
     try:
@@ -321,7 +448,10 @@ async def ensure_database_indexes():
         await user_vivid_memory_db.create_index("user_id", background=True)
         await user_nicknames_db.create_index("user_id", background=True)
         await qa_cache_db.create_index("q", background=True)
+        await qa_cache_db.create_index("q_norm", background=True)
         await chatai_db.create_index("word", background=True)
+        await chatai_db.create_index("word_norm", background=True)
+        await chatai_db.create_index([("priority", -1)], background=True)
         await chatbot_status_db.create_index("chat_id", background=True)
         await api_usage_db.create_index("date", background=True)
         await reactionsdb.create_index("chat_id", background=True)
@@ -336,31 +466,35 @@ _bot_stickers_cache: Dict[int, List[str]] = {}
 
 
 async def load_replies_cache():
-    """Load all learned replies, Q&A memory, nicknames, and stickers into cache (bounded for 512MB RAM)."""
-    global _replies_cache, _qa_cache, _stickers_cache, _nicknames_cache, _cache_loaded
+    """Load highest-priority, validated replies, Q&A memory, nicknames, and stickers into cache (512MB RAM bounded)."""
+    global _replies_cache, _qa_cache, _qa_priority, _stickers_cache, _nicknames_cache, _cache_loaded
     lock = _get_async_lock("cache_load")
     async with lock:
         if _cache_loaded:
             return
         try:
-            # Trigger background indexing for lag-free lookups
             track_task(ensure_database_indexes(), name="ensure_db_indexes")
 
-            cursor = chatai_db.find()
+            cursor = chatai_db.find().sort([("priority", -1), ("_id", -1)]).limit(2500)
             loaded_replies = await cursor.to_list(length=2500)
-            _replies_cache = loaded_replies[-2500:]
+            _replies_cache = [
+                r for r in loaded_replies
+                if _is_valid_cached_reply(r)
+            ][:2500]
 
-            # Load Q&A cache (capped at 2500)
-            qa_cursor = qa_cache_db.find()
+            # Load Q&A cache (highest priority & newest first, capped at 2500)
+            qa_cursor = qa_cache_db.find().sort([("priority", -1), ("_id", -1)]).limit(2500)
             qa_list = await qa_cursor.to_list(length=2500)
-            for doc in qa_list[-2500:]:
+            for doc in reversed(qa_list[:2500]):
                 if "q" in doc and "a" in doc:
-                    ans = doc["a"]
-                    if not is_toxic_or_canned_reply(ans):
-                        q_norm = re.sub(r"[^\w\s]", "", str(doc["q"]).strip().lower())
-                        key = q_norm or str(doc["q"]).strip().lower()
+                    q_txt = str(doc["q"]).strip()
+                    ans = str(doc["a"]).strip()
+                    if is_quality_db_reply(q_txt, ans, "text"):
+                        q_norm = re.sub(r"[^\w\s]", "", q_txt.lower()).strip()
+                        key = q_norm or q_txt.lower()
                         if key:
                             _qa_cache[key] = ans
+                            _qa_priority[key] = int(doc.get("priority", 1))
 
             # Load learned stickers (capped at 500)
             stk_cursor = stickers_db.find()
@@ -396,11 +530,17 @@ async def load_replies_cache():
             pass
 
 
-async def save_chat_reply(word: str, reply_type: str, content: str, client: Optional[Any] = None):
+async def save_chat_reply(
+    word: str,
+    reply_type: str,
+    content: str,
+    client: Optional[Any] = None,
+    *,
+    source: str = "group",
+):
     """
     Save quality-validated learned reply data into chatai collection AND Telegram Database.
-    reply_type: 'text', 'sticker', 'photo', 'video', 'animation', 'voice'
-    content: text message or Telegram file_id
+    Priority tiers: 'manual' (3) > 'ai' (2) > 'group' (1).
     """
     global _replies_cache
     if not word or not content:
@@ -410,19 +550,32 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
         return
 
     word_clean = word.strip().lower()
+    word_norm = normalize_hinglish(word_clean) or word_clean
     content_clean = str(content).strip()
     if not word_clean or not content_clean:
         return
 
-    # Cap stored variants per trigger to prevent spam accumulation
+    src_key = source if source in _SOURCE_PRIORITY else "group"
+    prio = _SOURCE_PRIORITY[src_key]
+
     same_word_variants = [r for r in _replies_cache if r.get("word") == word_clean]
     if len(same_word_variants) >= 3 and all(r.get("content") != content_clean for r in same_word_variants):
-        return
+        # Allow a higher-priority source to displace the lowest-priority group variant
+        lowest = min(same_word_variants, key=lambda r: int(r.get("priority", 1)))
+        if prio <= int(lowest.get("priority", 1)):
+            return
+        try:
+            _replies_cache.remove(lowest)
+        except ValueError:
+            pass
 
     doc = {
         "word": word_clean,
+        "word_norm": word_norm,
         "type": reply_type,
         "content": content_clean,
+        "source": src_key,
+        "priority": prio,
     }
 
     try:
@@ -430,9 +583,18 @@ async def save_chat_reply(word: str, reply_type: str, content: str, client: Opti
         if not existing:
             await chatai_db.insert_one(doc)
             _replies_cache.append(doc)
-            # Koyeb Free Tier RAM Guard: Cap in-memory replies to 2500 items
             if len(_replies_cache) > 2500:
                 _replies_cache.pop(0)
+        elif prio > int(existing.get("priority", 1)):
+            await chatai_db.update_one(
+                {"word": word_clean, "content": content_clean},
+                {"$set": {"priority": prio, "source": src_key, "word_norm": word_norm}},
+            )
+            for item in _replies_cache:
+                if item.get("word") == word_clean and item.get("content") == content_clean:
+                    item["priority"] = prio
+                    item["source"] = src_key
+                    item["word_norm"] = word_norm
     except Exception:
         pass
 
@@ -454,8 +616,30 @@ def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
     return True
 
 
-async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Search for a quality-validated learned reply matching the given phrase or high-overlap query."""
+def _pick_highest_priority_unseen(
+    candidates: List[Dict[str, Any]],
+    exclude_set: Optional[set] = None,
+) -> Optional[Dict[str, Any]]:
+    if not candidates:
+        return None
+    excl = exclude_set or set()
+    fresh = [
+        r for r in candidates
+        if re.sub(r"[^\w\s]", "", str(r.get("content", "")).strip().lower()) not in excl
+    ]
+    pool = fresh or candidates
+    max_prio = max(int(r.get("priority", 1)) for r in pool)
+    top_tier = [r for r in pool if int(r.get("priority", 1)) == max_prio]
+    return random.choice(top_tier)
+
+
+async def get_chat_reply(
+    word: str = "",
+    clean_text: Optional[str] = None,
+    *,
+    exclude_replies: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Search for a quality-validated, priority-ranked Hinglish-normalized reply."""
     global _replies_cache, _cache_loaded
     if not _cache_loaded:
         await load_replies_cache()
@@ -465,95 +649,129 @@ async def get_chat_reply(word: str = "", clean_text: Optional[str] = None) -> Op
         return None
 
     word_clean = target_text.strip().lower()
-    word_norm = re.sub(r"[^\w\s]", "", word_clean).strip()
+    word_punct = re.sub(r"[^\w\s]", "", word_clean).strip()
+    word_norm = normalize_hinglish(word_clean)
+    exclude_set = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
 
     exact_matches = [
         r for r in _replies_cache
-        if (r.get("word") == word_clean or (word_norm and re.sub(r"[^\w\s]", "", r.get("word", "")).strip() == word_norm))
-        and _is_valid_cached_reply(r)
+        if _is_valid_cached_reply(r) and (
+            r.get("word") == word_clean
+            or (word_punct and re.sub(r"[^\w\s]", "", r.get("word", "")).strip() == word_punct)
+            or (word_norm and (r.get("word_norm") or normalize_hinglish(r.get("word", ""))) == word_norm)
+        )
     ]
     if exact_matches:
-        return random.choice(exact_matches)
+        return _pick_highest_priority_unseen(exact_matches, exclude_set)
 
-    # High-precision similarity match for multi-word phrases (avoid false 1-word hits like 'kya')
+    # High-precision normalized similarity match (avoids false 1-word hits like 'kya')
     q_tokens = set(word_norm.split())
     if len(q_tokens) >= 2:
-        best_sim = 0.0
+        best_score = (0, 0.0)
         best_candidates: List[Dict[str, Any]] = []
         for r in _replies_cache:
             if not _is_valid_cached_reply(r):
                 continue
             cand_w = r.get("word", "")
-            cand_tokens = set(re.sub(r"[^\w\s]", "", cand_w.lower()).split())
+            cand_norm = r.get("word_norm") or normalize_hinglish(cand_w)
+            cand_tokens = set(cand_norm.split())
             if len(cand_tokens) < 2 or len(q_tokens & cand_tokens) < 2:
                 continue
-            sim = _jaccard_token_similarity(word_clean, cand_w)
-            if sim >= 0.65:
-                if sim > best_sim:
-                    best_sim = sim
+            sim = _jaccard_token_similarity(word_norm, cand_norm)
+            if sim >= 0.62:
+                prio = int(r.get("priority", 1))
+                score = (prio, round(sim, 2))
+                if score > best_score:
+                    best_score = score
                     best_candidates = [r]
-                elif sim == best_sim:
+                elif score == best_score:
                     best_candidates.append(r)
         if best_candidates:
-            return random.choice(best_candidates)
+            return _pick_highest_priority_unseen(best_candidates, exclude_set)
 
-    # Fallback directly to MongoDB chatai collection
+    # Direct MongoDB chatai collection fallback (covers records outside 2500 RAM cap)
     try:
-        db_exact = await chatai_db.find_one({"word": word_clean})
-        if db_exact and _is_valid_cached_reply(db_exact):
-            return db_exact
-        if word_norm and word_norm != word_clean:
-            db_norm = await chatai_db.find_one({"word": word_norm})
-            if db_norm and _is_valid_cached_reply(db_norm):
-                return db_norm
+        for query_filt in (
+            {"word": word_clean},
+            {"word_norm": word_norm} if word_norm else None,
+            {"word": word_punct} if word_punct and word_punct != word_clean else None,
+        ):
+            if not query_filt:
+                continue
+            db_rows = await chatai_db.find(query_filt).sort([("priority", -1)]).limit(5).to_list(length=5)
+            valid_rows = [r for r in db_rows if _is_valid_cached_reply(r)]
+            if valid_rows:
+                return _pick_highest_priority_unseen(valid_rows, exclude_set)
     except Exception:
         pass
 
     return None
 
 
-async def save_qa_pair(question: str, answer: str, client: Optional[Any] = None):
+async def save_qa_pair(
+    question: str,
+    answer: str,
+    client: Optional[Any] = None,
+    *,
+    source: str = "ai",
+):
     """Save a quality-validated answered question to memory, MongoDB, and Telegram Database."""
-    global _qa_cache
+    global _qa_cache, _qa_priority
     if not is_quality_db_reply(question, answer, "text"):
         return
 
     q_raw = question.strip().lower()
-    q_norm = re.sub(r"[^\w\s]", "", q_raw)
-    q_key = q_norm or q_raw
+    q_norm_punct = re.sub(r"[^\w\s]", "", q_raw).strip()
+    q_hinglish = normalize_hinglish(q_raw)
+    q_key = q_norm_punct or q_raw
     if not q_key:
         return
-    _qa_cache[q_key] = answer.strip()
 
-    # Koyeb Free Tier RAM Guard: Cap in-memory Q&A cache to 2500 items
+    src_key = source if source in _SOURCE_PRIORITY else "ai"
+    prio = _SOURCE_PRIORITY[src_key]
+    ans_clean = answer.strip()
+    old_prio = _qa_priority.get(q_key, 0)
+    if prio >= old_prio or q_key not in _qa_cache:
+        _qa_cache[q_key] = ans_clean
+        _qa_priority[q_key] = max(prio, old_prio)
+
     if len(_qa_cache) > 2500:
         try:
             oldest_k = next(iter(_qa_cache))
             _qa_cache.pop(oldest_k, None)
+            _qa_priority.pop(oldest_k, None)
         except Exception:
             pass
 
     try:
         await qa_cache_db.update_one(
             {"q": q_key},
-            {"$set": {"a": answer, "raw_q": q_raw}},
-            upsert=True
+            {"$set": {
+                "a": ans_clean,
+                "raw_q": q_raw,
+                "q_norm": q_hinglish or q_key,
+                "source": src_key,
+                "priority": max(prio, old_prio),
+            }},
+            upsert=True,
         )
     except Exception:
         pass
 
     if client:
         try:
-            await log_qa_to_telegram(client, question, answer)
+            await log_qa_to_telegram(client, question, ans_clean)
         except Exception:
             pass
 
 
 def _jaccard_token_similarity(text1: str, text2: str) -> float:
-    """Calculate token-level Jaccard similarity between two strings."""
-    import re
-    w1 = set(re.sub(r"[^\w\s]", "", text1.strip().lower()).split())
-    w2 = set(re.sub(r"[^\w\s]", "", text2.strip().lower()).split())
+    """Calculate normalized Hinglish token-level Jaccard similarity between two strings."""
+    w1 = set(normalize_hinglish(text1).split())
+    w2 = set(normalize_hinglish(text2).split())
     if not w1 or not w2:
         return 0.0
     common = w1 & w2
@@ -561,8 +779,12 @@ def _jaccard_token_similarity(text1: str, text2: str) -> float:
     return len(common) / len(union) if union else 0.0
 
 
-async def get_qa_answer(question: str) -> Optional[str]:
-    """Retrieve an answer from Q&A memory and MongoDB with exact and semantic fuzzy matching (0 API credits)."""
+async def get_qa_answer(
+    question: str,
+    *,
+    exclude_replies: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Retrieve a validated answer from Q&A memory & MongoDB with Hinglish normalization and anti-repeat."""
     global _qa_cache, _cache_loaded
     if not _cache_loaded:
         await load_replies_cache()
@@ -570,48 +792,129 @@ async def get_qa_answer(question: str) -> Optional[str]:
     if not question:
         return None
 
-    import re
-    q_norm = re.sub(r"[^\w\s]", "", question.strip().lower())
-    if not q_norm:
+    q_raw = question.strip().lower()
+    q_norm = re.sub(r"[^\w\s]", "", q_raw).strip()
+    q_hinglish = normalize_hinglish(q_raw)
+    if not q_norm and not q_hinglish:
         return None
 
-    # 1. Exact match in memory
-    if q_norm in _qa_cache:
-        ans = _qa_cache[q_norm]
-        if not is_toxic_or_canned_reply(ans):
-            return ans
-    if question.strip().lower() in _qa_cache:
-        ans = _qa_cache[question.strip().lower()]
-        if not is_toxic_or_canned_reply(ans):
-            return ans
+    exclude_set = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
 
-    # 2. High-precision token overlap similarity match (Jaccard >= 0.70, min 2 tokens)
-    q_words = set(q_norm.split())
+    def _is_fresh_ok(ans: str) -> bool:
+        if not ans or is_toxic_or_canned_reply(ans):
+            return False
+        norm_a = re.sub(r"[^\w\s]", "", ans.strip().lower())
+        return norm_a not in exclude_set
+
+    # 1. Exact & Hinglish-normalized match in memory
+    for k in (q_norm, q_raw):
+        if k and k in _qa_cache and _is_fresh_ok(_qa_cache[k]):
+            return _qa_cache[k]
+    if q_hinglish:
+        for saved_q, saved_a in _qa_cache.items():
+            if normalize_hinglish(saved_q) == q_hinglish and _is_fresh_ok(saved_a):
+                return saved_a
+
+    # 2. High-precision Hinglish token overlap similarity match (Jaccard >= 0.68, min 2 tokens)
+    q_words = set((q_hinglish or q_norm).split())
     if len(q_words) >= 2:
-        best_sim = 0.0
+        best_score = (0, 0.0)
         best_ans = None
         for saved_q, saved_a in _qa_cache.items():
-            if not is_toxic_or_canned_reply(saved_a):
-                sim = _jaccard_token_similarity(question, saved_q)
-                if sim >= 0.70 and sim > best_sim:
-                    best_sim = sim
-                    best_ans = saved_a
+            if _is_fresh_ok(saved_a):
+                sim = _jaccard_token_similarity(q_raw, saved_q)
+                if sim >= 0.68:
+                    prio = _qa_priority.get(saved_q, 1)
+                    score = (prio, round(sim, 2))
+                    if score > best_score:
+                        best_score = score
+                        best_ans = saved_a
         if best_ans:
             return best_ans
 
     # 3. Direct MongoDB qa_cache_db fallback
     try:
-        db_doc = await qa_cache_db.find_one({"q": q_norm})
-        if db_doc and "a" in db_doc and not is_toxic_or_canned_reply(db_doc["a"]):
-            return db_doc["a"]
-        if len(q_norm) >= 4:
-            db_rx = await qa_cache_db.find_one({"q": {"$regex": f"^{re.escape(q_norm)}$", "$options": "i"}})
-            if db_rx and "a" in db_rx and not is_toxic_or_canned_reply(db_rx["a"]):
-                return db_rx["a"]
+        for filt in (
+            {"q": q_norm},
+            {"q_norm": q_hinglish} if q_hinglish else None,
+            {"q": {"$regex": f"^{re.escape(q_norm)}$", "$options": "i"}} if len(q_norm) >= 4 else None,
+        ):
+            if not filt:
+                continue
+            db_doc = await qa_cache_db.find_one(filt)
+            if db_doc and "a" in db_doc and not is_toxic_or_canned_reply(db_doc["a"]):
+                return db_doc["a"]
     except Exception:
         pass
 
     return None
+
+
+async def purge_low_quality_db_entries() -> Dict[str, int]:
+    """
+    Scan MongoDB chatai/qa_cache and RAM caches to delete toxic, spammy, link-filled,
+    or low-quality legacy entries so offline DB fallback stays crisp and human-like.
+    """
+    global _replies_cache, _qa_cache, _qa_priority
+    stats = {"chatai_removed": 0, "qa_removed": 0, "chatai_kept": 0, "qa_kept": 0}
+
+    # 1. Clean RAM caches immediately
+    clean_ram_replies: List[Dict[str, Any]] = []
+    seen_pairs = set()
+    for r in _replies_cache:
+        w = str(r.get("word") or "").strip().lower()
+        c = str(r.get("content") or "").strip()
+        if _is_valid_cached_reply(r) and (w, c) not in seen_pairs:
+            seen_pairs.add((w, c))
+            clean_ram_replies.append(r)
+        else:
+            stats["chatai_removed"] += 1
+    _replies_cache = clean_ram_replies
+
+    for k in list(_qa_cache.keys()):
+        if not is_quality_db_reply(k, _qa_cache[k], "text"):
+            _qa_cache.pop(k, None)
+            _qa_priority.pop(k, None)
+            stats["qa_removed"] += 1
+
+    # 2. Clean MongoDB collections safely
+    try:
+        all_chat_docs = await chatai_db.find().to_list(length=5000)
+        seen_db_pairs = set()
+        for doc in all_chat_docs:
+            w = str(doc.get("word") or "").strip().lower()
+            c = str(doc.get("content") or "").strip()
+            rtype = doc.get("type", "text")
+            is_dup = (w, c) in seen_db_pairs
+            if is_dup or not is_quality_db_reply(w, c, reply_type=rtype):
+                if "_id" in doc:
+                    await chatai_db.delete_one({"_id": doc["_id"]})
+                else:
+                    await chatai_db.delete_one({"word": doc.get("word"), "content": doc.get("content")})
+                stats["chatai_removed"] += 1
+            else:
+                seen_db_pairs.add((w, c))
+                stats["chatai_kept"] += 1
+
+        all_qa_docs = await qa_cache_db.find().to_list(length=5000)
+        for doc in all_qa_docs:
+            q = str(doc.get("q") or "").strip()
+            a = str(doc.get("a") or "").strip()
+            if not is_quality_db_reply(q, a, "text"):
+                if "_id" in doc:
+                    await qa_cache_db.delete_one({"_id": doc["_id"]})
+                else:
+                    await qa_cache_db.delete_one({"q": doc.get("q")})
+                stats["qa_removed"] += 1
+            else:
+                stats["qa_kept"] += 1
+    except Exception as e:
+        logger.debug(f"DB quality purge notice: {e}")
+
+    return stats
 
 
 

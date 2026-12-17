@@ -72,6 +72,7 @@ from nexichat.database.chatbot import (
     get_chatbot_mode,
     format_mode_dashboard,
     is_quality_db_reply,
+    purge_low_quality_db_entries,
     save_chat_reply,
     save_sticker,
     get_random_sticker,
@@ -318,6 +319,55 @@ async def db_mode_cmd(client: Client, message: Message):
 
     text, btn = await format_mode_dashboard()
     await safe_reply_text(message, text, reply_markup=btn)
+
+
+@nexichat.on_message(filters.command(["cleandb", "purgedb"]))
+async def clean_db_cmd(client: Client, message: Message):
+    """Owner/Sudo command to purge toxic, spam, duplicate, or low-quality learned DB entries."""
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+
+    status_msg = await safe_reply_text(message, "🧹 **Cleaning low-quality & duplicate database records...**")
+    res = await purge_low_quality_db_entries()
+    summary = (
+        f"✅ **Database Quality Cleanup Complete!**\n\n"
+        f"• **Removed Chat Replies:** `{res.get('chatai_removed', 0)}`\n"
+        f"• **Removed Q&A Entries:** `{res.get('qa_removed', 0)}`\n"
+        f"• **Clean Chat Replies Kept:** `{res.get('chatai_kept', 0)}`\n"
+        f"• **Clean Q&A Entries Kept:** `{res.get('qa_kept', 0)}`"
+    )
+    await safe_edit_text(status_msg, summary, fallback_message=message)
+
+
+@nexichat.on_message(filters.command(["syncdb", "dbsync"]))
+async def sync_db_cmd(client: Client, message: Message):
+    """Owner/Sudo command to re-sync learned replies, Q&A, and DM chats from Telegram DB channel."""
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+
+    from nexichat.database.telegram_db import sync_using_owner_userbot, sync_database_from_telegram
+    from nexichat.modules.clone import USER_CLONES
+
+    status_msg = await safe_reply_text(message, "🔄 **Syncing memories from Telegram Cloud Database...**")
+    used_owner_ub = await sync_using_owner_userbot(USER_CLONES)
+    if used_owner_ub:
+        await safe_edit_text(
+            status_msg,
+            "✅ **Telegram Channel Sync Complete (via Owner Userbot)!**\n"
+            "All manual Q&A, triggers, stickers, and DM chat histories are now updated in RAM & MongoDB.",
+            fallback_message=message,
+        )
+    else:
+        await sync_database_from_telegram(client)
+        await safe_edit_text(
+            status_msg,
+            "ℹ️ **Sync Notice:**\n"
+            "Telegram Bot API does not allow bot accounts to read channel history directly.\n"
+            "MongoDB Atlas is already synced & active; connect your Owner ID Clone via `/idclone` to also pull old Telegram DB channel logs automatically.",
+            fallback_message=message,
+        )
 
 
 async def mode_callback_handler(client: Client, query: CallbackQuery):

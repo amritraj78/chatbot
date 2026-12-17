@@ -619,7 +619,7 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
                         q_match = fields.get("question")
                         a_match = fields.get("answer")
                         if q_match and a_match:
-                            await save_qa_pair(q_match, a_match, client=None)
+                            await save_qa_pair(q_match, a_match, client=None, source="ai")
                             qa_count += 1
 
                     # Standard #REPLY_LEARNED format
@@ -629,25 +629,25 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
                         t_match = fields.get("type") or "text"
                         c_match = fields.get("content")
                         if w_match and c_match:
-                            await save_chat_reply(w_match, t_match, c_match, client=None)
+                            await save_chat_reply(w_match, t_match, c_match, client=None, source="group")
                             replies_count += 1
 
-                    # Manual training pair format (e.g. Q: ... A: ... or Question: ... Answer: ...)
+                    # Manual training pair format (highest priority: manual=3)
                     elif ("q:" in text_lower or "question:" in text_lower) and ("a:" in text_lower or "answer:" in text_lower):
                         fields = _parse_multiline_fields(msg_text, ["q", "question", "a", "answer"])
                         q_match = fields.get("question") or fields.get("q")
                         a_match = fields.get("answer") or fields.get("a")
                         if q_match and a_match:
-                            await save_qa_pair(q_match, a_match, client=None)
+                            await save_qa_pair(q_match, a_match, client=None, source="manual")
                             qa_count += 1
 
-                    # Manual trigger format (Trigger: ... Reply: ...)
+                    # Manual trigger format (highest priority: manual=3)
                     elif "trigger:" in text_lower and "reply:" in text_lower:
                         fields = _parse_multiline_fields(msg_text, ["trigger", "reply"])
                         w_match = fields.get("trigger")
                         c_match = fields.get("reply")
                         if w_match and c_match:
-                            await save_chat_reply(w_match, "text", c_match, client=None)
+                            await save_chat_reply(w_match, "text", c_match, client=None, source="manual")
                             replies_count += 1
 
                     # Track served users from logs (works with or without backticks)
@@ -671,12 +671,38 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
     )
 
 
+async def sync_using_owner_userbot(user_clones: dict) -> bool:
+    """
+    Safely run Telegram DB channel sync using ONLY the Owner's own ID clone (if connected).
+    Never uses third-party user clones for central DB syncing.
+    """
+    if not isinstance(user_clones, dict) or not user_clones:
+        return False
+    owner_raw = getattr(config, "OWNER_ID", None)
+    if not owner_raw:
+        return False
+    try:
+        owner_id = int(owner_raw)
+    except (TypeError, ValueError):
+        return False
+
+    owner_client = user_clones.get(owner_id)
+    if not owner_client or not getattr(owner_client, "is_connected", False):
+        return False
+
+    await sync_database_from_telegram(owner_client, limit=300)
+    return True
+
+
 async def start_periodic_telegram_sync(client: Client, interval_seconds: int = 600):
     """Background task to periodically re-synchronize the database every 10 minutes."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await sync_database_from_telegram(client)
+            from nexichat.modules.clone import USER_CLONES
+            synced_via_owner = await sync_using_owner_userbot(USER_CLONES)
+            if not synced_via_owner:
+                await sync_database_from_telegram(client)
         except Exception as e:
             logger.debug(f"Periodic Telegram DB sync cycle encountered note: {e}")
 
