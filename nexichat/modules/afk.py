@@ -122,7 +122,7 @@ async def afk_listener(client: Client, message: Message):
             f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ!**\n\n"
             f"• **ᴜsᴇʀ:** {user.mention} ɪs ɴᴏᴡ ʙᴀᴄᴋ ᴏɴʟɪɴᴇ! 🥰\n"
             f"• **ᴀғᴋ ᴅᴜʀᴀᴛɪᴏɴ:** `{duration_str}`\n\n"
-            f"🌸 __Anshika: Aap wapas aa gaye, sach mein bohot khushi hui ji!__ 💖✨"
+            f"✨ __Wapas aa gaye, good to see you!__"
         )
         await safe_reply_text(message, text, silent_errors=True)
 
@@ -146,7 +146,7 @@ async def afk_listener(client: Client, message: Message):
                         f"• **ᴜsᴇʀ:** {replied_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
                         f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
                         f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                        f"🌸 __Anshika: Unko thoda time do na ji, aate hi reply karenge!__ 🌸"
+                        f"✨ __Abhi busy hain, free hote hi reply denge!__"
                     )
                     await safe_reply_text(message, text, silent_errors=True)
 
@@ -180,6 +180,6 @@ async def afk_listener(client: Client, message: Message):
                             f"• **ᴜsᴇʀ:** {target_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
                             f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
                             f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                            f"🌸 __Anshika: Jaise hi aayenge, main unhe bata dungi ji!__ 🌸"
+                            f"✨ __Online aate hi message dekh lenge!__"
                         )
                         await safe_reply_text(message, text, silent_errors=True)

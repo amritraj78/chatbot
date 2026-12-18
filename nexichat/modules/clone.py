@@ -22,6 +22,7 @@ import os
 import sys
 import asyncio
 from datetime import datetime
+from typing import Any
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType
 from pyrogram.errors import PeerIdInvalid
@@ -620,6 +621,21 @@ def _is_fatal_clone_error(err: Exception) -> bool:
     return any(tok in err_upper for tok in _FATAL_CLONE_SESSION_TOKENS)
 
 
+async def _notify_owner_dead_clone(title: str, id_label: str, item_id: Any, detail: str) -> None:
+    """Send a crisp owner alert whenever an expired/revoked clone or ID clone is auto-cleaned."""
+    if not OWNER_ID or not getattr(app, "is_connected", False):
+        return
+    try:
+        await safe_send_message(
+            app,
+            OWNER_ID,
+            f"🧹 **{title}**\n\n• **{id_label}:** `{item_id}`\n• **Reason:** {detail}",
+            silent_errors=True,
+        )
+    except Exception:
+        pass
+
+
 async def restart_user_clones():
     """Restart all saved user ID clones on bot startup, auto-cleaning dead/revoked sessions."""
     global USER_CLONES
@@ -661,16 +677,12 @@ async def restart_user_clones():
                     except Exception:
                         pass
                     logging.warning(f"Auto-removed dead ID Clone user {uid} session ({type(e).__name__}: {e})")
-                    if OWNER_ID and getattr(app, "is_connected", False):
-                        try:
-                            await safe_send_message(
-                                app,
-                                OWNER_ID,
-                                f"🧹 **Dead ID Clone Cleaned**\n\n• **User ID:** `{uid}`\n• **Reason:** Session invalidated/duplicated (`{type(e).__name__}`). Re-clone with /idclone if needed.",
-                                silent_errors=True,
-                            )
-                        except Exception:
-                            pass
+                    await _notify_owner_dead_clone(
+                        "Dead ID Clone Cleaned",
+                        "User ID",
+                        uid,
+                        f"Session invalidated/duplicated (`{type(e).__name__}`). Re-clone with `/idclone` if needed.",
+                    )
                 else:
                     logging.warning(f"Could not restart ID Clone user {uid}: {e}")
 
@@ -709,13 +721,19 @@ async def restart_bots():
                 CLONES.add(bot_info.id)
                 CLONE_CLIENTS[bot_info.id] = ai
 
-            except (AccessTokenExpired, AccessTokenInvalid):
+            except (AccessTokenExpired, AccessTokenInvalid) as tok_err:
                 try:
                     await ai.stop()
                 except Exception:
                     pass
                 await clonebotdb.delete_one({"token": bot_token})
                 logging.info(f"Removed expired or invalid token for bot ID: {bot.get('bot_id')}")
+                await _notify_owner_dead_clone(
+                    "Dead Cloned Bot Cleaned",
+                    "Bot ID",
+                    bid,
+                    f"Bot token expired/revoked (`{type(tok_err).__name__}`). Re-clone with `/clone` if needed.",
+                )
             except Exception as e:
                 try:
                     await ai.stop()
@@ -724,6 +742,12 @@ async def restart_bots():
                 if _is_fatal_clone_error(e):
                     await clonebotdb.delete_one({"token": bot_token})
                     logging.warning(f"Auto-removed dead cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                    await _notify_owner_dead_clone(
+                        "Dead Cloned Bot Cleaned",
+                        "Bot ID",
+                        bid,
+                        f"Fatal clone error (`{type(e).__name__}`). Re-clone with `/clone` if needed.",
+                    )
                 else:
                     logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
             

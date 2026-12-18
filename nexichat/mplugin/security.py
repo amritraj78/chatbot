@@ -288,7 +288,7 @@ async def auto_security_guard(client: Client, message: Message):
             warn = await safe_send_message(
                 client,
                 chat_id,
-                f"⚠️ {mention_str}! Is group me unauthorized links allowed nahi hain ji! 🌸",
+                f"⚠️ {mention_str}! is group me unauthorized links allowed nhi hain",
                 silent_errors=True,
             )
             if warn:
@@ -315,7 +315,7 @@ async def auto_security_guard(client: Client, message: Message):
             warn = await safe_send_message(
                 client,
                 chat_id,
-                f"⚠️ {mention_str}! Mass spamming allowed nahi hai ji! 😴",
+                f"⚠️ {mention_str}! mass spamming allowed nhi hai",
                 silent_errors=True,
             )
             if warn:

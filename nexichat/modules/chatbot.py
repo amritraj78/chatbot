@@ -68,7 +68,7 @@ from nexichat.core.chat_flow import (
     extract_ephemeral_message_context,
     extract_quoted_context,
     handle_forget_command,
-    handle_misc_media_turn,
+    handle_incoming_media_message,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
@@ -798,113 +798,17 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if should_skip_duplicate_album(message, bot_id=bot_id):
         return
 
-    # ========================================================
-    # 1. HANDLE STICKERS (Serialized turn + mood-matched sticker reply)
-    # ========================================================
-    if getattr(message, "sticker", None):
-        reply_hint = get_msg_text(getattr(message, "reply_to_message", None)) or ""
-        stk_mood = detect_sticker_mood(reply_hint or (getattr(message.sticker, "emoji", None) or ""))
-        await save_sticker(message.sticker.file_id, client=client, bot_id=bot_id, mood=stk_mood)
-        reply_stk = get_mood_sticker(
-            reply_hint or (getattr(message.sticker, "emoji", None) or ""),
-            fallback=message.sticker.file_id,
-            bot_id=bot_id,
-            exclude_file_id=message.sticker.file_id,
-        )
-
-        async def _handle_sticker():
-            await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
-            if reply_stk:
-                try:
-                    await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                    choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
-                    await asyncio.sleep(choose_s)
-                    if await deliver_sticker_reply(client, message, reply_stk):
-                        return
-                except Exception:
-                    try:
-                        if is_private:
-                            await message.copy(chat_id)
-                        else:
-                            await message.copy(chat_id, reply_to_message_id=message.id)
-                        return
-                    except Exception:
-                        pass
-            await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
-
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
-        return
-
-    # ========================================================
-    # 2. HANDLE VOICE NOTES & AUDIO (Whisper listen + natural reply)
-    # ========================================================
-    if getattr(message, "voice", None) or getattr(message, "audio", None):
-        async def _handle_voice():
-            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
-            v_reply = await generate_voice_note_reply(
-                client,
-                message,
-                user_name,
-                user_id=user_id,
-                chat_id=None if is_private else chat_id,
-            )
-            await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
-
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
-        return
-
-    # ========================================================
-    # 3. HANDLE PHOTOS (Gemini Vision + caption fallback, zero essays)
-    # ========================================================
-    if getattr(message, "photo", None):
-        async def _handle_photo():
-            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text or "cute")
-            p_reply = await generate_photo_vision_reply(
-                client,
-                message,
-                user_name,
-                user_id=user_id,
-                chat_id=None if is_private else chat_id,
-            )
-            await send_natural_chat_reply(client, message, p_reply, skip_read_wait=True)
-
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
-        return
-
-    # ========================================================
-    # 4. HANDLE VIDEOS (15% mood sticker-only or natural text)
-    # ========================================================
-    if getattr(message, "video", None):
-        await chat_turn_coordinator.process_media_turn(
-            client,
-            message,
-            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(), bot_id=bot_id, caption_hint=raw_text),
-            bot_id=bot_id,
-        )
-        return
-
-    # ========================================================
-    # 5. HANDLE ANIMATIONS / GIFS & VIDEO NOTES
-    # ========================================================
-    if getattr(message, "video_note", None):
-        await chat_turn_coordinator.process_media_turn(
-            client,
-            message,
-            lambda: deliver_video_or_gif_turn(client, message, get_video_note_reply(), bot_id=bot_id, caption_hint="video note"),
-            bot_id=bot_id,
-        )
-        return
-
-    if getattr(message, "animation", None):
-        await chat_turn_coordinator.process_media_turn(
-            client,
-            message,
-            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
-            bot_id=bot_id,
-        )
-        return
-
-    if await handle_misc_media_turn(client, message, raw_text, bot_id=bot_id):
+    if await handle_incoming_media_message(
+        client,
+        message,
+        user_id=user_id,
+        user_name=user_name,
+        bot_id=bot_id,
+        raw_text=raw_text,
+        is_private=is_private,
+        log_client=client,
+        db_bot_id=None,
+    ):
         return
 
     # ========================================================

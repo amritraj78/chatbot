@@ -1365,3 +1365,134 @@ async def execute_broadcast_pass(
 
     await asyncio.gather(*(_one(t) for t in target_ids), return_exceptions=True)
     return sent, pinned, pruned
+
+
+async def handle_incoming_media_message(
+    client: Any,
+    message: Any,
+    *,
+    user_id: Optional[int],
+    user_name: str,
+    bot_id: Any = 0,
+    raw_text: str = "",
+    is_private: bool = True,
+    log_client: Optional[Any] = None,
+    db_bot_id: Optional[Any] = None,
+) -> bool:
+    """
+    Unified conversational media dispatcher for BOTH main bot & clones:
+    handles stickers, voice/audio, photos, videos, video_notes, GIFs, documents, locations, and contacts.
+    Returns True when message contained handled media.
+    """
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return False
+
+    if getattr(message, "sticker", None):
+        from nexichat.database.chatbot import detect_sticker_mood, get_mood_sticker, save_sticker
+        reply_hint = (
+            (getattr(getattr(message, "reply_to_message", None), "text", None)
+             or getattr(getattr(message, "reply_to_message", None), "caption", None)
+             or "").strip()
+        )
+        stk_emoji = getattr(message.sticker, "emoji", None) or ""
+        stk_mood = detect_sticker_mood(reply_hint or stk_emoji)
+        await save_sticker(message.sticker.file_id, client=log_client, bot_id=bot_id, mood=stk_mood)
+        reply_stk = get_mood_sticker(
+            reply_hint or stk_emoji,
+            fallback=message.sticker.file_id,
+            bot_id=bot_id,
+            exclude_file_id=message.sticker.file_id,
+        )
+
+        async def _handle_sticker():
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
+            if reply_stk:
+                try:
+                    await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+                    choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
+                    await asyncio.sleep(choose_s)
+                except Exception:
+                    pass
+                if await deliver_sticker_reply(client, message, reply_stk):
+                    return
+                try:
+                    if is_private:
+                        await message.copy(chat_id)
+                    else:
+                        await message.copy(chat_id, reply_to_message_id=message.id)
+                    return
+                except Exception:
+                    pass
+            await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
+        return True
+
+    if getattr(message, "voice", None) or getattr(message, "audio", None):
+        from nexichat.modules.helpers.ai import generate_voice_note_reply
+
+        async def _handle_voice():
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
+            v_reply = await generate_voice_note_reply(
+                client,
+                message,
+                user_name,
+                user_id=user_id,
+                bot_id=db_bot_id,
+                chat_id=None if is_private else chat_id,
+            )
+            await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
+        return True
+
+    if getattr(message, "photo", None):
+        from nexichat.modules.helpers.ai import generate_photo_vision_reply
+
+        async def _handle_photo():
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text or "cute")
+            p_reply = await generate_photo_vision_reply(
+                client,
+                message,
+                user_name,
+                user_id=user_id,
+                bot_id=db_bot_id,
+                chat_id=None if is_private else chat_id,
+            )
+            await send_natural_chat_reply(client, message, p_reply, skip_read_wait=True)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
+        return True
+
+    if getattr(message, "video", None):
+        from nexichat.modules.helpers.ai import get_video_reply
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(), bot_id=bot_id, caption_hint=raw_text),
+            bot_id=bot_id,
+        )
+        return True
+
+    if getattr(message, "video_note", None):
+        from nexichat.modules.helpers.ai import get_video_note_reply
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: deliver_video_or_gif_turn(client, message, get_video_note_reply(), bot_id=bot_id, caption_hint="video note"),
+            bot_id=bot_id,
+        )
+        return True
+
+    if getattr(message, "animation", None):
+        from nexichat.modules.helpers.ai import get_animation_reply
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
+            bot_id=bot_id,
+        )
+        return True
+
+    return await handle_misc_media_turn(client, message, raw_text, bot_id=bot_id)

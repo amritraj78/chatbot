@@ -2963,6 +2963,121 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier13_lang_stage_llm_forwarding_vision_ranker_dead_clone_alert_unified_media_and_afk(self):
+        import time
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.afk as mod_afk
+        import nexichat.modules.clone as mod_clone
+        import nexichat.modules.helpers.ai as ai
+
+        uid = 2233445566
+
+        async def run():
+            ai._model_perf.clear()
+            ai._dead_models.clear()
+            ai._key_cooldowns.clear()
+            ai._key_strike_counts.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+            # 1. Item #1: lang & rel_stage reach actual LLM system prompt & get forwarded from generate_conversational_response
+            cb._user_vivid_memory[cb._scoped_key(uid, None)] = {
+                "user_id": uid,
+                "name": "Aryan",
+                "relationship_stage": "close_bestie",
+                "topics": ["music"],
+                "mood": "chill",
+                "interactions": 40,
+            }
+            captured_sys = {}
+            def fake_post(url, json=None, headers=None, timeout=6.0):
+                captured_sys["prompt"] = (json or {}).get("messages", [{}])[0].get("content", "")
+                return MagicMock(status_code=200, json=lambda: {"choices": [{"message": {"content": "all good bro"}}]})
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
+                 patch.object(ai.config, "GROQ_API_KEYS", ["gsk_test_fwd_key"]), \
+                 patch.object(ai.config, "GEMINI_API_KEYS", []), \
+                 patch.object(ai, "_exec_post_guarded", side_effect=lambda u, p, h, t: fake_post(u, json=p, headers=h, timeout=t)):
+                out = await ai.generate_conversational_response("how are you doing today", "Aryan", user_id=uid)
+            self.assertEqual(out, "all good bro")
+            self.assertIn("RELATIONSHIP CLOSENESS (CLOSE BESTIE)", captured_sys["prompt"])
+            self.assertIn("VIBE MIRROR:", captured_sys["prompt"])
+
+            # 2. Item #2: Photo Vision Speed Ranking, Dead-Model Mark & 429 Backoff
+            ai.record_model_latency("gemini", "gemini-3.5-flash-lite", 0.25)
+            ai.record_model_latency("gemini", "gemini-3.1-flash-lite", 3.0)
+            tried_urls = []
+            def fake_vision_post(u, p, h, t):
+                tried_urls.append(u)
+                if "gemini-3.5-flash-lite" in u:
+                    return MagicMock(status_code=404, json=lambda: {})
+                return MagicMock(status_code=200, json=lambda: {
+                    "candidates": [{"content": {"parts": [{"text": "mast sunset click h"}]}}]
+                })
+            with patch.object(ai.config, "GEMINI_API_KEYS", ["DUMMY_GEMINI_VISION_KEY"]), \
+                 patch.object(ai, "_exec_post_guarded", side_effect=fake_vision_post):
+                v_out = await ai.react_to_image_via_gemini(b"\xff\xd8\xff\xe0jpegdata", user_name="Aryan")
+            self.assertEqual(v_out, "mast sunset click h")
+            self.assertIn("gemini-3.5-flash-lite", tried_urls[0])
+            self.assertTrue(ai.is_model_dead("gemini", "gemini-3.5-flash-lite"))
+
+            # 3. Item #3: Dead Bot Clone Cleanup Owner Alert
+            with patch.object(mod_clone, "app", MagicMock(is_connected=True)), \
+                 patch.object(mod_clone, "OWNER_ID", 5423666218), \
+                 patch.object(mod_clone, "safe_send_message", AsyncMock()) as mock_dead_alert:
+                await mod_clone._notify_owner_dead_clone(
+                    "Dead Cloned Bot Cleaned", "Bot ID", 555666, "AccessTokenExpired"
+                )
+                mock_dead_alert.assert_awaited_once()
+                self.assertIn("Dead Cloned Bot Cleaned", mock_dead_alert.call_args[0][2])
+
+            # 4. Item #4: Unified handle_incoming_media_message across media & text
+            dm_chat = MagicMock(id=uid, type=ChatType.PRIVATE)
+            stk_msg = MagicMock(chat=dm_chat, id=1, sticker=MagicMock(file_id="stk_1", emoji="😄"), reply_to_message=None)
+            with patch("nexichat.database.chatbot.save_sticker", AsyncMock()), \
+                 patch("nexichat.database.chatbot.get_mood_sticker", return_value="stk_2"), \
+                 patch.object(chat_flow, "run_media_cadence", AsyncMock()), \
+                 patch.object(chat_flow, "deliver_sticker_reply", AsyncMock(return_value=True)), \
+                 patch.object(chat_flow, "_global_send_locks", {}):
+                orig_min = chat_flow.TIMING_CONFIG["typing_min"]
+                chat_flow.TIMING_CONFIG["typing_min"] = 0.01
+                try:
+                    self.assertTrue(
+                        await chat_flow.handle_incoming_media_message(
+                            MagicMock(send_chat_action=AsyncMock()), stk_msg, user_id=uid, user_name="Aryan", bot_id=0
+                        )
+                    )
+                finally:
+                    chat_flow.TIMING_CONFIG["typing_min"] = orig_min
+
+            txt_msg = MagicMock(
+                chat=dm_chat, id=2, sticker=None, voice=None, audio=None, photo=None,
+                video=None, video_note=None, animation=None, document=None, location=None, venue=None, contact=None, text="hi"
+            )
+            self.assertFalse(
+                await chat_flow.handle_incoming_media_message(MagicMock(), txt_msg, user_id=uid, user_name="Aryan", bot_id=0)
+            )
+
+            # 5. Item #5: Clean Casual Main Bot AFK Footer
+            afk_msg = MagicMock(chat=MagicMock(id=-100123), from_user=MagicMock(id=uid, is_bot=False, mention="Aryan"), reply_to_message=None, entities=None, caption_entities=None, text="wapas aa gaya")
+            captured_afk = {}
+            with patch.object(mod_afk, "get_user_afk", AsyncMock(return_value={"time": time.time() - 90, "reason": "Busy"})), \
+                 patch.object(mod_afk, "remove_user_afk", AsyncMock()), \
+                 patch.object(mod_afk, "safe_reply_text", AsyncMock(side_effect=lambda m, t, **kw: captured_afk.update(text=t))):
+                await mod_afk.afk_listener(MagicMock(send_chat_action=AsyncMock()), afk_msg)
+            self.assertIn("Wapas aa gaye", captured_afk["text"])
+            self.assertNotIn("Anshika:", captured_afk["text"])
+
+            ai._model_perf.clear()
+            ai._dead_models.clear()
+            ai._key_cooldowns.clear()
+            ai._key_strike_counts.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

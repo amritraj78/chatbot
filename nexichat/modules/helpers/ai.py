@@ -1295,12 +1295,15 @@ async def query_pollinations_free_ai(
     user_name: str = "Friend",
     is_question: bool = False,
     context_history: Optional[List[Dict[str, str]]] = None,
-    vivid_context: Optional[str] = None
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """
     Live 2026 Open-Access Pollinations Text AI (text.pollinations.ai primary + gen.pollinations.ai fallback).
     """
-    system_prompt = get_base_system_prompt(vivid_context)
+    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
@@ -1546,7 +1549,10 @@ async def query_multi_provider_ai(
     user_name: str = "Friend",
     is_question: bool = False,
     context_history: Optional[List[Dict[str, str]]] = None,
-    vivid_context: Optional[str] = None
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """
     High-Speed Free AI Waterfall:
@@ -1557,7 +1563,9 @@ async def query_multi_provider_ai(
         user_name,
         is_question=is_question,
         context_history=context_history,
-        vivid_context=vivid_context
+        vivid_context=vivid_context,
+        lang=lang,
+        rel_stage=rel_stage,
     )
 
 
@@ -1569,6 +1577,9 @@ async def query_groq_api(
     client: Optional[Any] = None,
     is_question_mode: bool = False,
     rate_limit_tracker: Optional[Dict[str, bool]] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """
     Ultra-Fast Groq AI Engine with automatic multi-key and model failover.
@@ -1582,7 +1593,7 @@ async def query_groq_api(
         return None
 
     models = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
-    system_prompt = get_base_system_prompt(vivid_context)
+    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
@@ -1694,6 +1705,9 @@ async def query_gemini_api(
     client: Optional[Any] = None,
     is_question_mode: bool = False,
     rate_limit_tracker: Optional[Dict[str, bool]] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """
     Google Gemini API with round-robin multi-key rotation, cooldown protection, and verified live models.
@@ -1715,7 +1729,7 @@ async def query_gemini_api(
         ("gemini-3-flash-preview", True),
         ("gemini-3.8-flash", True),
     ]
-    system_instruction_text = get_base_system_prompt(vivid_context)
+    system_instruction_text = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_instruction_text += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
@@ -1848,6 +1862,9 @@ async def query_nvidia_api(
     client: Optional[Any] = None,
     is_question_mode: bool = False,
     rate_limit_tracker: Optional[Dict[str, bool]] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """
     NVIDIA NIM API failover integration with verified live models.
@@ -1856,7 +1873,7 @@ async def query_nvidia_api(
     if not api_key or is_key_cooling_down(api_key):
         return None
 
-    system_prompt = get_base_system_prompt(vivid_context)
+    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
 
@@ -2028,7 +2045,9 @@ async def react_to_image_via_gemini(
         if is_key_cooling_down(api_key):
             continue
         headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-        for model in ("gemini-3.1-flash-lite", "gemini-flash-lite-latest"):
+        for model in rank_models("gemini", ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"]):
+            if is_model_dead("gemini", model):
+                continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             payload = {
                 "system_instruction": {"parts": [{"text": sys_prompt}]},
@@ -2042,11 +2061,14 @@ async def react_to_image_via_gemini(
                 "generationConfig": {"temperature": 0.8, "maxOutputTokens": 80},
             }
             try:
+                t0 = time.monotonic()
                 resp = await loop.run_in_executor(
                     None,
                     lambda m_url=url, mp=payload, mh=headers: _exec_post_guarded(m_url, mp, mh, 7.0),
                 )
                 if resp.status_code == 200:
+                    reset_key_strikes(api_key)
+                    record_model_latency("gemini", model, time.monotonic() - t0)
                     cands = (resp.json() or {}).get("candidates", [])
                     if cands:
                         parts = cands[0].get("content", {}).get("parts", [])
@@ -2063,11 +2085,14 @@ async def react_to_image_via_gemini(
                             if cleaned:
                                 return cleaned
                 elif resp.status_code == 429:
-                    set_key_cooldown(api_key, 90.0)
+                    record_key_rate_limit(api_key, base_seconds=90.0)
                     break
                 elif resp.status_code in (401, 403):
                     set_key_cooldown(api_key, 86400.0)
                     break
+                elif resp.status_code in (404, 410):
+                    mark_model_dead("gemini", model)
+                    continue
             except Exception as e:
                 logger.debug(f"Gemini Vision photo notice: {redact_secrets(e)}")
     return None
@@ -2928,7 +2953,8 @@ async def generate_conversational_response(
                 gemini_resp = await query_gemini_api(
                     user_text, user_name=user_name, context_history=user_context,
                     vivid_context=vivid_context, client=client,
-                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
+                    lang=lang, rel_stage=rel_stage,
                 )
                 if gemini_resp:
                     await track_api_call("gemini", success=True, client=client)
@@ -2938,7 +2964,8 @@ async def generate_conversational_response(
                 groq_resp = await query_groq_api(
                     user_text, user_name=user_name, context_history=user_context,
                     vivid_context=vivid_context, client=client,
-                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
+                    lang=lang, rel_stage=rel_stage,
                 )
                 if groq_resp:
                     await track_api_call("groq", success=True, client=client)
@@ -2950,7 +2977,8 @@ async def generate_conversational_response(
             nvidia_resp = await query_nvidia_api(
                 user_text, user_name=user_name, context_history=user_context,
                 vivid_context=vivid_context, client=client,
-                is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker
+                is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
+                lang=lang, rel_stage=rel_stage,
             )
             if nvidia_resp:
                 await track_api_call("nvidia", success=True, client=client)
@@ -2960,7 +2988,8 @@ async def generate_conversational_response(
         # High-Speed Free AI Waterfall (Pollinations)
         fast_ai_resp = await query_multi_provider_ai(
             user_text, user_name, is_question=is_question_mode,
-            context_history=user_context, vivid_context=vivid_context
+            context_history=user_context, vivid_context=vivid_context,
+            lang=lang, rel_stage=rel_stage,
         )
         if fast_ai_resp:
             await track_api_call("waterfall_free", success=True, client=client)

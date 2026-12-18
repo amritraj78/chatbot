@@ -267,7 +267,7 @@ async def auto_security_guard(client: Client, message: Message):
             mention_str = message.from_user.mention if message.from_user else "User"
             warn = await client.send_message(
                 chat_id,
-                f"⚠️ {mention_str}! Is group me unauthorized links allowed nahi hain ji! 🌸"
+                f"⚠️ {mention_str}! is group me unauthorized links allowed nhi hain"
             )
             track_task(_delete_later(warn, 5), name="sec_del_antilink")
         except Exception as e:
@@ -292,7 +292,7 @@ async def auto_security_guard(client: Client, message: Message):
             mention_str = message.from_user.mention if message.from_user else "User"
             warn = await client.send_message(
                 chat_id,
-                f"⚠️ {mention_str}! Mass spamming allowed nahi hai ji! 😴"
+                f"⚠️ {mention_str}! mass spamming allowed nhi hai"
             )
             track_task(_delete_later(warn, 5), name="sec_del_antispam")
         except Exception as e:
