@@ -21,7 +21,7 @@ Kaise kaam karta hai?
 import asyncio
 from pyrogram import filters, Client
 from pyrogram.types import Message
-from nexichat.core.tg_compat import escape_code, safe_edit_text, safe_get_me, safe_reply_text
+from nexichat.core.tg_compat import escape_code, escape_md, safe_edit_text, safe_get_me, safe_reply_text
 from nexichat.mplugin.helpers.cowner import is_strict_clone_owner
 
 _speedtest_lock = asyncio.Lock()
@@ -82,12 +82,12 @@ async def speedtest_function(client, message: Message):
             result = await asyncio.to_thread(run_speedtest)
 
         output = server_result_template.format(
-            isp=result["client"]["isp"],
-            country=result["client"]["country"],
-            server_name=result["server"]["name"],
-            server_country=result["server"]["country"],
-            server_cc=result["server"]["cc"],
-            sponsor=result["server"]["sponsor"],
+            isp=escape_md(result["client"]["isp"]),
+            country=escape_md(result["client"]["country"]),
+            server_name=escape_md(result["server"]["name"]),
+            server_country=escape_md(result["server"]["country"]),
+            server_cc=escape_md(result["server"]["cc"]),
+            sponsor=escape_md(result["server"]["sponsor"]),
             latency=result["server"]["latency"],
             ping=result["ping"],
             download_mbps=round(result.get("download", 0) / 1_000_000, 2),

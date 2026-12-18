@@ -184,7 +184,23 @@ class InstagramUserbot:
         self._stop_requested = False
         self.seen_message_ids: Set[str] = set()
         self._seen_order: Deque[str] = deque()
+        self._sender_turn_times: Dict[str, List[float]] = {}
         self._worker_task: Optional[asyncio.Task] = None
+
+    def _is_sender_flooded(self, sender_id: str, now_ts: Optional[float] = None, *, max_turns: int = 5, window_s: float = 60.0) -> bool:
+        """Protect AI APIs & IG account from spam bursts by capping per-sender turns per 60s."""
+        if not sender_id:
+            return False
+        now = float(now_ts if now_ts is not None else time.time())
+        hist = [t for t in self._sender_turn_times.get(sender_id, []) if (now - t) < window_s]
+        if len(hist) >= max_turns:
+            self._sender_turn_times[sender_id] = hist
+            return True
+        hist.append(now)
+        self._sender_turn_times[sender_id] = hist
+        if len(self._sender_turn_times) > 500:
+            self._sender_turn_times.clear()
+        return False
 
     def _mark_seen(self, item_id: str) -> None:
         if item_id and item_id not in self.seen_message_ids:
@@ -377,7 +393,11 @@ class InstagramUserbot:
                         bucket.append(text_piece)
 
                     for sender_id, pieces in pending_by_sender.items():
-                        user_text = "\n".join(pieces) if len(pieces) > 1 else pieces[0]
+                        if self._is_sender_flooded(sender_id):
+                            LOGGER.info(f"🛡️ [Instagram] Per-user flood shield triggered for sender {sender_id}; skipping burst.")
+                            continue
+                        pieces_capped = pieces[:4]
+                        user_text = "\n".join(pieces_capped) if len(pieces_capped) > 1 else pieces_capped[0]
 
                         # Determine sender name for friendly persona addressing
                         sender_name = "Friend"
@@ -408,7 +428,11 @@ class InstagramUserbot:
                             except Exception as ai_err:
                                 LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
 
-                        if not reply_text:
+                        if isinstance(reply_text, str) and reply_text == "":
+                            # Strict API mode exhausted -> stay silent rather than sending offline fallback
+                            continue
+
+                        if reply_text is None:
                             if _generate_smart_offline_reply is not None:
                                 try:
                                     reply_text = _generate_smart_offline_reply(user_text, sender_name)

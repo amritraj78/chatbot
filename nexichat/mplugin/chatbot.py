@@ -859,6 +859,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
         try:
             quoted_ctx = extract_ephemeral_message_context(latest_msg)
+            c_title = getattr(getattr(latest_msg, "chat", None), "title", None) if not is_private else None
             response_text = await generate_conversational_response(
                 merged_text,
                 cur_name,
@@ -867,7 +868,10 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 bot_id=bot_id,
                 chat_id=None if is_private else chat_id,
                 quoted_context=quoted_ctx,
+                chat_title=c_title,
             )
+            if response_text == "":
+                return ""
             final_resp = response_text or "hii kya chal raha hai aaj"
             if not is_private:
                 record_recent_group_message(chat_id, getattr(bot_me, "first_name", None) or "Anshika", final_resp, bot_id=bot_id)

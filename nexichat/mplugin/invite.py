@@ -103,17 +103,15 @@ async def link_command_handler(client: Client, message: Message):
             "has_protected_content": getattr(chat, "has_protected_content", False),
         }
 
-        def _write_file():
-            with open(file_name, "w", encoding="utf-8") as file:
-                for key, value in group_data.items():
-                    file.write(f"{key}: {value}\n")
-
-        await asyncio.to_thread(_write_file)
+        import io
+        report_text = "\n".join(f"{key}: {value}" for key, value in group_data.items()) + "\n"
+        doc_buf = io.BytesIO(report_text.encode("utf-8"))
+        doc_buf.name = file_name
 
         bot_uname = clean_handle(getattr(bot_me, "username", None) or getattr(client, "username", None), "chatbot")
         await client.send_document(
             chat_id=message.chat.id,
-            document=file_name,
+            document=doc_buf,
             caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title)}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
         )
 

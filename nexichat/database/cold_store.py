@@ -459,6 +459,87 @@ def lookup_cold_reply(
             _maybe_close(conn)
 
 
+def lookup_cold_semantic(
+    q_kw: Set[str],
+    *,
+    stopwords: Optional[Set[str]] = None,
+    exclude_set: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Keyword-overlap semantic search across SQLite Cold Index when RAM cache was shrunk."""
+    if not q_kw:
+        return None
+    excl = exclude_set or set()
+    stops = stopwords or set()
+    probes = [w for w in q_kw if len(w) >= 3][:4]
+    if not probes:
+        return None
+    with _lock:
+        conn = _connect()
+        try:
+            like_clauses = " OR ".join("word_norm LIKE ?" for _ in probes)
+            params = [f"%{p}%" for p in probes]
+            cur = conn.execute(
+                f"""
+                SELECT word, word_norm, content, source, priority, score
+                FROM cold_replies
+                WHERE ({like_clauses})
+                  AND (source = 'manual' OR score > -3)
+                ORDER BY priority DESC, score DESC
+                LIMIT 40
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            best_score = 0.0
+            best_candidates: List[Dict[str, Any]] = []
+            for w, wn, content, src, prio, sc in rows:
+                cand_kw = {tok for tok in str(wn or w).split() if len(tok) >= 3 and tok not in stops}
+                if not cand_kw:
+                    continue
+                shared = q_kw & cand_kw
+                if not shared:
+                    continue
+                union_len = len(q_kw | cand_kw)
+                ratio = len(shared) / float(max(1, union_len))
+                strong_single = len(shared) == 1 and max(len(x) for x in shared) >= 4 and len(q_kw) <= 2 and ratio >= 0.45
+                if len(shared) < 2 and not strong_single:
+                    continue
+                score = ratio + int(prio or 1) * 0.12
+                obj = {
+                    "word": w,
+                    "word_norm": wn,
+                    "type": "text",
+                    "content": content,
+                    "source": src,
+                    "priority": int(prio or 1),
+                    "score": int(sc or 0),
+                }
+                if score > best_score + 0.01:
+                    best_score = score
+                    best_candidates = [obj]
+                elif abs(score - best_score) <= 0.01:
+                    best_candidates.append(obj)
+            if not best_candidates:
+                return None
+            fresh = [
+                o for o in best_candidates
+                if re.sub(r"[^\w\s]", "", str(o.get("content", "")).lower()) not in excl
+            ]
+            pool = fresh or best_candidates
+            best_rank = max((o["priority"], o["score"]) for o in pool)
+            top = [o for o in pool if (o["priority"], o["score"]) == best_rank]
+            return random.choice(top)
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return None
+        except Exception:
+            return None
+        finally:
+            _maybe_close(conn)
+
+
 def lookup_cold_qa(
     q_norm: str,
     q_hinglish: str,

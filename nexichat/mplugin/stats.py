@@ -13,7 +13,7 @@ from nexichat.core.tg_compat import (
     get_msg_arg,
     is_userbot_me,
     safe_get_me,
-    safe_get_user,
+    safe_get_user_cached as safe_get_user,
     safe_reply_text,
 )
 from nexichat.database.clonestats import get_served_cchats, get_served_cusers

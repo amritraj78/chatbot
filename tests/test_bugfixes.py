@@ -3721,6 +3721,153 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier15_world_no1_rebuild_quotas_trust_group_dm_strict_api_mongo_ping_and_cleanup(self):
+        import io
+        import time
+        from types import SimpleNamespace
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.tg_compat as tc
+        import nexichat.core.keepalive as ka
+        from nexichat.core import instagram_bot as ig_mod
+        from nexichat.modules.helpers import inline as m_inl
+        from nexichat.mplugin.helpers import inline as p_inl
+
+        async def run():
+            # 1. Per-Key Usage Breakdown, Remaining Quota, & 80% Per-Key Owner Alert
+            cb._daily_api_usage.clear()
+            cb._notified_milestones.clear()
+            cb._notified_key_alerts.clear()
+            cb.api_usage_db._data.clear()
+            k_gem = "AQ.TestKeyOneAlpha12345"
+            k_groq = "gsk_TestKeyBeta67890123"
+            with patch.object(cb, "_get_provider_keys", side_effect=lambda p: [k_gem] if p == "gemini" else ([k_groq] if p == "groq" else [])), \
+                 patch.object(cb, "notify_owner_key_threshold", AsyncMock()) as mock_key_alert, \
+                 patch.object(cb, "notify_owner_milestone", AsyncMock()):
+                for _ in range(800):
+                    await cb.track_api_call("groq", success=True, api_key=k_groq)
+                await asyncio.sleep(0.05)
+                breakdown = cb.get_per_key_usage_breakdown()
+                self.assertEqual(breakdown["groq"][0]["used"], 800)
+                self.assertEqual(breakdown["groq"][0]["remaining"], 200)
+                self.assertEqual(breakdown["groq"][0]["used_pct"], 80.0)
+                mock_key_alert.assert_awaited_once()
+                self.assertEqual(mock_key_alert.call_args.args[1], 80)
+
+                dash = await cb.format_api_usage_dashboard(live_check=False)
+                self.assertIn("Groq Keys:", dash)
+                self.assertIn("800/1000", dash)
+                self.assertIn("200", dash)
+
+            # 2. Honest MongoDB Health Ping Fallback (async fail -> sync fallback passes!)
+            fake_db = SimpleNamespace(is_in_memory=False, command=AsyncMock(side_effect=TimeoutError("cold tls")))
+            fake_mongodb = SimpleNamespace(is_in_memory=False, command=MagicMock(return_value={"ok": 1}))
+            fake_mongo = SimpleNamespace(admin=SimpleNamespace(is_in_memory=False, command=MagicMock(return_value={"ok": 1})))
+            import nexichat as nx_pkg
+            with patch.object(nx_pkg, "db", fake_db), \
+                 patch.object(nx_pkg, "mongodb", fake_mongodb), \
+                 patch.object(nx_pkg, "mongo", fake_mongo, create=True):
+                m_ok, _m_ms = await cb.ping_mongodb_health()
+                self.assertTrue(m_ok)
+
+            # 3. 4-Stage Real Girl Trust Ladder & Stranger Privacy Guard
+            uid_s = 77112233
+            await cb.clear_dm_history(uid_s)
+            await cb.clear_vivid_user_memory(uid_s)
+            await cb.update_vivid_user_memory(uid_s, "user", "hi", user_name="Rahul")
+            stranger_mem = await cb.get_vivid_user_memory(uid_s)
+            self.assertEqual(cb.get_relationship_stage(stranger_mem), "new")
+            stranger_prompt = ai.get_base_system_prompt(rel_stage="new")
+            self.assertIn("TRUST & STRANGER GUARD", stranger_prompt)
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                city_rep = await ai.generate_conversational_response("kaha rehti ho address do", "Rahul", user_id=uid_s)
+            self.assertNotIn("chamoli", city_rep.lower())
+            self.assertTrue(any(w in city_rep.lower() for w in ("address", "personal", "jaan pehchan", "nahi", "nhi")))
+
+            # 4. Group -> DM Continuity Memory Recall
+            grp_id = -100771122
+            await cb.save_group_interaction_memory(
+                uid_s,
+                "anshika aaj match dekha kya",
+                "haan mast batting chal rahi thi",
+                user_name="Rahul",
+                chat_id=grp_id,
+                group_title="Cricket Lovers",
+            )
+            dm_ctx = await cb.format_vivid_user_context(uid_s, "Rahul", include_dm_secrets=True)
+            self.assertIn("Cricket Lovers", dm_ctx)
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                recall_rep = await ai.generate_conversational_response("group me baat hui thi yaad hu", "Rahul", user_id=uid_s)
+            self.assertIn("cricket lovers", recall_rep.lower())
+
+            # 5. Strict API Only Mode NEVER leaks offline templates when APIs fail
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="api")), \
+                 patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_groq_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_nvidia_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_multi_provider_ai", AsyncMock(return_value=None)), \
+                 patch.object(ai, "notify_owner_api_exhausted", AsyncMock()) as mock_exh:
+                strict_out = await ai.generate_conversational_response("hello kaise ho", "Rahul", user_id=uid_s)
+                await asyncio.sleep(0.02)
+            self.assertEqual(strict_out, "")
+            mock_exh.assert_awaited()
+
+            # 6. Cold Store Semantic Lookup + IG Flood Shield + /couples 24h Cache + Cleanup
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            cs.upsert_cold_reply("python coding project", "python coding project", "coding mast chal rahi hai abhi", source="group", priority=2, score=2)
+            sem_hit = cs.lookup_cold_semantic({"python", "coding", "project"}, stopwords=cb._OFFLINE_STOPWORDS)
+            self.assertIsNotNone(sem_hit)
+            self.assertIn("coding mast", sem_hit["content"])
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+
+            ig_bot = ig_mod.InstagramUserbot(username="u", password="p", poll_interval=0.02, session_file="cache/t_t15.json")
+            for _ in range(5):
+                self.assertFalse(ig_bot._is_sender_flooded("spammer1", now_ts=1000.0))
+            self.assertTrue(ig_bot._is_sender_flooded("spammer1", now_ts=1005.0))
+
+            tc._COUPLE_DAILY_CACHE.clear()
+            c_members = [SimpleNamespace(user=SimpleNamespace(id=101, is_bot=False, is_deleted=False, mention="@A")),
+                         SimpleNamespace(user=SimpleNamespace(id=102, is_bot=False, is_deleted=False, mention="@B"))]
+            call_cnt = [0]
+            async def fake_c_members(_cid, limit=60):
+                call_cnt[0] += 1
+                for m in c_members:
+                    yield m
+            c_cli = SimpleNamespace(get_chat_members=fake_c_members)
+            t1 = await tc.get_or_build_daily_couple_text(c_cli, -10055, "2026-12-18")
+            t2 = await tc.get_or_build_daily_couple_text(c_cli, -10055, "2026-12-18")
+            self.assertEqual(t1, t2)
+            self.assertEqual(call_cnt[0], 1)
+
+            self.assertNotEqual(m_inl.MUSIC_BACK_BTN[0][0].text, "Soon")
+            self.assertNotEqual(p_inl.MUSIC_BACK_BTN[0][0].text, "Soon")
+            with patch.object(m_inl.nexichat, "username", None):
+                self.assertIn("anishikabot", m_inl.get_start_buttons(None)[0][0].url)
+
+            # WebApp proxy rate limit differentiates X-Forwarded-For & Telegram user_id behind Koyeb
+            def _make_req(fwd_ip):
+                return SimpleNamespace(headers={"X-Forwarded-For": fwd_ip}, remote_addr="10.0.0.1")
+
+            with patch.dict(ka._chat_rate_limits, {}, clear=True):
+                ka._chat_rate_limits["ip:1.1.1.1"] = [time.time()] * 20
+                blocked1, k1 = ka._check_chat_rate_limit(_make_req("1.1.1.1"), None)
+                blocked2, k2 = ka._check_chat_rate_limit(_make_req("2.2.2.2"), None)
+                blocked3, k3 = ka._check_chat_rate_limit(_make_req("1.1.1.1"), 987654)
+                self.assertTrue(blocked1)
+                self.assertEqual(k1, "ip:1.1.1.1")
+                self.assertFalse(blocked2)
+                self.assertEqual(k2, "ip:2.2.2.2")
+                self.assertFalse(blocked3)
+                self.assertEqual(k3, "tg:987654")
+
+            await cb.clear_dm_history(uid_s)
+            await cb.clear_vivid_user_memory(uid_s)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

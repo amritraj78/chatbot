@@ -27,7 +27,7 @@ from nexichat.core.tg_compat import (
     escape_code,
     get_msg_arg,
     safe_get_me,
-    safe_get_user,
+    safe_get_user_cached as safe_get_user,
     safe_reply_text,
 )
 from nexichat.database.sudoers import add_sudo, remove_sudo, get_sudoers

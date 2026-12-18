@@ -26,7 +26,7 @@ from pyrogram.types import Message
 from config import OWNER_ID
 from nexichat import nexichat as app
 from nexichat import SUDOERS
-from nexichat.core.tg_compat import escape_code, escape_md, get_msg_arg, safe_get_user, safe_reply_text
+from nexichat.core.tg_compat import escape_code, escape_md, get_msg_arg, safe_get_user_cached as safe_get_user, safe_reply_text
 from nexichat.database import add_sudo, remove_sudo
 
 

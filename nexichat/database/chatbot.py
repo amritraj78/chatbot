@@ -26,6 +26,7 @@ import re
 import gc
 import time
 import json
+import hashlib
 import difflib
 import urllib.request
 import random
@@ -87,12 +88,13 @@ _last_group_turn: Dict[Any, Dict[str, Any]] = {}
 _group_culture_memory: Dict[Any, Dict[str, Any]] = {}
 _group_recent_msgs: Dict[Any, List[str]] = {}
 _conv_chains_cache: Dict[str, List[str]] = {}
-_HOT_RAM_CAP = 120
+_HOT_RAM_CAP = 1200
 _BUCKET_FETCH_COOLDOWN: Dict[Any, float] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
 _notified_milestones: set = set()
+_notified_key_alerts: set = set()
 _last_switch_alert_time: Dict[str, float] = {}
 _cache_loaded = False
 
@@ -1061,10 +1063,11 @@ async def get_semantic_chat_reply(
     query_text: str,
     *,
     exclude_replies: Optional[List[str]] = None,
+    client: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Offline semantic keyword-overlap fallback across learned RAM replies when exact/alias
-    DB lookups miss (matches meaningful topics like 'lunch/khana', 'padhai/exam', etc.).
+    Offline semantic keyword-overlap fallback across RAM, SQLite Cold Store, and Telegram Shards
+    when exact/alias DB lookups miss (matches meaningful topics even after RAM shrinkage).
     """
     if not _cache_loaded:
         await load_replies_cache()
@@ -1078,31 +1081,56 @@ async def get_semantic_chat_reply(
         re.sub(r"[^\w\s]", "", str(x).strip().lower())
         for x in (exclude_replies or []) if x
     }
-    best_score = 0.0
-    best_candidates: List[Dict[str, Any]] = []
-    for r in _replies_cache:
-        if not _is_valid_cached_reply(r):
-            continue
-        cand_norm = r.get("word_norm") or normalize_hinglish(r.get("word", ""))
-        cand_kw = {w for w in cand_norm.split() if len(w) >= 3 and w not in _OFFLINE_STOPWORDS}
-        if not cand_kw:
-            continue
-        shared = q_kw & cand_kw
-        if not shared:
-            continue
-        union_len = len(q_kw | cand_kw)
-        ratio = len(shared) / float(max(1, union_len))
-        strong_single = len(shared) == 1 and max(len(w) for w in shared) >= 4 and len(q_kw) <= 2 and ratio >= 0.45
-        if len(shared) < 2 and not strong_single:
-            continue
-        score = ratio + int(r.get("priority", 1)) * 0.12
-        if score > best_score + 0.01:
-            best_score = score
-            best_candidates = [r]
-        elif abs(score - best_score) <= 0.01:
-            best_candidates.append(r)
-    if best_candidates:
-        return _pick_highest_priority_unseen(best_candidates, exclude_set)
+
+    def _scan_ram_semantic() -> Optional[Dict[str, Any]]:
+        best_score = 0.0
+        best_candidates: List[Dict[str, Any]] = []
+        for r in _replies_cache:
+            if not _is_valid_cached_reply(r):
+                continue
+            cand_norm = r.get("word_norm") or normalize_hinglish(r.get("word", ""))
+            cand_kw = {w for w in cand_norm.split() if len(w) >= 3 and w not in _OFFLINE_STOPWORDS}
+            if not cand_kw:
+                continue
+            shared = q_kw & cand_kw
+            if not shared:
+                continue
+            union_len = len(q_kw | cand_kw)
+            ratio = len(shared) / float(max(1, union_len))
+            strong_single = len(shared) == 1 and max(len(w) for w in shared) >= 4 and len(q_kw) <= 2 and ratio >= 0.45
+            if len(shared) < 2 and not strong_single:
+                continue
+            score = ratio + int(r.get("priority", 1)) * 0.12
+            if score > best_score + 0.01:
+                best_score = score
+                best_candidates = [r]
+            elif abs(score - best_score) <= 0.01:
+                best_candidates.append(r)
+        if best_candidates:
+            return _pick_highest_priority_unseen(best_candidates, exclude_set)
+        return None
+
+    ram_hit = _scan_ram_semantic()
+    if ram_hit:
+        return ram_hit
+
+    try:
+        from nexichat.database.cold_store import lookup_cold_semantic
+        cold_hit = lookup_cold_semantic(q_kw, stopwords=_OFFLINE_STOPWORDS, exclude_set=exclude_set)
+        if cold_hit and _is_valid_cached_reply(cold_hit):
+            return cold_hit
+    except Exception:
+        pass
+
+    try:
+        hydrated_n = await _maybe_fetch_topic_shard(q_norm, client=client)
+        if hydrated_n > 0:
+            shard_hit = _scan_ram_semantic()
+            if shard_hit:
+                return shard_hit
+    except Exception:
+        pass
+
     return None
 
 
@@ -1833,7 +1861,7 @@ async def register_dm_telegram_ref(
     ids = ids[-10:]
     entry["msg_ids"] = ids
     _dm_tg_refs[ckey] = entry
-    if len(_dm_tg_refs) > 1500:
+    if len(_dm_tg_refs) > 4000:
         try:
             _dm_tg_refs.pop(next(iter(_dm_tg_refs)), None)
         except Exception:
@@ -2057,6 +2085,7 @@ async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
     """
     global _dm_history_cache
     _dm_history_cache.pop(_scoped_key(user_id, bot_id), None)
+    clear_user_context(user_id, bot_id=bot_id)
     try:
         from nexichat.database.telegram_db import _USER_DM_EDIT_STATE
         _USER_DM_EDIT_STATE.pop((bot_id, int(user_id)), None)
@@ -2140,7 +2169,10 @@ _FILLER_LINE_RE = re.compile(
 
 
 def get_relationship_stage(mem: Optional[Dict[str, Any]]) -> str:
-    """Compute human relationship depth ('new' -> 'friendly' -> 'close_bestie') from interaction history."""
+    """
+    Compute realistic 4-stage human relationship depth from interaction history:
+    'new' (shy/guarded) -> 'acquaintance' (warming up) -> 'friendly' -> 'close_bestie'.
+    """
     if not mem:
         return "new"
     interactions = int(mem.get("interactions", 0) or 0)
@@ -2153,8 +2185,10 @@ def get_relationship_stage(mem: Optional[Dict[str, Any]]) -> str:
     warmth_pts = interactions + eng * 2 + topics_cnt * 2 + facts_cnt * 3 + (4 if age_days >= 1.0 else 0)
     if (interactions >= 24 and warmth_pts >= 36) or (eng >= 8 and facts_cnt >= 1 and interactions >= 16):
         return "close_bestie"
-    if interactions >= 6 or facts_cnt >= 1 or topics_cnt >= 2 or eng >= 2:
+    if interactions >= 12 or (warmth_pts >= 20 and interactions >= 8):
         return "friendly"
+    if interactions >= 6 or (facts_cnt >= 1 and interactions >= 4) or eng >= 2:
+        return "acquaintance"
     return "new"
 
 
@@ -2239,6 +2273,7 @@ async def update_vivid_user_memory(
             "topics": [],
             "facts": [],
             "group_notes": [],
+            "last_group_chat": None,
             "call_names": [],
             "mood": "chill",
             "mood_arc": ["chill"],
@@ -2330,7 +2365,7 @@ async def update_vivid_user_memory(
         mem["diary_card"] = diary
 
     _user_vivid_memory[ckey] = mem
-    if len(_user_vivid_memory) > 500:
+    if len(_user_vivid_memory) > 2500:
         try:
             oldest_k = next(iter(_user_vivid_memory))
             _user_vivid_memory.pop(oldest_k, None)
@@ -2348,6 +2383,7 @@ async def update_vivid_user_memory(
                 "topics": mem.get("topics", []),
                 "facts": mem.get("facts", []),
                 "group_notes": mem.get("group_notes", []),
+                "last_group_chat": mem.get("last_group_chat"),
                 "call_names": mem.get("call_names", []),
                 "mood": mem.get("mood", "chill"),
                 "mood_arc": mem.get("mood_arc", ["chill"]),
@@ -2499,6 +2535,17 @@ async def format_vivid_user_context(
         g_notes = mem.get("group_notes") or []
         if g_notes:
             group_notes_str = f" Seen saying in groups earlier: {' | '.join(g_notes[-2:])}."
+        lg = mem.get("last_group_chat") if include_dm_secrets else None
+        if isinstance(lg, dict) and (lg.get("user_msg") or lg.get("bot_reply")):
+            g_title = str(lg.get("title") or "a group").strip()[:36]
+            g_u = str(lg.get("user_msg") or "").strip()[:75]
+            g_b = str(lg.get("bot_reply") or "").strip()[:75]
+            g_ts = float(lg.get("ts") or 0.0)
+            ago_note = ""
+            if g_ts > 0:
+                mins_ago = max(1, int((time.time() - g_ts) / 60.0))
+                ago_note = f" (~{mins_ago}m ago)" if mins_ago < 120 else f" (~{max(1, mins_ago // 60)}h ago)"
+            group_notes_str += f" Previously chatted together in Group '{g_title}'{ago_note}: {name} said '{g_u}', You replied '{g_b}' (recognize them naturally from group chat)."
 
     if chat_id:
         gc_txt = format_group_culture_context(chat_id, bot_id=bot_id or 0)
@@ -2525,7 +2572,15 @@ async def format_vivid_user_context(
     stage_hint = (
         "Close Bestie (warm, playful teasing allowed, may mix natural friendly 'tum')"
         if rel_stage == "close_bestie"
-        else ("Friendly acquaintance" if rel_stage == "friendly" else "New chat (keep polite casual 'ap')")
+        else (
+            "Friendly (warm casual friend with remembered continuity)"
+            if rel_stage == "friendly"
+            else (
+                "Acquaintance (warming up politely in 'ap', still cautious with private details)"
+                if rel_stage == "acquaintance"
+                else "New/Stranger (polite, shy/guarded, casual 'ap' — do NOT overshare personal/location/address details)"
+            )
+        )
     )
     status_label = "Returning friend" if interactions > 4 else "New/recent chat"
     ctx_hdr = "DM Memory Analysis" if include_dm_secrets else "Group Context Analysis"
@@ -2546,7 +2601,7 @@ def save_conv_chain(prev_text: str, reply_text: str, next_followup: str) -> None
     key = normalize_hinglish(f"{prev_text} {reply_text}" if reply_text else prev_text)[:70]
     if not key:
         return
-    if len(_conv_chains_cache) > 300 and key not in _conv_chains_cache:
+    if len(_conv_chains_cache) > 1200 and key not in _conv_chains_cache:
         try:
             _conv_chains_cache.pop(next(iter(_conv_chains_cache)), None)
         except Exception:
@@ -2661,7 +2716,7 @@ async def learn_user_from_group_message(
     Passively update cross-chat user profile (facts, topics, group_notes, mood, name)
     across ALL group chats (throttled per user) so Anshika remembers users across Groups & DM.
     """
-    if not user_id or not text or len(text.split()) < 3:
+    if not user_id or not text or len(text.split()) < 2 or _FILLER_LINE_RE.match(text.strip()):
         return
     ckey = _scoped_key(user_id, bot_id)
     now = time.time()
@@ -2682,6 +2737,65 @@ async def learn_user_from_group_message(
         bot_id=bot_id,
         is_group=True,
     )
+
+
+async def save_group_interaction_memory(
+    user_id: int,
+    user_text: str,
+    bot_reply: str,
+    *,
+    user_name: str = "",
+    username: str = "",
+    chat_id: Optional[int] = None,
+    group_title: str = "",
+    bot_id: Optional[Any] = None,
+) -> None:
+    """
+    Record an active group exchange with a user so when they later DM Anshika,
+    she immediately recalls talking with them in that group (without polluting DM logs).
+    """
+    if not user_id or not user_text:
+        return
+    mem = await update_vivid_user_memory(
+        user_id,
+        "user",
+        user_text,
+        user_name=user_name,
+        username=username,
+        bot_id=bot_id,
+        is_group=True,
+    )
+    if not mem:
+        return
+    now_t = time.time()
+    clean_u = " ".join(str(user_text).split())[:90]
+    clean_b = " ".join(str(bot_reply or "").split())[:90]
+    title_clean = " ".join(str(group_title or "group").split())[:42] or "group"
+    mem["last_group_chat"] = {
+        "chat_id": chat_id,
+        "title": title_clean,
+        "user_msg": clean_u,
+        "bot_reply": clean_b,
+        "ts": now_t,
+    }
+    gn = list(mem.get("group_notes") or [])
+    summary_note = f"[{title_clean}] {clean_u[:60]} -> {clean_b[:55]}".strip()
+    if summary_note and summary_note not in gn:
+        gn.append(summary_note[:100])
+    mem["group_notes"] = gn[-4:]
+    ckey = _scoped_key(user_id, bot_id)
+    _user_vivid_memory[ckey] = mem
+    try:
+        await user_vivid_memory_db.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {"$set": {
+                "last_group_chat": mem["last_group_chat"],
+                "group_notes": mem["group_notes"],
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
 
 
 async def record_group_observation(
@@ -2895,13 +3009,14 @@ async def offload_ram_to_telegram(
             "topics": v.get("topics", []),
             "facts": v.get("facts", []),
             "group_notes": v.get("group_notes", []),
+            "last_group_chat": v.get("last_group_chat"),
             "engagement_score": v.get("engagement_score", 0),
             "relationship_stage": v.get("relationship_stage", "new"),
             "diary_card": v.get("diary_card", ""),
             "interactions": v.get("interactions", 1),
             "last_seen": v.get("last_seen", 0),
         }
-        for ckey, v in list(_user_vivid_memory.items())[:600]
+        for ckey, v in list(_user_vivid_memory.items())[:2000]
         if v.get("user_id")
     ]
 
@@ -3102,6 +3217,7 @@ async def get_profile_vibe_data(
     stage_labels = {
         "close_bestie": "💖 ᴄʟᴏsᴇ ʙᴇsᴛɪᴇ",
         "friendly": "🌸 ғʀɪᴇɴᴅʟʏ",
+        "acquaintance": "🙂 ᴀᴄǫᴜᴀɪɴᴛᴀɴᴄᴇ",
         "new": "✨ ɴᴇᴡ",
     }
     raw_topics = [str(t) for t in ((mem or {}).get("topics") or [])[:3] if t]
@@ -3192,9 +3308,47 @@ async def mark_caring_followup_sent(
 # ==============================================================================
 # API USAGE & DAILY QUOTA DASHBOARD (CREATOR METRICS)
 # ==============================================================================
-GROQ_DAILY_QUOTA = 1000      # 1,000 requests/day
-GEMINI_DAILY_QUOTA = 1500    # 1,500 requests/day
+GROQ_DAILY_QUOTA = 1000      # 1,000 requests/day per key
+GEMINI_DAILY_QUOTA = 1500    # 1,500 requests/day per key
+NVIDIA_DAILY_QUOTA = 1000    # 1,000 requests/day tracked quota
 MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+KEY_ALERT_THRESHOLDS = (80, 95)
+
+
+def mask_api_key(key: str) -> str:
+    """Return non-secret masked key label like 'gsk_0IsD..M9B8' for dashboards & owner alerts."""
+    k = str(key or "").strip()
+    if len(k) <= 10:
+        return (k[:3] + ".." + k[-2:]) if len(k) >= 5 else "***"
+    return f"{k[:7]}..{k[-4:]}"
+
+
+def get_key_usage_id(provider: str, key: str) -> str:
+    """One-way salted identifier for per-key quota storage (no raw secrets stored in DB)."""
+    digest = hashlib.sha256(f"nexichat_usage_v1:{provider}:{key}".encode("utf-8")).hexdigest()[:14]
+    return f"{provider}_{digest}"
+
+
+def _get_provider_keys(provider: str) -> List[str]:
+    """Read unique non-empty API keys configured for a given provider."""
+    import config
+    prov = provider.lower()
+    raw_items: List[Any] = []
+    if prov == "groq":
+        raw_items.extend(getattr(config, "GROQ_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "GROQ_API_KEY", None))
+    elif prov == "gemini":
+        raw_items.extend(getattr(config, "GEMINI_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "GEMINI_API_KEY", None))
+    elif prov == "nvidia":
+        raw_items.extend(getattr(config, "NVIDIA_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "NVIDIA_API_KEY", None))
+    seen: List[str] = []
+    for item in raw_items:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.append(s)
+    return seen
 
 
 def _get_today_utc() -> str:
@@ -3204,7 +3358,7 @@ def _get_today_utc() -> str:
 
 async def _ensure_daily_usage_loaded() -> str:
     """Load today's usage metrics from DB if RAM cache is empty or rolled over to a new UTC day."""
-    global _daily_api_usage, _notified_milestones, _last_usage_load_fail
+    global _daily_api_usage, _notified_milestones, _notified_key_alerts, _last_usage_load_fail
     today = _get_today_utc()
     if _daily_api_usage.get("date") == today:
         return today
@@ -3222,6 +3376,7 @@ async def _ensure_daily_usage_loaded() -> str:
             "waterfall_calls": 0,
             "db_fallback_calls": 0,
             "total_calls": 0,
+            "key_calls": {},
         }
         try:
             doc = await api_usage_db.find_one({"date": today})
@@ -3234,58 +3389,161 @@ async def _ensure_daily_usage_loaded() -> str:
                     "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
                     "db_fallback_calls": doc.get("db_fallback_calls", 0),
                     "total_calls": doc.get("total_calls", 0),
+                    "key_calls": dict(doc.get("key_calls") or {}),
                 }
                 _notified_milestones = set(doc.get("notified_milestones", []))
+                _notified_key_alerts = set(doc.get("notified_key_alerts", []))
             else:
                 _daily_api_usage = default_usage
                 _notified_milestones = set()
+                _notified_key_alerts = set()
             _last_usage_load_fail = 0.0
         except Exception:
-            if not _daily_api_usage:
-                _daily_api_usage = {k: v for k, v in default_usage.items() if k != "date"}
+            if not _daily_api_usage or _daily_api_usage.get("date") != today:
+                _daily_api_usage = dict(default_usage)
                 _notified_milestones = set()
+                _notified_key_alerts = set()
             _last_usage_load_fail = time.time()
         return today
 
 
-async def track_api_call(provider: str, success: bool = True, client: Optional[Any] = None):
-    """Record an API request in RAM and MongoDB daily quota tracker and check 10% milestones."""
+async def track_api_call(
+    provider: str,
+    success: bool = True,
+    client: Optional[Any] = None,
+    api_key: Optional[str] = None,
+):
+    """Record a provider & per-key API request in RAM and MongoDB and check 80% / milestone alerts."""
     global _daily_api_usage
     today = await _ensure_daily_usage_loaded()
 
     provider_lower = provider.lower()
+    prov_norm = "waterfall"
     field = "waterfall_calls"
     if "groq" in provider_lower:
         field = "groq_calls"
+        prov_norm = "groq"
     elif "gemini" in provider_lower:
         field = "gemini_calls"
+        prov_norm = "gemini"
     elif "nvidia" in provider_lower:
         field = "nvidia_calls"
+        prov_norm = "nvidia"
     elif "waterfall" in provider_lower:
         field = "waterfall_calls"
+        prov_norm = "waterfall"
 
     _daily_api_usage[field] = _daily_api_usage.get(field, 0) + 1
     _daily_api_usage["total_calls"] = _daily_api_usage.get("total_calls", 0) + 1
+    key_calls = _daily_api_usage.setdefault("key_calls", {})
+    if api_key and prov_norm in ("groq", "gemini", "nvidia"):
+        k_uid = get_key_usage_id(prov_norm, api_key)
+        key_calls[k_uid] = int(key_calls.get(k_uid, 0)) + 1
 
     try:
+        update_doc: Dict[str, Any] = {
+            "$inc": {field: 1, "total_calls": 1},
+        }
+        if api_key and prov_norm in ("groq", "gemini", "nvidia"):
+            update_doc["$set"] = {"key_calls": dict(key_calls)}
         await api_usage_db.update_one(
             {"date": today},
-            {"$inc": {
-                field: 1,
-                "total_calls": 1
-            }},
-            upsert=True
+            update_doc,
+            upsert=True,
         )
     except Exception:
         pass
 
-    # Check 10% milestone notifications
+    # Check pool milestones & individual API key 80%/95% alerts
     await check_and_notify_api_milestones(client=client)
 
 
+def get_per_key_usage_breakdown() -> Dict[str, List[Dict[str, Any]]]:
+    """Return per-key daily used, quota, remaining, percentage, and live status for every configured key."""
+    key_calls = _daily_api_usage.get("key_calls") or {}
+    try:
+        from nexichat.modules.helpers.ai import is_key_cooling_down
+    except Exception:
+        is_key_cooling_down = lambda _k: False  # noqa: E731
+
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    specs = (
+        ("gemini", "Gemini", GEMINI_DAILY_QUOTA),
+        ("groq", "Groq", GROQ_DAILY_QUOTA),
+        ("nvidia", "NVIDIA", NVIDIA_DAILY_QUOTA),
+    )
+    for prov_key, label, daily_limit in specs:
+        entries: List[Dict[str, Any]] = []
+        for idx, raw_key in enumerate(_get_provider_keys(prov_key), start=1):
+            k_uid = get_key_usage_id(prov_key, raw_key)
+            used = int(key_calls.get(k_uid, 0) or 0)
+            left = max(0, daily_limit - used)
+            used_pct = round(min((used / float(daily_limit)) * 100.0, 100.0), 1)
+            left_pct = round(max(100.0 - used_pct, 0.0), 1)
+            entries.append({
+                "index": idx,
+                "provider": prov_key,
+                "provider_label": label,
+                "key_uid": k_uid,
+                "mask": mask_api_key(raw_key),
+                "used": used,
+                "limit": daily_limit,
+                "remaining": left,
+                "used_pct": used_pct,
+                "left_pct": left_pct,
+                "cooling": bool(is_key_cooling_down(raw_key)),
+            })
+        out[prov_key] = entries
+    return out
+
+
+async def notify_owner_key_threshold(
+    key_info: Dict[str, Any],
+    threshold: int,
+    stats: Dict[str, Any],
+    client: Optional[Any] = None,
+):
+    """Alert Owner immediately when any individual API key crosses 80% (or 95%) daily quota."""
+    import config
+    owner_id = getattr(config, "OWNER_ID", None)
+    if not owner_id:
+        return
+    try:
+        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        from nexichat import nexichat
+
+        bot_client = nexichat if (hasattr(nexichat, "is_connected") and nexichat.is_connected) else client
+        if not bot_client:
+            return
+
+        mode = await get_chatbot_mode()
+        btn = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🤖 ᴀᴜᴛᴏ (ᴀᴘɪ + ᴅʙ)", callback_data="cb_mode_auto"),
+                InlineKeyboardButton("🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ", callback_data="cb_mode_database"),
+            ],
+            [
+                InlineKeyboardButton("🔄 ᴏᴘᴇɴ /ᴀᴘɪ sᴛᴀᴛs", callback_data="cb_refresh_api_usage"),
+                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
+            ],
+        ])
+        msg = (
+            f"🚨 **ᴀᴘɪ ᴋᴇʏ {threshold}% ᴅᴀɪʟʏ ᴜsᴀɢᴇ ᴀʟᴇʀᴛ!**\n\n"
+            f"• **ᴘʀᴏᴠɪᴅᴇʀ:** {key_info['provider_label']} Key `#{key_info['index']}` (`{key_info['mask']}`)\n"
+            f"• **ᴜsᴇᴅ ᴛᴏᴅᴀʏ:** `{key_info['used']}` / `{key_info['limit']}` (`{key_info['used_pct']}%`)\n"
+            f"• **ʀᴇᴍᴀɪɴɪɴɢ:** `{key_info['remaining']}` requests (`{key_info['left_pct']}% left`)\n"
+            f"• **ᴘᴏᴏʟ ɢᴇᴍɪɴɪ:** `{stats.get('gemini_calls', 0)}/{stats.get('gemini_quota', 0)}` | **ɢʀᴏǫ:** `{stats.get('groq_calls', 0)}/{stats.get('groq_quota', 0)}`\n"
+            f"• **ᴀᴄᴛɪᴠᴇ ᴍᴏᴅᴇ:** `{mode.upper()}`\n\n"
+            f"ℹ️ __Ye key apne daily quota ke {threshold}% par pahunch chuki hai!__"
+        )
+        await safe_send_message(bot_client, int(owner_id), msg, reply_markup=btn, silent_errors=True)
+    except Exception:
+        pass
+
+
 async def check_and_notify_api_milestones(client: Optional[Any] = None):
-    """Check if total daily API quota usage crossed any 10% milestone and alert owner."""
-    global _notified_milestones
+    """Check pool 10% milestones AND per-key 80%/95% daily usage alerts."""
+    global _notified_milestones, _notified_key_alerts
     today = _get_today_utc()
     stats = await get_api_usage_stats()
     groq_pct = stats.get("groq_used_pct", 0.0)
@@ -3299,11 +3557,34 @@ async def check_and_notify_api_milestones(client: Optional[Any] = None):
                 await api_usage_db.update_one(
                     {"date": today},
                     {"$addToSet": {"notified_milestones": m}},
-                    upsert=True
+                    upsert=True,
                 )
             except Exception:
                 pass
             track_task(notify_owner_milestone(m, stats, client), name=f"milestone_{m}")
+
+    # Per-key 80% & 95% daily threshold alerts
+    per_key = get_per_key_usage_breakdown()
+    for prov_entries in per_key.values():
+        for kinfo in prov_entries:
+            u_pct = float(kinfo.get("used_pct") or 0.0)
+            k_uid = kinfo.get("key_uid") or ""
+            for thresh in KEY_ALERT_THRESHOLDS:
+                alert_token = f"{k_uid}:{thresh}"
+                if u_pct >= float(thresh) and alert_token not in _notified_key_alerts:
+                    _notified_key_alerts.add(alert_token)
+                    try:
+                        await api_usage_db.update_one(
+                            {"date": today},
+                            {"$addToSet": {"notified_key_alerts": alert_token}},
+                            upsert=True,
+                        )
+                    except Exception:
+                        pass
+                    track_task(
+                        notify_owner_key_threshold(kinfo, thresh, stats, client),
+                        name=f"key_alert_{k_uid}_{thresh}",
+                    )
 
 
 async def notify_owner_milestone(milestone: int, stats: Dict[str, Any], client: Optional[Any] = None):
@@ -3574,43 +3855,69 @@ def _ping_waterfall() -> tuple:
         return False, 0
 
 
+async def ping_mongodb_health() -> Tuple[Any, int]:
+    """
+    Truthful, resilient MongoDB Atlas health check:
+    - Returns ('in_memory', 0) when using InMemoryDatabase (never fakes Atlas online).
+    - Tries Motor async admin/db ping with 4.5s timeout first, then sync mongodb/mongo fallbacks.
+    """
+    try:
+        from nexichat import db, mongodb
+    except Exception:
+        return False, 0
+
+    try:
+        import nexichat as _nx
+        mongo_cli = getattr(_nx, "mongo", None)
+    except Exception:
+        mongo_cli = None
+
+    if getattr(db, "is_in_memory", False):
+        return "in_memory", 0
+
+    try:
+        admin_db = getattr(getattr(db, "client", None), "admin", None)
+        if admin_db is not None and hasattr(admin_db, "command"):
+            t0 = time.perf_counter()
+            await asyncio.wait_for(admin_db.command("ping"), timeout=4.5)
+            return True, round((time.perf_counter() - t0) * 1000)
+        if hasattr(db, "command"):
+            t0 = time.perf_counter()
+            res = db.command("ping")
+            if hasattr(res, "__await__"):
+                await asyncio.wait_for(res, timeout=4.5)
+            return True, round((time.perf_counter() - t0) * 1000)
+    except Exception as e:
+        logger.debug(f"Async MongoDB ping failed cleanly, trying sync fallback: {e}")
+
+    for sync_target in (mongo_cli.admin if getattr(mongo_cli, "admin", None) is not None else None, mongodb):
+        if sync_target is not None and not getattr(sync_target, "is_in_memory", False) and hasattr(sync_target, "command"):
+            try:
+                t0 = time.perf_counter()
+                await asyncio.wait_for(asyncio.to_thread(sync_target.command, "ping"), timeout=4.5)
+                return True, round((time.perf_counter() - t0) * 1000)
+            except Exception as e:
+                logger.debug(f"Sync MongoDB ping notice: {e}")
+
+    return False, 0
+
+
 async def check_live_ai_apis() -> Dict[str, Any]:
     """
     Perform ultra-fast, concurrent real-time health and latency pings across all configured AI providers.
     Uses asyncio.to_thread and asyncio.gather for non-blocking execution.
     """
     import config
-    import time
 
-    groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
-    groq_keys = [k for k in groq_keys if k]
-
-    gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
-    gemini_keys = [k for k in gemini_keys if k]
+    groq_keys = _get_provider_keys("groq")
+    gemini_keys = _get_provider_keys("gemini")
 
     groq_tasks = [asyncio.to_thread(_ping_groq_key, k) for k in groq_keys]
     gemini_tasks = [asyncio.to_thread(_ping_gemini_key, k) for k in gemini_keys]
     waterfall_task = asyncio.to_thread(_ping_waterfall)
 
     # Honest MongoDB ping (never fake online when using In-Memory DB or unreachable)
-    async def _ping_mongo():
-        try:
-            from nexichat import db, mongodb
-            if getattr(db, "is_in_memory", False):
-                return "in_memory", 0
-            if hasattr(db, "command"):
-                t0 = time.perf_counter()
-                await asyncio.wait_for(db.command("ping"), timeout=2.0)
-                return True, round((time.perf_counter() - t0) * 1000)
-            if hasattr(mongodb, "command"):
-                t0 = time.perf_counter()
-                await asyncio.to_thread(mongodb.command, "ping")
-                return True, round((time.perf_counter() - t0) * 1000)
-        except Exception:
-            pass
-        return False, 0
-
-    mongo_task = _ping_mongo()
+    mongo_task = ping_mongodb_health()
 
     all_tasks = [
         asyncio.gather(*groq_tasks) if groq_tasks else asyncio.sleep(0, result=[]),
@@ -3741,7 +4048,25 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
             groq_hint = f" (min req rem: `{int(slot_health['groq_min_req_rem'])}`)"
         groq_slots_line = f"\n  • Model Slots Ready: `{slot_health['groq_ready_slots']} / {slot_health['groq_total_slots']}`{groq_hint}"
 
-    return (
+    # Per-key daily usage & remaining breakdown
+    per_key = get_per_key_usage_breakdown()
+    per_key_sections: List[str] = []
+    for prov_k, title_lbl in (("gemini", "Gemini Keys"), ("groq", "Groq Keys"), ("nvidia", "NVIDIA Keys")):
+        items = per_key.get(prov_k) or []
+        if not items:
+            continue
+        lines = [f"🔑 **{title_lbl}:**"]
+        for it in items[:12]:
+            st_em = "❄️" if it["cooling"] else ("⚠️" if it["used_pct"] >= 80.0 else "🟢")
+            lines.append(
+                f"  {st_em} `#{it['index']} {it['mask']}`: `{it['used']}/{it['limit']}` (`{it['remaining']}` left • `{it['used_pct']}%`)"
+            )
+        if len(items) > 12:
+            lines.append(f"  _...and {len(items) - 12} more keys_")
+        per_key_sections.append("\n".join(lines))
+    per_key_block = ("\n\n" + "\n".join(per_key_sections)) if per_key_sections else ""
+
+    text_out = (
         f"📊 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ & ʜᴇᴀʟᴛʜ**\n\n"
         f"👑 **ᴄʀᴇᴀᴛᴏʀ:** ᴀᴍʀɪᴛ ʀᴀᴊ (@Villanns)\n"
         f"📅 **ᴅᴀᴛᴇ (ᴜᴛᴄ):** `{stats['date']}`\n"
@@ -3751,12 +4076,12 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"✦ **ɢᴏᴏɢʟᴇ ɢᴇᴍɪɴɪ ᴀɪ:** (ᴍᴜʟᴛɪ-ᴋᴇʏ ʙᴀʟᴀɴᴄᴇᴅ)\n"
         f"  • Live Status: {gemini_status}\n"
         f"  • Active Pool: {gemini_pool}{gem_slots_line}\n"
-        f"  • Used Today: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` requests\n"
+        f"  • Used Today: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` requests (`{max(0, stats['gemini_quota'] - stats['gemini_calls'])}` left)\n"
         f"  • Quota: `{stats['gemini_used_pct']}%` used  |  `{stats['gemini_left_pct']}%` left\n\n"
         f"✦ **ɢʀᴏǫ ᴀɪ ᴇɴɢɪɴᴇ:** (ʟʟᴀᴍᴀ / ǫᴡᴇɴ ʟᴘᴜ ⚡)\n"
         f"  • Live Status: {groq_status}\n"
         f"  • Active Pool: {groq_pool}{groq_slots_line}\n"
-        f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests\n"
+        f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests (`{max(0, stats['groq_quota'] - stats['groq_calls'])}` left)\n"
         f"  • Quota: `{stats['groq_used_pct']}%` used  |  `{stats['groq_left_pct']}%` left\n\n"
         f"✦ **ɴᴠɪᴅɪᴀ ɴɪᴍ ᴀɪ:** {nvidia_info.get('status', '⚪ sᴛᴀɴᴅʙʏ')} (`{stats['nvidia_calls']}` requests)\n"
         f"✦ **ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ ᴀɪ:** {waterfall_info.get('status', '🔴 ᴏғғʟɪɴᴇ')} (`{stats['waterfall_calls']}` requests)\n"
@@ -3765,7 +4090,11 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"  • MongoDB Atlas: {mongo_status}\n"
         f"  • Telegram Cloud: {tg_status}\n"
         f"  • DB Fallback Triggers: `{stats['db_fallback_calls']}`"
+        f"{per_key_block}"
     )
+    if len(text_out) > 3950:
+        text_out = text_out[:3900].rstrip() + "\n_...(list trimmed cleanly for Telegram limit)_"
+    return text_out
 
 
 async def format_mode_dashboard():

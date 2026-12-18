@@ -198,34 +198,9 @@ def get_sentinel_keyboard() -> InlineKeyboardMarkup:
 
 
 async def get_mongodb_stats() -> Dict[str, Any]:
-    """Retrieve actual storage stats and live ping latency from MongoDB database (truthful)."""
-    try:
-        from nexichat import db, mongodb
-        if getattr(db, "is_in_memory", False):
-            return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "in_memory"}
-        if hasattr(db, "command"):
-            t0 = time.perf_counter()
-            res = db.command("ping")
-            if hasattr(res, "__await__"):
-                await asyncio.wait_for(res, timeout=2.0)
-            ping_ms = round((time.perf_counter() - t0) * 1000)
-            stats_coro = db.command("dbstats")
-            stats = await asyncio.wait_for(stats_coro, timeout=2.0) if hasattr(stats_coro, "__await__") else stats_coro
-            data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
-            objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
-        elif hasattr(mongodb, "command"):
-            loop = asyncio.get_running_loop()
-            t0 = time.perf_counter()
-            await loop.run_in_executor(None, lambda: mongodb.command("ping"))
-            ping_ms = round((time.perf_counter() - t0) * 1000)
-            stats = await loop.run_in_executor(None, lambda: mongodb.command("dbstats"))
-            data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
-            objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
-    except Exception:
-        pass
-    return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
+    """Delegate MongoDB health & stats check to shared core sentinel helper."""
+    from nexichat.modules.sentinel import get_mongodb_stats as _shared_mongo_stats
+    return await _shared_mongo_stats()
 
 
 async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str, Any]:

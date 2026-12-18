@@ -163,14 +163,11 @@ async def cb_handler(client: Client, query: CallbackQuery):
     elif data in ["cb_enable_chatbot", "cb_disable_chatbot"]:
         chat_id = query.message.chat.id
         if is_group_chat(query.message.chat):
-            user_id = query.from_user.id if query.from_user else 0
-            if user_id not in SUDOERS and user_id != int(OWNER_ID):
-                try:
-                    member = await client.get_chat_member(chat_id, user_id)
-                    if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                        return await _safe_answer(query, "❌ Only admins can toggle chatbot settings!", show_alert=True)
-                except Exception:
-                    return await _safe_answer(query, "❌ Admin verification failed.", show_alert=True)
+            from nexichat.core.tg_compat import is_callback_admin_cached
+            if not await is_callback_admin_cached(
+                client, query, sudoers=SUDOERS, owner_id=OWNER_ID, ttl_s=120.0
+            ):
+                return await _safe_answer(query, "❌ Only admins can toggle chatbot settings!", show_alert=True)
 
         is_en = (data == "cb_enable_chatbot")
         await set_chatbot_enabled(chat_id, is_en)

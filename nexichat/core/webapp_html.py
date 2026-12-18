@@ -587,15 +587,21 @@ WEBAPP_HTML = """<!DOCTYPE html>
         appendMessage(parts[0] || String(replyText || ''), 'anshika');
         return;
       }
-      appendMessage(parts[0], 'anshika');
-      const rest = parts.slice(1).join(' ');
-      if (rest) {
-        typingIndicator.classList.add('active');
-        setTimeout(() => {
-          typingIndicator.classList.remove('active');
-          appendMessage(rest, 'anshika');
-        }, 450);
-      }
+      let idx = 0;
+      const pushNext = () => {
+        appendMessage(parts[idx], 'anshika');
+        idx += 1;
+        if (idx < parts.length) {
+          typingIndicator.classList.add('active');
+          scrollToBottom();
+          const delayMs = Math.min(1200, Math.max(420, parts[idx].length * 24));
+          setTimeout(() => {
+            typingIndicator.classList.remove('active');
+            pushNext();
+          }, delayMs);
+        }
+      };
+      pushNext();
     }
 
     function escapeHtml(string) {
@@ -652,7 +658,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         typingIndicator.classList.remove('active');
 
         if (!response.ok) {
-          const errMsg = (data && data.reply) || "thoda ruk jao yaar network busy lag raha 🌸";
+          const errMsg = (data && (data.reply || data.error)) || "thoda ruk jao yaar network busy lag raha 🌸";
           appendAnshikaReply(errMsg);
         } else if (data && data.reply) {
           appendAnshikaReply(data.reply);

@@ -27,6 +27,7 @@ import threading
 import json
 import urllib.parse
 import urllib.request
+from typing import Any, Tuple
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response
 from nexichat.core.webapp_html import WEBAPP_HTML
@@ -84,9 +85,9 @@ def webapp():
     import config
     try:
         from nexichat import nexichat
-        bot_uname = clean_handle(getattr(nexichat, "username", None), "Reactions_rebot")
+        bot_uname = clean_handle(getattr(nexichat, "username", None), "anishikabot")
     except Exception:
-        bot_uname = "Reactions_rebot"
+        bot_uname = "anishikabot"
 
     support_grp = clean_handle(getattr(config, "SUPPORT_GRP", None), "amrit_feel")
     update_chnl = clean_handle(getattr(config, "UPDATE_CHNL", None), "privatethink")
@@ -114,6 +115,37 @@ def info():
     })
 
 
+def _resolve_webapp_rate_key(req: Any, user_id: Any = None) -> str:
+    """Resolve per-user or real-client X-Forwarded-For key so Koyeb proxy users stay isolated."""
+    if user_id:
+        return f"tg:{user_id}"
+    headers = getattr(req, "headers", None) or {}
+    fwd_for = str(headers.get("X-Forwarded-For") or "").split(",")[0].strip() if hasattr(headers, "get") else ""
+    real_ip = fwd_for or (str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else "") or (getattr(req, "remote_addr", None) or "unknown")
+    return f"ip:{real_ip}"
+
+
+def _check_chat_rate_limit(req: Any, user_id: Any = None, *, limit: int = 20, window_s: float = 60.0) -> Tuple[bool, str]:
+    """Thread-safe per-user / per-real-IP sliding window check for /api/chat."""
+    rate_key = _resolve_webapp_rate_key(req, user_id)
+    now = time.time()
+    with _rate_limit_lock:
+        recent = [ts for ts in _chat_rate_limits.get(rate_key, []) if (now - ts) < window_s]
+        if len(recent) >= limit:
+            return True, rate_key
+        recent.append(now)
+        _chat_rate_limits[rate_key] = recent
+        if len(_chat_rate_limits) > 500:
+            cutoff = now - window_s
+            stale = [ip for ip, times in _chat_rate_limits.items() if not any(t > cutoff for t in times)]
+            for ip in stale:
+                _chat_rate_limits.pop(ip, None)
+            if len(_chat_rate_limits) > 500:
+                oldest_ip = next(iter(_chat_rate_limits))
+                _chat_rate_limits.pop(oldest_ip, None)
+    return False, rate_key
+
+
 @app.route("/api/chat", methods=["POST", "OPTIONS"])
 def api_chat():
     """Live AI Chat endpoint for the Telegram WebApp."""
@@ -124,31 +156,11 @@ def api_chat():
         resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
         return resp
 
-    # Thread-safe per-IP rate limiting (max 20 requests per 60 seconds)
-    client_ip = request.remote_addr or "unknown"
-    now = time.time()
-    with _rate_limit_lock:
-        recent = [ts for ts in _chat_rate_limits.get(client_ip, []) if now - ts < 60]
-        if len(recent) >= 20:
-            resp = jsonify({"error": "Rate limit exceeded. Please wait a minute."})
-            resp.headers["Access-Control-Allow-Origin"] = "*"
-            return resp, 429
-        recent.append(now)
-        _chat_rate_limits[client_ip] = recent
-        if len(_chat_rate_limits) > 500:
-            cutoff = now - 60
-            stale = [ip for ip, times in _chat_rate_limits.items() if not any(t > cutoff for t in times)]
-            for ip in stale:
-                _chat_rate_limits.pop(ip, None)
-            if len(_chat_rate_limits) > 500:
-                oldest_ip = next(iter(_chat_rate_limits))
-                _chat_rate_limits.pop(oldest_ip, None)
-
+    # Parse JSON & verify Telegram WebApp identity BEFORE rate-limiting so Koyeb proxy users don't share one bucket
     data = request.get_json(silent=True) or {}
     msg = str(data.get("message", "")).strip()[:500]
     user_name = str(data.get("user_name") or "Friend").strip()[:60] or "Friend"
 
-    # Prevent unauthenticated HTTP callers from reading/poisoning arbitrary Telegram DM memory
     import config
     init_data = str(data.get("init_data") or "")
     bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
@@ -156,6 +168,16 @@ def api_chat():
     user_id = verified_uid if verified_uid else None
     if verified_name:
         user_name = verified_name
+
+    # Thread-safe per-user / per-real-IP rate limiting (max 20 requests per 60 seconds)
+    is_limited, _rate_key = _check_chat_rate_limit(request, user_id, limit=20, window_s=60.0)
+    if is_limited:
+        resp = jsonify({
+            "error": "Rate limit exceeded. Please wait a minute.",
+            "reply": "thoda aaram se bhejo na ek min ruk jao 😅",
+        })
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp, 429
 
     if not msg:
         resp = jsonify({"error": "Empty message"})
@@ -193,6 +215,13 @@ def api_chat():
                 future = executor.submit(_get_reply)
                 reply = future.result(timeout=25)
 
+        if reply == "":
+            resp = jsonify({
+                "error": "Strict API mode active: external AI quotas currently exhausted.",
+                "reply": "abhi thoda busy hu thodi der baad text karo na 🌸",
+            })
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+            return resp, 503
         resp = jsonify({"reply": reply})
         resp.headers["Access-Control-Allow-Origin"] = "*"
         return resp

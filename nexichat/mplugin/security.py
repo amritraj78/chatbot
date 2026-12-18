@@ -120,12 +120,11 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
     bot_id = getattr(bot_me, "id", None)
 
     if not await is_owner(bot_id, user_id):
-        try:
-            member = await client.get_chat_member(chat_id, user_id)
-            if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return await query.answer("❌ Only administrators can modify security shield!", show_alert=True)
-        except Exception:
-            return await query.answer("❌ Verification failed.", show_alert=True)
+        from nexichat.core.tg_compat import is_callback_admin_cached
+        if not await is_callback_admin_cached(
+            client, query, owner_id=0, owner_check=is_owner, ttl_s=120.0
+        ):
+            return await query.answer("❌ Only administrators can modify security shield!", show_alert=True)
 
     action = query.data.split("_")[2]
     if action == "antilink":

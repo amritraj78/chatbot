@@ -51,6 +51,7 @@ from nexichat.database.chatbot import (
     get_dm_history,
     clear_dm_history,
     update_vivid_user_memory,
+    save_group_interaction_memory,
     format_vivid_user_context,
     get_vivid_user_memory,
     clear_vivid_user_memory,
@@ -726,16 +727,26 @@ def get_base_system_prompt(
     lang: str = "hinglish",
     rel_stage: str = "new",
 ) -> str:
-    """Build complete character prompt with real-time Indian date, circadian energy, vibe mirroring & memory context."""
+    """Build complete character prompt with real-time Indian date, circadian energy, trust boundaries & memory context."""
     prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{get_current_indian_context()}"
     if lang == "english":
         prompt += "\nVIBE MIRROR: The user is texting in relaxed casual English — reply naturally in short casual lowercase English to match them."
     elif lang == "hindi":
         prompt += "\nVIBE MIRROR: Reply gently in natural Hindi matching their tone."
     if rel_stage == "close_bestie":
-        prompt += "\nRELATIONSHIP CLOSENESS (CLOSE BESTIE): You know this friend very well! Be extra warm, playfully teasing, and you may mix natural friendly 'tum'/'ap' casually."
+        prompt += "\nRELATIONSHIP CLOSENESS (CLOSE BESTIE): You know this friend very well! Be extra warm, playfully teasing, and you may mix natural friendly 'tum'/'ap' casually. Never leak exact house address or phone number."
     elif rel_stage == "friendly":
         prompt += "\nRELATIONSHIP CLOSENESS (FRIENDLY): Warm casual friend tone with remembered continuity."
+    elif rel_stage == "acquaintance":
+        prompt += "\nTRUST LEVEL (ACQUAINTANCE): You talked lightly before but real trust is still building. Be polite and friendly, keep exact town (Chamoli), school/class, address, or socials private."
+    else:
+        prompt += (
+            "\nTRUST & STRANGER GUARD (CRITICAL — NEW CHAT): You do NOT know this person yet! "
+            "Behave like a genuine, slightly shy/cautious Indian girl talking to a stranger for the first time: "
+            "keep replies short, polite, selective, and NEVER overly eager or too open. "
+            "NEVER blurt out your town (Chamoli), Class 12/school, address, phone number, Instagram, or daily whereabouts yet. "
+            "If they ask where you stay, your address, school, or socials, politely deflect ('pehle jaan pehchan toh ho', 'itni jaldi personal details nhi batati')."
+        )
     if vivid_context:
         prompt += f"\n\n{vivid_context}"
     return prompt
@@ -1252,8 +1263,56 @@ def _generate_smart_offline_reply(
     mood_arc = list(vivid_mem.get("mood_arc") or []) if vivid_mem else []
     last_seen = float(vivid_mem.get("last_seen", 0.0) or 0.0) if vivid_mem else 0.0
 
-    # 0. Personal memory recall in offline mode ('mera naam kya hai', 'bhool gayi kya', 'kya bataya tha')
+    # 0. Trust & Privacy Boundaries + Group->DM + Personal Memory Recall in offline/DB mode
+    rel_stage = get_relationship_stage(vivid_mem) if vivid_mem else "new"
+    is_trusted_stage = rel_stage in ("friendly", "close_bestie")
+
+    if re.search(r"\b(exact\s+address|home\s+address|ghar\s+ka\s+(?:address|pata)|full\s+address|pincode|pin\s+code|live\s+location|bhej\s+location|phone\s+no|mobile\s+number|whatsapp\s+no)\b", norm_text):
+        return _pick_unseen_candidate(
+            [
+                "arey ghar ka exact address ya number online kisi ko nhi deti samjha karo",
+                "itni personal details jaise address ya number nhi batati main sorry",
+                "nahi yrr address aur number private rakhti hu normal baat karo na",
+            ],
+            exclude_replies,
+        )
+
+    if vivid_mem and not is_trusted_stage:
+        if re.search(r"\b(kahan\s+rehti|kaha\s+rehti|kahan\s+se\s+ho|kaha\s+se\s+ho|ghar\s+kahan|ghar\s+kaha|where\s+do\s+you\s+live|hometown|city|shehar|address)\b", norm_text):
+            if rel_stage == "acquaintance":
+                return _pick_unseen_candidate(
+                    [
+                        "bas uttarakhand side se hu || exact jagah nhi batati abhi",
+                        "pahadon side se hu ap batao kahan se ho",
+                    ],
+                    exclude_replies,
+                )
+            return _pick_unseen_candidate(
+                [
+                    "arey abhi toh baat shuru hui hai itni jaldi personal details thodi batati hu",
+                    "pehle thoda jaan pehchan toh ho fir bataungi kahan se hu",
+                    "itni jaldi ghar ya shehar nhi batati kisi unknown ko",
+                ],
+                exclude_replies,
+            )
+        if re.search(r"\b(which\s+class|konsi\s+class|kaunsi\s+class|which\s+school|kahan\s+padhti|age|umar|kitne\s+saal)\b", norm_text):
+            return _pick_unseen_candidate(
+                [
+                    "bas padhai chal rahi hai abhi || itni personal details kyu puch rahe",
+                    "abhi naya hi jaan pehchan hai baad me bataungi sab",
+                ],
+                exclude_replies,
+            )
+
+    last_group = vivid_mem.get("last_group_chat") if isinstance(vivid_mem, dict) else None
     if vivid_mem:
+        if isinstance(last_group, dict) and (last_group.get("user_msg") or last_group.get("title")):
+            g_title = str(last_group.get("title") or "group").strip()
+            g_msg_snip = str(last_group.get("user_msg") or "").strip()[:36]
+            if re.search(r"\b(pehc?h?ana|yaad\s+hu|group|pata\s+hai\s+main\s+kaun|jaanti\s+ho)\b", norm_text):
+                if g_msg_snip:
+                    return f"haan {mem_name if mem_name != 'Friend' else ''} group '{g_title}' me baat hui thi na || '{g_msg_snip}' wali baat yaad hai"
+                return f"haan {mem_name if mem_name != 'Friend' else ''} group '{g_title}' me baat kiye the na pehle"
         if re.search(r"\b(mera\s+naam\s+kya|my\s+name|naam\s+batao?|pehc?h?ana|jaanti\s+ho)\b", norm_text):
             if mem_name and mem_name.lower() != "friend":
                 if mem_topics:
@@ -1268,6 +1327,11 @@ def _generate_smart_offline_reply(
         is_casual_hi = bool(re.match(r"^(hello|hi|hey|heyy|helo|hii+|namaste|good\s+morning|good\s+evening)$", norm_text))
         if len(mood_arc) >= 2 and "sad" in str(mood_arc[-2]).lower() and "sad" not in str(mood_arc[-1]).lower() and is_casual_hi:
             return f"hii {mem_name if mem_name != 'Friend' else ''} ab pehle se better feel ho raha hai na apko".strip()
+        if isinstance(last_group, dict) and last_group.get("ts") and is_casual_hi:
+            g_age_h = (_time.time() - float(last_group.get("ts") or 0.0)) / 3600.0
+            if 0.0 <= g_age_h <= 12.0 and not is_trusted_stage:
+                g_title = str(last_group.get("title") or "group").strip()
+                return f"hii {mem_name if mem_name != 'Friend' else ''} group '{g_title}' me abhi baat hui thi na || bolo kya kaam tha".strip()
         if last_seen > 0:
             gap_hrs = (_time.time() - last_seen) / 3600.0
             if gap_hrs >= 2.0 and is_casual_hi:
@@ -1275,7 +1339,7 @@ def _generate_smart_offline_reply(
                 excuse = random.choice([
                     "arey phone silent tha abhi dekha",
                     "sorry thodi busy thi abhi free huyi",
-                    "arey class ka kaam kar rahi thi",
+                    "arey kaam me busy thi abhi dekha",
                 ])
                 if topic_hint == "studies":
                     return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} padhai kaisi chal rahi ab".strip()
@@ -1359,10 +1423,10 @@ def _generate_smart_offline_reply(
             "mic thoda ajeeb chal raha hai abhi text me hi chat karte hain",
         ], exclude_replies)
     if re.search(r"\b(kya\s+kar\s+rah[ei]+|kya\s+chal\s+raha|abhi\s+kya\s+kar|wyd|what\s+are\s+you\s+doing)\b", norm_text):
-        return _pick_unseen_candidate([
-            f"bas abhi {life['activity']}",
-            f"yahi Chamoli me {life['weather']} ke beech {life['activity']}",
-        ], exclude_replies)
+        act_opts = [f"bas abhi {life['activity']}", "bas phone chala rahi hu yahi room me"]
+        if is_trusted_stage:
+            act_opts.append(f"yahi Chamoli me {life['weather']} ke beech {life['activity']}")
+        return _pick_unseen_candidate(act_opts, exclude_replies)
 
     # 3. Match normalized Hinglish against Offline Natural Bank & Core Knowledge Base
     for pattern, responses in OFFLINE_NATURAL_BANK:
@@ -1381,10 +1445,12 @@ def _generate_smart_offline_reply(
     # 4. Offline WH-question intent & entity solver
     if len(words) >= 2:
         if re.search(r"\b(kahan\s+ho|kahan\s+gayi|kidhar\s+ho|where\s+are\s+you)\b", norm_text):
-            return _pick_unseen_candidate([
-                f"ghar pe apne room me hu || abhi {life['activity']}",
-                f"yahi Chamoli me ghar pe hu || {life['activity']}",
-            ], exclude_replies)
+            where_opts = [f"ghar pe apne room me hu || abhi {life['activity']}"]
+            if is_trusted_stage:
+                where_opts.append(f"yahi Chamoli me ghar pe hu || {life['activity']}")
+            else:
+                where_opts.append("ghar pe apne room me hi hu apna kaam kar rahi")
+            return _pick_unseen_candidate(where_opts, exclude_replies)
         if re.search(r"\b(kab\s+aaogi|kab\s+free|kab\s+mil|kis\s+time)\b", norm_text):
             return _pick_unseen_candidate([
                 "jab free hoti hu tab online aa jaati hu ap batao",
@@ -2078,6 +2144,8 @@ async def query_groq_api(
                                 allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                             )
                             if cleaned:
+                                if rate_limit_tracker is not None:
+                                    rate_limit_tracker["used_key"] = api_key
                                 return cleaned
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
@@ -2231,6 +2299,8 @@ async def query_gemini_api(
                                 allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                             )
                             if cleaned:
+                                if rate_limit_tracker is not None:
+                                    rate_limit_tracker["used_key"] = api_key
                                 return cleaned
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
@@ -2349,6 +2419,8 @@ async def query_nvidia_api(
                             allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                         )
                         if cleaned:
+                            if rate_limit_tracker is not None:
+                                rate_limit_tracker["used_key"] = api_key
                             return cleaned
             elif resp.status_code in [401, 402, 403]:
                 set_key_cooldown(api_key, 86400.0)
@@ -2417,6 +2489,10 @@ async def transcribe_voice_via_groq(
             if resp.status_code == 200:
                 txt = str((resp.json() or {}).get("text") or "").strip()
                 if len(txt) >= 2:
+                    try:
+                        await track_api_call("groq", success=True, api_key=api_key)
+                    except Exception:
+                        pass
                     return txt[:300]
             elif resp.status_code == 429:
                 cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=60.0)
@@ -2495,6 +2571,10 @@ async def react_to_image_via_gemini(
                                 allow_casual_tum=allow_casual_tum,
                             )
                             if cleaned:
+                                try:
+                                    await track_api_call("gemini", success=True, api_key=api_key)
+                                except Exception:
+                                    pass
                                 return cleaned
                 elif resp.status_code == 429:
                     cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
@@ -2743,6 +2823,10 @@ async def maybe_ai_distill_user_memory(
                 ),
             )
             if resp.status_code == 200:
+                try:
+                    await track_api_call("groq", success=True, api_key=g_key)
+                except Exception:
+                    pass
                 txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
                 if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
                     clean_note = " ".join(txt.split())[:115]
@@ -2770,6 +2854,10 @@ async def maybe_ai_distill_user_memory(
                 ),
             )
             if resp.status_code == 200:
+                try:
+                    await track_api_call("gemini", success=True, api_key=ak)
+                except Exception:
+                    pass
                 parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
                 txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
                 if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
@@ -3048,6 +3136,7 @@ async def generate_conversational_response(
     bot_id: Optional[Union[int, str]] = None,
     chat_id: Optional[int] = None,
     quoted_context: Optional[str] = None,
+    chat_title: Optional[str] = None,
 ) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
@@ -3128,6 +3217,26 @@ async def generate_conversational_response(
                         maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
                         name=f"ai_distill_{user_id}",
                     )
+            except Exception:
+                pass
+        elif user_id and is_group_turn:
+            try:
+                resolved_title = chat_title or ""
+                if not resolved_title and client and chat_id and hasattr(client, "get_chat"):
+                    try:
+                        c_obj = await client.get_chat(chat_id)
+                        resolved_title = getattr(c_obj, "title", "") or ""
+                    except Exception:
+                        resolved_title = ""
+                await save_group_interaction_memory(
+                    user_id,
+                    user_text,
+                    reply_str,
+                    user_name=user_name,
+                    chat_id=chat_id,
+                    group_title=resolved_title,
+                    bot_id=bot_id,
+                )
             except Exception:
                 pass
         return reply_str
@@ -3273,10 +3382,17 @@ async def generate_conversational_response(
             return await _finalize(random.choice(userbot_owner_replies))
 
         if re.search(r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|identity|what is your name)\b", cleaned):
-            userbot_id_replies = [
-                "mera naam Anshika hai Chamoli se hu ap batao",
-                "Anshika hu mai Uttarakhand se kaise ho ap",
-            ]
+            userbot_id_replies = (
+                [
+                    "mera naam Anshika hai Chamoli se hu ap batao",
+                    "Anshika hu mai Uttarakhand se kaise ho ap",
+                ]
+                if rel_stage in ("friendly", "close_bestie") or not user_id
+                else [
+                    "Anshika naam hai mera || ap kaun bol rahe",
+                    "main Anshika hu ap batao kya kaam tha",
+                ]
+            )
             return await _finalize(random.choice(userbot_id_replies))
 
         if re.search(r"\b(insta|instagram|snap|snapchat|social\s*media)\b", cleaned):
@@ -3287,32 +3403,35 @@ async def generate_conversational_response(
             return await _finalize(random.choice(userbot_social_replies))
 
     mode = await get_chatbot_mode()
+    is_strict_api = (mode == "api")
+    is_trusted_user = (rel_stage in ("friendly", "close_bestie")) or (user_id is None)
 
-    # 5. Fast deterministic path only on cold start or when DB-only mode is active
-    # (in active DM chats with Live AI available, let AI respond naturally in full context!)
-    if not is_question_mode:
+    # 5. Fast deterministic path ONLY in 'auto' / 'database' (NEVER bypass APIs in 'strict api' mode!)
+    if not is_question_mode and not is_strict_api:
         if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
             return await _finalize(random.choice([
                 "arey mera koi owner nhi hai khud ki marzi se chalti hu",
                 "koi owner ya malik nhi hai mera apni marzi se baat karti hu",
             ]))
         if (not has_active_chat or mode == "database") and re.search(r"\b(who are you|what is your name|identity)\b", cleaned):
-            return await _finalize("mera naam Anshika hai Chamoli se hu")
+            if is_trusted_user:
+                return await _finalize("mera naam Anshika hai Uttarakhand se hu")
+            return await _finalize("Anshika naam hai mera || pehle ap batao kaun ho")
         if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
             return await _finalize("support group ka link /help me mil jayega")
         if not has_active_chat and not vivid_mem and re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
             return await _finalize(random.choice([
-                "hii kaise ho ap",
-                "heyy bolo kya haal hai",
-                "hello sab badhiya na",
-                "hii kya chal raha hai",
+                "hii bolo kya kaam tha",
+                "heyy kya haal hai",
+                "hello sab theek na",
+                "hii kaun bol rahe",
             ]))
         # Zero-Burn API Shield: serve verified high-priority DB replies on routine greetings & confirmed phrases cleanly
-        _is_ctx_sensitive = bool(re.search(r"\b(kyu|kyun|kaise|kahan|kab|kaun|kya\s+bol|ai\s+ho|bot\s+ho|owner|what|why|who|iska|uska)\b", cleaned))
+        _is_ctx_sensitive = bool(re.search(r"\b(kyu|kyun|kaise|kahan|kaha|kab|kaun|kya\s+bol|ai\s+ho|bot\s+ho|owner|what|why|who|iska|uska|address|ghar|school|class|insta|number|pehc?h?ana|yaad|group)\b", cleaned))
         _is_routine_ping = bool(re.match(
             r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|chai\s+pe(?:e|li|ya)|"
             r"kkrh|kya\s+kar\s+rah[ei]\s+ho|kya\s+kar\s+rhi(?:\s+ho)?|so\s+rah[ei]\s+ho|jag\s+rah[ei]\s+ho|"
-            r"aur\s+batao|sab\s+theek(?:\s+hai)?|bore\s+ho\s+rah[aei]|neend\s+aa\s+rah[ei]|kahan\s+se\s+ho|"
+            r"aur\s+batao|sab\s+theek(?:\s+hai)?|bore\s+ho\s+rah[aei]|neend\s+aa\s+rah[ei]|"
             r"good\s+(?:morning|afternoon|evening|night)|subh\s+ratri|gn|gm|ga|ge|bye+|byee+|tata)$",
             cleaned,
         ))
@@ -3333,17 +3452,25 @@ async def generate_conversational_response(
             except Exception:
                 pass
 
-    # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
+    # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + Telegram Cloud immediately!
     if mode == "database":
         await track_db_fallback_call()
         cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
+        # In stranger/new stages, check contextual trust-guarded offline brain BEFORE raw DB snippets so personal guards work
+        if not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned):
+            smart_early = _generate_smart_offline_reply(
+                cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+            )
+            if smart_early:
+                return await _finalize(smart_early)
+
         try:
             learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if not learned:
-                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies)
+                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
@@ -3359,7 +3486,7 @@ async def generate_conversational_response(
             return await _finalize(smart_offline)
 
     # If mode is 'auto' or 'api', query live external APIs with SMART DYNAMIC QUOTA ROUTING
-    rate_limit_tracker = {"hit": False}
+    rate_limit_tracker: Dict[str, Any] = {"hit": False, "used_key": None}
     if mode != "database":
         try:
             stats = await get_api_usage_stats()
@@ -3408,7 +3535,7 @@ async def generate_conversational_response(
                     lang=lang, rel_stage=rel_stage,
                 )
                 if gemini_resp:
-                    await track_api_call("gemini", success=True, client=client)
+                    await track_api_call("gemini", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
                     await _save_verified_ai_reply(gemini_resp)
                     return await _finalize(gemini_resp)
             elif prov == "groq" and has_groq:
@@ -3419,7 +3546,7 @@ async def generate_conversational_response(
                     lang=lang, rel_stage=rel_stage,
                 )
                 if groq_resp:
-                    await track_api_call("groq", success=True, client=client)
+                    await track_api_call("groq", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
                     await _save_verified_ai_reply(groq_resp)
                     return await _finalize(groq_resp)
 
@@ -3432,7 +3559,7 @@ async def generate_conversational_response(
                 lang=lang, rel_stage=rel_stage,
             )
             if nvidia_resp:
-                await track_api_call("nvidia", success=True, client=client)
+                await track_api_call("nvidia", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
                 await _save_verified_ai_reply(nvidia_resp)
                 return await _finalize(nvidia_resp)
 
@@ -3446,6 +3573,13 @@ async def generate_conversational_response(
             await track_api_call("waterfall_free", success=True, client=client)
             await _save_verified_ai_reply(fast_ai_resp)
             return await _finalize(fast_ai_resp)
+
+    # =========================================================================
+    # STRICT API ONLY GUARD: NEVER fall back to offline DB / scripted templates!
+    # =========================================================================
+    if is_strict_api:
+        track_task(notify_owner_api_exhausted(client=client), name="strict_api_exhausted_alert")
+        return ""
 
     # =========================================================================
     # 7. AUTOMATIC DATABASE FALLBACK (IN AUTO MODE)
@@ -3467,7 +3601,7 @@ async def generate_conversational_response(
         try:
             learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if not learned:
-                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies)
+                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):

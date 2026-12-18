@@ -199,6 +199,35 @@ async def is_chat_admin_cached(
         return False
 
 
+async def is_callback_admin_cached(
+    client: Any,
+    query: Any,
+    *,
+    sudoers: Any = (),
+    owner_id: Any = 0,
+    owner_check: Any = None,
+    ttl_s: float = 120.0,
+) -> bool:
+    """Adapter around is_chat_admin_cached for Pyrogram CallbackQuery objects."""
+    msg = getattr(query, "message", None)
+    if not msg:
+        return False
+    from types import SimpleNamespace
+    pseudo_msg = SimpleNamespace(
+        chat=getattr(msg, "chat", None),
+        from_user=getattr(query, "from_user", None),
+        sender_chat=None,
+    )
+    return await is_chat_admin_cached(
+        client,
+        pseudo_msg,
+        sudoers=sudoers,
+        owner_id=owner_id,
+        owner_check=owner_check,
+        ttl_s=ttl_s,
+    )
+
+
 def clean_handle(value: Any, default: str = "") -> str:
     """Strip URL prefixes, leading @, and whitespace from Telegram/social handles."""
     if value is None:
@@ -529,3 +558,62 @@ async def safe_send_message(
         if not silent_errors:
             raise
         return None
+
+
+_COUPLE_DAILY_CACHE: Dict[Tuple[Any, str], str] = {}
+
+
+async def get_or_build_daily_couple_text(client: Any, chat_id: Any, today_str: str) -> Optional[str]:
+    """
+    Cached 24-hour 'Couple of the Day' selector per (chat_id, IST date).
+    Returns cached text immediately on repeat /couples calls (0 extra get_chat_members calls).
+    Returns None only when <2 human members exist in the group.
+    """
+    import hashlib
+    import random
+
+    ckey = (chat_id, today_str)
+    cached = _COUPLE_DAILY_CACHE.get(ckey)
+    if cached:
+        return cached
+
+    members = []
+    try:
+        async for member in client.get_chat_members(chat_id, limit=60):
+            if member.user and not member.user.is_bot and not member.user.is_deleted:
+                members.append(member.user)
+    except Exception:
+        pass
+
+    if len(members) < 2:
+        return None
+
+    seed_val = int(hashlib.md5(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
+    rng = random.Random(seed_val)
+    user1, user2 = rng.sample(members, 2)
+    compat = rng.randint(75, 99)
+    verdicts = [
+        "Rab ne bana di jodi! 💍✨ Nazar na lage kisi ki!",
+        "Ekdum Perfect Match! Jaldi shaadi ka card bhej dena! 🥰💒",
+        "In dono ka connection ekdum 5G speed me hai! 📶💖",
+        "Dono ek doosre ke liye hi bane hain! Aise hi khush raho! 🌺🌹",
+        "Kamaal ki understanding hai dono ke beech! 🌟💕",
+    ]
+    verdict = rng.choice(verdicts)
+    u1_lbl = getattr(user1, "mention", None) or escape_md(getattr(user1, "first_name", "User 1"))
+    u2_lbl = getattr(user2, "mention", None) or escape_md(getattr(user2, "first_name", "User 2"))
+    text = (
+        f"💍 **ᴄᴏᴜᴘʟᴇ ᴏғ ᴛʜᴇ ᴅᴀʏ**\n\n"
+        f"• **ᴅᴀᴛᴇ:** `{today_str}`\n"
+        f"• **ʟᴜᴄᴋʏ ᴄᴏᴜᴘʟᴇ:** {u1_lbl} 💕 + {u2_lbl} 💕\n"
+        f"• **ᴄᴏᴍᴘᴀᴛɪʙɪʟɪᴛʏ:** **{compat}%** 🔥\n"
+        f"• **ᴀɴsʜɪᴋᴀ's ᴠᴇʀᴅɪᴄᴛ:** __{verdict}__"
+    )
+    if len(_COUPLE_DAILY_CACHE) > 400:
+        for k_old in list(_COUPLE_DAILY_CACHE.keys()):
+            if k_old[1] != today_str:
+                _COUPLE_DAILY_CACHE.pop(k_old, None)
+        if len(_COUPLE_DAILY_CACHE) > 400:
+            _COUPLE_DAILY_CACHE.pop(next(iter(_COUPLE_DAILY_CACHE)), None)
+    _COUPLE_DAILY_CACHE[ckey] = text
+    return text

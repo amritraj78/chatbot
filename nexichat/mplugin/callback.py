@@ -12,6 +12,7 @@ from nexichat import SUDOERS
 from nexichat.core.tg_compat import (
     clean_handle,
     escape_md,
+    is_callback_admin_cached,
     is_group_chat,
     safe_edit_text,
     safe_get_me,
@@ -142,12 +143,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
         is_privileged = await is_owner(bot_id, user_id)
 
         if is_group_chat(query.message.chat) and not is_privileged:
-            try:
-                member = await client.get_chat_member(chat_id, user_id)
-                if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                    return await query.answer("❌ Only admins can toggle chatbot settings!", show_alert=True)
-            except Exception:
-                return await query.answer("❌ Admin verification failed.", show_alert=True)
+            if not await is_callback_admin_cached(
+                client, query, sudoers=SUDOERS, owner_id=OWNER_ID, owner_check=is_owner, ttl_s=120.0
+            ):
+                return await query.answer("❌ Only admins can toggle chatbot settings!", show_alert=True)
 
         is_en = (data == "cb_enable_chatbot")
         await set_chatbot_enabled(chat_id, is_en, bot_id=bot_id)

@@ -59,7 +59,7 @@ DARES = [
     "Group me kisi bhi ek member ko tag karke bolo: 'Main tumhare bina nahi jee sakta!' 🙈",
     "Apne status par likho: 'I am getting married tomorrow!' aur 5 minute baad delete karna! 🤣",
     "Group ke owner ko ek sweet shayari likhkar bhejo! 🌺",
-    "Apni voice me ek gaana gaa kar group me voice note bhejo! 🎤",
+    "Apne favourite gaane ki 4 pyari lines group me likh kar bhejo! 🎶",
     "Apni gallery ki 5th photo bina dekhe group me share karo! 📸",
     "Group me kisi ko propose karo pure filmi style me! 💍",
     "Agli 3 baatein sirf shuddh Hindi me bolna hoga! 📜",
@@ -290,43 +290,21 @@ async def couple_command(client: Client, message: Message):
     today_str = datetime.now(_IST).strftime("%Y-%m-%d")
     chat_id = message.chat.id
 
-    members = []
-    try:
-        async for member in client.get_chat_members(chat_id, limit=60):
-            if member.user and not member.user.is_bot and not member.user.is_deleted:
-                members.append(member.user)
-    except Exception:
-        pass
+    from nexichat.core.tg_compat import _COUPLE_DAILY_CACHE, get_or_build_daily_couple_text
+    was_cached = (chat_id, today_str) in _COUPLE_DAILY_CACHE
+    status = None
+    if not was_cached:
+        status = await safe_reply_text(message, "🔮 **ᴅʜᴏᴏɴᴅʜ ʀᴀʜɪ ʜᴏᴏɴ ᴀᴀᴊ ᴋɪ ᴊᴏᴅɪ...** ✨")
 
-    if len(members) < 2:
-        return await safe_reply_text(message, "🌸 Group mein couple banane ke liye kam se kam 2 active members hone chahiye ji! 🥰")
+    text = await get_or_build_daily_couple_text(client, chat_id, today_str)
+    if not text:
+        msg = "🌸 Group mein couple banane ke liye kam se kam 2 active members hone chahiye ji! 🥰"
+        if status:
+            return await safe_edit_text(status, msg, fallback_message=message)
+        return await safe_reply_text(message, msg)
 
-    seed_val = int(hashlib.md5(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
-    rng = random.Random(seed_val)
-    selected = rng.sample(members, 2)
-    user1, user2 = selected[0], selected[1]
-    compat = rng.randint(75, 99)
-
-    verdicts = [
-        "Rab ne bana di jodi! 💍✨ Nazar na lage kisi ki!",
-        "Ekdum Perfect Match! Jaldi shaadi ka card bhej dena! 🥰💒",
-        "In dono ka connection ekdum 5G speed me hai! 📶💖",
-        "Dono ek doosre ke liye hi bane hain! Aise hi khush raho! 🌺🌹",
-        "Kamaal ki understanding hai dono ke beech! 🌟💕",
-    ]
-    verdict = rng.choice(verdicts)
-
-    status = await safe_reply_text(message, "🔮 **ᴅʜᴏᴏɴᴅʜ ʀᴀʜɪ ʜᴏᴏɴ ᴀᴀᴊ ᴋɪ ᴊᴏᴅɪ...** ✨")
-    await asyncio.sleep(0.8)
-
-    text = (
-        f"💍 **ᴄᴏᴜᴘʟᴇ ᴏғ ᴛʜᴇ ᴅᴀʏ**\n\n"
-        f"• **ᴅᴀᴛᴇ:** `{today_str}`\n"
-        f"• **ʟᴜᴄᴋʏ ᴄᴏᴜᴘʟᴇ:** {user1.mention} 💕 + {user2.mention} 💕\n"
-        f"• **ᴄᴏᴍᴘᴀᴛɪʙɪʟɪᴛʏ:** **{compat}%** 🔥\n"
-        f"• **ᴀɴsʜɪᴋᴀ's ᴠᴇʀᴅɪᴄᴛ:** __{verdict}__"
-    )
     if status:
+        await asyncio.sleep(0.5)
         await safe_edit_text(status, text, fallback_message=message)
     else:
         await safe_reply_text(message, text)
@@ -346,7 +324,8 @@ async def propose_command(client: Client, message: Message):
     if message.reply_to_message and message.reply_to_message.from_user:
         target = message.reply_to_message.from_user
     elif len(message.command) > 1:
-        target = await safe_get_user(client, message.command[1])
+        from nexichat.core.tg_compat import safe_get_user_cached
+        target = await safe_get_user_cached(client, message.command[1])
 
     if not target:
         return await safe_reply_text(
@@ -416,7 +395,8 @@ async def propose_callback_handler(client: Client, query: CallbackQuery):
     if user_id != target_id:
         return await query.answer("❌ Arey ye proposal aapke liye nahi hai ji! Beech mein mat aao! 🙈", show_alert=True)
 
-    proposer = await safe_get_user(client, proposer_id)
+    from nexichat.core.tg_compat import safe_get_user_cached
+    proposer = await safe_get_user_cached(client, proposer_id)
     proposer_mention = (
         getattr(proposer, "mention", None)
         or getattr(proposer, "first_name", None)

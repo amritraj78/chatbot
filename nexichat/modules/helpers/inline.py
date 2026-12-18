@@ -33,7 +33,7 @@ START_BOT = [
 ]
 
 def get_start_buttons(bot_username: str = None):
-    uname = clean_handle(bot_username, "") or clean_handle(getattr(nexichat, "username", None), "Reactions_rebot")
+    uname = clean_handle(bot_username, "") or clean_handle(getattr(nexichat, "username", None), "anishikabot")
     return [
         [
             InlineKeyboardButton(
@@ -111,7 +111,8 @@ CHATBOT_ON = [
 
 MUSIC_BACK_BTN = [
     [
-        InlineKeyboardButton(text="Soon", callback_data="soon"),
+        InlineKeyboardButton(text="⦿ ʙᴀᴄᴋ ⦿", callback_data="BACK"),
+        InlineKeyboardButton(text="⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
     ],
 ]
 
@@ -156,7 +157,7 @@ ABOUT_BTN = [
     ],
     [
         InlineKeyboardButton(text="👑 ᴄʀᴇᴀᴛᴏʀ", url=f"https://t.me/{_OWNER_HANDLE}"),
-        InlineKeyboardButton(text="🌟 sᴏᴜʀᴄᴇ ᴄᴏᴅᴇ", url="https://github.com/amritraj78/VIP-CHATBOT"),
+        InlineKeyboardButton(text="🌟 sᴏᴜʀᴄᴇ ᴄᴏᴅᴇ", url="https://github.com/amritraj78/chatbot"),
     ],
     [
         InlineKeyboardButton(text="« ʜᴇʟᴘ »", callback_data="HELP"),

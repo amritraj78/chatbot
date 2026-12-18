@@ -90,8 +90,9 @@ async def getid(client: Client, message: Message):
 
     arg = get_msg_arg(message)
     if arg:
+        from nexichat.core.tg_compat import safe_get_user_cached
         target_token = arg.split()[0].strip()
-        target_user = await safe_get_user(client, target_token)
+        target_user = await safe_get_user_cached(client, target_token)
         if not target_user:
             return await safe_reply_text(message, "ᴛʜɪs ᴜsᴇʀ ᴅᴏᴇsɴ'ᴛ ᴇxɪsᴛ.", quote=True)
         text += f"**[ᴜsᴇʀ ɪᴅ:](tg://user?id={target_user.id})** `{target_user.id}`\n"
@@ -115,6 +116,10 @@ async def getid(client: Client, message: Message):
         else:
             text += f"**ʀᴇᴘʟɪᴇᴅ ᴍᴇssᴀɢᴇ ɪᴅ:** `{reply.id}`\n"
         text += f"**[ʀᴇᴘʟɪᴇᴅ ᴜsᴇʀ ɪᴅ:](tg://user?id={reply.from_user.id})** `{reply.from_user.id}`\n\n"
+
+    if reply and getattr(reply, "forward_from", None):
+        fwd_name = escape_md(reply.forward_from.first_name or "User")
+        text += f"ᴛʜᴇ ғᴏʀᴡᴀʀᴅᴇᴅ ᴜsᴇʀ, {fwd_name}, ʜᴀs ᴀɴ ɪᴅ ᴏғ `{reply.forward_from.id}`\n\n"
 
     if reply and getattr(reply, "forward_from_chat", None):
         fwd_title = escape_md(reply.forward_from_chat.title or "Channel")

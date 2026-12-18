@@ -264,13 +264,13 @@ async def check_and_alert_storage(client: Client):
             from nexichat.database.chatbot import offload_ram_to_telegram
             await offload_ram_to_telegram(
                 client,
-                idle_seconds=180,
+                idle_seconds=300,
                 shrink_caches=True,
                 upload_snapshot=False,
                 save_shards=False,
                 save_buckets=True,
                 prune_mongo=True,
-                cache_cap=120,
+                cache_cap=1200,
             )
         except Exception as e:
             logger.debug(f"Periodic active-only RAM offload notice: {e}")
@@ -279,24 +279,24 @@ async def check_and_alert_storage(client: Client):
     ram = get_ram_stats()
     cache_files, cache_mb = get_cache_size()
 
-    # Zero-Bloat Streaming Watchdog: full Telegram shards + snapshot sync once RAM reaches >= 45%
-    if ram["percent"] >= 45.0:
+    # Smart 400 MB RAM Budget Watchdog: keep rich caches up to ~340 MB, auto-offload & compact toward Telegram DB above 340 MB
+    if ram["used_mb"] >= 340.0 or ram["percent"] >= 66.0:
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            high_ram = ram["percent"] >= 60.0
+            high_ram = ram["used_mb"] >= 380.0
             offload_res = await offload_ram_to_telegram(
                 client,
-                idle_seconds=120,
+                idle_seconds=180 if high_ram else 300,
                 shrink_caches=True,
                 upload_snapshot=True,
                 save_shards=True,
                 save_buckets=True,
                 prune_mongo=True,
-                cache_cap=100 if high_ram else 120,
+                cache_cap=400 if high_ram else 1000,
             )
             if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned"):
                 logger.info(
-                    f"Koyeb RAM Watchdog ({ram['percent']}%): offloaded {offload_res.get('evicted_users', 0)} idle users, "
+                    f"Koyeb RAM Watchdog ({ram['used_mb']}MB / 400MB budget): offloaded {offload_res.get('evicted_users', 0)} idle users, "
                     f"pruned {offload_res.get('mongo_pruned', 0)} archived Mongo docs, saved {offload_res.get('buckets_saved', 0)} buckets to Telegram DB."
                 )
             ram = get_ram_stats()
@@ -429,31 +429,33 @@ async def get_mongodb_stats() -> Dict[str, Any]:
     """Retrieve actual storage stats and live ping latency from MongoDB database (truthful)."""
     try:
         from nexichat import db, mongodb
-        if getattr(db, "is_in_memory", False):
+        from nexichat.database.chatbot import ping_mongodb_health
+
+        ping_ok, ping_ms = await ping_mongodb_health()
+        if ping_ok == "in_memory":
             return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "in_memory"}
+        if ping_ok is not True:
+            return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
+
+        stats = None
         if hasattr(db, "command"):
-            t0 = time.perf_counter()
-            res = db.command("ping")
-            if hasattr(res, "__await__"):
-                await asyncio.wait_for(res, timeout=2.0)
-            ping_ms = round((time.perf_counter() - t0) * 1000)
-            stats_coro = db.command("dbstats")
-            stats = await asyncio.wait_for(stats_coro, timeout=2.0) if hasattr(stats_coro, "__await__") else stats_coro
-            data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
-            objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
-        elif hasattr(mongodb, "command"):
-            loop = asyncio.get_running_loop()
-            t0 = time.perf_counter()
-            await loop.run_in_executor(None, lambda: mongodb.command("ping"))
-            ping_ms = round((time.perf_counter() - t0) * 1000)
-            stats = await loop.run_in_executor(None, lambda: mongodb.command("dbstats"))
-            data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
-            objects = stats.get("objects", 0)
-            return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
+            try:
+                stats_coro = db.command("dbstats")
+                stats = await asyncio.wait_for(stats_coro, timeout=3.5) if hasattr(stats_coro, "__await__") else stats_coro
+            except Exception:
+                stats = None
+        if stats is None and not getattr(mongodb, "is_in_memory", False) and hasattr(mongodb, "command"):
+            try:
+                stats = await asyncio.wait_for(asyncio.to_thread(mongodb.command, "dbstats"), timeout=3.5)
+            except Exception:
+                stats = None
+
+        stats = stats if isinstance(stats, dict) else {}
+        data_mb = round(stats.get("dataSize", 0) / (1024 * 1024), 2)
+        objects = stats.get("objects", 0)
+        return {"docs": objects, "size_mb": data_mb, "ping_ms": ping_ms, "online": True, "mode": "atlas"}
     except Exception:
-        pass
-    return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
+        return {"docs": 0, "size_mb": 0.0, "ping_ms": 0, "online": False, "mode": "offline"}
 
 
 async def get_telegram_cloud_stats(client: Optional[Client] = None) -> Dict[str, Any]:

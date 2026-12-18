@@ -886,6 +886,17 @@ async def save_user_buckets_to_telegram(
             rec["f"] = list(prof["facts"])[:4]
         if prof.get("group_notes"):
             rec["gn"] = list(prof["group_notes"])[:3]
+        if prof.get("last_group_chat") and isinstance(prof["last_group_chat"], dict):
+            lg = prof["last_group_chat"]
+            rec["lg"] = {
+                "cid": lg.get("chat_id"),
+                "ti": str(lg.get("title") or "")[:36],
+                "u": str(lg.get("user_msg") or "")[:70],
+                "b": str(lg.get("bot_reply") or "")[:70],
+                "ts": round(float(lg.get("ts") or 0.0)),
+            }
+        if prof.get("last_seen"):
+            rec["ls"] = round(float(prof.get("last_seen") or 0.0))
         if prof.get("diary_card"):
             rec["d"] = str(prof["diary_card"])[:140]
         if prof.get("relationship_stage") and prof["relationship_stage"] != "new":
@@ -1047,16 +1058,28 @@ async def fetch_user_from_bucket_telegram(
     if mids and u_peer:
         seed_dm_telegram_ref(int(user_id), u_peer, mids, bot_id=bot_id)
 
+    lg_raw = u_rec.get("lg")
+    last_group_chat = None
+    if isinstance(lg_raw, dict):
+        last_group_chat = {
+            "chat_id": lg_raw.get("cid"),
+            "title": str(lg_raw.get("ti") or ""),
+            "user_msg": str(lg_raw.get("u") or ""),
+            "bot_reply": str(lg_raw.get("b") or ""),
+            "ts": float(lg_raw.get("ts") or 0.0),
+        }
+
     mem_obj = {
         "user_id": int(user_id),
         "name": u_rec.get("n") or "Friend",
         "username": "",
         "interactions": int(u_rec.get("i", 1)),
         "created_at": time.time(),
-        "last_seen": 0.0,
+        "last_seen": float(u_rec.get("ls") or 0.0),
         "topics": list(u_rec.get("t") or []),
         "facts": list(u_rec.get("f") or []),
         "group_notes": list(u_rec.get("gn") or []),
+        "last_group_chat": last_group_chat,
         "call_names": [],
         "mood": "chill",
         "chat_vibe": "warm/friendly",

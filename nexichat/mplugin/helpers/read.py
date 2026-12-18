@@ -24,7 +24,7 @@ _SUPPORT_HANDLE = clean_handle(SUPPORT_GRP, "amrit_feel")
 _UPDATE_HANDLE = clean_handle(UPDATE_CHNL, "privatethink")
 
 bot_name = getattr(nexichat, "name", "VIP REACTION BOT")
-bot_username = getattr(nexichat, "username", "Reactions_rebot")
+bot_username = getattr(nexichat, "username", "anishikabot")
 
 START = """🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**
 ᴠ2.0
@@ -120,7 +120,7 @@ SOURCE_READ = f"""🌟 **ᴘʀᴏᴊᴇᴄᴛ & ᴄᴏᴘʏʀɪɢʜᴛ**
 
 • **ᴘʀᴏᴊᴇᴄᴛ:** ᴠɪᴘ ʀᴇᴀᴄᴛɪᴏɴ & ᴀɴsʜɪᴋᴀ ᴄʜᴀᴛʙᴏᴛ
 • **ᴄᴏᴘʏʀɪɢʜᴛ:** © 2026 [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE}). ᴀʟʟ ʀɪɢʜᴛs ʀᴇsᴇʀᴠᴇᴅ.
-• **ʀᴇᴘᴏ:** [VIP-CHATBOT](https://github.com/amritraj78/VIP-CHATBOT)
+• **ʀᴇᴘᴏ:** [ANSHIKA-CHATBOT](https://github.com/amritraj78/chatbot)
 • **sᴜᴘᴘᴏʀᴛ:** [ᴀᴍʀɪᴛ ғᴇᴇʟ](https://t.me/{_SUPPORT_HANDLE})
 • **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{_OWNER_HANDLE})
 • **ʟɪᴄᴇɴsᴇ:** ᴘʀᴏᴘʀɪᴇᴛᴀʀʏ (ᴄᴏᴘʏʀɪɢʜᴛ ᴘʀᴏᴛᴇᴄᴛᴇᴅ)"""
