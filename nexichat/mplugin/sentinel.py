@@ -336,8 +336,15 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     action_text = ""
     if query.data == "sentinel_clean_cache":
         deleted, freed = clean_cache(max_age_seconds=0)
+        off_res = {}
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=False, prune_mongo=True)
+        except Exception:
+            pass
         gc.collect()
-        action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed)!\nPython RAM released via gc.collect().\n🛡️ All learned data safe in Telegram DB!"
+        evicted_n = int(off_res.get("evicted_users", 0))
+        action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed) & offloaded {evicted_n} idle RAM sessions!\n🛡️ All learned data safe in Telegram DB!"
         await query.answer(f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)
     elif query.data == "sentinel_info_clean":
         info_msg = (

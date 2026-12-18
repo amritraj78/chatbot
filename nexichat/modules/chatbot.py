@@ -350,16 +350,31 @@ async def sync_db_cmd(client: Client, message: Message):
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
 
-    from nexichat.database.telegram_db import sync_using_owner_userbot, sync_database_from_telegram
+    from nexichat.database.telegram_db import (
+        sync_using_owner_userbot,
+        sync_database_from_telegram,
+        restore_from_telegram_master_index,
+    )
     from nexichat.modules.clone import USER_CLONES
 
     status_msg = await safe_reply_text(message, "🔄 **Syncing memories from Telegram Cloud Database...**")
+    idx_res = await restore_from_telegram_master_index(client)
     used_owner_ub = await sync_using_owner_userbot(USER_CLONES)
     if used_owner_ub:
         await safe_edit_text(
             status_msg,
-            "✅ **Telegram Channel Sync Complete (via Owner Userbot)!**\n"
+            "✅ **Telegram Channel Sync Complete (Pinned Master Index + Owner Userbot)!**\n"
+            f"• Restored Snapshot Items: `{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A, {idx_res.get('profiles', 0)} profiles`\n"
             "All manual Q&A, triggers, stickers, and DM chat histories are now updated in RAM & MongoDB.",
+            fallback_message=message,
+        )
+    elif idx_res.get("index_found"):
+        await safe_edit_text(
+            status_msg,
+            "✅ **Telegram Master Index Sync Complete!**\n"
+            f"• **Snapshot Items:** `{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A, {idx_res.get('profiles', 0)} profiles`\n"
+            f"• **Indexed Cloud Data:** `{idx_res.get('indexed_shards', 0)} topic shards, {idx_res.get('indexed_users', 0)} user threads`\n"
+            "Bot read Telegram DB directly using Pinned Master Index!",
             fallback_message=message,
         )
     else:
@@ -367,8 +382,8 @@ async def sync_db_cmd(client: Client, message: Message):
         await safe_edit_text(
             status_msg,
             "ℹ️ **Sync Notice:**\n"
-            "Telegram Bot API does not allow bot accounts to read channel history directly.\n"
-            "MongoDB Atlas is already synced & active; connect your Owner ID Clone via `/idclone` to also pull old Telegram DB channel logs automatically.",
+            "No pinned `#MASTER_INDEX` found yet in Telegram DB Channel (created automatically on first RAM offload / snapshot).\n"
+            "MongoDB Atlas is active; connect your Owner ID Clone via `/idclone` to also pull raw message history.",
             fallback_message=message,
         )
 

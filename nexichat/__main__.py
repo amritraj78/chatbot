@@ -125,10 +125,15 @@ async def anony_boot():
             sync_database_from_telegram,
             sync_using_owner_userbot,
             start_periodic_telegram_sync,
+            restore_from_telegram_master_index,
         )
 
         async def _initial_tg_sync():
             await asyncio.sleep(6)
+            try:
+                await restore_from_telegram_master_index(nexichat)
+            except Exception as ex:
+                LOGGER.debug(f"Master Index restore notice: {ex}")
             try:
                 from nexichat.modules.clone import USER_CLONES
                 if not await sync_using_owner_userbot(USER_CLONES):
@@ -227,7 +232,7 @@ async def anony_boot():
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
         try:
             from nexichat.database.telegram_db import flush_all_dm_chat_uploads
-            await asyncio.wait_for(flush_all_dm_chat_uploads(), timeout=5.0)
+            await asyncio.wait_for(flush_all_dm_chat_uploads(nexichat), timeout=5.0)
         except Exception as e:
             LOGGER.debug(f"DM upload flush notice: {e}")
         try:

@@ -363,21 +363,26 @@ async def sync_db_cmd(client: Client, message: Message):
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
 
-    from nexichat.database.telegram_db import sync_using_owner_userbot, sync_database_from_telegram
+    from nexichat.database.telegram_db import (
+        sync_using_owner_userbot,
+        sync_database_from_telegram,
+        restore_from_telegram_master_index,
+    )
     from nexichat.modules.clone import USER_CLONES
 
     status_msg = await safe_reply_text(message, "🔄 **Syncing memories from Telegram Cloud Database...**")
-    if await sync_using_owner_userbot(USER_CLONES):
+    idx_res = await restore_from_telegram_master_index(client)
+    if await sync_using_owner_userbot(USER_CLONES) or idx_res.get("index_found"):
         await safe_edit_text(
             status_msg,
-            "✅ **Telegram Channel Sync Complete (via Owner Userbot)!**",
+            f"✅ **Telegram Cloud Sync Complete!** (`{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A`)",
             fallback_message=message,
         )
     else:
         await sync_database_from_telegram(client)
         await safe_edit_text(
             status_msg,
-            "ℹ️ **Sync Notice:** MongoDB is active; connect Owner ID Clone to pull Telegram DB channel logs.",
+            "ℹ️ **Sync Notice:** MongoDB is active; Master Index will populate automatically on first snapshot offload.",
             fallback_message=message,
         )
 

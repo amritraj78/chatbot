@@ -8,8 +8,10 @@
 """Human-like read receipts, per-chat debouncing/serialization, typing delays, and delivery."""
 
 import asyncio
+import inspect
 import logging
 import random
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -38,6 +40,9 @@ TIMING_CONFIG: Dict[str, float] = {
     "typing_char_rate": 0.17,
     "bubble_gap_min": 1.1,
     "bubble_gap_max": 1.9,
+    "dead_ack_react_prob": 0.45,
+    "typo_edit_prob": 0.05,
+    "typo_edit_delay_s": 1.2,
 }
 
 _MAX_TRACKED_CHATS = 500
@@ -103,6 +108,94 @@ def split_human_bubbles(response_text: str) -> List[str]:
     return [parts[0], " ".join(parts[1:]).strip()]
 
 
+_DEAD_ACK_RE = re.compile(
+    r"^(?:ok+|okk+|okie+|kk|theek\s+hai|thik\s+hai|thk\s+h|acha\s+ok|👍+|❤️+|😂+|👌+|🫶+)$",
+    re.IGNORECASE,
+)
+
+
+def make_natural_typo(text: str) -> Optional[str]:
+    """
+    Create one subtle adjacent-letter typo in a safe plain word (>=5 ASCII letters)
+    for realistic self-editing (~5% human texting quirk). Returns None if unsuitable.
+    """
+    raw = str(text or "").strip()
+    if (
+        not raw
+        or "||" in raw
+        or "http" in raw.lower()
+        or "t.me" in raw.lower()
+        or "@" in raw
+        or len(raw.split()) < 3
+    ):
+        return None
+    words = raw.split()
+    for idx, w in enumerate(words):
+        if len(w) >= 5 and len(w) <= 10 and w.isascii() and w.isalpha() and w.islower():
+            # Swap two adjacent middle chars (index 2 and 3) only if they differ
+            i = min(2, len(w) - 3)
+            if i >= 1 and w[i] != w[i + 1]:
+                typo_w = w[:i] + w[i + 1] + w[i] + w[i + 2 :]
+                if typo_w != w:
+                    new_words = list(words)
+                    new_words[idx] = typo_w
+                    return " ".join(new_words)
+    return None
+
+
+async def maybe_handle_dead_ack_dm(
+    client: Any,
+    message: Any,
+    text: str,
+    *,
+    bot_id: Any = 0,
+) -> bool:
+    """
+    When user sends a dry dead acknowledgment ('ok', 'kk', '👍') in DM and no question is pending,
+    sometimes (~45%) just react with a warm emoji like a real human instead of forcing text chatter.
+    """
+    if not client or not message or not is_private_chat(message):
+        return False
+    if not hasattr(client, "send_reaction"):
+        return False
+    stripped = (text or "").strip()
+    if not stripped or not _DEAD_ACK_RE.match(stripped):
+        return False
+    if random.random() > float(TIMING_CONFIG.get("dead_ack_react_prob", 0.45)):
+        return False
+
+    # Do not swallow if Anshika's previous message asked an open question
+    try:
+        from nexichat.database.chatbot import _dm_history_cache, _scoped_key
+        uid = getattr(getattr(message, "from_user", None), "id", None)
+        if uid:
+            scope_bid = bot_id if bot_id else None
+            turns = _dm_history_cache.get(_scoped_key(uid, scope_bid)) or []
+            for t in reversed(turns):
+                if t.get("role") != "user":
+                    prev_txt = str(t.get("text") or "").lower()
+                    if "?" in prev_txt or any(k in prev_txt for k in ("kya", "khaya", "kaise", "batao", "kab", "kahan")):
+                        return False
+                    break
+    except Exception:
+        pass
+
+    try:
+        me = await safe_get_me(client)
+        if not is_userbot_me(me):
+            return False
+        if "😂" in stripped:
+            emoji = "😂"
+        elif "❤️" in stripped or "🫶" in stripped:
+            emoji = "❤️"
+        else:
+            emoji = random.choice(["👍", "❤️", "👌"])
+        await client.send_reaction(message.chat.id, message.id, emoji)
+        return True
+    except Exception:
+        return False
+
+
 async def maybe_react_dm(client: Any, message: Any, text: str) -> bool:
     """Occasionally leave a natural human emoji reaction on an incoming DM message."""
     if not client or not message or not is_private_chat(message):
@@ -131,19 +224,48 @@ async def maybe_react_dm(client: Any, message: Any, text: str) -> bool:
         return False
 
 
-async def deliver_chat_reply(client: Any, message: Any, response_text: str) -> Any:
-    """Send unquoted messages in Private DM (supporting 2-bubble splits) and single quoted replies in Groups."""
+async def deliver_chat_reply(
+    client: Any,
+    message: Any,
+    response_text: str,
+    *,
+    allow_typo_edit: bool = False,
+) -> Any:
+    """Send unquoted messages in Private DM (supporting 2-bubble splits + rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
         bubbles = split_human_bubbles(response_text)
         if not bubbles:
             return None
+
+        # Rare (~5%) realistic self-edited typo only on single casual DM messages
+        typo_str = None
+        if allow_typo_edit and len(bubbles) == 1 and random.random() < float(TIMING_CONFIG.get("typo_edit_prob", 0.05)):
+            typo_str = make_natural_typo(bubbles[0])
+
         last_sent = None
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
                 await run_typing_indicator(client, chat_id, gap)
-            last_sent = await safe_send_message(client, chat_id, bubble, silent_errors=True)
+            send_txt = typo_str if (idx == 0 and typo_str) else bubble
+            last_sent = await safe_send_message(client, chat_id, send_txt, silent_errors=True)
+
+        if typo_str and last_sent is not None:
+            sent_mid = getattr(last_sent, "id", None)
+            if isinstance(sent_mid, int) and sent_mid > 0:
+                await asyncio.sleep(float(TIMING_CONFIG.get("typo_edit_delay_s", 1.2)))
+                try:
+                    if hasattr(client, "edit_message_text"):
+                        res = client.edit_message_text(chat_id, sent_mid, bubbles[0])
+                        if inspect.isawaitable(res):
+                            await res
+                    elif hasattr(last_sent, "edit_text"):
+                        res = last_sent.edit_text(bubbles[0])
+                        if inspect.isawaitable(res):
+                            await res
+                except Exception:
+                    pass
         return last_sent
 
     combined = response_text.replace("||", " ").strip()
@@ -178,13 +300,14 @@ async def send_natural_chat_reply(
     response_text: str,
     *,
     skip_read_wait: bool = False,
+    allow_typo_edit: bool = True,
 ) -> Any:
     """
     Send a reply with natural human cadence:
     1. Brief notice delay -> mark message read (✓✓) BEFORE typing starts
     2. Short pause so user sees ✓✓ prior to typing indicator
     3. Length-scaled TYPING chat action
-    4. Plain unquoted delivery in DM, quoted delivery in Groups
+    4. Plain unquoted delivery in DM (with rare human typo self-edit), quoted delivery in Groups
     """
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     try:
@@ -196,7 +319,7 @@ async def send_natural_chat_reply(
         typing_s = _compute_typing_duration(response_text)
         if chat_id is not None:
             await run_typing_indicator(client, chat_id, typing_s)
-        return await deliver_chat_reply(client, message, response_text)
+        return await deliver_chat_reply(client, message, response_text, allow_typo_edit=allow_typo_edit)
     except Exception as e:
         logger.debug(f"Natural chat reply delivery failed: {e}")
         return None
@@ -284,6 +407,8 @@ class ChatTurnCoordinator:
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
             await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
+            if private_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
+                return None
             await maybe_react_dm(client, latest_msg, merged_text)
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)

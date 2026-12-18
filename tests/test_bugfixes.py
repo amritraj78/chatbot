@@ -1035,6 +1035,225 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_pinned_master_index_snapshot_restore_shards_mongo_diet_and_realism(self):
+        import io
+        import time
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        uid = 7788991122
+        channel_store = {}
+        doc_bytes_by_mid = {}
+        pinned_mid = [0]
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 5000 + len(channel_store) + 1
+            msg = MagicMock(id=mid, text=text, caption=None, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_msg(chat_id, message_id, text, **kwargs):
+            if message_id in channel_store:
+                channel_store[message_id].text = text
+                return channel_store[message_id]
+            raise ValueError("MESSAGE_ID_INVALID")
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = int(message_id)
+            return MagicMock()
+
+        async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
+            mid = 8000 + len(channel_store) + 1
+            raw = document.getvalue() if hasattr(document, "getvalue") else b""
+            doc_bytes_by_mid[mid] = raw
+            msg = MagicMock(id=mid, text=None, caption=caption, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_get_msgs(chat_id, message_ids=None, pinned=None, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0])
+            if isinstance(message_ids, list):
+                return [channel_store[i] for i in message_ids if i in channel_store]
+            return channel_store.get(message_ids)
+
+        async def fake_download(msg, in_memory=False, **kwargs):
+            mid = getattr(msg, "id", 0)
+            return io.BytesIO(doc_bytes_by_mid.get(mid, b""))
+
+        bot_cli = MagicMock(is_connected=True)
+        bot_cli.me = MagicMock(id=10101, is_bot=True, username="anshika_test_bot")
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_msg)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.send_document = AsyncMock(side_effect=fake_send_doc)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_msgs)
+        bot_cli.download_media = AsyncMock(side_effect=fake_download)
+
+        async def run():
+            # Reset module state cleanly
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._MASTER_INDEX_DIRTY = False
+            tg_db._LAST_INDEX_FLUSH_TS = 0.0
+            tg_db._LAST_INDEX_LOOKUP_FAIL = 0.0
+            tg_db._USER_DM_EDIT_STATE.clear()
+            tg_db._DM_UPLOAD_BUFFERS.clear()
+            tg_db._DM_UPLOAD_TIMERS.clear()
+            cb._SHARD_FETCH_COOLDOWN.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            cb._dm_tg_refs.pop(uid, None)
+            cb.tg_archive_db._data.clear()
+            cb.chatai_db._data.clear()
+            cb.qa_cache_db._data.clear()
+            cb._replies_cache.clear()
+            cb._qa_cache.clear()
+            cb._qa_priority.clear()
+            cb._cache_loaded = True
+
+            with patch("nexichat.nexichat", bot_cli):
+                # 1. Build relationship progression & diary card filtering filler
+                await cb.update_vivid_user_memory(uid, "user", "mera naam Kabir hai mujhe chai pasand hai", user_name="Kabir")
+                for i in range(12):
+                    await cb.update_vivid_user_memory(uid, "user", f"aaj python aur coding ka kaam chal raha day {i}", user_name="Kabir")
+                    await cb.update_vivid_user_memory(uid, "anshika", "wah sahi hai dhyan se karo")
+                await cb.update_vivid_user_memory(uid, "user", "ok", user_name="Kabir")
+                mem = await cb.get_vivid_user_memory(uid)
+                self.assertEqual(mem["relationship_stage"], "close_bestie")
+                self.assertIn("Kabir", mem["diary_card"])
+                self.assertNotIn("last: ok", mem["diary_card"])
+
+                # Relationship pronoun freedom: close_bestie preserves 'tum', new/friendly uses 'ap'
+                self.assertIn("tum", ai.clean_modern_girl_reply("tum bhi kamal ho", allow_casual_tum=True).lower())
+                self.assertIn("ap", ai.clean_modern_girl_reply("tum bhi kamal ho", allow_casual_tum=False).lower())
+
+                # 2. Save DM turns -> first flush posts #DM_CHAT, second flush edits SAME message in place
+                await cb.save_dm_message(uid, "user", "kabir ko chai pasand hai", user_name="Kabir", client=bot_cli, upload_to_channel=True)
+                await tg_db.flush_all_dm_chat_uploads(bot_cli)
+                first_send_calls = bot_cli.send_message.await_count
+                await cb.save_dm_message(uid, "anshika", "chai toh best hoti hai", user_name="Kabir", client=bot_cli, upload_to_channel=True)
+                await tg_db.flush_all_dm_chat_uploads(bot_cli)
+                # Edited in place (no duplicate #DM_CHAT channel post, only index flush if dirty)
+                dm_posts = [m for m in channel_store.values() if m.text and "#DM_CHAT" in m.text]
+                self.assertEqual(len(dm_posts), 1)
+                self.assertIn("chai toh best hoti hai", dm_posts[0].text)
+                self.assertGreaterEqual(first_send_calls, 1)
+
+                # 3. Populate replies + Q&A and run full offload (snapshot + shards + mongo diet + RAM shrink)
+                await cb.save_chat_reply("chai peelo", "text", "abhi just pee kar aayi hu", client=None, source="group")
+                await cb.save_chat_reply("aaj mausam barish wala hai", "text", "pahadon me thandi hawa chal rahi", client=None, source="group")
+                await cb.save_qa_pair("chai kaise banti hai", "adrak wali chai sabse best lagti hai", client=None, source="ai")
+                cb._dm_history_cache[uid][-1]["time"] = time.time() - 900
+                cb._dm_history_db_ts = time.time()
+                await cb.dm_history_db.update_one({"user_id": uid}, {"$set": {"updated_at": time.time() - 900}})
+
+                off_res = await cb.offload_ram_to_telegram(
+                    bot_cli,
+                    idle_seconds=300,
+                    shrink_caches=True,
+                    upload_snapshot=True,
+                    save_shards=True,
+                    prune_mongo=True,
+                    cache_cap=150,
+                )
+                self.assertTrue(off_res["snapshot_uploaded"])
+                self.assertGreaterEqual(off_res["shards_saved"], 1)
+                self.assertGreaterEqual(off_res["mongo_pruned"], 1)
+                self.assertGreater(pinned_mid[0], 0)
+                self.assertIsNone(await cb.dm_history_db.find_one({"user_id": uid}))
+
+                # 4. Simulate TOTAL RAM + MongoDB wipe (cold container restart) and restore using ONLY Bot client + Pinned Master Index!
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                cb._user_vivid_memory.clear()
+                cb._dm_history_cache.clear()
+                cb._dm_tg_refs.clear()
+                cb.tg_archive_db._data.clear()
+                cb.chatai_db._data.clear()
+                cb.qa_cache_db._data.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._LAST_INDEX_LOOKUP_FAIL = 0.0
+
+                restore_res = await tg_db.restore_from_telegram_master_index(bot_cli)
+                self.assertTrue(restore_res["index_found"])
+                self.assertTrue(restore_res["restored"])
+                self.assertGreaterEqual(restore_res["replies"], 2)
+                self.assertGreaterEqual(restore_res["qa"], 1)
+                self.assertIsNotNone(await cb.get_qa_answer("chai kaise banti hai", client=bot_cli))
+
+                # 5. Cold topic shard fallback: clear RAM replies cache & verify get_chat_reply lazily loads ONLY that topic shard!
+                cb._replies_cache.clear()
+                cb._SHARD_FETCH_COOLDOWN.clear()
+                shard_hit = await cb.get_chat_reply("chai peelo", client=bot_cli)
+                self.assertIsNotNone(shard_hit)
+                self.assertEqual(shard_hit["content"], "abhi just pee kar aayi hu")
+
+                # Recalled DM history also works via Master Index seeded pointers!
+                recalled = await cb.get_dm_history(uid, limit=10, client=bot_cli)
+                self.assertGreaterEqual(len(recalled), 2)
+
+                # 6. Modular compositional offline brain + English mirroring + Circadian prompt
+                self.assertIn("HUMAN ENERGY", ai.get_current_indian_context())
+                with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    eng_r = await ai.generate_conversational_response("im really bored today what do you think", "Kabir", user_id=uid, client=bot_cli)
+                    self.assertTrue(eng_r)
+                    self.assertNotIn("!", eng_r)
+                    comp_r = await ai.generate_conversational_response("kkrh free ho kya abhi", "Kabir", user_id=uid, client=bot_cli)
+                    comp_r2 = await ai.generate_conversational_response("koi achi cheez batao", "Kabir", user_id=uid, client=bot_cli)
+                    self.assertTrue(comp_r and comp_r2)
+                    self.assertNotIn("!", comp_r2)
+
+                # 7. Human typo self-edit & dead-ack reaction shortcut
+                typo_ver = cf.make_natural_typo("haan mai padhai kar rahi hu")
+                self.assertIsNotNone(typo_ver)
+                self.assertNotEqual(typo_ver, "haan mai padhai kar rahi hu")
+                dm_msg = MagicMock(id=50, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+                edit_log = []
+                sent_texts = []
+
+                async def mock_send(cid, txt, **kw):
+                    sent_texts.append(txt)
+                    return MagicMock(id=991)
+
+                async def mock_edit(cid, mid, txt, **kw):
+                    edit_log.append((mid, txt))
+                    return MagicMock(id=mid, text=txt)
+
+                ub_cli = MagicMock(is_connected=True)
+                ub_cli.me = MagicMock(id=8888, is_bot=False)
+                ub_cli.send_message = AsyncMock(side_effect=mock_send)
+                ub_cli.edit_message_text = AsyncMock(side_effect=mock_edit)
+                ub_cli.send_reaction = AsyncMock(return_value=True)
+
+                with patch.dict(cf.TIMING_CONFIG, {"typo_edit_prob": 1.0, "typo_edit_delay_s": 0.01, "dead_ack_react_prob": 1.0}):
+                    await cf.deliver_chat_reply(ub_cli, dm_msg, "haan mai padhai kar rahi hu", allow_typo_edit=True)
+                    self.assertEqual(sent_texts[-1], typo_ver)
+                    self.assertEqual(edit_log[-1], (991, "haan mai padhai kar rahi hu"))
+
+                    # Standalone 'kk' reacts warmly instead of forcing nagging text
+                    cb._dm_history_cache[uid] = [{"role": "anshika", "text": "chalo sahi hai"}]
+                    reacted = await cf.maybe_handle_dead_ack_dm(ub_cli, dm_msg, "kk")
+                    self.assertTrue(reacted)
+                    ub_cli.send_reaction.assert_awaited()
+
+                    # If Anshika just asked a question ('?'), do NOT swallow with react-only!
+                    cb._dm_history_cache[uid] = [{"role": "anshika", "text": "khana kha liya apne?"}]
+                    self.assertFalse(await cf.maybe_handle_dead_ack_dm(ub_cli, dm_msg, "ok"))
+
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._USER_DM_EDIT_STATE.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

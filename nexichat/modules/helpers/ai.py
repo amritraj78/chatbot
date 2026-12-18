@@ -60,7 +60,9 @@ from nexichat.database.chatbot import (
     is_quality_db_reply,
     is_toxic_or_canned_reply,
     normalize_hinglish,
-    get_api_usage_stats
+    get_api_usage_stats,
+    get_learned_fragments_for_topic,
+    get_relationship_stage,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -210,15 +212,40 @@ INDIAN_FESTIVALS_MAP = {
     "2027-12-25": "Christmas 🎄",
 }
 
+def _get_circadian_energy_note(now_ist: datetime) -> Tuple[str, str]:
+    """Return (short_tag, prompt_instruction) matching Indian daytime/late-night human rhythm."""
+    h = now_ist.hour
+    if h < 5:
+        return (
+            "late_night",
+            "HUMAN ENERGY (LATE NIGHT): Keep replies extra cozy, slightly sleepy, and brief (~2-8 words, e.g. 'neend aa rhi ab', 'itni raat ko jag rhe').",
+        )
+    if h < 11:
+        return (
+            "morning",
+            "HUMAN ENERGY (MORNING): Fresh, warm morning energy; school/chai/morning vibe when natural.",
+        )
+    if h < 17:
+        return (
+            "afternoon",
+            "HUMAN ENERGY (AFTERNOON): Relaxed afternoon chill / class-break vibe.",
+        )
+    return (
+        "evening",
+        "HUMAN ENERGY (EVENING/NIGHT): Chill evening / dinner / friends hangout vibe.",
+    )
+
+
 def get_current_indian_context() -> str:
     """
     Computes real-time Indian Standard Time (IST) date, time, day of week,
-    and detects today's major Indian festivals / events.
+    circadian mood energy, and detects today's major Indian festivals / events.
     """
     ist = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(ist)
     today_key = now_ist.strftime("%Y-%m-%d")
     date_str = now_ist.strftime("%A, %d %B %Y, %I:%M %p IST")
+    _, energy_note = _get_circadian_energy_note(now_ist)
 
     current_festival = INDIAN_FESTIVALS_MAP.get(today_key)
     tomorrow_key = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -240,14 +267,28 @@ def get_current_indian_context() -> str:
 
     return (
         f"CURRENT REAL-WORLD DATE & TIME: {date_str}.\n"
+        f"{energy_note}\n"
         f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Hindu girl from Chamoli, Uttarakhand (ONLY mention Chamoli, Uttarakhand, or Class 12 if someone specifically asks where you live or study). "
         f"If asked 'tum Hindu ho ya Muslim', reply casually like 'main hindu hu ap batao'.\n"
         f"{fest_note}"
     )
 
-def get_base_system_prompt(vivid_context: Optional[str] = None) -> str:
-    """Build complete character prompt with real-time Indian date, festival & memory context."""
+def get_base_system_prompt(
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+) -> str:
+    """Build complete character prompt with real-time Indian date, circadian energy, vibe mirroring & memory context."""
     prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{get_current_indian_context()}"
+    if lang == "english":
+        prompt += "\nVIBE MIRROR: The user is texting in relaxed casual English — reply naturally in short casual lowercase English to match them."
+    elif lang == "hindi":
+        prompt += "\nVIBE MIRROR: Reply gently in natural Hindi matching their tone."
+    if rel_stage == "close_bestie":
+        prompt += "\nRELATIONSHIP CLOSENESS (CLOSE BESTIE): You know this friend very well! Be extra warm, playfully teasing, and you may mix natural friendly 'tum'/'ap' casually."
+    elif rel_stage == "friendly":
+        prompt += "\nRELATIONSHIP CLOSENESS (FRIENDLY): Warm casual friend tone with remembered continuity."
     if vivid_context:
         prompt += f"\n\n{vivid_context}"
     return prompt
@@ -813,6 +854,136 @@ def _generate_smart_offline_reply(
     return None
 
 
+def _compose_modular_offline_reply(
+    cleaned_text: str,
+    user_name: str,
+    exclude_replies: Optional[List[str]] = None,
+    *,
+    vivid_mem: Optional[Dict[str, Any]] = None,
+    lang: str = "hinglish",
+) -> Optional[str]:
+    """
+    Lego-style Compositional Offline Brain:
+    Synthesizes non-repetitive human responses by combining:
+    [Micro-Reaction] + [Learned Topic Fragment / Intent Cluster / Diary Memory] + [Circadian Hook].
+    """
+    if lang in ("hindi", "telugu"):
+        return None
+
+    from nexichat.database.telegram_db import classify_reply_topic
+
+    norm_text = normalize_hinglish(cleaned_text)
+    topic = classify_reply_topic(norm_text or cleaned_text)
+    rel_stage = get_relationship_stage(vivid_mem)
+    mem_name = (vivid_mem.get("name") if vivid_mem else None) or user_name or "Friend"
+    name_tag = mem_name if (mem_name and mem_name.lower() != "friend") else ""
+    mem_topics = list(vivid_mem.get("topics") or []) if vivid_mem else []
+    mem_facts = list(vivid_mem.get("facts") or []) if vivid_mem else []
+    ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+
+    excl = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
+
+    if lang == "english":
+        openers = ["haha yeah", "oh really", "wait what", "hmm true"]
+        cores = [
+            "im just chilling rn",
+            "just scrolling phone a bit",
+            f"nice you mentioned that {name_tag}".strip(),
+        ]
+        if topic == "mood_feelings":
+            cores = ["aww u okay though", "hey dont overthink it much"]
+        elif topic == "food_hangout":
+            cores = ["ooh sounds yummy ngl", "now im craving chai too"]
+        elif topic == "studies_work":
+            cores = ["ugh studies/work never end fr", "take a quick break if tired"]
+        hooks = ["u up to anything fun?", "whats the plan now?", "how was ur day"]
+        candidates = [
+            f"{random.choice(openers)} {c}" for c in cores
+        ] + [
+            f"{c} || {h}" for c in cores[:2] for h in hooks
+        ]
+        fresh = [c for c in candidates if re.sub(r"[^\w\s]", "", c.lower()) not in excl]
+        return random.choice(fresh or candidates)
+
+    # 1. Check learned girl-appropriate group/AI fragments for this topic (high priority first)
+    learned_frags = get_learned_fragments_for_topic(topic, exclude_replies=exclude_replies, limit=6)
+
+    # 2. Meaning cluster detection for short colloquial queries
+    intent_cores: Dict[str, List[str]] = {
+        "free_activity": [
+            "bas phone chala rahi thi",
+            "kuch khas nhi bas chill kar rahi",
+            "reels scroll kar rahi hu abhi",
+        ],
+        "wellbeing": [
+            "ekdam badhiya hu mai",
+            "sab mast chal raha yahan",
+            "bas theek hi hu aajkal",
+        ],
+        "story_chat": [
+            "sachi aisa hua kya",
+            "arey ye toh interesting baat hai",
+            "haha sahi bol rahe ho yrr",
+        ],
+        "teasing": [
+            "oye zyada smart mat bano",
+            "haha tum bhi na kuch bhi bolte ho" if rel_stage == "close_bestie" else "haha ap bhi na kuch bhi bolte ho",
+            "achha ji itni hoshiyari",
+        ],
+    }
+
+    if re.search(r"\b(kkrh|kya\s+kar\s+rahi|free\s+ho|busy\s+ho|wyd)\b", norm_text):
+        cores = intent_cores["free_activity"]
+    elif re.search(r"\b(kaise\s+ho|kya\s+haal|theek\s+ho|sab\s+badiya|hru)\b", norm_text):
+        cores = intent_cores["wellbeing"]
+    elif re.search(r"\b(pagal|cute|smart|attitude|nakhre|handsome|hero)\b", norm_text):
+        cores = intent_cores["teasing"]
+    else:
+        cores = list(learned_frags) if learned_frags else intent_cores["story_chat"]
+
+    openers = ["arey", "acha", "haha", "sachi", "hmm"] if len(norm_text.split()) >= 2 else ["haha", "arey", "acha"]
+    if ist_hour < 5:
+        followups = [
+            "abhi tak soye nhi kya",
+            "itni raat ho gayi neend nhi aa rhi",
+            "thodi der me so jaungi mai bhi",
+        ]
+    elif ist_hour < 11:
+        followups = [
+            "chai nasta ho gaya apka",
+            "subah ka kya plan hai aaj",
+            "aaj ka din sahi jayega",
+        ]
+    else:
+        followups = [
+            f"waise {mem_topics[0]} ka kya chal raha" if mem_topics else "ap sunao kya scene hai",
+            "fir kya hua aage",
+            f"batao na {name_tag}".strip() if name_tag else "batao na",
+        ]
+
+    # Build varied modular combinations (single-line + 2-bubble ' || ')
+    candidates: List[str] = []
+    if learned_frags:
+        candidates.extend(learned_frags)
+    for c in cores[:3]:
+        op = random.choice(openers)
+        fu = random.choice(followups)
+        if not c.lower().startswith(("arey", "acha", "haha", "hmm", "oye")):
+            candidates.append(f"{op} {c}")
+        candidates.append(f"{c} || {fu}")
+    if mem_facts and len(candidates) < 6:
+        candidates.append(f"acha sahi hai || waise {mem_facts[-1]} ka kya hua")
+
+    fresh = [
+        c for c in candidates
+        if re.sub(r"[^\w\s]", "", c.replace("||", " ").strip().lower()) not in excl
+    ]
+    return random.choice(fresh or candidates) if candidates else None
+
+
 
 def _get_today_festival_reply() -> str:
     """Return an accurate IST date/festival response for 'aaj kya hai' queries."""
@@ -999,6 +1170,7 @@ async def query_pollinations_free_ai(
                 single_line=not is_question,
                 apply_emoji_moderation=False,
                 return_none_on_invalid=True,
+                allow_casual_tum=("Close Bestie" in (vivid_context or "")),
             )
             if cleaned:
                 return cleaned
@@ -1026,6 +1198,7 @@ def clean_modern_girl_reply(
     single_line: bool = True,
     apply_emoji_moderation: bool = True,
     return_none_on_invalid: bool = False,
+    allow_casual_tum: bool = False,
 ) -> Optional[str]:
     """Sanitize AI output to guarantee sweet modern Indian girl tone, no Priya, no bot disclaimers."""
     if not text:
@@ -1064,20 +1237,24 @@ def clean_modern_girl_reply(
     if re.search(r"(?i)\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", t):
         return "bas badhiya ap batao kya chal raha"
 
-    # Enforce 'ap' instead of 'tum' or 'tu' for sweet respectful tone while preserving capitalization
+    # Enforce 'ap' for new/friendly chats; allow natural warm 'tum' once close_bestie stage is reached
     def _cap_replace(repl: str):
         return lambda m: repl.capitalize() if m.group(0)[0].isupper() else repl
 
-    t = re.sub(r"\btum\b", _cap_replace("ap"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumne\b", _cap_replace("apne"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumko\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumse\b", _cap_replace("apse"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhe\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhara\b", _cap_replace("apka"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhari\b", _cap_replace("apki"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btumhare\b", _cap_replace("apke"), t, flags=re.IGNORECASE)
-    t = re.sub(r"\btu bata na\b", "ap batao na", t, flags=re.IGNORECASE)
-    t = re.sub(r"\btu sunao\b", "ap sunao", t, flags=re.IGNORECASE)
+    if not allow_casual_tum:
+        t = re.sub(r"\btum\b", _cap_replace("ap"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumne\b", _cap_replace("apne"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumko\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumse\b", _cap_replace("apse"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumhe\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumhara\b", _cap_replace("apka"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumhari\b", _cap_replace("apki"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btumhare\b", _cap_replace("apke"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btu bata na\b", "ap batao na", t, flags=re.IGNORECASE)
+        t = re.sub(r"\btu sunao\b", "ap sunao", t, flags=re.IGNORECASE)
+    else:
+        t = re.sub(r"\btu bata na\b", "tum batao na", t, flags=re.IGNORECASE)
+        t = re.sub(r"\btu sunao\b", "tum sunao", t, flags=re.IGNORECASE)
 
     # Strip formal greetings / AI prefixes
     t = re.sub(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", r"\1 ", t, flags=re.IGNORECASE)
@@ -1244,6 +1421,7 @@ async def query_groq_api(
                                 single_line=not is_question_mode,
                                 apply_emoji_moderation=False,
                                 return_none_on_invalid=True,
+                                allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                             )
                             if cleaned:
                                 return cleaned
@@ -1396,6 +1574,7 @@ async def query_gemini_api(
                                 single_line=not is_question_mode,
                                 apply_emoji_moderation=False,
                                 return_none_on_invalid=True,
+                                allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                             )
                             if cleaned:
                                 return cleaned
@@ -1499,6 +1678,7 @@ async def query_nvidia_api(
                             single_line=not is_question_mode,
                             apply_emoji_moderation=False,
                             return_none_on_invalid=True,
+                            allow_casual_tum=("Close Bestie" in (vivid_context or "")),
                         )
                         if cleaned:
                             return cleaned
@@ -1794,12 +1974,15 @@ async def generate_conversational_response(
         except Exception:
             pass
 
+    rel_stage = "new"
+
     async def _finalize(reply_str: str) -> str:
         reply_str = clean_modern_girl_reply(
             reply_str,
             max_words=180 if is_question_mode else 25,
             single_line=not is_question_mode,
             apply_emoji_moderation=True,
+            allow_casual_tum=(rel_stage == "close_bestie"),
         ) or "hii aur sunao kya chal raha hai"
         if user_id:
             try:
@@ -1881,7 +2064,10 @@ async def generate_conversational_response(
 
     # Load persistent DM dialogue history (RAM -> MongoDB -> Telegram DB Channel) & returning-user analysis
     vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id) if user_id else {}
+    rel_stage = get_relationship_stage(vivid_mem)
     vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
+    if lang == "english":
+        vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
@@ -1946,12 +2132,12 @@ async def generate_conversational_response(
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
     if mode == "database":
         await track_db_fallback_call()
-        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies)
+        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
         try:
-            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies)
+            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
@@ -2054,12 +2240,12 @@ async def generate_conversational_response(
             ), name="all_api_exhausted_alert")
         await track_db_fallback_call()
 
-        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies)
+        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
         if cached_answer and not is_toxic_or_canned_reply(cached_answer):
             return await _finalize(cached_answer)
 
         try:
-            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies)
+            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
@@ -2108,7 +2294,18 @@ async def generate_conversational_response(
         ]
         return await _finalize(_pick_unseen_candidate(happy_replies, recent_bot_replies) or happy_replies[0])
 
-    # 6.5 Language-adaptive anti-repeat fallback conversation
+    # 9.5 Modular Compositional Offline Composer (mixes learned fragments, diary & circadian vibe)
+    composed = _compose_modular_offline_reply(
+        cleaned,
+        user_name,
+        recent_bot_replies,
+        vivid_mem=vivid_mem,
+        lang=lang,
+    )
+    if composed:
+        return await _finalize(composed)
+
+    # 10. Language-adaptive anti-repeat fallback conversation
     if lang == "hindi":
         fallback_res = _pick_unseen_candidate(DEVNAGARI_FALLBACKS, recent_bot_replies)
     elif lang == "telugu":

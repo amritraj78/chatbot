@@ -758,8 +758,9 @@ async def get_chat_reply(
     clean_text: Optional[str] = None,
     *,
     exclude_replies: Optional[List[str]] = None,
+    client: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Search for a quality-validated, priority-ranked Hinglish-normalized reply."""
+    """Search for a quality-validated, priority-ranked Hinglish-normalized reply (with Telegram Shard fallback)."""
     global _replies_cache, _cache_loaded
     if not _cache_loaded:
         await load_replies_cache()
@@ -825,6 +826,22 @@ async def get_chat_reply(
             valid_rows = [r for r in db_rows if _is_valid_cached_reply(r)]
             if valid_rows:
                 return _pick_highest_priority_unseen(valid_rows, exclude_set)
+    except Exception:
+        pass
+
+    # On-demand Telegram DB Topic Shard recall if RAM cache was trimmed / shrunk
+    try:
+        hydrated_n = await _maybe_fetch_topic_shard(word_norm or word_clean, client=client)
+        if hydrated_n > 0:
+            re_matches = [
+                r for r in _replies_cache
+                if _is_valid_cached_reply(r) and (
+                    r.get("word") == word_clean
+                    or (word_norm and (r.get("word_norm") or normalize_hinglish(r.get("word", ""))) == word_norm)
+                )
+            ]
+            if re_matches:
+                return _pick_highest_priority_unseen(re_matches, exclude_set)
     except Exception:
         pass
 
@@ -903,8 +920,9 @@ async def get_qa_answer(
     question: str,
     *,
     exclude_replies: Optional[List[str]] = None,
+    client: Optional[Any] = None,
 ) -> Optional[str]:
-    """Retrieve a validated answer from Q&A memory & MongoDB with Hinglish normalization and anti-repeat."""
+    """Retrieve a validated answer from Q&A memory, MongoDB, or Telegram Topic Shard with anti-repeat."""
     global _qa_cache, _cache_loaded
     if not _cache_loaded:
         await load_replies_cache()
@@ -970,7 +988,64 @@ async def get_qa_answer(
     except Exception:
         pass
 
+    # On-demand Telegram DB Topic Shard recall when RAM Q&A was shrunk
+    try:
+        hydrated_n = await _maybe_fetch_topic_shard(q_hinglish or q_raw, client=client)
+        if hydrated_n > 0:
+            for k in (q_norm, q_raw):
+                if k and k in _qa_cache and _is_fresh_ok(_qa_cache[k]):
+                    return _qa_cache[k]
+            if q_hinglish:
+                for saved_q, saved_a in _qa_cache.items():
+                    if normalize_hinglish(saved_q) == q_hinglish and _is_fresh_ok(saved_a):
+                        return saved_a
+    except Exception:
+        pass
+
     return None
+
+
+_SHARD_FETCH_COOLDOWN: Dict[str, float] = {}
+
+
+async def _maybe_fetch_topic_shard(text: str, client: Optional[Any] = None) -> int:
+    """Pull one topic shard from Telegram DB on cold RAM miss (rate-limited to 180s per topic)."""
+    if not text:
+        return 0
+    from nexichat.database.telegram_db import classify_reply_topic, fetch_topic_shard_from_telegram
+    topic = classify_reply_topic(text)
+    now = time.time()
+    if (now - _SHARD_FETCH_COOLDOWN.get(topic, 0.0)) < 180.0:
+        return 0
+    _SHARD_FETCH_COOLDOWN[topic] = now
+    return await fetch_topic_shard_from_telegram(topic, client=client)
+
+
+def get_learned_fragments_for_topic(
+    topic: str,
+    *,
+    exclude_replies: Optional[List[str]] = None,
+    limit: int = 8,
+) -> List[str]:
+    """Return high-scoring learned girl-appropriate phrases matching a conversation topic/intent."""
+    from nexichat.database.telegram_db import classify_reply_topic
+    excl = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
+    scored: List[tuple] = []
+    for item in _replies_cache:
+        if not _is_valid_cached_reply(item):
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content or len(content.split()) < 3 or len(content.split()) > 13:
+            continue
+        if re.sub(r"[^\w\s]", "", content.lower()) in excl:
+            continue
+        if classify_reply_topic(f"{item.get('word', '')} {content}") == topic:
+            scored.append(((int(item.get("priority", 1)), int(item.get("score", 0))), content))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [c for _, c in scored[:limit]]
 
 
 async def purge_low_quality_db_entries() -> Dict[str, int]:
@@ -1358,6 +1433,98 @@ async def save_dm_message(
             pass
 
 
+def seed_dm_telegram_ref(
+    user_id: int,
+    chat_target: Any,
+    msg_ids: List[int],
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Synchronously seed Telegram #DM_CHAT pointer into RAM (used when reading Master Index)."""
+    if not user_id or not chat_target or not msg_ids:
+        return
+    clean_ids = [int(x) for x in msg_ids if isinstance(x, int) and x > 0][-10:]
+    if not clean_ids:
+        return
+    ckey = _scoped_key(user_id, bot_id)
+    cur = _dm_tg_refs.get(ckey) or {"chat_target": chat_target, "msg_ids": []}
+    cur["chat_target"] = chat_target
+    merged = list(dict.fromkeys([*cur.get("msg_ids", []), *clean_ids]))[-10:]
+    cur["msg_ids"] = merged
+    _dm_tg_refs[ckey] = cur
+
+
+async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, int]:
+    """Merge restored Telegram .json.gz snapshot entries cleanly into bounded RAM caches & DB."""
+    global _replies_cache, _qa_cache, _qa_priority, _user_vivid_memory, _cache_loaded
+    r_added = 0
+    qa_added = 0
+    p_added = 0
+
+    existing_rc = {(r.get("word"), r.get("content")) for r in _replies_cache}
+    for r in (payload.get("replies") or [])[:2500]:
+        if not isinstance(r, dict):
+            continue
+        w = str(r.get("word") or "").strip().lower()
+        c = str(r.get("content") or "").strip()
+        if not w or not c or (w, c) in existing_rc:
+            continue
+        src = r.get("source", "group")
+        if is_quality_db_reply(w, c, "text", require_girl_persona=(src == "group")):
+            entry = {
+                "word": w,
+                "word_norm": r.get("word_norm") or normalize_hinglish(w),
+                "type": r.get("type", "text"),
+                "content": c,
+                "source": src,
+                "priority": int(r.get("priority", _SOURCE_PRIORITY.get(src, 1))),
+                "score": int(r.get("score", 0)),
+            }
+            _replies_cache.append(entry)
+            existing_rc.add((w, c))
+            r_added += 1
+    if len(_replies_cache) > 2500:
+        _replies_cache.sort(key=lambda x: (int(x.get("priority", 1)), int(x.get("score", 0))), reverse=True)
+        _replies_cache = _replies_cache[:2500]
+
+    for q, a in (payload.get("qa") or {}).items():
+        q_s = str(q or "").strip().lower()
+        a_s = str(a or "").strip()
+        if q_s and a_s and q_s not in _qa_cache and is_quality_db_reply(q_s, a_s, "text"):
+            _qa_cache[q_s] = a_s
+            _qa_priority.setdefault(q_s, 2)
+            qa_added += 1
+
+    for prof in (payload.get("profiles") or [])[:300]:
+        if not isinstance(prof, dict) or not prof.get("user_id"):
+            continue
+        uid = prof["user_id"]
+        ckey = _scoped_key(uid, prof.get("bot_id"))
+        if ckey not in _user_vivid_memory:
+            _user_vivid_memory[ckey] = {
+                "user_id": uid,
+                "name": prof.get("name") or "Friend",
+                "username": prof.get("username") or "",
+                "interactions": int(prof.get("interactions", 1)),
+                "created_at": float(prof.get("created_at", time.time())),
+                "last_seen": float(prof.get("last_seen", 0.0)),
+                "topics": list(prof.get("topics") or [])[:8],
+                "facts": list(prof.get("facts") or [])[:8],
+                "call_names": list(prof.get("call_names") or [])[:5],
+                "mood": prof.get("mood") or "chill",
+                "chat_vibe": prof.get("chat_vibe") or "warm/friendly",
+                "engagement_score": int(prof.get("engagement_score", 0)),
+                "relationship_stage": prof.get("relationship_stage") or "new",
+                "diary_card": prof.get("diary_card") or "",
+                "last_summary": prof.get("last_summary") or "",
+                "dialogue": [],
+            }
+            p_added += 1
+
+    _cache_loaded = True
+    return {"replies": r_added, "qa": qa_added, "profiles": p_added}
+
+
 async def register_dm_telegram_ref(
     user_id: int,
     chat_target: Any,
@@ -1412,6 +1579,13 @@ async def recall_dm_from_telegram_channel(
                 _dm_tg_refs[ckey] = ref
         except Exception:
             ref = None
+    if not ref and bot_id is None:
+        try:
+            from nexichat.database.telegram_db import load_master_index_from_telegram
+            await load_master_index_from_telegram(client)
+            ref = _dm_tg_refs.get(ckey)
+        except Exception:
+            pass
     if not ref or not ref.get("chat_target") or not ref.get("msg_ids"):
         return []
 
@@ -1592,6 +1766,11 @@ async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
     global _dm_history_cache
     _dm_history_cache.pop(_scoped_key(user_id, bot_id), None)
     try:
+        from nexichat.database.telegram_db import _USER_DM_EDIT_STATE
+        _USER_DM_EDIT_STATE.pop((bot_id, int(user_id)), None)
+    except Exception:
+        pass
+    try:
         await dm_history_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
     except Exception as e:
         logger.debug(f"Failed to clear DM history from MongoDB: {e}")
@@ -1662,6 +1841,72 @@ def _detect_chat_vibe(text: str) -> Optional[str]:
     return None
 
 
+_FILLER_LINE_RE = re.compile(
+    r"^(?:ok+|okk+|hmm+|hm+|haan+|hn+|acha+|achha+|k|kk|theek|thk|hi+|hii+|hey+|hello|👍|❤️|😂)$",
+    re.IGNORECASE,
+)
+
+
+def get_relationship_stage(mem: Optional[Dict[str, Any]]) -> str:
+    """Compute human relationship depth ('new' -> 'friendly' -> 'close_bestie') from interaction history."""
+    if not mem:
+        return "new"
+    interactions = int(mem.get("interactions", 0) or 0)
+    eng = int(mem.get("engagement_score", 0) or 0)
+    topics_cnt = len(mem.get("topics") or [])
+    facts_cnt = len(mem.get("facts") or [])
+    created_at = float(mem.get("created_at", 0.0) or 0.0)
+    age_days = (time.time() - created_at) / 86400.0 if created_at > 0 else 0.0
+
+    warmth_pts = interactions + eng * 2 + topics_cnt * 2 + facts_cnt * 3 + (4 if age_days >= 1.0 else 0)
+    if (interactions >= 24 and warmth_pts >= 36) or (eng >= 8 and facts_cnt >= 1 and interactions >= 16):
+        return "close_bestie"
+    if interactions >= 6 or facts_cnt >= 1 or topics_cnt >= 2 or eng >= 2:
+        return "friendly"
+    return "new"
+
+
+def distill_user_diary_summary(
+    mem: Optional[Dict[str, Any]],
+    recent_turns: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """
+    Create a compact 2-line evolving 'Diary Card' summarizing a user's personality, facts,
+    interests, and meaningful highlights (filtering out 'ok/hmm' filler noise).
+    """
+    if not mem:
+        return ""
+    name = str(mem.get("name") or "Friend").strip()
+    stage = get_relationship_stage(mem)
+    topics = [t for t in (mem.get("topics") or [])[:4] if t]
+    facts = [f for f in (mem.get("facts") or [])[:3] if f]
+    vibe = mem.get("chat_vibe") or "warm/friendly"
+
+    meaningful_recent = ""
+    turns_src = recent_turns if recent_turns is not None else (mem.get("dialogue") or [])
+    for t in reversed(turns_src):
+        if t.get("role") == "user":
+            txt = " ".join(str(t.get("text") or "").split())
+            if txt and not _FILLER_LINE_RE.match(txt) and len(txt.split()) >= 3:
+                meaningful_recent = txt[:85]
+                break
+
+    parts = [f"{name} ({stage})"]
+    if topics:
+        parts.append(f"likes: {', '.join(topics)}")
+    if facts:
+        parts.append(f"facts: {'; '.join(facts)}")
+    if meaningful_recent:
+        parts.append(f"last: {meaningful_recent}")
+    elif vibe:
+        parts.append(f"vibe: {vibe}")
+
+    card = " | ".join(parts)
+    if len(card) > 220:
+        card = card[:217].rstrip() + "..."
+    return card
+
+
 async def update_vivid_user_memory(
     user_id: int,
     role: str,
@@ -1672,7 +1917,7 @@ async def update_vivid_user_memory(
 ) -> Dict[str, Any]:
     """
     Store vivid, personalized interaction context in RAM and MongoDB.
-    Records past conversations, extracted facts, mood, vibe, call-names, topics, and rolling summary.
+    Tracks relationship stage, diary card, extracted facts, mood, vibe, and call-names.
     """
     global _user_vivid_memory
     if not user_id or not text:
@@ -1702,6 +1947,9 @@ async def update_vivid_user_memory(
             "call_names": [],
             "mood": "chill",
             "chat_vibe": "warm/friendly",
+            "engagement_score": 0,
+            "relationship_stage": "new",
+            "diary_card": "",
             "last_summary": "",
             "dialogue": [],
         }
@@ -1736,7 +1984,11 @@ async def update_vivid_user_memory(
         vibe = _detect_chat_vibe(text)
         if vibe:
             mem["chat_vibe"] = vibe
-        if len(text.strip().split()) >= 4:
+        if _NEG_FEEDBACK_RE.search(text.strip()):
+            mem["engagement_score"] = max(-5, int(mem.get("engagement_score", 0)) - 1)
+        elif not _FILLER_LINE_RE.match(text.strip()) and len(text.strip().split()) >= 3:
+            mem["engagement_score"] = min(50, int(mem.get("engagement_score", 0)) + 1)
+        if len(text.strip().split()) >= 4 and not _FILLER_LINE_RE.match(text.strip()):
             mem["last_summary"] = " ".join(text.strip().split())[:140]
 
     dialogue = mem.get("dialogue", [])
@@ -1744,6 +1996,10 @@ async def update_vivid_user_memory(
     if len(dialogue) > 12:
         dialogue = dialogue[-12:]
     mem["dialogue"] = dialogue
+    mem["relationship_stage"] = get_relationship_stage(mem)
+    diary = distill_user_diary_summary(mem, dialogue)
+    if diary:
+        mem["diary_card"] = diary
 
     _user_vivid_memory[ckey] = mem
     if len(_user_vivid_memory) > 500:
@@ -1766,6 +2022,9 @@ async def update_vivid_user_memory(
                 "call_names": mem.get("call_names", []),
                 "mood": mem.get("mood", "chill"),
                 "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
+                "engagement_score": mem.get("engagement_score", 0),
+                "relationship_stage": mem.get("relationship_stage", "new"),
+                "diary_card": mem.get("diary_card", ""),
                 "last_summary": mem.get("last_summary", ""),
                 "dialogue": mem.get("dialogue", []),
             }},
@@ -1797,8 +2056,8 @@ async def get_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> D
 
 async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: Optional[Any] = None) -> str:
     """
-    Analyze long-term returning-user history, extracted personal facts, mood, and past topics
-    so Anshika replies with true continuity across sessions.
+    Analyze long-term returning-user history, relationship stage, diary card, extracted facts,
+    and mood so Anshika replies with true continuity across DM and Group sessions.
     """
     mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
     name = user_name or "Friend"
@@ -1806,11 +2065,14 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
     topics_str = "general chat"
     facts_str = ""
     mood_str = ""
+    diary_str = ""
     older_highlights = ""
+    rel_stage = "new"
 
     if mem:
         name = mem.get("name") or name
         interactions = mem.get("interactions", 1)
+        rel_stage = mem.get("relationship_stage") or get_relationship_stage(mem)
         topics = mem.get("topics", [])
         if topics:
             topics_str = ", ".join(topics)
@@ -1821,6 +2083,8 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
             mood_str = f" Recent user mood: {mem['mood']}."
         if mem.get("chat_vibe"):
             mood_str += f" Vibe: {mem['chat_vibe']}."
+        if mem.get("diary_card"):
+            diary_str = f" Diary: {mem['diary_card']}."
 
     # Summarize turns older than the 14 recent turns sent verbatim to the LLM
     try:
@@ -1829,17 +2093,24 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
             older_user_msgs = [
                 str(t.get("text") or "").strip()[:80]
                 for t in all_turns[:-14]
-                if t.get("role") == "user" and len(str(t.get("text") or "").split()) >= 3
+                if t.get("role") == "user"
+                and not _FILLER_LINE_RE.match(str(t.get("text") or "").strip())
+                and len(str(t.get("text") or "").split()) >= 3
             ]
             if older_user_msgs:
                 older_highlights = " Earlier past messages from them: " + " | ".join(older_user_msgs[-5:]) + "."
     except Exception:
         pass
 
+    stage_hint = (
+        "Close Bestie (warm, playful teasing allowed, may mix natural friendly 'tum')"
+        if rel_stage == "close_bestie"
+        else ("Friendly acquaintance" if rel_stage == "friendly" else "New chat (keep polite casual 'ap')")
+    )
     status_label = "Returning friend" if interactions > 4 else "New/recent chat"
     context_str = (
-        f"[DM Memory Analysis — {name} ({status_label}, {interactions} past turns): "
-        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{older_highlights} "
+        f"[DM Memory Analysis — {name} ({status_label}, Stage: {stage_hint}, {interactions} past turns): "
+        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{older_highlights} "
         f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
     return context_str
@@ -1966,17 +2237,25 @@ async def offload_ram_to_telegram(
     idle_seconds: int = 900,
     shrink_caches: bool = False,
     upload_snapshot: bool = False,
+    prune_mongo: bool = False,
+    save_shards: bool = False,
+    cache_cap: int = 500,
 ) -> Dict[str, Any]:
     """
-    Upload buffered/cold chat memory to Telegram DB channel and free Koyeb RAM:
-    1. Flushes all pending DM transcripts to Telegram Channel.
-    2. Evicts idle user history & profile caches from RAM (keeping lightweight Telegram msg_id pointers).
-    3. When shrink_caches=True, optionally uploads a compressed .json.gz snapshot to Telegram and trims
-       in-memory _replies_cache / _qa_cache down to top 500 hot items, then runs gc.collect().
+    Upload buffered/cold chat memory to Telegram DB channel and free Koyeb RAM + MongoDB bloat:
+    1. Flushes all pending DM transcripts (editing active #DM_CHAT messages in place).
+    2. Distills 2-line Diary Cards before evicting idle users from Koyeb RAM.
+    3. Uploads .json.gz snapshot & Topic Shards to Telegram (updating Pinned #MASTER_INDEX), then shrinks RAM caches.
+    4. When prune_mongo=True, clears heavy dm_history arrays from MongoDB once Telegram archival is verified
+       (keeping only tiny tg_archive msg_id pointers + compact diary profiles).
     """
     global _replies_cache, _qa_cache, _qa_priority
 
-    from nexichat.database.telegram_db import flush_all_dm_chat_uploads, upload_memory_snapshot_to_telegram
+    from nexichat.database.telegram_db import (
+        flush_all_dm_chat_uploads,
+        upload_memory_snapshot_to_telegram,
+        save_topic_shards_to_telegram,
+    )
 
     try:
         await flush_all_dm_chat_uploads()
@@ -1985,13 +2264,30 @@ async def offload_ram_to_telegram(
 
     now = time.time()
     evicted_users = 0
+    mongo_pruned = 0
+    shards_saved = 0
     snapshot_uploaded = False
 
-    # Evict idle users from _dm_history_cache & _user_vivid_memory
+    # Distill compact diary cards & evict idle users from _dm_history_cache / RAM
     for ckey in list(_dm_history_cache.keys()):
         turns = _dm_history_cache.get(ckey) or []
         last_t = float(turns[-1].get("time", 0.0)) if turns else 0.0
         if (now - last_t) >= idle_seconds:
+            mem = _user_vivid_memory.get(ckey)
+            if mem:
+                diary = distill_user_diary_summary(mem, turns)
+                if diary:
+                    mem["diary_card"] = diary
+                    try:
+                        uid_val = mem.get("user_id")
+                        bot_val = ckey[0] if isinstance(ckey, tuple) else None
+                        if uid_val:
+                            await user_vivid_memory_db.update_one(
+                                _scoped_filter("user_id", uid_val, bot_val),
+                                {"$set": {"diary_card": diary, "dialogue": []}},
+                            )
+                    except Exception:
+                        pass
             _dm_history_cache.pop(ckey, None)
             _conversation_context.pop(ckey, None)
             evicted_users += 1
@@ -2017,8 +2313,34 @@ async def offload_ram_to_telegram(
         if not entry or (now - entry[2]) >= 300:
             _last_db_reply_used.pop(fk, None)
 
+    # MongoDB Diet: prune heavy DM history rows once Telegram msg_id archival is verified
+    if prune_mongo:
+        try:
+            archive_docs = await tg_archive_db.find().limit(400).to_list(length=400)
+            for adoc in archive_docs:
+                if adoc.get("_meta") or not adoc.get("msg_ids"):
+                    continue
+                uid = adoc.get("user_id")
+                bid = adoc.get("bot_id")
+                if not uid:
+                    continue
+                filt = _scoped_filter("user_id", uid, bid)
+                dm_doc = await dm_history_db.find_one(filt)
+                if dm_doc and float(dm_doc.get("updated_at", 0.0)) < (now - idle_seconds):
+                    await dm_history_db.delete_one(filt)
+                    mongo_pruned += 1
+        except Exception as e:
+            logger.debug(f"MongoDB diet prune notice: {e}")
+
     replies_before = len(_replies_cache)
     qa_before = len(_qa_cache)
+
+    if (save_shards or (shrink_caches and upload_snapshot)) and (_replies_cache or _qa_cache):
+        try:
+            shard_map = await save_topic_shards_to_telegram(client, _replies_cache, _qa_cache)
+            shards_saved = len(shard_map)
+        except Exception:
+            pass
 
     if upload_snapshot and (_replies_cache or _qa_cache):
         snap_payload = {
@@ -2030,6 +2352,9 @@ async def offload_ram_to_telegram(
                     "name": v.get("name"),
                     "topics": v.get("topics", []),
                     "facts": v.get("facts", []),
+                    "engagement_score": v.get("engagement_score", 0),
+                    "relationship_stage": v.get("relationship_stage", "new"),
+                    "diary_card": v.get("diary_card", ""),
                     "last_seen": v.get("last_seen", 0),
                 }
                 for v in list(_user_vivid_memory.values())[:300]
@@ -2038,22 +2363,25 @@ async def offload_ram_to_telegram(
         ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
         snapshot_uploaded = ref is not None
 
+    cap = max(150, int(cache_cap))
     if shrink_caches:
-        if len(_replies_cache) > 500:
+        if len(_replies_cache) > cap:
             _replies_cache.sort(key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))), reverse=True)
-            _replies_cache = _replies_cache[:500]
-        if len(_qa_cache) > 500:
+            _replies_cache = _replies_cache[:cap]
+        if len(_qa_cache) > cap:
             sorted_q = sorted(
                 _qa_cache.items(),
                 key=lambda kv: _qa_priority.get(kv[0], 1),
                 reverse=True,
-            )[:500]
+            )[:cap]
             _qa_cache = dict(sorted_q)
             _qa_priority = {k: _qa_priority.get(k, 1) for k in _qa_cache}
 
     gc.collect()
     return {
         "evicted_users": evicted_users,
+        "mongo_pruned": mongo_pruned,
+        "shards_saved": shards_saved,
         "replies_before": replies_before,
         "replies_after": len(_replies_cache),
         "qa_before": qa_before,
@@ -2403,8 +2731,10 @@ def _ping_waterfall() -> tuple:
                 return False, 0
             raw = resp.read(2048).decode("utf-8", errors="ignore").strip()
             data = json.loads(raw) if raw.startswith("[") else None
+            if not (isinstance(data, list) and len(data) > 0):
+                return False, 0
             ms = round((time.perf_counter() - t0) * 1000)
-            return isinstance(data, list) and len(data) > 0, ms
+            return True, ms
     except Exception:
         return False, 0
 

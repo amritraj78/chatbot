@@ -235,7 +235,7 @@ async def check_and_alert_storage(client: Client):
         _last_clean_time = now
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            await offload_ram_to_telegram(client, idle_seconds=1200, shrink_caches=False, upload_snapshot=False)
+            await offload_ram_to_telegram(client, idle_seconds=600, shrink_caches=False, upload_snapshot=False, prune_mongo=True)
         except Exception as e:
             logger.debug(f"Periodic RAM offload notice: {e}")
 
@@ -243,20 +243,24 @@ async def check_and_alert_storage(client: Client):
     ram = get_ram_stats()
     cache_files, cache_mb = get_cache_size()
 
-    # Auto offload idle RAM to Telegram DB when Koyeb RAM rises >= 60%
-    if ram["percent"] >= 60.0:
+    # Auto offload idle RAM & MongoDB bloat to Telegram DB when Koyeb RAM rises >= 55%
+    if ram["percent"] >= 55.0:
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            high_ram = ram["percent"] >= 75.0
+            high_ram = ram["percent"] >= 70.0
             offload_res = await offload_ram_to_telegram(
                 client,
-                idle_seconds=180 if high_ram else 600,
+                idle_seconds=150 if high_ram else 360,
                 shrink_caches=high_ram,
                 upload_snapshot=high_ram,
+                save_shards=high_ram,
+                prune_mongo=True,
+                cache_cap=350 if high_ram else 500,
             )
-            if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded"):
+            if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned"):
                 logger.info(
-                    f"Koyeb RAM Watchdog ({ram['percent']}%): offloaded {offload_res.get('evicted_users', 0)} idle user sessions to Telegram DB."
+                    f"Koyeb RAM Watchdog ({ram['percent']}%): offloaded {offload_res.get('evicted_users', 0)} idle users, "
+                    f"pruned {offload_res.get('mongo_pruned', 0)} archived Mongo docs to Telegram DB."
                 )
             ram = get_ram_stats()
         except Exception as e:
@@ -328,7 +332,15 @@ async def check_and_alert_storage(client: Client):
         evicted_n = 0
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(client, idle_seconds=60, shrink_caches=True, upload_snapshot=True)
+            off_res = await offload_ram_to_telegram(
+                client,
+                idle_seconds=45,
+                shrink_caches=True,
+                upload_snapshot=True,
+                save_shards=True,
+                prune_mongo=True,
+                cache_cap=250,
+            )
             evicted_n = int(off_res.get("evicted_users", 0))
         except Exception:
             pass
@@ -449,6 +461,18 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
+    tg_index_line = ""
+    try:
+        from nexichat.database.telegram_db import get_master_index_summary
+        idx_info = get_master_index_summary()
+        if idx_info.get("index_msg_id") or idx_info.get("shards_count") or idx_info.get("users_count"):
+            tg_index_line = (
+                f"\n• **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx:** `#{idx_info.get('index_msg_id', 0)} | "
+                f"{idx_info.get('shards_count', 0)} shards | {idx_info.get('users_count', 0)} users`"
+            )
+    except Exception:
+        pass
+
     action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
@@ -467,7 +491,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 • **ᴀᴄᴛɪᴠᴇ ᴛʜʀᴇᴀᴅs:** `{thread_count} threads`
 
 ☁️ **ᴘᴇʀᴍᴀɴᴇɴᴛ ᴄʟᴏᴜᴅ sᴛᴏʀᴀɢᴇ**
-{mongo_line}• **ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️
+{mongo_line}• **ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️{tg_index_line}
 • **ʜᴇᴀʟᴛʜ sᴛᴀᴛᴜs:** {status_text}
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}
 
@@ -497,15 +521,23 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=False)
+            off_res = await offload_ram_to_telegram(
+                client,
+                idle_seconds=120,
+                shrink_caches=True,
+                upload_snapshot=True,
+                save_shards=True,
+                prune_mongo=True,
+            )
         except Exception:
             pass
         evicted_n = int(off_res.get("evicted_users", 0))
+        pruned_n = int(off_res.get("mongo_pruned", 0))
         action_text = (
-            f"🧹 Cleaned {deleted} cache files ({freed} MB freed) & offloaded {evicted_n} idle RAM sessions!\n"
+            f"🧹 Cleaned {deleted} cache files ({freed} MB freed), offloaded {evicted_n} RAM sessions, pruned {pruned_n} archived Mongo docs!\n"
             f"🛡️ All learned data & DM transcripts safe in Telegram DB!"
         )
-        await query.answer(f"Cleaned {deleted} files & freed {evicted_n} RAM sessions!", show_alert=True)
+        await query.answer(f"Cleaned {deleted} files & offloaded {evicted_n} RAM sessions!", show_alert=True)
     elif query.data == "sentinel_info_clean":
         info_msg = (
             "ℹ️ Temp .mp3/.jpg files in cache/ and idle user RAM sessions are uploaded to Telegram DB and freed cleanly.\n\n"
