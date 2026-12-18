@@ -66,12 +66,14 @@ from nexichat.core.chat_flow import (
     deliver_voice_turn_reply,
     extract_ephemeral_message_context,
     extract_quoted_context,
+    handle_misc_media_turn,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
     run_media_cadence,
     send_natural_chat_reply,
     should_reply_in_group,
+    should_skip_duplicate_album,
 )
 from nexichat.database.chatbot import (
     is_chatbot_enabled,
@@ -803,6 +805,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 track_task(maybe_react_group_silent(client, message, raw_text, bot_id=bot_id), name="grp_silent_react")
             return
 
+    if should_skip_duplicate_album(message, bot_id=bot_id):
+        return
+
     # ========================================================
     # 1. HANDLE STICKERS (Serialized turn + mood-matched sticker reply)
     # ========================================================
@@ -907,6 +912,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
             lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
+        return
+
+    if await handle_misc_media_turn(client, message, raw_text, bot_id=bot_id):
         return
 
     # ========================================================

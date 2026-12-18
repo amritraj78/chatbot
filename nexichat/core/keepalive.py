@@ -203,6 +203,60 @@ def api_chat():
         return resp
 
 
+def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
+    """Resolve authenticated Telegram WebApp user's live friendship stage, topics & mood."""
+    verified_uid, verified_name = _verify_telegram_webapp_user(init_data, bot_token)
+    payload = {
+        "authenticated": bool(verified_uid),
+        "user_id": verified_uid,
+        "name": verified_name or "Friend",
+        "stage_key": "new",
+        "stage_label": "✨ ɴᴇᴡ",
+        "topics": ["general chat"],
+        "mood": "chill",
+        "interactions": 0,
+    }
+    if verified_uid:
+        try:
+            from nexichat.database.chatbot import get_profile_vibe_data
+            if _main_event_loop and _main_event_loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(
+                    get_profile_vibe_data(verified_uid),
+                    _main_event_loop,
+                )
+                payload.update(fut.result(timeout=8))
+            else:
+                new_loop = asyncio.new_event_loop()
+                try:
+                    payload.update(new_loop.run_until_complete(get_profile_vibe_data(verified_uid)))
+                finally:
+                    new_loop.close()
+        except Exception as e:
+            logger.debug(f"WebApp /api/profile fallback notice: {e}")
+    return payload
+
+
+@app.route("/api/profile", methods=["POST", "OPTIONS"])
+def api_profile():
+    """Return verified user's live Anshika friendship stage, topics & mood for Telegram WebApp."""
+    if request.method == "OPTIONS":
+        resp = jsonify({"status": "ok"})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        return resp
+
+    import config
+    data = request.get_json(silent=True) or {}
+    init_data = str(data.get("init_data") or "")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    payload = _build_webapp_profile_payload(init_data, bot_token)
+
+    resp = jsonify(payload)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 @app.route("/health")
 def health():
     bot_connected = False

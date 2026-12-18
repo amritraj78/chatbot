@@ -66,6 +66,7 @@ _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
 _group_heated_until: Dict[Tuple[Any, Any], float] = {}
+_seen_chatbot_albums: Dict[Tuple[Any, Any, str], float] = {}
 _RE_FIGHT_CUES = re.compile(
     r"\b(?:shut up|bakwas|nikal|pagal|chup|aukat|ladai|fight|marunga|maarunga|maro|block|report|drama|fake|scam|bhaad|bhad|jhooth|jhoot)\b",
     re.IGNORECASE,
@@ -101,6 +102,76 @@ def get_heated_groups_count() -> int:
     """Count currently active heated groups across bots."""
     now = time.monotonic()
     return sum(1 for exp in _group_heated_until.values() if exp > now)
+
+
+def should_skip_duplicate_album(message: Any, *, bot_id: Any = 0) -> bool:
+    """Return True if a media_group_id album item was already processed recently (avoid 5x spam/Vision burn)."""
+    mg_id = getattr(message, "media_group_id", None)
+    if not isinstance(mg_id, (str, int)):
+        return False
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return False
+    now = time.monotonic()
+    key = (bot_id or 0, chat_id, str(mg_id))
+    prev = _seen_chatbot_albums.get(key)
+    if prev is not None and (now - prev) <= 20.0:
+        return True
+    if len(_seen_chatbot_albums) > 400:
+        _seen_chatbot_albums.clear()
+    _seen_chatbot_albums[key] = now
+    return False
+
+
+async def process_message_reaction_feedback(update: Any) -> Optional[int]:
+    """Process Pyrogram MessageReactionUpdated events to dynamically rate sent DB replies."""
+    if not update:
+        return None
+    chat_obj = getattr(update, "chat", None)
+    chat_id = getattr(chat_obj, "id", None)
+    msg_id = getattr(update, "message_id", None)
+    new_reactions = getattr(update, "new_reaction", None) or []
+    actor = getattr(update, "user", None)
+    if getattr(actor, "is_bot", False):
+        return None
+    if not chat_id or not msg_id or not new_reactions:
+        return None
+    emojis = [getattr(r, "emoji", None) for r in new_reactions if getattr(r, "emoji", None)]
+    if not emojis:
+        return None
+    try:
+        from nexichat.database.chatbot import handle_telegram_reaction_feedback
+        return await handle_telegram_reaction_feedback(int(chat_id), int(msg_id), emojis)
+    except Exception:
+        return None
+
+
+async def handle_misc_media_turn(
+    client: Any,
+    message: Any,
+    raw_text: str = "",
+    *,
+    bot_id: Any = 0,
+) -> bool:
+    """Handle Telegram documents/PDFs, location pins, and contact cards cleanly via shared media turn."""
+    kind = None
+    if getattr(message, "document", None):
+        kind = "document"
+    elif getattr(message, "location", None) or getattr(message, "venue", None):
+        kind = "location"
+    elif getattr(message, "contact", None):
+        kind = "contact"
+    if not kind:
+        return False
+    from nexichat.modules.helpers.ai import get_misc_media_reply
+    reply_txt = get_misc_media_reply(kind)
+    await chat_turn_coordinator.process_media_turn(
+        client,
+        message,
+        lambda: deliver_video_or_gif_turn(client, message, reply_txt, bot_id=bot_id, caption_hint=raw_text),
+        bot_id=bot_id,
+    )
+    return True
 
 
 def extract_quoted_context(message: Any) -> Optional[str]:
@@ -1064,7 +1135,7 @@ class ChatTurnCoordinator:
                     elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
                     if elapsed < gap_s:
                         await asyncio.sleep(gap_s - elapsed)
-                await send_natural_chat_reply(
+                sent_obj = await send_natural_chat_reply(
                     client,
                     latest_msg,
                     reply_text,
@@ -1072,6 +1143,13 @@ class ChatTurnCoordinator:
                     selective_quote_id=selective_qid,
                     allow_single_bubble_quote=allow_single_q,
                 )
+                sent_mid = getattr(sent_obj, "id", None)
+                if isinstance(sent_mid, int) and sent_mid > 0 and isinstance(chat_id, int):
+                    try:
+                        from nexichat.database.chatbot import track_sent_bot_reply
+                        track_sent_bot_reply(chat_id, sent_mid, merged_text[:120], reply_text)
+                    except Exception:
+                        pass
                 _last_global_send_ts[bscope] = time.monotonic()
                 _last_chat_activity[key] = _last_global_send_ts[bscope]
                 if private_dm:

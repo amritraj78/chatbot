@@ -51,6 +51,7 @@ from nexichat.core.tg_compat import (
     safe_get_me,
     safe_reply_text,
 )
+from nexichat.core.chat_flow import process_message_reaction_feedback
 from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.database.reactions import (
     DEFAULT_EMOJIS,
@@ -330,3 +331,12 @@ async def auto_react_handler(client: Client, message: Message):
         pass
     except Exception as e:
         logger.debug(f"Reaction failed for msg {message.id} in chat {message.chat.id}: {e}")
+
+
+async def bot_reply_reaction_feedback_listener(client: Client, update):
+    """Adjust DB learned reply quality score when users react with emojis to bot messages."""
+    await process_message_reaction_feedback(update)
+
+
+if hasattr(nexichat, "on_message_reaction"):
+    bot_reply_reaction_feedback_listener = nexichat.on_message_reaction()(bot_reply_reaction_feedback_listener)

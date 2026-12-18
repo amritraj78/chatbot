@@ -2605,6 +2605,153 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier10_reaction_feedback_album_guard_clone_parity_echo_misc_media_and_webapp_profile(self):
+        import hashlib
+        import hmac
+        import json
+        import time
+        import urllib.parse
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.core.keepalive as keepalive
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.mplugin.sentinel as clone_sentinel
+        import nexichat.mplugin.stats as clone_stats
+
+        uid = 9876543219
+        clone_bid = 777000
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+            cb._sent_reply_track.clear()
+            chat_flow._seen_chatbot_albums.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid, bot_id=clone_bid)
+            await cb.clear_vivid_user_memory(uid)
+
+            # 1. Item #1: Live Telegram Emoji Reaction Feedback (❤️ boosts +1, 👎 drops -2)
+            await cb.save_chat_reply("chai peeli", "text", "haan abhi pi chai", source="ai")
+            cb.track_sent_bot_reply(uid, 7701, "chai peeli", "haan abhi pi chai")
+            upd_pos = MagicMock(
+                chat=MagicMock(id=uid),
+                message_id=7701,
+                user=MagicMock(is_bot=False),
+                new_reaction=[MagicMock(emoji="❤️")],
+            )
+            self.assertEqual(await chat_flow.process_message_reaction_feedback(upd_pos), 1)
+
+            cb.track_sent_bot_reply(uid, 7702, "chai peeli", "haan abhi pi chai")
+            upd_neg = MagicMock(
+                chat=MagicMock(id=uid),
+                message_id=7702,
+                user=MagicMock(is_bot=False),
+                new_reaction=[MagicMock(emoji="👎")],
+            )
+            self.assertEqual(await chat_flow.process_message_reaction_feedback(upd_neg), -2)
+
+            # 2. Item #2: Multi-Photo Album (media_group_id) Spam Guard
+            alb1 = MagicMock(chat=MagicMock(id=uid), media_group_id="alb_100")
+            alb2 = MagicMock(chat=MagicMock(id=uid), media_group_id="alb_100")
+            self.assertFalse(chat_flow.should_skip_duplicate_album(alb1, bot_id=0))
+            self.assertTrue(chat_flow.should_skip_duplicate_album(alb2, bot_id=0))
+
+            # 3. Item #3: Clones & ID-Clones VIP Parity (/profile vibe + hide creator on ID-clone + /panel)
+            cb._user_vivid_memory[cb._scoped_key(uid, clone_bid)] = {
+                "user_id": uid,
+                "bot_id": clone_bid,
+                "name": "Kabir",
+                "relationship_stage": "close_bestie",
+                "topics": ["coding", "music"],
+                "mood": "happy",
+                "interactions": 40,
+            }
+            prof_msg = MagicMock()
+            prof_msg.from_user = MagicMock(id=uid, first_name="Kabir", username="kabir_dev", mention="[Kabir](tg://user?id=1)", dc_id=2)
+            captured_cprof = {}
+            async def fake_cprof_reply(m, txt, **kwargs):
+                captured_cprof["text"] = txt
+            with patch.object(clone_stats, "safe_get_me", AsyncMock(return_value=MagicMock(id=clone_bid, is_bot=False))), \
+                 patch.object(clone_stats, "get_user_nickname", AsyncMock(return_value=None)), \
+                 patch.object(clone_stats, "is_owner", AsyncMock(return_value=False)), \
+                 patch.object(clone_stats, "safe_reply_text", side_effect=fake_cprof_reply):
+                await clone_stats.user_profile(MagicMock(), prof_msg)
+            self.assertIn("ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ", captured_cprof["text"])
+            self.assertIn("ᴄʟᴏsᴇ ʙᴇsᴛɪᴇ", captured_cprof["text"])
+            self.assertIn("coding, music", captured_cprof["text"])
+            self.assertNotIn("ᴀᴍʀɪᴛ ʀᴀᴊ", captured_cprof["text"])
+
+            panel_msg = MagicMock(from_user=MagicMock(id=uid))
+            captured_cpanel = {}
+            async def fake_cpanel_reply(m, txt, **kwargs):
+                captured_cpanel["text"] = txt
+            with patch.object(clone_sentinel, "_is_clone_panel_admin", AsyncMock(return_value=True)), \
+                 patch("nexichat.core.tg_compat.safe_reply_text", side_effect=fake_cpanel_reply):
+                await clone_sentinel.clone_master_panel_command(MagicMock(), panel_msg)
+            self.assertIn("ᴍᴀsᴛᴇʀ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ", captured_cpanel["text"])
+
+            # 4. Item #4: Echo-Troll Detector + Document/Location/Contact Handlers
+            echo_out = ai.detect_bot_trap_deflection(
+                "oye batao kya kar rahi ho?",
+                is_question_mode=False,
+                recent_bot_replies=["oye batao kya kar rahi ho"],
+            )
+            self.assertIsNotNone(echo_out)
+            self.assertTrue(any(k in echo_out.lower() for k in ("copy", "copycat", "dialogue")))
+
+            for field in ("document", "location", "contact"):
+                m_misc = MagicMock(
+                    chat=MagicMock(id=uid, type=ChatType.PRIVATE),
+                    document=MagicMock() if field == "document" else None,
+                    location=MagicMock() if field == "location" else None,
+                    venue=None,
+                    contact=MagicMock() if field == "contact" else None,
+                )
+                with patch.object(chat_flow, "deliver_video_or_gif_turn", AsyncMock(return_value="ok")) as mock_dv:
+                    self.assertTrue(await chat_flow.handle_misc_media_turn(MagicMock(), m_misc, "", bot_id=0))
+                    mock_dv.assert_awaited()
+
+            # 5. Item #5: Bestie Morning/Night Warmth + Authenticated WebApp /api/profile
+            bestie_mem = {
+                "user_id": uid,
+                "name": "Kabir",
+                "relationship_stage": "close_bestie",
+                "last_summary": "kal movie dekhi",
+                "mood": "chill",
+                "topics": ["movies"],
+                "last_care_ping_ts": 0.0,
+            }
+            gm_txt = cb.pick_caring_followup_message(bestie_mem, ist_hour=8, now_ts=time.time())
+            gn_txt = cb.pick_caring_followup_message(bestie_mem, ist_hour=22, now_ts=time.time())
+            self.assertIn("good morning", gm_txt)
+            self.assertIn("so gaye kya", gn_txt)
+
+            token = "999888:WEBAPP_TEST_TOKEN"
+            anon_prof = keepalive._build_webapp_profile_payload("", token)
+            self.assertFalse(anon_prof["authenticated"])
+            self.assertEqual(anon_prof["stage_key"], "new")
+
+            cb._user_vivid_memory[cb._scoped_key(uid, None)] = dict(bestie_mem, bot_id=None)
+            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid, "first_name": "Kabir"})}
+            data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+            secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+            init_qs = urllib.parse.urlencode({**pairs, "hash": sig})
+            with patch.object(keepalive, "_main_event_loop", None):
+                auth_prof = await asyncio.to_thread(keepalive._build_webapp_profile_payload, init_qs, token)
+            self.assertTrue(auth_prof["authenticated"])
+            self.assertEqual(auth_prof["stage_key"], "close_bestie")
+            self.assertEqual(auth_prof["topics"], ["movies"])
+
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid, bot_id=clone_bid)
+            await cb.clear_vivid_user_memory(uid)
+            cb._sent_reply_track.clear()
+            chat_flow._seen_chatbot_albums.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

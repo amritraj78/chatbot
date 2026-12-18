@@ -56,12 +56,14 @@ from nexichat.core.chat_flow import (
     deliver_voice_turn_reply,
     extract_ephemeral_message_context,
     extract_quoted_context,
+    handle_misc_media_turn,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
     run_media_cadence,
     send_natural_chat_reply,
     should_reply_in_group,
+    should_skip_duplicate_album,
 )
 from nexichat.mplugin.helpers import is_owner
 from nexichat.database.chatbot import (
@@ -833,6 +835,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
     saved_name = await get_user_nickname(user_id, bot_id=bot_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
 
+    if should_skip_duplicate_album(message, bot_id=bot_id):
+        return
+
     # 1. Stickers (per-bot file_id scope; serialized turn + mood-matched sticker reply)
     if message.sticker:
         reply_hint = get_msg_text(getattr(message, "reply_to_message", None)) or ""
@@ -930,6 +935,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
             lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
+        return
+
+    if await handle_misc_media_turn(client, message, raw_text, bot_id=bot_id):
         return
 
     # 6. Text (debounced in DM, read-receipt BEFORE typing, unquoted DM send)

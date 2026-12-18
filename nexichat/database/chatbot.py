@@ -853,6 +853,58 @@ async def evaluate_pending_db_feedback(
         await record_reply_feedback(word, content, 1)
 
 
+_sent_reply_track: Dict[Tuple[int, int], Tuple[str, str, float]] = {}
+_POS_REACTION_EMOJIS = frozenset({"❤️", "❤", "👍", "🔥", "😂", "🥰", "👏", "🤩", "💯", "🎉", "🫶"})
+_NEG_REACTION_EMOJIS = frozenset({"👎", "💔", "🤮", "💩", "🤬", "😡"})
+
+
+def track_sent_bot_reply(chat_id: int, msg_id: int, word: str, content: str) -> None:
+    """Remember recently sent bot/clone message IDs so live Telegram emoji reactions adjust DB scores."""
+    if not chat_id or not msg_id or not content:
+        return
+    if len(_sent_reply_track) > 600:
+        try:
+            _sent_reply_track.pop(next(iter(_sent_reply_track)), None)
+        except Exception:
+            pass
+    _sent_reply_track[(int(chat_id), int(msg_id))] = (
+        str(word or "").strip().lower()[:120],
+        str(content).strip(),
+        time.time(),
+    )
+
+
+async def handle_telegram_reaction_feedback(
+    chat_id: int,
+    msg_id: int,
+    emojis: List[str],
+) -> Optional[int]:
+    """Boost (+1) or downrank (-2) a learned DB reply when a user reacts with ❤️/👍/👎 in Telegram."""
+    if not chat_id or not msg_id or not emojis:
+        return None
+    entry = _sent_reply_track.get((int(chat_id), int(msg_id)))
+    if not entry:
+        return None
+    word, content, ts = entry
+    if (time.time() - ts) > 3600.0:
+        _sent_reply_track.pop((int(chat_id), int(msg_id)), None)
+        return None
+    delta = 0
+    for em in emojis:
+        e_str = str(em or "").strip()
+        if e_str in _POS_REACTION_EMOJIS:
+            delta = 1
+            break
+        if e_str in _NEG_REACTION_EMOJIS:
+            delta = -2
+            break
+    if not delta:
+        return None
+    _sent_reply_track.pop((int(chat_id), int(msg_id)), None)
+    await record_reply_feedback(word, content, delta)
+    return delta
+
+
 async def get_chat_reply(
     word: str = "",
     clean_text: Optional[str] = None,
@@ -2996,8 +3048,13 @@ async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
         pass
 
 
-def pick_caring_followup_message(mem: Dict[str, Any]) -> Optional[str]:
-    """Generate one gentle, natural caring check-in DM for an engaged friend after a sad/exam mention."""
+def pick_caring_followup_message(
+    mem: Dict[str, Any],
+    *,
+    ist_hour: Optional[int] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[str]:
+    """Generate one gentle, natural caring check-in DM for an engaged friend or rare Bestie morning/night warmth."""
     if not isinstance(mem, dict):
         return None
     name = str(mem.get("name") or "").strip()
@@ -3012,7 +3069,44 @@ def pick_caring_followup_message(mem: Dict[str, Any]) -> Optional[str]:
         return f"arey{nt} ab tabiyat kaisi hai pehle se theek ho na"
     if "sad" in mood or any(k in summary for k in ("udaas", "sad", "mood kharab", "akela", "depressed", "tension")):
         return f"arey{nt} ab pehle se mood better lag raha hai na"
+
+    # Rare warm morning/night greeting only for close_bestie (>=72h gap since last proactive ping)
+    rel_stage = mem.get("relationship_stage") or get_relationship_stage(mem)
+    if rel_stage == "close_bestie":
+        now = float(now_ts if now_ts is not None else time.time())
+        last_care = float(mem.get("last_care_ping_ts", 0.0) or 0.0)
+        if last_care <= 0.0 or (now - last_care) >= 259200.0:
+            if ist_hour is None:
+                from datetime import datetime, timezone, timedelta
+                ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+            if 7 <= int(ist_hour) <= 10:
+                return f"good morning{nt} uth gaye kya aaj"
+            if 21 <= int(ist_hour) <= 23:
+                return f"oyee{nt} so gaye kya ya jaag rahe ho abhi"
     return None
+
+
+async def get_profile_vibe_data(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Return clean structured relationship stage, remembered topics, and mood for /profile & WebApp."""
+    mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
+    rel_stage = (mem or {}).get("relationship_stage") or get_relationship_stage(mem)
+    stage_labels = {
+        "close_bestie": "💖 ᴄʟᴏsᴇ ʙᴇsᴛɪᴇ",
+        "friendly": "🌸 ғʀɪᴇɴᴅʟʏ",
+        "new": "✨ ɴᴇᴡ",
+    }
+    raw_topics = [str(t) for t in ((mem or {}).get("topics") or [])[:3] if t]
+    return {
+        "stage_key": rel_stage,
+        "stage_label": stage_labels.get(rel_stage, "✨ ɴᴇᴡ"),
+        "topics": raw_topics or ["general chat"],
+        "mood": str((mem or {}).get("mood") or "chill"),
+        "interactions": int((mem or {}).get("interactions") or 0),
+    }
 
 
 async def find_caring_followup_candidates(
@@ -3020,6 +3114,7 @@ async def find_caring_followup_candidates(
     now_ts: Optional[float] = None,
     bot_id: Optional[Any] = None,
     limit: int = 3,
+    ist_hour: Optional[int] = None,
 ) -> List[Tuple[int, str, Optional[Any]]]:
     """
     Find friendly/close_bestie users who had a meaningful exam/health/sad chat 4-14h ago
@@ -3059,7 +3154,7 @@ async def find_caring_followup_candidates(
         last_care = float(mem.get("last_care_ping_ts", 0.0) or 0.0)
         if last_care > 0 and (now - last_care) < 172800.0:  # >= 48h cooldown
             continue
-        msg_txt = pick_caring_followup_message(mem)
+        msg_txt = pick_caring_followup_message(mem, ist_hour=ist_hour, now_ts=now)
         if not msg_txt:
             continue
         seen_uids.add(uid)

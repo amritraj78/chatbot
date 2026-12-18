@@ -359,3 +359,54 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
 
     text = await format_storage_text(client, action_text)
     await safe_edit_text(query.message, text, reply_markup=get_sentinel_keyboard())
+
+
+async def _is_clone_panel_admin(client: Client, user_id: int) -> bool:
+    """Authorize host owner, sudoers, or this specific clone bot owner."""
+    from nexichat import SUDOERS
+    from nexichat.core.tg_compat import safe_get_me
+    if user_id == int(OWNER_ID) or user_id in SUDOERS:
+        return True
+    bot_me = await safe_get_me(client)
+    bot_id = getattr(bot_me, "id", None)
+    return bool(bot_id and await is_owner(bot_id, user_id))
+
+
+@Client.on_message(filters.command(["dbstats", "tgdb", "brain"]))
+async def clone_dbstats_command(client: Client, message: Message):
+    """Clone parity command for /dbstats."""
+    from nexichat.core.tg_compat import safe_reply_text
+    from nexichat.modules.sentinel import format_dbstats_text
+    uid = message.from_user.id if message.from_user else 0
+    if not await _is_clone_panel_admin(client, uid):
+        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can inspect DB stats.**")
+    await safe_reply_text(message, await format_dbstats_text(client), quote=True)
+
+
+@Client.on_message(filters.command(["panel", "control", "dashboard"]))
+async def clone_master_panel_command(client: Client, message: Message):
+    """Clone parity command for /panel Master Control Dashboard."""
+    from nexichat.core.tg_compat import safe_reply_text
+    from nexichat.modules.sentinel import format_master_panel_text, get_panel_keyboard
+    uid = message.from_user.id if message.from_user else 0
+    if not await _is_clone_panel_admin(client, uid):
+        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can access /panel.**")
+    text = await format_master_panel_text(client)
+    await safe_reply_text(message, text, reply_markup=get_panel_keyboard(), quote=True)
+
+
+@Client.on_callback_query(filters.regex(r"^panel_"))
+async def clone_panel_callback_handler(client: Client, query: CallbackQuery):
+    """Handle /panel callbacks on cloned bots cleanly by delegating to shared panel executor."""
+    from nexichat.core.tg_compat import safe_edit_text
+    from nexichat.modules.sentinel import execute_panel_action, format_master_panel_text, get_panel_keyboard
+    if not query.message:
+        return await query.answer("Message expired.", show_alert=True)
+    uid = query.from_user.id if query.from_user else 0
+    if not await _is_clone_panel_admin(client, uid):
+        return await query.answer("❌ Only Bot/Clone Owner can use /panel!", show_alert=True)
+
+    notice, toast = await execute_panel_action(client, query.data)
+    await query.answer(toast, show_alert=False)
+    text = await format_master_panel_text(client, notice=notice)
+    await safe_edit_text(query.message, text, reply_markup=get_panel_keyboard(), fallback_message=query.message)

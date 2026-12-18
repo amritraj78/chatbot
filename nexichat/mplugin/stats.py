@@ -17,7 +17,7 @@ from nexichat.core.tg_compat import (
     safe_reply_text,
 )
 from nexichat.database.clonestats import get_served_cchats, get_served_cusers
-from nexichat.database.chatbot import get_user_nickname
+from nexichat.database.chatbot import get_profile_vibe_data, get_user_nickname
 from nexichat.mplugin.helpers import is_owner
 
 logger = logging.getLogger(__name__)
@@ -131,9 +131,15 @@ async def user_profile(client: Client, message: Message):
 
     nickname = await get_user_nickname(user.id, bot_id=bot_id)
     nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{escape_code(nickname)}`\n" if nickname else ""
+    vibe = await get_profile_vibe_data(user.id, bot_id=bot_id)
+    topics_str = escape_code(", ".join(vibe["topics"]))
+    mood_str = escape_md(vibe["mood"])
+    vibe_line = f"• **ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ:** {vibe['stage_label']} (`{topics_str}` | {mood_str})\n"
+
     ig_handle = clean_handle(INSTAGRAM, "Instagram")
     snap_handle = clean_handle(SNAPCHAT, "Snapchat")
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
+    footer_line = "✨ __VIP Profile Card__" if is_ub else f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
 
     text = f"""👑 **ᴜsᴇʀ ᴠɪᴘ ᴘʀᴏғɪʟᴇ**
 ᴠ2.0
@@ -144,11 +150,11 @@ async def user_profile(client: Client, message: Message):
 • **ɴᴀᴍᴇ:** {escape_md(user.first_name)}
 • **ᴜsᴇʀ ɪᴅ:** `{user.id}`
 • **ᴜsᴇʀɴᴀᴍᴇ:** @{clean_handle(user.username) if user.username else 'None'}
-{nick_str}• **sᴛᴀᴛᴜs:** {role}
+{nick_str}{vibe_line}• **sᴛᴀᴛᴜs:** {role}
 • **ᴅᴄ ɪᴅ:** `{getattr(user, 'dc_id', None) or 'Unknown'}`
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** `{uptime}`
 
-👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"""
+{footer_line}"""
     btn = None if is_ub else InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📷 ɪɴsᴛᴀɢʀᴀᴍ", url=f"https://instagram.com/{ig_handle}"),

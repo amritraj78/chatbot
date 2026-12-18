@@ -44,6 +44,7 @@ from nexichat.database.reactions import (
     set_reactions_enabled,
 )
 from nexichat.database.clonestats import add_served_cchat, add_served_cuser
+from nexichat.core.chat_flow import process_message_reaction_feedback
 from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.mplugin.helpers.cowner import is_owner
 from nexichat.modules.helpers.reaction_utils import parse_reaction_emojis, detect_contextual_reaction
@@ -297,3 +298,12 @@ async def clone_auto_react_handler(client: Client, message: Message):
         pass
     except Exception as e:
         logger.debug(f"Clone reaction failed: {e}")
+
+
+async def clone_reply_reaction_feedback_listener(client: Client, update):
+    """Adjust DB learned reply quality score when users react with emojis to clone bot messages."""
+    await process_message_reaction_feedback(update)
+
+
+if hasattr(Client, "on_message_reaction"):
+    clone_reply_reaction_feedback_listener = Client.on_message_reaction()(clone_reply_reaction_feedback_listener)

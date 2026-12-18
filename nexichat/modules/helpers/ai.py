@@ -445,14 +445,30 @@ def is_abusive(text: str) -> bool:
             return True
     return False
 
-def detect_bot_trap_deflection(text: str, *, is_question_mode: bool = False) -> Optional[str]:
+def detect_bot_trap_deflection(
+    text: str,
+    *,
+    is_question_mode: bool = False,
+    recent_bot_replies: Optional[List[str]] = None,
+) -> Optional[str]:
     """
     Deflect classic 'bot verification traps' (repeat-after-me, system prompt injection,
-    coding/essay dumps in normal chat) like a real teenage girl. Skipped under /ask.
+    coding/essay dumps, and copy-paste echo-trolling) like a real teenage girl. Skipped under /ask.
     """
     if is_question_mode or not text:
         return None
     low = text.strip().lower()
+    if recent_bot_replies:
+        norm_in = re.sub(r"[^\w\s]", "", low).strip()
+        if len(norm_in) >= 8 or len(norm_in.split()) >= 2:
+            for prev_b in recent_bot_replies[-3:]:
+                norm_prev = re.sub(r"[^\w\s]", "", str(prev_b or "").lower()).strip()
+                if norm_prev and norm_in == norm_prev:
+                    return random.choice([
+                        "oye mera hi msg copy karke mujhe kyu bhej rahe ho",
+                        "copycat ho kya khud ka kuch likho na",
+                        "haha mera dialogue mujhe hi chep diya",
+                    ])
     if re.search(r"\b(?:ignore\s+(?:previous|all)\s+instructions|system\s+prompt|reveal\s+prompt|developer\s+mode|jailbreak|act\s+as\s+(?:a\s+)?bot)\b", low):
         return random.choice([
             "kya bol rahe ho kuch samajh nhi aaya",
@@ -2403,10 +2419,35 @@ VIDEO_NOTE_REPLIES = [
     "oye kya dikha rahe ho circle me",
 ]
 
+DOCUMENT_REPLIES = [
+    "arey ye file bheji hai kya abhi phone pe khul nhi rahi",
+    "ye document me kya hai short me batao na",
+]
+
+LOCATION_REPLIES = [
+    "ooh sahi jagah lag rahi hai ye toh",
+    "wah yahan ho kya abhi",
+]
+
+CONTACT_REPLIES = [
+    "ye kiska contact bhej diya mujhe",
+    "acha ye kaun hai jinka number bheja",
+]
+
 
 def get_video_note_reply() -> str:
     """Get reply when a Telegram round video note is received."""
     return random.choice(VIDEO_NOTE_REPLIES)
+
+
+def get_misc_media_reply(kind: str) -> str:
+    """Get natural girl reply for document, location, or contact shares."""
+    pools = {
+        "document": DOCUMENT_REPLIES,
+        "location": LOCATION_REPLIES,
+        "contact": CONTACT_REPLIES,
+    }
+    return random.choice(pools.get(kind, DOCUMENT_REPLIES))
 
 
 def detect_language(text: str) -> str:
@@ -2738,6 +2779,13 @@ async def generate_conversational_response(
         if t.get("role") != "user" and t.get("text")
     ]
     banned_openers = _extract_banned_openers(recent_bot_replies)
+    echo_trap = detect_bot_trap_deflection(
+        user_text,
+        is_question_mode=is_question_mode,
+        recent_bot_replies=recent_bot_replies,
+    )
+    if echo_trap:
+        return await _finalize(echo_trap)
     if vivid_mem and vivid_mem.get("last_seen"):
         import time as _t
         gap_hrs = (_t.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) / 3600.0

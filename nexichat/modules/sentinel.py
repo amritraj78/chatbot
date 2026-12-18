@@ -768,17 +768,9 @@ async def master_panel_command(client: Client, message: Message):
     await safe_reply_text(message, text, reply_markup=get_panel_keyboard(), quote=True)
 
 
-@nexichat.on_callback_query(filters.regex(r"^panel_"))
-async def panel_callback_handler(client: Client, query: CallbackQuery):
-    """Handle /panel interactive refresh, cloud offload snapshot, and cache clean buttons."""
-    if not query.message:
-        return await query.answer("Message expired.", show_alert=True)
-    user_id = query.from_user.id if query.from_user else 0
-    if user_id != int(OWNER_ID) and user_id not in SUDOERS:
-        return await query.answer("Only the bot owner or sudoers can use /panel!", show_alert=True)
-
-    notice = ""
-    if query.data == "panel_snapshot":
+async def execute_panel_action(client: Client, action: str) -> Tuple[str, str]:
+    """Execute a shared /panel action ('panel_snapshot', 'panel_clean', 'panel_refresh') cleanly."""
+    if action == "panel_snapshot":
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
@@ -794,14 +786,29 @@ async def panel_callback_handler(client: Client, query: CallbackQuery):
         except Exception:
             pass
         ev_n = int(off_res.get("evicted_users", 0))
-        notice = f"Snapshot & RAM Offload Done! ({ev_n} idle sessions offloaded to Telegram Cloud)"
-        await query.answer("Cloud Snapshot Complete! ☁️", show_alert=False)
-    elif query.data == "panel_clean":
+        return (
+            f"Snapshot & RAM Offload Done! ({ev_n} idle sessions offloaded to Telegram Cloud)",
+            "Cloud Snapshot Complete! ☁️",
+        )
+    if action == "panel_clean":
         deleted, freed = await asyncio.to_thread(clean_cache, 0)
-        notice = f"Cache Cleaned: {deleted} files ({freed} MB freed)"
-        await query.answer(f"Cleaned {deleted} temp files! 🧹", show_alert=False)
-    elif query.data == "panel_refresh":
-        await query.answer("Panel refreshed live! 🔄", show_alert=False)
+        return (
+            f"Cache Cleaned: {deleted} files ({freed} MB freed)",
+            f"Cleaned {deleted} temp files! 🧹",
+        )
+    return ("", "Panel refreshed live! 🔄")
 
+
+@nexichat.on_callback_query(filters.regex(r"^panel_"))
+async def panel_callback_handler(client: Client, query: CallbackQuery):
+    """Handle /panel interactive refresh, cloud offload snapshot, and cache clean buttons."""
+    if not query.message:
+        return await query.answer("Message expired.", show_alert=True)
+    user_id = query.from_user.id if query.from_user else 0
+    if user_id != int(OWNER_ID) and user_id not in SUDOERS:
+        return await query.answer("Only the bot owner or sudoers can use /panel!", show_alert=True)
+
+    notice, toast = await execute_panel_action(client, query.data)
+    await query.answer(toast, show_alert=False)
     text = await format_master_panel_text(client, notice=notice)
     await safe_edit_text(query.message, text, reply_markup=get_panel_keyboard(), fallback_message=query.message)
