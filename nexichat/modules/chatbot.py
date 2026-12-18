@@ -94,7 +94,9 @@ from nexichat.modules.helpers.ai import (
     is_abusive,
     get_abuse_refusal,
     get_voice_reply,
+    generate_voice_note_reply,
     get_photo_reply,
+    generate_photo_vision_reply,
     get_video_reply,
     get_animation_reply
 )
@@ -811,35 +813,39 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # ========================================================
-    # 2. HANDLE VOICE NOTES & AUDIO (Serialized turn + Text Reply)
+    # 2. HANDLE VOICE NOTES & AUDIO (Whisper listen + natural reply)
     # ========================================================
     if getattr(message, "voice", None) or getattr(message, "audio", None):
-        await chat_turn_coordinator.process_media_turn(
-            client,
-            message,
-            lambda: send_natural_chat_reply(client, message, get_voice_reply()),
-            bot_id=bot_id,
-        )
+        async def _handle_voice():
+            await asyncio.sleep(random.uniform(1.4, 2.4))
+            await mark_as_read(client, message)
+            v_reply = await generate_voice_note_reply(
+                client,
+                message,
+                user_name,
+                user_id=user_id,
+                chat_id=None if is_private else chat_id,
+            )
+            await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
         return
 
     # ========================================================
-    # 3. HANDLE PHOTOS (Natural casual caption response, no robotic essays)
+    # 3. HANDLE PHOTOS (Gemini Vision + caption fallback, zero essays)
     # ========================================================
     if getattr(message, "photo", None):
         async def _handle_photo():
-            if message.caption and len(message.caption.strip()) > 1:
-                await asyncio.sleep(random.uniform(1.5, 2.6))
-                await mark_as_read(client, message)
-                caption_reply = await generate_conversational_response(
-                    f"[User sent a photo with caption]: {message.caption.strip()}",
-                    user_name,
-                    is_question_mode=False,
-                    client=client,
-                    user_id=user_id,
-                )
-                await send_natural_chat_reply(client, message, caption_reply, skip_read_wait=True)
-            else:
-                await send_natural_chat_reply(client, message, get_photo_reply())
+            await asyncio.sleep(random.uniform(1.5, 2.6))
+            await mark_as_read(client, message)
+            p_reply = await generate_photo_vision_reply(
+                client,
+                message,
+                user_name,
+                user_id=user_id,
+                chat_id=None if is_private else chat_id,
+            )
+            await send_natural_chat_reply(client, message, p_reply, skip_read_wait=True)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
         return
@@ -896,7 +902,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
             return get_abuse_refusal()
 
         try:
-            response_text = await generate_conversational_response(merged_text, cur_name, client=client, user_id=user_id)
+            response_text = await generate_conversational_response(
+                merged_text,
+                cur_name,
+                client=client,
+                user_id=user_id,
+                chat_id=None if is_private else chat_id,
+            )
             return response_text or "hii kya chal raha hai aaj"
         except Exception as e:
             logger.error(f"Error generating conversational reply: {e}", exc_info=True)

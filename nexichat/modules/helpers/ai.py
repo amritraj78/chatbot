@@ -63,6 +63,8 @@ from nexichat.database.chatbot import (
     get_api_usage_stats,
     get_learned_fragments_for_topic,
     get_relationship_stage,
+    save_conv_chain,
+    get_chain_followup,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -860,15 +862,26 @@ def _compose_modular_offline_reply(
     exclude_replies: Optional[List[str]] = None,
     *,
     vivid_mem: Optional[Dict[str, Any]] = None,
+    user_context: Optional[List[Dict[str, str]]] = None,
     lang: str = "hinglish",
 ) -> Optional[str]:
     """
     Lego-style Compositional Offline Brain:
     Synthesizes non-repetitive human responses by combining:
-    [Micro-Reaction] + [Learned Topic Fragment / Intent Cluster / Diary Memory] + [Circadian Hook].
+    [3-Step Learned Chain] OR [Micro-Reaction] + [Learned Topic Fragment / Intent Cluster / Diary Memory] + [Circadian Hook].
     """
     if lang in ("hindi", "telugu"):
         return None
+
+    last_bot = ""
+    if user_context:
+        for turn in reversed(user_context):
+            if turn.get("role") != "user" and turn.get("text"):
+                last_bot = str(turn["text"]).strip()
+                break
+    chain_hit = get_chain_followup(last_bot, cleaned_text, exclude_replies=exclude_replies)
+    if chain_hit:
+        return chain_hit
 
     from nexichat.database.telegram_db import classify_reply_topic
 
@@ -1716,6 +1729,225 @@ async def query_nvidia_api(
 
 
 
+async def transcribe_voice_via_groq(
+    audio_bytes: bytes,
+    *,
+    filename: str = "voice.ogg",
+) -> Optional[str]:
+    """Transcribe a short user voice note using Groq Whisper-large-v3-turbo (zero disk writes)."""
+    if not audio_bytes or len(audio_bytes) > 3_500_000:
+        return None
+    keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
+    if not keys:
+        return None
+
+    loop = asyncio.get_running_loop()
+    for _, api_key in _iter_rotated_keys("groq", keys):
+        if is_key_cooling_down(api_key):
+            continue
+        headers = {"Authorization": f"Bearer {api_key}"}
+
+        def _post(k_headers=headers):
+            return _ai_session.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers=k_headers,
+                files={"file": (filename, audio_bytes, "audio/ogg")},
+                data={"model": "whisper-large-v3-turbo", "response_format": "json"},
+                timeout=8.0,
+            )
+
+        try:
+            resp = await loop.run_in_executor(None, _post)
+            if resp.status_code == 200:
+                txt = str((resp.json() or {}).get("text") or "").strip()
+                if len(txt) >= 2:
+                    return txt[:300]
+            elif resp.status_code == 429:
+                set_key_cooldown(api_key, 90.0)
+            elif resp.status_code in (401, 403):
+                set_key_cooldown(api_key, 86400.0)
+        except Exception as e:
+            logger.debug(f"Groq Whisper transcription notice: {redact_secrets(e)}")
+    return None
+
+
+async def react_to_image_via_gemini(
+    image_bytes: bytes,
+    *,
+    caption: str = "",
+    user_name: str = "Friend",
+    mime_type: str = "image/jpeg",
+    allow_casual_tum: bool = False,
+) -> Optional[str]:
+    """Use Gemini Vision multimodal API to actually look at a sent photo and give a casual girl reaction."""
+    import base64
+    if not image_bytes or len(image_bytes) > 3_500_000:
+        return None
+    keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+    if not keys:
+        return None
+
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    ask_txt = (
+        f"Look at this photo sent by {user_name}. "
+        + (f"Caption: '{caption}'. " if caption else "No caption was included. ")
+        + "React like a real 17-year-old Indian girl friend in 3-10 casual lowercase Hinglish words without '!' or ending '.'."
+    )
+    sys_prompt = get_base_system_prompt()
+    loop = asyncio.get_running_loop()
+
+    for _, api_key in _iter_rotated_keys("gemini", keys):
+        if is_key_cooling_down(api_key):
+            continue
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        for model in ("gemini-3.1-flash-lite", "gemini-flash-lite-latest"):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            payload = {
+                "system_instruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": ask_txt},
+                        {"inline_data": {"mime_type": mime_type, "data": b64}},
+                    ],
+                }],
+                "generationConfig": {"temperature": 0.8, "maxOutputTokens": 80},
+            }
+            try:
+                resp = await loop.run_in_executor(
+                    None,
+                    lambda m_url=url, mp=payload, mh=headers: _exec_post_guarded(m_url, mp, mh, 7.0),
+                )
+                if resp.status_code == 200:
+                    cands = (resp.json() or {}).get("candidates", [])
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts", [])
+                        raw_out = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                        if raw_out and not is_abusive(raw_out):
+                            cleaned = clean_modern_girl_reply(
+                                raw_out,
+                                max_words=15,
+                                single_line=True,
+                                apply_emoji_moderation=True,
+                                return_none_on_invalid=True,
+                                allow_casual_tum=allow_casual_tum,
+                            )
+                            if cleaned:
+                                return cleaned
+                elif resp.status_code == 429:
+                    set_key_cooldown(api_key, 90.0)
+                    break
+                elif resp.status_code in (401, 403):
+                    set_key_cooldown(api_key, 86400.0)
+                    break
+            except Exception as e:
+                logger.debug(f"Gemini Vision photo notice: {redact_secrets(e)}")
+    return None
+
+
+async def _download_media_bytes_in_memory(client: Any, message: Any, max_bytes: int = 3_500_000) -> Optional[bytes]:
+    """Download Telegram media bytes purely in memory (zero disk writes for Koyeb eco-micro)."""
+    import io
+    import inspect
+    if not client or not message or not hasattr(client, "download_media"):
+        return None
+    media_obj = getattr(message, "voice", None) or getattr(message, "audio", None) or getattr(message, "photo", None)
+    fsize = getattr(media_obj, "file_size", 0) or 0
+    if isinstance(fsize, int) and fsize > max_bytes:
+        return None
+    try:
+        dl = client.download_media(message, in_memory=True)
+        if inspect.isawaitable(dl):
+            dl = await dl
+        if isinstance(dl, io.BytesIO):
+            raw = dl.getvalue()
+        elif isinstance(dl, (bytes, bytearray)):
+            raw = bytes(dl)
+        else:
+            return None
+        return raw if 0 < len(raw) <= max_bytes else None
+    except Exception:
+        return None
+
+
+async def generate_voice_note_reply(
+    client: Any,
+    message: Any,
+    user_name: str = "Friend",
+    *,
+    user_id: Optional[int] = None,
+    bot_id: Optional[Union[int, str]] = None,
+    chat_id: Optional[int] = None,
+) -> str:
+    """Actually listen to a voice note via Groq Whisper and reply in context (zero disk writes)."""
+    try:
+        if await get_chatbot_mode() != "database":
+            audio_bytes = await _download_media_bytes_in_memory(client, message, max_bytes=3_500_000)
+            if audio_bytes:
+                transcript = await transcribe_voice_via_groq(audio_bytes)
+                if transcript and not is_abusive(transcript):
+                    return await generate_conversational_response(
+                        f"[User sent a voice note saying]: {transcript}",
+                        user_name,
+                        is_question_mode=False,
+                        client=client,
+                        user_id=user_id,
+                        bot_id=bot_id,
+                        chat_id=chat_id,
+                    )
+    except Exception as e:
+        logger.debug(f"Voice note smart listen notice: {redact_secrets(e)}")
+    return get_voice_reply()
+
+
+async def generate_photo_vision_reply(
+    client: Any,
+    message: Any,
+    user_name: str = "Friend",
+    *,
+    user_id: Optional[int] = None,
+    bot_id: Optional[Union[int, str]] = None,
+    chat_id: Optional[int] = None,
+) -> str:
+    """Look at a sent photo via Gemini Vision (with or without caption) and react naturally."""
+    caption = (getattr(message, "caption", None) or "").strip()
+    try:
+        if await get_chatbot_mode() != "database":
+            img_bytes = await _download_media_bytes_in_memory(client, message, max_bytes=3_500_000)
+            if img_bytes:
+                rel_s = "new"
+                if user_id:
+                    mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
+                    rel_s = get_relationship_stage(mem)
+                vision_reply = await react_to_image_via_gemini(
+                    img_bytes,
+                    caption=caption,
+                    user_name=user_name,
+                    allow_casual_tum=(rel_s == "close_bestie"),
+                )
+                if vision_reply:
+                    if user_id:
+                        tag = f"[Photo sent{(': ' + caption) if caption else ''}]"
+                        await save_dm_message(user_id, "user", tag, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                        await save_dm_message(user_id, "anshika", vision_reply, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                        await update_vivid_user_memory(user_id, "anshika", vision_reply, bot_id=bot_id)
+                    return vision_reply
+    except Exception as e:
+        logger.debug(f"Photo vision reply notice: {redact_secrets(e)}")
+
+    if len(caption) > 1:
+        return await generate_conversational_response(
+            f"[User sent a photo with caption]: {caption}",
+            user_name,
+            is_question_mode=False,
+            client=client,
+            user_id=user_id,
+            bot_id=bot_id,
+            chat_id=chat_id,
+        )
+    return get_photo_reply()
+
+
 async def search_duckduckgo_lite(query: str) -> Optional[str]:
     """Search DuckDuckGo Lite to get accurate, real-world factual answers with zero keys."""
     loop = asyncio.get_running_loop()
@@ -1943,6 +2175,7 @@ async def generate_conversational_response(
     client: Optional[Any] = None,
     user_id: Optional[int] = None,
     bot_id: Optional[Union[int, str]] = None,
+    chat_id: Optional[int] = None,
 ) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
@@ -1975,6 +2208,7 @@ async def generate_conversational_response(
             pass
 
     rel_stage = "new"
+    user_context: List[Dict[str, Any]] = []
 
     async def _finalize(reply_str: str) -> str:
         reply_str = clean_modern_girl_reply(
@@ -1994,6 +2228,15 @@ async def generate_conversational_response(
                     user_id, "anshika", reply_str, user_name=user_name, bot_id=bot_id,
                     client=client, upload_to_channel=True,
                 )
+                if not is_question_mode and _is_cacheable_chat(cleaned, reply_str):
+                    prev_bot = ""
+                    if user_context:
+                        for t in reversed(user_context):
+                            if t.get("role") != "user" and t.get("text"):
+                                prev_bot = str(t["text"]).strip()
+                                break
+                    if prev_bot:
+                        save_conv_chain(prev_bot, cleaned, reply_str)
                 await update_vivid_user_memory(user_id, "user", user_text, user_name=user_name, bot_id=bot_id)
                 await update_vivid_user_memory(user_id, "anshika", reply_str, bot_id=bot_id)
                 append_user_context(user_id, "user", user_text, bot_id=bot_id)
@@ -2062,10 +2305,10 @@ async def generate_conversational_response(
         and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
     )
 
-    # Load persistent DM dialogue history (RAM -> MongoDB -> Telegram DB Channel) & returning-user analysis
-    vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id) if user_id else {}
+    # Load persistent DM dialogue history (RAM -> MongoDB -> Telegram Bucket / DB Channel) & cross-chat analysis
+    vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client) if user_id else {}
     rel_stage = get_relationship_stage(vivid_mem)
-    vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id) if user_id else ""
+    vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id) if user_id else ""
     if lang == "english":
         vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
@@ -2294,12 +2537,13 @@ async def generate_conversational_response(
         ]
         return await _finalize(_pick_unseen_candidate(happy_replies, recent_bot_replies) or happy_replies[0])
 
-    # 9.5 Modular Compositional Offline Composer (mixes learned fragments, diary & circadian vibe)
+    # 9.5 Modular Compositional Offline Composer (mixes 3-step chains, learned fragments, diary & circadian vibe)
     composed = _compose_modular_offline_reply(
         cleaned,
         user_name,
         recent_bot_replies,
         vivid_mem=vivid_mem,
+        user_context=user_context,
         lang=lang,
     )
     if composed:

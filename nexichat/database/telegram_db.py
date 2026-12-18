@@ -341,14 +341,15 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
 def format_master_index_block(index_data: Dict[str, Any]) -> str:
     """Render compact #MASTER_INDEX catalog safely under Telegram's 4096-char cap."""
     compact = {
-        "v": 2,
+        "v": 3,
         "snap": index_data.get("snap") or {},
         "shards": index_data.get("shards") or {},
+        "buckets": index_data.get("buckets") or {},
         "users": dict(sorted(
             (index_data.get("users") or {}).items(),
             key=lambda kv: float((kv[1] or {}).get("ts", 0)),
             reverse=True,
-        )[:45]),
+        )[:30]),
     }
     payload_str = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     while len(payload_str) > 3300 and compact["users"]:
@@ -367,11 +368,13 @@ def get_master_index_summary() -> Dict[str, Any]:
     """Return lightweight status of the Pinned Telegram #MASTER_INDEX catalog."""
     snap = _MASTER_INDEX_CACHE.get("snap") or {}
     shards = _MASTER_INDEX_CACHE.get("shards") or {}
+    buckets = _MASTER_INDEX_CACHE.get("buckets") or {}
     users = _MASTER_INDEX_CACHE.get("users") or {}
     return {
         "index_msg_id": int(_MASTER_INDEX_LOC[1] or 0),
         "snap_msg_id": int(snap.get("msg_id") or 0),
         "shards_count": len(shards),
+        "buckets_count": len(buckets),
         "users_count": len(users),
     }
 
@@ -506,11 +509,12 @@ async def upsert_master_index(
     *,
     snapshot_ref: Optional[Dict[str, Any]] = None,
     shard_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     user_ref: Optional[Tuple[int, Any, int]] = None,
 ) -> Optional[Tuple[Any, int]]:
     """
     Create or edit-in-place the single Pinned #MASTER_INDEX catalog message in Telegram DB
-    so bots can locate snapshots, topic shards, and user transcripts directly.
+    so bots can locate snapshots, topic shards, 10 user buckets, and user transcripts directly.
     """
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
     if not _MASTER_INDEX_CACHE:
@@ -520,15 +524,18 @@ async def upsert_master_index(
             pass
 
     idx = {
-        "v": 2,
+        "v": 3,
         "snap": dict(_MASTER_INDEX_CACHE.get("snap") or {}),
         "shards": dict(_MASTER_INDEX_CACHE.get("shards") or {}),
+        "buckets": dict(_MASTER_INDEX_CACHE.get("buckets") or {}),
         "users": dict(_MASTER_INDEX_CACHE.get("users") or {}),
     }
     if snapshot_ref:
         idx["snap"] = snapshot_ref
     if shard_refs:
         idx["shards"].update(shard_refs)
+    if bucket_refs:
+        idx["buckets"].update(bucket_refs)
     if user_ref:
         uid, u_peer, u_mid = user_ref
         if uid and u_peer and isinstance(u_mid, int) and u_mid > 0:
@@ -656,6 +663,210 @@ async def save_topic_shards_to_telegram(
         except Exception:
             pass
     return {k: v["msg_id"] for k, v in updated_refs.items()}
+
+
+async def save_user_buckets_to_telegram(
+    client: Optional[Client],
+    profiles_list: List[Dict[str, Any]],
+    user_refs_map: Dict[Any, Dict[str, Any]],
+) -> Dict[str, int]:
+    """
+    Persist cold user profiles & #DM_CHAT pointers across 10 hash buckets (user_id % 10)
+    in Telegram DB so bots can scale to 10,000+ returning users without hitting #MASTER_INDEX 4KB limits
+    or exhausting Koyeb 512MB RAM / MongoDB storage.
+    """
+    if not profiles_list and not user_refs_map:
+        return {}
+    if not _MASTER_INDEX_CACHE:
+        try:
+            await load_master_index_from_telegram(client)
+        except Exception:
+            pass
+
+    buckets_payload: Dict[str, Dict[str, Any]] = {}
+    for prof in profiles_list:
+        uid = prof.get("user_id")
+        if not uid:
+            continue
+        try:
+            uid_int = int(uid)
+        except (TypeError, ValueError):
+            continue
+        b_key = str(uid_int % 10)
+        b_map = buckets_payload.setdefault(b_key, {})
+        ref_info = user_refs_map.get(uid_int) or user_refs_map.get(str(uid_int)) or {}
+        mids = [int(x) for x in (ref_info.get("msg_ids") or []) if isinstance(x, int) and x > 0][-4:]
+        b_map[str(uid_int)] = {
+            "n": str(prof.get("name") or "Friend")[:24],
+            "t": list(prof.get("topics") or [])[:5],
+            "f": list(prof.get("facts") or [])[:4],
+            "gn": list(prof.get("group_notes") or [])[:3],
+            "d": str(prof.get("diary_card") or "")[:140],
+            "st": prof.get("relationship_stage") or "new",
+            "e": int(prof.get("engagement_score", 0)),
+            "i": int(prof.get("interactions", 1)),
+            "mids": mids,
+            "peer": str(ref_info.get("chat_target") or "") if mids else "",
+        }
+
+    for k, ref_info in list(user_refs_map.items()):
+        if isinstance(k, tuple) or not isinstance(k, int):
+            continue
+        b_key = str(k % 10)
+        b_map = buckets_payload.setdefault(b_key, {})
+        uid_s = str(k)
+        if uid_s not in b_map and (ref_info or {}).get("msg_ids"):
+            mids = [int(x) for x in (ref_info.get("msg_ids") or []) if isinstance(x, int) and x > 0][-4:]
+            b_map[uid_s] = {"n": "Friend", "mids": mids, "peer": str(ref_info.get("chat_target") or "")}
+
+    existing_buckets = dict(_MASTER_INDEX_CACHE.get("buckets") or {})
+    updated_refs: Dict[str, Dict[str, Any]] = {}
+    targets = get_db_chats()
+    default_peer = normalize_peer(targets[0]) if targets else None
+    from nexichat import nexichat as main_app
+
+    for b_key, users_dict in buckets_payload.items():
+        if not users_dict:
+            continue
+        cur = existing_buckets.get(b_key) or {}
+        target_peer = cur.get("peer") or default_peer
+        existing_mid = int(cur.get("msg_id") or 0)
+        if not target_peer:
+            continue
+
+        body_json = json.dumps(users_dict, ensure_ascii=False, separators=(",", ":"))
+        ref = None
+        if len(body_json) <= 3200:
+            bucket_text = (
+                f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
+                f"👥 `users={len(users_dict)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+                f"```json\n{body_json}\n```"
+            )
+            ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
+        else:
+            gz_bytes = gzip.compress(body_json.encode("utf-8"))
+            caption = (
+                f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
+                f"📦 Compressed User Index (`users={len(users_dict)}`)"
+            )
+            for cli in (main_app, client):
+                if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
+                    try:
+                        bio = io.BytesIO(gz_bytes)
+                        bio.name = f"anshika_bucket_{b_key}.json.gz"
+                        sent = await cli.send_document(normalize_peer(target_peer), document=bio, caption=caption)
+                        mid = getattr(sent, "id", None)
+                        if isinstance(mid, int) and mid > 0:
+                            ref = (normalize_peer(target_peer), mid)
+                            break
+                    except Exception:
+                        continue
+
+        if ref and ref[1] > 0:
+            updated_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(users_dict)}
+
+    if updated_refs:
+        try:
+            await upsert_master_index(client, bucket_refs=updated_refs)
+        except Exception:
+            pass
+    return {k: v["msg_id"] for k, v in updated_refs.items()}
+
+
+async def fetch_user_from_bucket_telegram(
+    user_id: int,
+    client: Optional[Client] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Cold recall by hash bucket (`user_id % 10`): retrieves a forgotten user's profile & #DM_CHAT msg_ids
+    even if RAM and MongoDB were wiped and thousands of users exist beyond #MASTER_INDEX top 30.
+    """
+    if not user_id:
+        return None
+    idx = await load_master_index_from_telegram(client)
+    if not idx:
+        return None
+    b_key = str(int(user_id) % 10)
+    b_ref = (idx.get("buckets") or {}).get(b_key)
+    if not b_ref or not b_ref.get("msg_id"):
+        return None
+
+    peer = b_ref.get("peer") or _MASTER_INDEX_LOC[0]
+    if not peer:
+        targets = get_db_chats()
+        peer = targets[0] if targets else None
+    if not peer:
+        return None
+
+    msgs = await fetch_telegram_messages_by_ids(peer, [int(b_ref["msg_id"])], client=client)
+    if not msgs:
+        return None
+    msg = msgs[0]
+    raw_txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+
+    bucket_map: Optional[Dict[str, Any]] = None
+    match = re.search(r"\{[\s\S]*\}", raw_txt)
+    if match:
+        try:
+            bucket_map = json.loads(match.group(0))
+        except Exception:
+            bucket_map = None
+
+    if bucket_map is None and getattr(msg, "document", None):
+        from nexichat import nexichat as main_app
+        for cli in (client, main_app):
+            if cli and hasattr(cli, "download_media"):
+                try:
+                    dl = cli.download_media(msg, in_memory=True)
+                    if inspect.isawaitable(dl):
+                        dl = await dl
+                    raw_b = dl.getvalue() if isinstance(dl, io.BytesIO) else (bytes(dl) if isinstance(dl, (bytes, bytearray)) else None)
+                    if raw_b:
+                        try:
+                            txt_js = gzip.decompress(raw_b).decode("utf-8")
+                        except Exception:
+                            txt_js = raw_b.decode("utf-8")
+                        parsed = json.loads(txt_js)
+                        if isinstance(parsed, dict):
+                            bucket_map = parsed
+                            break
+                except Exception:
+                    continue
+
+    if not isinstance(bucket_map, dict):
+        return None
+
+    u_rec = bucket_map.get(str(int(user_id)))
+    if not isinstance(u_rec, dict):
+        return None
+
+    from nexichat.database.chatbot import seed_dm_telegram_ref, _user_vivid_memory
+    u_peer = u_rec.get("peer") or str(peer)
+    mids = [int(x) for x in (u_rec.get("mids") or []) if isinstance(x, int) and x > 0]
+    if mids and u_peer:
+        seed_dm_telegram_ref(int(user_id), u_peer, mids)
+
+    mem_obj = {
+        "user_id": int(user_id),
+        "name": u_rec.get("n") or "Friend",
+        "username": "",
+        "interactions": int(u_rec.get("i", 1)),
+        "created_at": time.time(),
+        "last_seen": 0.0,
+        "topics": list(u_rec.get("t") or []),
+        "facts": list(u_rec.get("f") or []),
+        "group_notes": list(u_rec.get("gn") or []),
+        "call_names": [],
+        "mood": "chill",
+        "chat_vibe": "warm/friendly",
+        "engagement_score": int(u_rec.get("e", 0)),
+        "relationship_stage": u_rec.get("st") or "new",
+        "diary_card": u_rec.get("d") or "",
+        "last_summary": "",
+        "dialogue": [],
+    }
+    _user_vivid_memory[int(user_id)] = mem_obj
+    return mem_obj
 
 
 async def fetch_topic_shard_from_telegram(topic: str, client: Optional[Client] = None) -> int:

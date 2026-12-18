@@ -1254,6 +1254,194 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier2_buckets_cross_chat_social_graph_vision_whisper_and_spontaneous_stickers(self):
+        import io
+        import time
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        uid = 9091929397
+        channel_store = {}
+        doc_bytes_by_mid = {}
+        pinned_mid = [0]
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 6000 + len(channel_store) + 1
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_msg(chat_id, message_id, text, **kwargs):
+            if message_id in channel_store:
+                channel_store[message_id].text = text
+                return channel_store[message_id]
+            raise ValueError("MESSAGE_ID_INVALID")
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = int(message_id)
+            return MagicMock()
+
+        async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
+            mid = 8500 + len(channel_store) + 1
+            doc_bytes_by_mid[mid] = document.getvalue() if hasattr(document, "getvalue") else b""
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_get_msgs(chat_id, message_ids=None, pinned=None, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0])
+            if isinstance(message_ids, list):
+                return [channel_store[i] for i in message_ids if i in channel_store]
+            return channel_store.get(message_ids)
+
+        async def fake_download(msg, in_memory=False, **kwargs):
+            return io.BytesIO(doc_bytes_by_mid.get(getattr(msg, "id", 0), b"audio_or_img_bytes"))
+
+        bot_cli = MagicMock(is_connected=True)
+        bot_cli.me = MagicMock(id=20202, is_bot=True, username="anshika_tier2_bot")
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_msg)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.send_document = AsyncMock(side_effect=fake_send_doc)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_msgs)
+        bot_cli.download_media = AsyncMock(side_effect=fake_download)
+
+        async def run():
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._MASTER_INDEX_DIRTY = False
+            tg_db._LAST_INDEX_FLUSH_TS = 0.0
+            tg_db._LAST_INDEX_LOOKUP_FAIL = 0.0
+            tg_db._USER_DM_EDIT_STATE.clear()
+            tg_db._DM_UPLOAD_BUFFERS.clear()
+            tg_db._DM_UPLOAD_TIMERS.clear()
+            cb._BUCKET_FETCH_COOLDOWN.clear()
+            cb._group_culture_memory.clear()
+            cb._conv_chains_cache.clear()
+            cb._group_user_last_write.clear()
+            cb._last_group_turn.clear()
+            cb.user_vivid_memory_db._data.clear()
+            cb.dm_history_db._data.clear()
+            cb.tg_archive_db._data.clear()
+            cb._dm_tg_refs.clear()
+            cb._user_vivid_memory.clear()
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+
+            with patch("nexichat.nexichat", bot_cli):
+                # 1. Cross-chat group learning -> Group Culture Card + user group_notes + 3-step conv chain
+                grp_id = -100778899
+                await cb.record_group_observation(grp_id, 401, "aaj cricket match dekha kya", user_name="Rohan", allow_learn=True)
+                await cb.record_group_observation(grp_id, 402, "haan virat ne mast khela aaj", user_name="Meera", allow_learn=True)
+                await cb.record_group_observation(grp_id, uid, "mujhe toh python aur chai bohot pasand hai group me", user_name="Arjun", allow_learn=True)
+                await cb.record_group_observation(grp_id, 402, "sachi python aur chai ka combo mast lagta", user_name="Meera", allow_learn=True)
+
+                gc_txt = cb.format_group_culture_context(grp_id)
+                self.assertIn("Rohan", gc_txt)
+                self.assertIn("coding", gc_txt)
+
+                # Save DM message, flush to Telegram, then offload into #USER_BUCKET_{uid%10}
+                await cb.save_dm_message(uid, "user", "hey anshika group me maza aaya", user_name="Arjun", client=bot_cli, upload_to_channel=True)
+                await tg_db.flush_all_dm_chat_uploads(bot_cli)
+                off = await cb.offload_ram_to_telegram(
+                    bot_cli,
+                    idle_seconds=0,
+                    shrink_caches=True,
+                    upload_snapshot=True,
+                    save_shards=True,
+                    save_buckets=True,
+                    prune_mongo=True,
+                )
+                self.assertGreaterEqual(off["buckets_saved"], 1)
+                self.assertIn(str(uid % 10), tg_db._MASTER_INDEX_CACHE.get("buckets", {}))
+
+                # Clear hot 'users' list from Master Index & clear RAM + Mongo so ONLY Hash Bucket holds uid!
+                tg_db._MASTER_INDEX_CACHE["users"] = {}
+                await tg_db.upsert_master_index(bot_cli)
+                cb._user_vivid_memory.clear()
+                cb._dm_history_cache.clear()
+                cb._dm_tg_refs.clear()
+                cb.user_vivid_memory_db._data.clear()
+                cb.dm_history_db._data.clear()
+                cb.tg_archive_db._data.clear()
+                cb._BUCKET_FETCH_COOLDOWN.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+
+                mem_restored = await cb.get_vivid_user_memory(uid, client=bot_cli)
+                self.assertEqual(mem_restored.get("name"), "Arjun")
+                self.assertTrue(mem_restored.get("group_notes"))
+                ctx_dm = await cb.format_vivid_user_context(uid, "Arjun", client=bot_cli, chat_id=grp_id)
+                self.assertIn("Seen saying in groups", ctx_dm)
+                self.assertIn("Group Culture Card", ctx_dm)
+                dm_recalled = await cb.get_dm_history(uid, limit=10, client=bot_cli)
+                self.assertGreaterEqual(len(dm_recalled), 1)
+                self.assertIn("group me maza aaya", dm_recalled[0]["text"])
+
+                # Offline chain continuity uses learned 3-step conv chains
+                chain_hit = cb.get_chain_followup(
+                    "haan virat ne mast khela aaj",
+                    "mujhe toh python aur chai bohot pasand hai group me",
+                )
+                self.assertIsNotNone(chain_hit)
+                self.assertIn("combo", chain_hit.lower())
+
+                # 2. Whisper Voice Listen & Gemini Vision Photo Look (in-memory zero disk)
+                voice_msg = MagicMock(id=701, voice=MagicMock(file_size=5000), audio=None, caption=None)
+                photo_msg = MagicMock(id=702, photo=MagicMock(file_size=12000), caption=None)
+                fake_whisper_resp = MagicMock(status_code=200)
+                fake_whisper_resp.json.return_value = {"text": "aaj mausam bohot thanda hai yahan"}
+                fake_vis_resp = MagicMock(status_code=200)
+                fake_vis_resp.json.return_value = {
+                    "candidates": [{"content": {"parts": [{"text": "wah ye chai toh mast lag rahi!"}]}}]
+                }
+
+                with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                     patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy12345678901234567890"]), \
+                     patch.object(ai.config, "GEMINI_API_KEYS", ["AQ.dummykey12345678901234567890"]), \
+                     patch.object(ai._ai_session, "post", return_value=fake_whisper_resp), \
+                     patch.object(ai, "_exec_post_guarded", return_value=fake_vis_resp), \
+                     patch.object(ai, "query_gemini_api", AsyncMock(return_value="haan pahadon me bhi bohot thand hai")):
+                    v_ans = await ai.generate_voice_note_reply(bot_cli, voice_msg, "Arjun", user_id=uid)
+                    self.assertIn("thand", v_ans.lower())
+                    p_ans = await ai.generate_photo_vision_reply(bot_cli, photo_msg, "Arjun", user_id=uid)
+                    self.assertIn("chai", p_ans.lower())
+                    self.assertNotIn("!", p_ans)
+
+                # 3. Spontaneous Mood Stickers & School/Night Schedule Cadence
+                cb._stickers_cache.clear()
+                cb._sticker_mood_map.clear()
+                await cb.save_sticker("STK_HAPPY_TIER2", mood="laugh")
+                stk_msg = MagicMock(id=703, chat=MagicMock(id=uid, type=ChatType.PRIVATE))
+                bot_cli.send_sticker = AsyncMock(return_value=MagicMock())
+                bot_cli.send_chat_action = AsyncMock()
+                with patch.dict(cf.TIMING_CONFIG, {"spontaneous_sticker_prob": 1.0, "typing_min": 0.02}):
+                    sent_stk = await cf.maybe_send_spontaneous_sticker(bot_cli, stk_msg, "haha sahi me funny tha")
+                    self.assertTrue(sent_stk)
+                    bot_cli.send_sticker.assert_awaited_with(uid, "STK_HAPPY_TIER2")
+                    self.assertFalse(await cf.maybe_send_spontaneous_sticker(bot_cli, stk_msg, "sab theek hai normal"))
+
+                # Schedule rhythm check (10 AM school hours = 1.25x, 3 AM night = 1.35x)
+                with patch("nexichat.core.chat_flow.datetime") as mock_dt, \
+                     patch.dict(cf.TIMING_CONFIG, {"typing_min": 4.2, "enable_schedule_rhythm": 1.0}):
+                    mock_dt.now.return_value = _dt(2026, 12, 18, 10, 0, tzinfo=_tz(_td(hours=5, minutes=30)))
+                    self.assertEqual(cf.get_human_timing_multiplier(), 1.25)
+                    mock_dt.now.return_value = _dt(2026, 12, 18, 3, 0, tzinfo=_tz(_td(hours=5, minutes=30)))
+                    self.assertEqual(cf.get_human_timing_multiplier(), 1.35)
+
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._USER_DM_EDIT_STATE.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,9 @@ _dm_history_cache: Dict[Any, List[Dict[str, Any]]] = {}
 _dm_tg_refs: Dict[Any, Dict[str, Any]] = {}
 _group_user_last_write: Dict[Any, float] = {}
 _last_group_turn: Dict[Any, Dict[str, Any]] = {}
+_group_culture_memory: Dict[Any, Dict[str, Any]] = {}
+_conv_chains_cache: Dict[str, List[str]] = {}
+_BUCKET_FETCH_COOLDOWN: Dict[int, float] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
@@ -1515,11 +1518,23 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
                 "chat_vibe": prof.get("chat_vibe") or "warm/friendly",
                 "engagement_score": int(prof.get("engagement_score", 0)),
                 "relationship_stage": prof.get("relationship_stage") or "new",
+                "group_notes": list(prof.get("group_notes") or [])[:3],
                 "diary_card": prof.get("diary_card") or "",
                 "last_summary": prof.get("last_summary") or "",
                 "dialogue": [],
             }
             p_added += 1
+
+    chains_in = payload.get("chains") or {}
+    if isinstance(chains_in, dict):
+        for ck, vals in list(chains_in.items())[:250]:
+            if ck and isinstance(vals, list):
+                cur_c = _conv_chains_cache.setdefault(str(ck), [])
+                for v in vals:
+                    s = str(v or "").strip()
+                    if s and s not in cur_c:
+                        cur_c.append(s)
+                _conv_chains_cache[str(ck)] = cur_c[-4:]
 
     _cache_loaded = True
     return {"replies": r_added, "qa": qa_added, "profiles": p_added}
@@ -1581,9 +1596,12 @@ async def recall_dm_from_telegram_channel(
             ref = None
     if not ref and bot_id is None:
         try:
-            from nexichat.database.telegram_db import load_master_index_from_telegram
+            from nexichat.database.telegram_db import load_master_index_from_telegram, fetch_user_from_bucket_telegram
             await load_master_index_from_telegram(client)
             ref = _dm_tg_refs.get(ckey)
+            if not ref:
+                await fetch_user_from_bucket_telegram(user_id, client=client)
+                ref = _dm_tg_refs.get(ckey)
         except Exception:
             pass
     if not ref or not ref.get("chat_target") or not ref.get("msg_ids"):
@@ -1914,10 +1932,12 @@ async def update_vivid_user_memory(
     user_name: str = "",
     username: str = "",
     bot_id: Optional[Any] = None,
+    *,
+    is_group: bool = False,
 ) -> Dict[str, Any]:
     """
     Store vivid, personalized interaction context in RAM and MongoDB.
-    Tracks relationship stage, diary card, extracted facts, mood, vibe, and call-names.
+    Tracks relationship stage, cross-chat group notes, diary card, facts, mood, vibe, and call-names.
     """
     global _user_vivid_memory
     if not user_id or not text:
@@ -1944,6 +1964,7 @@ async def update_vivid_user_memory(
             "last_seen": now,
             "topics": [],
             "facts": [],
+            "group_notes": [],
             "call_names": [],
             "mood": "chill",
             "chat_vibe": "warm/friendly",
@@ -1989,7 +2010,14 @@ async def update_vivid_user_memory(
         elif not _FILLER_LINE_RE.match(text.strip()) and len(text.strip().split()) >= 3:
             mem["engagement_score"] = min(50, int(mem.get("engagement_score", 0)) + 1)
         if len(text.strip().split()) >= 4 and not _FILLER_LINE_RE.match(text.strip()):
-            mem["last_summary"] = " ".join(text.strip().split())[:140]
+            snippet_clean = " ".join(text.strip().split())[:140]
+            mem["last_summary"] = snippet_clean
+            if is_group:
+                gn = list(mem.get("group_notes") or [])
+                note = snippet_clean[:85]
+                if note not in gn:
+                    gn.append(note)
+                mem["group_notes"] = gn[-3:]
 
     dialogue = mem.get("dialogue", [])
     dialogue.append({"role": role, "text": text.strip()[:160], "time": now})
@@ -2019,6 +2047,7 @@ async def update_vivid_user_memory(
                 "last_seen": mem.get("last_seen"),
                 "topics": mem.get("topics", []),
                 "facts": mem.get("facts", []),
+                "group_notes": mem.get("group_notes", []),
                 "call_names": mem.get("call_names", []),
                 "mood": mem.get("mood", "chill"),
                 "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
@@ -2036,8 +2065,13 @@ async def update_vivid_user_memory(
     return mem
 
 
-async def get_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> Dict[str, Any]:
-    """Retrieve vivid personalized memory for a user from RAM or DB."""
+async def get_vivid_user_memory(
+    user_id: int,
+    bot_id: Optional[Any] = None,
+    *,
+    client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Retrieve vivid personalized memory for a user from RAM, MongoDB, or Telegram Hash Bucket."""
     global _user_vivid_memory
     if not user_id:
         return {}
@@ -2051,21 +2085,44 @@ async def get_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> D
             return doc
     except Exception:
         pass
+    if bot_id is None:
+        now = time.time()
+        uid_int = int(user_id)
+        if (now - _BUCKET_FETCH_COOLDOWN.get(uid_int, 0.0)) >= 60.0:
+            _BUCKET_FETCH_COOLDOWN[uid_int] = now
+            if len(_BUCKET_FETCH_COOLDOWN) > 1000:
+                _BUCKET_FETCH_COOLDOWN.clear()
+            try:
+                from nexichat.database.telegram_db import fetch_user_from_bucket_telegram
+                recalled_mem = await fetch_user_from_bucket_telegram(uid_int, client=client)
+                if recalled_mem:
+                    return recalled_mem
+            except Exception:
+                pass
     return {}
 
 
-async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: Optional[Any] = None) -> str:
+async def format_vivid_user_context(
+    user_id: int,
+    user_name: str = "",
+    bot_id: Optional[Any] = None,
+    *,
+    client: Optional[Any] = None,
+    chat_id: Optional[int] = None,
+) -> str:
     """
-    Analyze long-term returning-user history, relationship stage, diary card, extracted facts,
-    and mood so Anshika replies with true continuity across DM and Group sessions.
+    Analyze long-term returning-user history (DM + Cross-Chat Group notes + Group Culture),
+    relationship stage, diary card, extracted facts, and mood for rich human continuity.
     """
-    mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
+    mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
     name = user_name or "Friend"
     interactions = 1
     topics_str = "general chat"
     facts_str = ""
     mood_str = ""
     diary_str = ""
+    group_notes_str = ""
+    group_culture_str = ""
     older_highlights = ""
     rel_stage = "new"
 
@@ -2085,6 +2142,14 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
             mood_str += f" Vibe: {mem['chat_vibe']}."
         if mem.get("diary_card"):
             diary_str = f" Diary: {mem['diary_card']}."
+        g_notes = mem.get("group_notes") or []
+        if g_notes:
+            group_notes_str = f" Seen saying in groups earlier: {' | '.join(g_notes[-2:])}."
+
+    if chat_id:
+        gc_txt = format_group_culture_context(chat_id, bot_id=bot_id or 0)
+        if gc_txt:
+            group_culture_str = f" {gc_txt}"
 
     # Summarize turns older than the 14 recent turns sent verbatim to the LLM
     try:
@@ -2110,10 +2175,76 @@ async def format_vivid_user_context(user_id: int, user_name: str = "", bot_id: O
     status_label = "Returning friend" if interactions > 4 else "New/recent chat"
     context_str = (
         f"[DM Memory Analysis — {name} ({status_label}, Stage: {stage_hint}, {interactions} past turns): "
-        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{older_highlights} "
+        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{group_notes_str}{group_culture_str}{older_highlights} "
         f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
     return context_str
+
+
+def save_conv_chain(prev_text: str, reply_text: str, next_followup: str) -> None:
+    """Learn 3-step conversation flow (prev -> reply -> natural follow-up) bounded in RAM."""
+    if not prev_text or not next_followup or len(next_followup.split()) < 3 or len(next_followup.split()) > 14:
+        return
+    if not is_quality_db_reply(prev_text, next_followup, "text", require_girl_persona=True):
+        return
+    key = normalize_hinglish(f"{prev_text} {reply_text}" if reply_text else prev_text)[:70]
+    if not key:
+        return
+    if len(_conv_chains_cache) > 300 and key not in _conv_chains_cache:
+        try:
+            _conv_chains_cache.pop(next(iter(_conv_chains_cache)), None)
+        except Exception:
+            pass
+    lst = _conv_chains_cache.setdefault(key, [])
+    clean_f = next_followup.strip()
+    if clean_f not in lst:
+        lst.append(clean_f)
+    _conv_chains_cache[key] = lst[-4:]
+
+
+def get_chain_followup(
+    prev_bot_text: str,
+    user_text: str,
+    *,
+    exclude_replies: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Retrieve a learned 3-step continuation matching recent 2 turns."""
+    if not _conv_chains_cache or not user_text:
+        return None
+    excl = {re.sub(r"[^\w\s]", "", str(x).strip().lower()) for x in (exclude_replies or []) if x}
+    probe = normalize_hinglish(f"{prev_bot_text} {user_text}" if prev_bot_text else user_text)
+    if probe in _conv_chains_cache:
+        cands = [c for c in _conv_chains_cache[probe] if re.sub(r"[^\w\s]", "", c.lower()) not in excl]
+        if cands:
+            return random.choice(cands)
+    q_toks = set(normalize_hinglish(user_text).split())
+    if len(q_toks) >= 2:
+        for k, vals in _conv_chains_cache.items():
+            if len(q_toks & set(k.split())) >= 2:
+                cands = [c for c in vals if re.sub(r"[^\w\s]", "", c.lower()) not in excl]
+                if cands:
+                    return random.choice(cands)
+    return None
+
+
+def format_group_culture_context(chat_id: int, *, bot_id: Any = 0) -> str:
+    """Return compact Group Social Graph / Culture context string for group conversations."""
+    gc_entry = _group_culture_memory.get((bot_id or 0, chat_id))
+    if not gc_entry:
+        return ""
+    parts = []
+    speakers = [s for s in (gc_entry.get("speakers") or []) if s]
+    if speakers:
+        parts.append(f"Active friends: {', '.join(speakers[-4:])}")
+    topics = [t for t in (gc_entry.get("topics") or []) if t]
+    if topics:
+        parts.append(f"Popular topics: {', '.join(topics[-4:])}")
+    phrases = [p for p in (gc_entry.get("phrases") or []) if p]
+    if phrases:
+        parts.append(f"Inside vibes: {' / '.join(phrases[-2:])}")
+    if not parts:
+        return ""
+    return f"[Group Culture Card: {'; '.join(parts)}]"
 
 
 async def learn_user_from_group_message(
@@ -2125,8 +2256,8 @@ async def learn_user_from_group_message(
     bot_id: Optional[Any] = None,
 ) -> None:
     """
-    Passively update user profile (facts, topics, mood, name) across ALL group chats
-    (throttled per user) so Anshika remembers users even outside DM.
+    Passively update cross-chat user profile (facts, topics, group_notes, mood, name)
+    across ALL group chats (throttled per user) so Anshika remembers users across Groups & DM.
     """
     if not user_id or not text or len(text.split()) < 3:
         return
@@ -2147,6 +2278,7 @@ async def learn_user_from_group_message(
         user_name=user_name,
         username=username,
         bot_id=bot_id,
+        is_group=True,
     )
 
 
@@ -2167,9 +2299,9 @@ async def record_group_observation(
 ) -> None:
     """
     Learn from ALL group chats cleanly:
-    1. Passively builds vivid user profile (facts, topics, mood) for every speaker.
-    2. Learns girl-appropriate chat pairs BOTH on quote-replies AND on consecutive
-       human-to-human replies within 35 seconds (even without Telegram quoting).
+    1. Builds Group Social Graph / Culture Cards (active speakers, topics, inside phrases).
+    2. Builds cross-chat vivid user profile + group_notes for every speaker.
+    3. Learns girl-appropriate chat pairs AND 3-step conversation chains cleanly.
     """
     if not chat_id or not user_id or not text:
         return
@@ -2177,7 +2309,39 @@ async def record_group_observation(
     if not clean_t or clean_t.startswith(("/", "!", ".")):
         return
 
-    # Remember every group speaker even when bot does not reply directly
+    gkey = (bot_id or 0, chat_id)
+    now = time.time()
+
+    # Track Group Culture Card
+    if allow_learn and not (abusive_check and abusive_check(clean_t)):
+        if len(_group_culture_memory) > 150 and gkey not in _group_culture_memory:
+            try:
+                _group_culture_memory.pop(next(iter(_group_culture_memory)), None)
+            except Exception:
+                pass
+        gc_doc = _group_culture_memory.setdefault(
+            gkey,
+            {"speakers": [], "topics": [], "phrases": [], "ts": now},
+        )
+        gc_doc["ts"] = now
+        if user_name and user_name.lower() != "friend":
+            sp = gc_doc["speakers"]
+            if user_name[:22] not in sp:
+                sp.append(user_name[:22])
+            gc_doc["speakers"] = sp[-8:]
+        low_t = clean_t.lower()
+        for tname, kws in TOPIC_KEYWORDS.items():
+            if any(re.search(rf"\b{re.escape(kw)}\b", low_t) for kw in kws):
+                if tname not in gc_doc["topics"]:
+                    gc_doc["topics"].append(tname)
+                gc_doc["topics"] = gc_doc["topics"][-6:]
+        if 2 <= len(clean_t.split()) <= 6 and not _FILLER_LINE_RE.match(clean_t) and is_girl_persona_appropriate(clean_t):
+            ph = gc_doc["phrases"]
+            if clean_t[:45] not in ph:
+                ph.append(clean_t[:45])
+            gc_doc["phrases"] = ph[-5:]
+
+    # Remember every group speaker across DM & Groups
     if allow_learn:
         try:
             await learn_user_from_group_message(
@@ -2190,8 +2354,6 @@ async def record_group_observation(
         except Exception:
             pass
 
-    gkey = (bot_id or 0, chat_id)
-    now = time.time()
     prev_turn = _last_group_turn.get(gkey)
     prompt_t = ""
 
@@ -2222,13 +2384,21 @@ async def record_group_observation(
                     await save_chat_reply(prompt_t, "text", clean_t, client=client, source="group")
                 except Exception:
                     pass
+                prev_prev = str(prev_turn.get("prev_text") or "").strip() if prev_turn else ""
+                if prev_prev:
+                    save_conv_chain(prev_prev, prompt_t, clean_t)
 
     if len(_last_group_turn) > 300 and gkey not in _last_group_turn:
         try:
             _last_group_turn.pop(next(iter(_last_group_turn)), None)
         except Exception:
             pass
-    _last_group_turn[gkey] = {"user_id": user_id, "text": clean_t[:220], "ts": now}
+    _last_group_turn[gkey] = {
+        "user_id": user_id,
+        "text": clean_t[:220],
+        "prev_text": prompt_t[:140] if prompt_t else "",
+        "ts": now,
+    }
 
 
 async def offload_ram_to_telegram(
@@ -2239,15 +2409,15 @@ async def offload_ram_to_telegram(
     upload_snapshot: bool = False,
     prune_mongo: bool = False,
     save_shards: bool = False,
+    save_buckets: bool = False,
     cache_cap: int = 500,
 ) -> Dict[str, Any]:
     """
     Upload buffered/cold chat memory to Telegram DB channel and free Koyeb RAM + MongoDB bloat:
     1. Flushes all pending DM transcripts (editing active #DM_CHAT messages in place).
-    2. Distills 2-line Diary Cards before evicting idle users from Koyeb RAM.
-    3. Uploads .json.gz snapshot & Topic Shards to Telegram (updating Pinned #MASTER_INDEX), then shrinks RAM caches.
-    4. When prune_mongo=True, clears heavy dm_history arrays from MongoDB once Telegram archival is verified
-       (keeping only tiny tg_archive msg_id pointers + compact diary profiles).
+    2. Captures profiles & 10-bucket Hash Vault (#USER_BUCKET_0..9) BEFORE evicting idle RAM sessions.
+    3. Uploads .json.gz snapshot (with chains) & Topic Shards to Telegram (updating #MASTER_INDEX), then shrinks RAM caches.
+    4. When prune_mongo=True, clears heavy dm_history arrays from MongoDB once Telegram archival is verified.
     """
     global _replies_cache, _qa_cache, _qa_priority
 
@@ -2255,10 +2425,11 @@ async def offload_ram_to_telegram(
         flush_all_dm_chat_uploads,
         upload_memory_snapshot_to_telegram,
         save_topic_shards_to_telegram,
+        save_user_buckets_to_telegram,
     )
 
     try:
-        await flush_all_dm_chat_uploads()
+        await flush_all_dm_chat_uploads(client)
     except Exception:
         pass
 
@@ -2266,7 +2437,26 @@ async def offload_ram_to_telegram(
     evicted_users = 0
     mongo_pruned = 0
     shards_saved = 0
+    buckets_saved = 0
     snapshot_uploaded = False
+
+    # Capture compact profiles snapshot BEFORE evicting idle entries from RAM
+    captured_profiles: List[Dict[str, Any]] = [
+        {
+            "user_id": v.get("user_id"),
+            "name": v.get("name"),
+            "topics": v.get("topics", []),
+            "facts": v.get("facts", []),
+            "group_notes": v.get("group_notes", []),
+            "engagement_score": v.get("engagement_score", 0),
+            "relationship_stage": v.get("relationship_stage", "new"),
+            "diary_card": v.get("diary_card", ""),
+            "interactions": v.get("interactions", 1),
+            "last_seen": v.get("last_seen", 0),
+        }
+        for v in list(_user_vivid_memory.values())[:600]
+        if v.get("user_id")
+    ]
 
     # Distill compact diary cards & evict idle users from _dm_history_cache / RAM
     for ckey in list(_dm_history_cache.keys()):
@@ -2297,6 +2487,11 @@ async def offload_ram_to_telegram(
         last_t = float(mem.get("last_seen", 0.0))
         if (now - last_t) >= idle_seconds:
             _user_vivid_memory.pop(ckey, None)
+
+    for gkey in list(_group_culture_memory.keys()):
+        gc_doc = _group_culture_memory.get(gkey) or {}
+        if (now - float(gc_doc.get("ts", 0.0))) >= max(idle_seconds, 1800):
+            _group_culture_memory.pop(gkey, None)
 
     for ckey in list(_conversation_context.keys()):
         turns = _conversation_context.get(ckey) or []
@@ -2342,23 +2537,19 @@ async def offload_ram_to_telegram(
         except Exception:
             pass
 
-    if upload_snapshot and (_replies_cache or _qa_cache):
+    if (save_buckets or (shrink_caches and upload_snapshot)) and (captured_profiles or _dm_tg_refs):
+        try:
+            bmap = await save_user_buckets_to_telegram(client, captured_profiles, _dm_tg_refs)
+            buckets_saved = len(bmap)
+        except Exception:
+            pass
+
+    if upload_snapshot and (_replies_cache or _qa_cache or captured_profiles):
         snap_payload = {
             "replies": _replies_cache[:2500],
             "qa": _qa_cache,
-            "profiles": [
-                {
-                    "user_id": v.get("user_id"),
-                    "name": v.get("name"),
-                    "topics": v.get("topics", []),
-                    "facts": v.get("facts", []),
-                    "engagement_score": v.get("engagement_score", 0),
-                    "relationship_stage": v.get("relationship_stage", "new"),
-                    "diary_card": v.get("diary_card", ""),
-                    "last_seen": v.get("last_seen", 0),
-                }
-                for v in list(_user_vivid_memory.values())[:300]
-            ],
+            "profiles": captured_profiles[:300],
+            "chains": dict(list(_conv_chains_cache.items())[:250]),
         }
         ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
         snapshot_uploaded = ref is not None
@@ -2382,6 +2573,7 @@ async def offload_ram_to_telegram(
         "evicted_users": evicted_users,
         "mongo_pruned": mongo_pruned,
         "shards_saved": shards_saved,
+        "buckets_saved": buckets_saved,
         "replies_before": replies_before,
         "replies_after": len(_replies_cache),
         "qa_before": qa_before,

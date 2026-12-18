@@ -13,6 +13,7 @@ import logging
 import random
 import re
 import time
+from datetime import datetime, timezone, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from pyrogram.enums import ChatAction, ChatType
@@ -43,7 +44,24 @@ TIMING_CONFIG: Dict[str, float] = {
     "dead_ack_react_prob": 0.45,
     "typo_edit_prob": 0.05,
     "typo_edit_delay_s": 1.2,
+    "spontaneous_sticker_prob": 0.12,
+    "enable_schedule_rhythm": 1.0,
 }
+
+
+def get_human_timing_multiplier() -> float:
+    """Adjust response cadence gently by IST time of day (school morning 8-13 vs late night 2-5)."""
+    if not TIMING_CONFIG.get("enable_schedule_rhythm", 1.0):
+        return 1.0
+    # Preserve fast deterministic execution whenever tests override typing_min below 0.5s
+    if float(TIMING_CONFIG.get("typing_min", 4.2)) < 0.5:
+        return 1.0
+    ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+    if 2 <= ist_hour < 5:
+        return 1.35
+    if 8 <= ist_hour < 13:
+        return 1.25
+    return 1.0
 
 _MAX_TRACKED_CHATS = 500
 
@@ -273,6 +291,50 @@ async def deliver_chat_reply(
     return await safe_reply_text(message, combined, quote=True, silent_errors=True)
 
 
+async def maybe_send_spontaneous_sticker(
+    client: Any,
+    message: Any,
+    reply_text: str,
+    *,
+    bot_id: Any = 0,
+) -> bool:
+    """
+    Occasionally (~12%) follow a mood-rich reply with a learned mood-matched sticker
+    (never sends generic random stickers unless mood explicitly matches laugh/sad/love/bye).
+    """
+    if not client or not message or not reply_text:
+        return False
+    prob = float(TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12))
+    if prob <= 0.0 or random.random() > prob:
+        return False
+    try:
+        from nexichat.database.chatbot import (
+            detect_sticker_mood,
+            _stickers_cache,
+            _bot_stickers_cache,
+            _sticker_mood_map,
+        )
+        mood = detect_sticker_mood(reply_text)
+        if mood == "general":
+            return False
+        scope_bid = bot_id if bot_id else None
+        pool = _bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache
+        mood_hits = [s for s in (pool or []) if _sticker_mood_map.get(s) == mood]
+        if not mood_hits:
+            return False
+        picked = random.choice(mood_hits)
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if chat_id and hasattr(client, "send_chat_action"):
+            try:
+                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+            except Exception:
+                pass
+        await asyncio.sleep(0.02 if float(TIMING_CONFIG.get("typing_min", 4.2)) < 0.5 else 0.75)
+        return await deliver_sticker_reply(client, message, picked)
+    except Exception:
+        return False
+
+
 async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str) -> bool:
     """Send sticker without quoting in Private DM, and quoted in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
@@ -287,10 +349,11 @@ async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str)
 
 
 def _compute_typing_duration(response_text: str) -> float:
-    t_min = TIMING_CONFIG["typing_min"]
-    t_max = TIMING_CONFIG["typing_max"]
-    rate = TIMING_CONFIG["typing_char_rate"]
-    base = max(len(response_text or "") * rate + 2.0, t_min)
+    mult = get_human_timing_multiplier()
+    t_min = TIMING_CONFIG["typing_min"] * mult
+    t_max = TIMING_CONFIG["typing_max"] * mult
+    rate = TIMING_CONFIG["typing_char_rate"] * mult
+    base = max(len(response_text or "") * rate + (2.0 * mult if t_min >= 0.5 else 0.0), t_min)
     return min(base, t_max)
 
 
@@ -401,8 +464,9 @@ class ChatTurnCoordinator:
                 latest_msg = message
                 merged_text = clean_text
 
-            # 1. Human reading notice pause before opening the chat
-            await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]))
+            # 1. Human reading notice pause before opening the chat (scaled gently by school/night rhythm)
+            mult = get_human_timing_multiplier()
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]) * mult)
 
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
@@ -412,15 +476,16 @@ class ChatTurnCoordinator:
             await maybe_react_dm(client, latest_msg, merged_text)
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
-            await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]))
+            await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
 
             # 4. Generate context-aware reply
             reply_text = await response_factory(merged_text, latest_msg)
             if not reply_text:
                 return None
 
-            # 5. Realistic typing duration + plain unquoted DM delivery (or quoted group reply)
+            # 5. Realistic typing duration + delivery + rare spontaneous mood sticker
             await send_natural_chat_reply(client, latest_msg, reply_text, skip_read_wait=True)
+            await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
             return reply_text
 
     async def process_media_turn(

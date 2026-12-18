@@ -339,7 +339,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=False, prune_mongo=True)
+            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=True, save_shards=True, save_buckets=True, prune_mongo=True)
         except Exception:
             pass
         gc.collect()
