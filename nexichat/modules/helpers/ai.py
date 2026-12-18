@@ -764,6 +764,8 @@ def _generate_smart_offline_reply(
     mem_name = (vivid_mem.get("name") if vivid_mem else None) or user_name or "Friend"
     mem_topics = list(vivid_mem.get("topics") or []) if vivid_mem else []
     mem_facts = list(vivid_mem.get("facts") or []) if vivid_mem else []
+    mem_group_notes = list(vivid_mem.get("group_notes") or []) if vivid_mem else []
+    mood_arc = list(vivid_mem.get("mood_arc") or []) if vivid_mem else []
     last_seen = float(vivid_mem.get("last_seen", 0.0) or 0.0) if vivid_mem else 0.0
 
     # 0. Personal memory recall in offline mode ('mera naam kya hai', 'bhool gayi kya', 'kya bataya tha')
@@ -778,10 +780,13 @@ def _generate_smart_offline_reply(
                 return f"nhi bhooli hu {mem_name} || apka wo {mem_facts[-1]} yaad hai mujhe"
             if mem_topics:
                 return f"yaad ho yrr {mem_topics[0]} ki baat karte the na pehle"
-        # Returning friend greeting / late comeback excuse after >= 2 hours gap
+        # Cross-chat & Mood-Arc awareness + Late Comeback Excuse (>= 2 hours gap)
+        is_casual_hi = bool(re.match(r"^(hello|hi|hey|heyy|helo|hii+|namaste|good\s+morning|good\s+evening)$", norm_text))
+        if len(mood_arc) >= 2 and "sad" in str(mood_arc[-2]).lower() and "sad" not in str(mood_arc[-1]).lower() and is_casual_hi:
+            return f"hii {mem_name if mem_name != 'Friend' else ''} ab pehle se better feel ho raha hai na apko".strip()
         if last_seen > 0:
             gap_hrs = (_time.time() - last_seen) / 3600.0
-            if gap_hrs >= 2.0 and re.match(r"^(hello|hi|hey|heyy|helo|hii+|namaste|good\s+morning|good\s+evening)$", norm_text):
+            if gap_hrs >= 2.0 and is_casual_hi:
                 topic_hint = mem_topics[0] if mem_topics else ""
                 excuse = random.choice([
                     "arey phone silent tha abhi dekha",
@@ -792,6 +797,8 @@ def _generate_smart_offline_reply(
                     return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} padhai kaisi chal rahi ab".strip()
                 if topic_hint:
                     return f"{excuse} || hii wapas aa gaye {topic_hint} kaisa chal raha"
+                if mem_group_notes:
+                    return f"{excuse} || hii group me jo bataya tha kaisa chal raha ab"
                 if gap_hrs >= 4.0:
                     return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} kaise ho ap".strip()
 
@@ -872,6 +879,24 @@ def _generate_smart_offline_reply(
             picked = _pick_unseen_candidate(formatted, exclude_replies)
             if picked:
                 return picked
+
+    # 4. Offline WH-question intent & entity solver
+    if len(words) >= 2:
+        if re.search(r"\b(kahan\s+ho|kahan\s+gayi|kidhar\s+ho|where\s+are\s+you)\b", norm_text):
+            return _pick_unseen_candidate([
+                "ghar pe hi hu apna room me baithi hu",
+                "bas yahi Chamoli me ghar pe chill kar rahi",
+            ], exclude_replies)
+        if re.search(r"\b(kab\s+aaogi|kab\s+free|kab\s+mil|kis\s+time)\b", norm_text):
+            return _pick_unseen_candidate([
+                "jab free hoti hu tab online aa jaati hu ap batao",
+                "shaam tak free ho jaungi shayad apka kya plan hai",
+            ], exclude_replies)
+        if re.search(r"\b(kyun|why)\b", norm_text) and len(words) <= 5:
+            return _pick_unseen_candidate([
+                "bas aise hi mood tha mera ap batao kya hua",
+                "kuch khas reason nhi hai bas man kiya",
+            ], exclude_replies)
 
     return None
 

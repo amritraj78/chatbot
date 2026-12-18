@@ -673,14 +673,14 @@ async def save_topic_shards_to_telegram(
             pass
 
     buckets: Dict[str, Dict[str, Any]] = {}
-    for r in replies_list[:1600]:
+    for r in replies_list[:2000]:
         w = str(r.get("word") or "").strip()
         c = str(r.get("content") or "").strip()
         if not w or not c:
             continue
         topic = classify_reply_topic(f"{w} {c}")
         b = buckets.setdefault(topic, {"r": [], "qa": {}})
-        if len(b["r"]) < 56:
+        if len(b["r"]) < 104:
             b["r"].append({
                 "w": w[:90],
                 "c": c[:160],
@@ -706,47 +706,61 @@ async def save_topic_shards_to_telegram(
         existing = shards_index.get(topic) or {}
         target_peer = existing.get("peer") or default_peer
         existing_mid = int(existing.get("msg_id") or 0)
-        existing_next_mid = int(existing.get("next_msg_id") or 0)
+        existing_pages = [int(p) for p in (existing.get("pages") or []) if isinstance(p, int) and p > 0]
+        if not existing_pages and existing_mid > 0:
+            existing_pages = [existing_mid]
+            if int(existing.get("next_msg_id") or 0) > 0:
+                existing_pages.append(int(existing["next_msg_id"]))
         if not target_peer:
             continue
 
         all_r = list(bdata["r"])
-        page1_data = {"r": all_r[:28], "qa": dict(bdata["qa"])}
-        overflow_r = all_r[28:]
+        chunks: List[Dict[str, Any]] = []
+        idx_pos = 0
+        # Split cleanly into up to 4 pages (Page 1 gets Q&A + up to 24 replies, subsequent pages get 26 replies)
+        while (idx_pos < len(all_r) or not chunks) and len(chunks) < 4:
+            take = 24 if not chunks else 26
+            page_dict: Dict[str, Any] = {
+                "r": all_r[idx_pos : idx_pos + take],
+                "qa": dict(bdata["qa"]) if not chunks else {},
+            }
+            p_json = json.dumps(page_dict, ensure_ascii=False, separators=(",", ":"))
+            while len(p_json) > 3050 and len(page_dict["r"]) > 2:
+                page_dict["r"].pop()
+                p_json = json.dumps(page_dict, ensure_ascii=False, separators=(",", ":"))
+            idx_pos += max(len(page_dict["r"]), 1)
+            chunks.append(page_dict)
 
-        page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
-        while len(page1_json) > 3100 and len(page1_data["r"]) > 4:
-            overflow_r.insert(0, page1_data["r"].pop())
-            page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
-
-        next_mid_saved = 0
-        if overflow_r:
-            page2_data = {"r": overflow_r[:28], "qa": {}}
-            p2_json = json.dumps(page2_data, ensure_ascii=False, separators=(",", ":"))
-            while len(p2_json) > 3100 and len(page2_data["r"]) > 2:
-                page2_data["r"].pop()
-                p2_json = json.dumps(page2_data, ensure_ascii=False, separators=(",", ":"))
-            p2_text = (
-                f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()} (PAGE 2)** ✦\n"
+        # Save pages backwards (Page N -> ... -> Page 1) so every page embeds "next" pointer cleanly
+        saved_page_mids: List[Optional[int]] = [None] * len(chunks)
+        next_mid = 0
+        for p_idx in range(len(chunks) - 1, -1, -1):
+            p_obj = chunks[p_idx]
+            if next_mid > 0:
+                p_obj["next"] = next_mid
+            p_json = json.dumps(p_obj, ensure_ascii=False, separators=(",", ":"))
+            page_suffix = "" if p_idx == 0 else f" (PAGE {p_idx + 1})"
+            shard_text = (
+                f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()}{page_suffix}** ✦\n"
                 f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
-                f"```json\n{p2_json}\n```"
+                f"```json\n{p_json}\n```"
             )
-            p2_ref = await _edit_or_send_db_message(client, target_peer, existing_next_mid, p2_text)
-            if p2_ref and p2_ref[1] > 0:
-                next_mid_saved = p2_ref[1]
-                page1_data["next"] = next_mid_saved
-                page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
+            cur_edit_mid = existing_pages[p_idx] if p_idx < len(existing_pages) else 0
+            ref = await _edit_or_send_db_message(client, target_peer, cur_edit_mid, shard_text)
+            if ref and ref[1] > 0:
+                saved_page_mids[p_idx] = ref[1]
+                next_mid = ref[1]
 
-        shard_text = (
-            f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()}** ✦\n"
-            f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
-            f"```json\n{page1_json}\n```"
-        )
-        ref = await _edit_or_send_db_message(client, target_peer, existing_mid, shard_text)
-        if ref and ref[1] > 0:
-            s_ref = {"peer": str(ref[0]), "msg_id": ref[1], "ts": int(time.time())}
-            if next_mid_saved > 0:
-                s_ref["next_msg_id"] = next_mid_saved
+        valid_mids = [m for m in saved_page_mids if isinstance(m, int) and m > 0]
+        if valid_mids:
+            s_ref: Dict[str, Any] = {
+                "peer": str(target_peer),
+                "msg_id": valid_mids[0],
+                "ts": int(time.time()),
+            }
+            if len(valid_mids) > 1:
+                s_ref["next_msg_id"] = valid_mids[1]
+                s_ref["pages"] = valid_mids
             updated_refs[topic] = s_ref
 
     if updated_refs:
@@ -961,9 +975,64 @@ async def fetch_user_from_bucket_telegram(
     return mem_obj
 
 
+async def _read_shard_chain(
+    peer: Any,
+    shard_ref: Dict[str, Any],
+    *,
+    client: Optional[Client] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Follow multi-page shard chain (`next` / `pages`) and parse all replies & Q&A dicts."""
+    replies_out: List[Dict[str, Any]] = []
+    qa_out: Dict[str, str] = {}
+    visited: set = set()
+    queue_mids: List[int] = [int(shard_ref["msg_id"])]
+    for p in (shard_ref.get("pages") or []):
+        if isinstance(p, int) and p > 0 and p not in queue_mids:
+            queue_mids.append(p)
+    fallback_next = int(shard_ref.get("next_msg_id") or 0)
+    if fallback_next > 0 and fallback_next not in queue_mids:
+        queue_mids.append(fallback_next)
+
+    idx = 0
+    while idx < len(queue_mids) and len(visited) < 6:
+        cur_mid = queue_mids[idx]
+        idx += 1
+        if cur_mid in visited or cur_mid <= 0:
+            continue
+        visited.add(cur_mid)
+        msgs = await fetch_telegram_messages_by_ids(peer, [cur_mid], client=client)
+        for m in msgs:
+            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+            match = re.search(r"\{[\s\S]*\}", txt)
+            if not match:
+                continue
+            try:
+                data = json.loads(match.group(0))
+            except Exception:
+                continue
+            for item in data.get("r") or []:
+                w = item.get("w")
+                c = item.get("c")
+                if w and c:
+                    replies_out.append({
+                        "word": w,
+                        "content": c,
+                        "source": item.get("s", "group"),
+                        "priority": int(item.get("p", 1)),
+                        "score": int(item.get("sc", 0)),
+                    })
+            for q, a in (data.get("qa") or {}).items():
+                if q and a:
+                    qa_out[str(q)] = str(a)
+            nxt = data.get("next")
+            if isinstance(nxt, int) and nxt > 0 and nxt not in visited and nxt not in queue_mids:
+                queue_mids.append(nxt)
+    return (replies_out, qa_out)
+
+
 async def fetch_topic_shard_from_telegram(topic: str, client: Optional[Client] = None) -> int:
     """
-    On-demand cold recall: download ONLY one topic shard message from Telegram DB into RAM
+    On-demand cold recall: download ONLY one topic shard message chain from Telegram DB into RAM
     when Koyeb cache was shrunk or cold after restart. Returns number of hydrated entries.
     """
     if not topic:
@@ -982,42 +1051,57 @@ async def fetch_topic_shard_from_telegram(topic: str, client: Optional[Client] =
     if not peer:
         return 0
 
+    replies_out, qa_out = await _read_shard_chain(peer, shard_ref, client=client)
     hydrated = 0
-    visited: set = set()
-    cur_mid: Optional[int] = int(shard_ref["msg_id"])
-    fallback_next = int(shard_ref.get("next_msg_id") or 0)
     from nexichat.database.chatbot import save_chat_reply, save_qa_pair
-    for _page in range(4):
-        if not cur_mid or cur_mid in visited:
-            break
-        visited.add(cur_mid)
-        msgs = await fetch_telegram_messages_by_ids(peer, [cur_mid], client=client)
-        next_mid = 0
-        for m in msgs:
-            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
-            match = re.search(r"\{[\s\S]*\}", txt)
-            if not match:
-                continue
-            try:
-                data = json.loads(match.group(0))
-            except Exception:
-                continue
-            for item in data.get("r") or []:
-                w = item.get("w")
-                c = item.get("c")
-                if w and c:
-                    await save_chat_reply(w, "text", c, client=None, source=item.get("s", "group"))
-                    hydrated += 1
-            for q, a in (data.get("qa") or {}).items():
-                if q and a:
-                    await save_qa_pair(q, a, client=None, source="ai")
-                    hydrated += 1
-            if isinstance(data.get("next"), int) and data["next"] > 0:
-                next_mid = int(data["next"])
-        if next_mid <= 0 and _page == 0 and fallback_next > 0:
-            next_mid = fallback_next
-        cur_mid = next_mid or None
+    for item in replies_out:
+        await save_chat_reply(item["word"], "text", item["content"], client=None, source=item.get("source", "group"))
+        hydrated += 1
+    for q, a in qa_out.items():
+        await save_qa_pair(q, a, client=None, source="ai")
+        hydrated += 1
     return hydrated
+
+
+async def hydrate_cold_store_from_telegram_shards(client: Optional[Client] = None) -> int:
+    """
+    Index ALL Topic Shard storage messages & pages from Telegram DB channel straight into
+    local disk SQLite cold_store (zero RAM bloat, instant 1ms offline lookups across all topics!).
+    """
+    idx = await load_master_index_from_telegram(client)
+    if not idx:
+        return 0
+    shards = idx.get("shards") or {}
+    if not shards:
+        return 0
+
+    from nexichat.database.cold_store import flush_to_cold_store
+    from nexichat.database.chatbot import normalize_hinglish
+
+    all_replies: List[Dict[str, Any]] = []
+    all_qa: Dict[str, str] = {}
+    for _topic, shard_ref in shards.items():
+        if not isinstance(shard_ref, dict) or not shard_ref.get("msg_id"):
+            continue
+        peer = shard_ref.get("peer") or _MASTER_INDEX_LOC[0]
+        if not peer:
+            targets = get_db_chats()
+            peer = targets[0] if targets else None
+        if not peer:
+            continue
+        try:
+            r_list, q_map = await _read_shard_chain(peer, shard_ref, client=client)
+            for item in r_list:
+                w_low = str(item["word"]).strip().lower()
+                item["word_norm"] = normalize_hinglish(w_low) or w_low
+            all_replies.extend(r_list)
+            all_qa.update(q_map)
+        except Exception:
+            continue
+
+    if not all_replies and not all_qa:
+        return 0
+    return flush_to_cold_store(all_replies, all_qa)
 
 
 async def restore_snapshot_from_telegram(
@@ -1310,6 +1394,10 @@ async def restore_from_telegram_master_index(client: Optional[Client] = None) ->
         await restore_group_vault_from_telegram(client)
     except Exception:
         pass
+    try:
+        snap_res["cold_hydrated"] = await hydrate_cold_store_from_telegram_shards(client)
+    except Exception:
+        snap_res["cold_hydrated"] = 0
     snap_res["index_found"] = True
     snap_res["indexed_users"] = len(idx.get("users") or {})
     snap_res["indexed_shards"] = len(idx.get("shards") or {})

@@ -294,34 +294,150 @@ async def maybe_handle_dead_ack_dm(
         return False
 
 
-async def maybe_react_dm(client: Any, message: Any, text: str) -> bool:
-    """Occasionally leave a natural human emoji reaction on an incoming DM message."""
+_BOT_SAFE_REACTION_EMOJIS = {
+    "👍", "❤️", "😂", "🔥", "🎉", "👏", "🤩", "🥺", "🤯", "👀", "🤔", "😁",
+}
+_DM_SAFE_FOOD_RE = re.compile(r"\b(chai|coffee|maggi|pizza|biryani|momos|chocolate|ice\s*cream|thandai|samosa)\b", re.I)
+_DM_ABUSIVE_OR_DRY_RE = re.compile(r"\b(bakwas|chup|nikal|stupid|idiot|pagal\s+mat|bhaad|hell|fuck|bc|mc)\b|^(?:what|kya|hein|kyun|kyu|kab|kahan|kaun)\??$", re.I)
+
+
+def pick_dm_reaction_emoji(
+    text: str,
+    *,
+    is_userbot: bool = True,
+) -> Tuple[Optional[str], float]:
+    """
+    Pick a contextual emoji reaction & probability matched to the incoming DM situation.
+    Returns (None, 0.0) on abusive, dry single-word questions, or neutral routine lines.
+    """
+    raw = (text or "").strip()
+    low = raw.lower()
+    if not low or _DM_ABUSIVE_OR_DRY_RE.match(low) or _DM_ABUSIVE_OR_DRY_RE.search(low) and any(
+        bad in low for bad in ("bakwas", "chup", "nikal", "stupid", "idiot", "bc", "mc", "fuck")
+    ):
+        return (None, 0.0)
+
+    picked: Optional[str] = None
+    prob = 0.0
+
+    # 1. Good News / Celebration / Achievement
+    if re.search(r"\b(pass\s+ho|top\s+kiya|job\s+lag|selected|jeeta|jeet\s+gaya|party|good\s+news|congrats|mubarak|happy\s+birthday)\b", low):
+        picked = random.choice(["🎉", "🔥", "👏", "🤩"])
+        prob = 0.78
+    # 2. Sad / Hurt / Tired / Sorry
+    elif re.search(r"\b(sad|udaas|thak\s+gaya|thak\s+gayi|sorry|maaf|bura\s+laga|dukh|akelapan|rona\s+aa)\b|🥺", low):
+        picked = "🥺"
+        prob = 0.75
+    # 3. Sweet / Affection / Flirt / Compliment
+    elif re.search(r"\b(cute|beautiful|pyari|sweet|love|miss\s+you|dil\s+se|aww+)\b|❤️", low):
+        pool = ["❤️", "🤍", "🙈"] if is_userbot else ["❤️", "🤩"]
+        picked = random.choice(pool)
+        prob = 0.70
+    # 4. Comedy / Mazak / Laugh
+    elif re.search(r"\b(haha+|hehe+|lol+|lmao|mazak|funny)\b|😂|🤣", low):
+        pool = ["😂", "🤣", "😭"] if is_userbot else ["😂", "😁"]
+        picked = random.choice(pool)
+        prob = 0.65
+    # 5. Sleep / Good Night / Morning Wish
+    elif re.search(r"\b(good\s+night|gn|so\s+jao|sone\s+ja|good\s+morning|gm|sweet\s+dreams)\b", low):
+        pool = ["🌙", "😴", "✨"] if is_userbot else ["❤️", "🤩"]
+        picked = random.choice(pool)
+        prob = 0.65
+    # 6. Food / Chai / Craving
+    elif _DM_SAFE_FOOD_RE.search(low):
+        pool = ["😋", "☕", "🔥"] if is_userbot else ["🔥", "👍"]
+        picked = random.choice(pool)
+        prob = 0.58
+    # 7. Shock / Gossip / Crazy Surprise
+    elif re.search(r"\b(sachi|sach\s+me|omg|wtf|wait\s+what|kya\s+baat|bawal|serious)\b|🤯|👀", low):
+        picked = random.choice(["👀", "🤯"])
+        prob = 0.55
+
+    if picked and not is_userbot and picked not in _BOT_SAFE_REACTION_EMOJIS:
+        picked = "👍"
+    return (picked, prob)
+
+
+def _pick_situational_dm_quote(
+    items: List[Tuple[int, str, Any]],
+    prev_activity_ts: float = 0.0,
+) -> Tuple[Optional[int], bool]:
+    """
+    Decide if Anshika should quote-tag a specific DM message cleanly based on situation:
+    - Multiple burst messages (>= 2) with 2+ questions -> quote first question on 2-bubble split.
+    - Multiple burst messages with >= 1 distinct earlier question or 3+ stacked texts -> tag that specific message.
+    - Returning after idle gap (>= 180s) answering a direct question / past callback -> tag that message.
+    - Fast casual single-turn back-and-forth -> None (keep clean unquoted WhatsApp/TG flow).
+    Returns (quote_msg_id, allow_single_bubble_quote).
+    """
+    if not TIMING_CONFIG.get("selective_dm_quote", 1.0) or not items:
+        return (None, False)
+
+    q_items = [
+        (mid, txt)
+        for mid, txt, _ in items
+        if isinstance(mid, int) and mid > 0 and (
+            "?" in txt
+            or re.search(r"\b(kya|kab|kahan|kaise|kyun|kaun|batao|yaad\s+hai)\b", txt.lower())
+        )
+    ]
+    if len(items) >= 2:
+        q_mark_cnt = sum(1 for _, txt, _ in items if "?" in txt)
+        if q_mark_cnt >= 2 and q_items:
+            return (q_items[0][0], False)
+        if q_items:
+            return (q_items[0][0], True)
+        if len(items) >= 3:
+            for mid, txt, _ in items:
+                if isinstance(mid, int) and mid > 0 and len(txt.split()) >= 2:
+                    return (mid, True)
+        return (None, False)
+
+    mid, single_txt, latest_msg = items[0]
+    if not isinstance(mid, int) or mid <= 0:
+        return (None, False)
+    now_m = time.monotonic()
+    is_past_callback = bool(
+        re.search(r"\b(wo\s+kal|uss\s+din|pehle\s+jo|yaad\s+hai|remember\s+when)\b", single_txt.lower())
+    )
+    is_long_gap_question = bool(
+        prev_activity_ts > 0.0
+        and (now_m - prev_activity_ts) >= 180.0
+        and ("?" in single_txt or is_past_callback)
+        and len(single_txt.split()) >= 2
+    )
+    if is_past_callback or is_long_gap_question:
+        return (mid, True)
+    return (None, False)
+
+
+async def maybe_react_dm(
+    client: Any,
+    message: Any,
+    text: str,
+    *,
+    prob_override: Optional[float] = None,
+) -> Optional[str]:
+    """Leave a situational human emoji reaction on an incoming DM message (Userbot + Bot API)."""
     if not client or not message or not is_private_chat(message):
-        return False
+        return None
     if not hasattr(client, "send_reaction"):
-        return False
-    low = (text or "").lower()
-    if not low or random.random() > 0.25:
-        return False
-    emoji = None
-    if any(k in low for k in ("haha", "hehe", "lol", "😂", "🤣")):
-        emoji = random.choice(["😂", "😭", "🤣"])
-    elif any(k in low for k in ("sad", "udaas", "thak", "sorry", "🥺")):
-        emoji = "🥺"
-    elif any(k in low for k in ("love", "miss", "cute", "sweet", "aww", "❤️")):
-        emoji = random.choice(["❤️", "🤍"])
-    elif any(k in low for k in ("sachi", "sach me", "wait what", "kya baat", "wah")):
-        emoji = random.choice(["👀", "✨"])
+        return None
+    me = await safe_get_me(client)
+    is_ub = is_userbot_me(me) if me else True
+    emoji, base_prob = pick_dm_reaction_emoji(text, is_userbot=is_ub)
     if not emoji:
-        return False
+        return None
+    prob = float(prob_override if prob_override is not None else base_prob)
+    if prob <= 0.0 or random.random() > prob:
+        return None
     try:
-        me = await safe_get_me(client)
-        if not is_userbot_me(me):
-            return False
-        await client.send_reaction(message.chat.id, message.id, emoji)
-        return True
+        res = client.send_reaction(message.chat.id, message.id, emoji)
+        if inspect.isawaitable(res):
+            await res
+        return emoji
     except Exception:
-        return False
+        return None
 
 
 async def deliver_chat_reply(
@@ -331,8 +447,9 @@ async def deliver_chat_reply(
     *,
     allow_typo_edit: bool = False,
     selective_quote_id: Optional[int] = None,
+    allow_single_bubble_quote: bool = False,
 ) -> Any:
-    """Send unquoted messages in Private DM (supporting selective multi-question quote on 2-bubble splits + rare self-edited typos) and single quoted replies in Groups."""
+    """Send unquoted messages in Private DM (supporting situational quote-tagging & rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
         bubbles = split_human_bubbles(response_text)
@@ -350,8 +467,13 @@ async def deliver_chat_reply(
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
                 await run_typing_indicator(client, chat_id, gap)
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
-            # Quote an earlier specific question ONLY on multi-question 2-bubble splits
-            qid = selective_quote_id if (idx == 0 and len(bubbles) >= 2 and isinstance(selective_quote_id, int) and selective_quote_id > 0) else None
+            should_quote = (
+                idx == 0
+                and isinstance(selective_quote_id, int)
+                and selective_quote_id > 0
+                and (len(bubbles) >= 2 or allow_single_bubble_quote)
+            )
+            qid = selective_quote_id if should_quote else None
             last_sent = await safe_send_message(client, chat_id, send_txt, reply_to_message_id=qid, silent_errors=True)
 
         if typo_str and last_sent is not None:
@@ -506,6 +628,7 @@ async def send_natural_chat_reply(
     skip_read_wait: bool = False,
     allow_typo_edit: bool = True,
     selective_quote_id: Optional[int] = None,
+    allow_single_bubble_quote: bool = False,
 ) -> Any:
     """
     Send a reply with natural human cadence:
@@ -530,6 +653,7 @@ async def send_natural_chat_reply(
             response_text,
             allow_typo_edit=allow_typo_edit,
             selective_quote_id=selective_quote_id,
+            allow_single_bubble_quote=allow_single_bubble_quote,
         )
     except Exception as e:
         logger.debug(f"Natural chat reply delivery failed: {e}")
@@ -601,6 +725,8 @@ class ChatTurnCoordinator:
 
         async with lock:
             selective_qid: Optional[int] = None
+            allow_single_q = False
+            prev_act = _last_chat_activity.get(key, 0.0)
             if private_dm:
                 batch = self._batches.pop(key, None)
                 if not batch or not batch["items"]:
@@ -609,14 +735,7 @@ class ChatTurnCoordinator:
                 latest_msg = items[-1][2]
                 texts = [t.strip() for _, t, _ in items if t and t.strip()]
                 merged_text = "\n".join(texts) if texts else clean_text
-                if (
-                    TIMING_CONFIG.get("selective_dm_quote", 1.0)
-                    and len(items) >= 2
-                    and sum(1 for _, t, _ in items if "?" in t) >= 2
-                    and isinstance(items[0][0], int)
-                    and items[0][0] > 0
-                ):
-                    selective_qid = items[0][0]
+                selective_qid, allow_single_q = _pick_situational_dm_quote(items, prev_activity_ts=prev_act)
             else:
                 latest_msg = message
                 merged_text = clean_text
@@ -687,6 +806,7 @@ class ChatTurnCoordinator:
                     reply_text,
                     skip_read_wait=True,
                     selective_quote_id=selective_qid,
+                    allow_single_bubble_quote=allow_single_q,
                 )
                 _last_global_send_ts[bscope] = time.monotonic()
                 _last_chat_activity[key] = _last_global_send_ts[bscope]

@@ -255,33 +255,42 @@ async def check_and_alert_storage(client: Client):
         except Exception as e:
             logger.debug(f"Nightly maintenance notice: {e}")
 
-    if (now - _last_clean_time) > 900:
-        clean_cache(max_age_seconds=900)
+    if (now - _last_clean_time) > 300:
+        clean_cache(max_age_seconds=600)
         _last_clean_time = now
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            await offload_ram_to_telegram(client, idle_seconds=240, shrink_caches=False, upload_snapshot=False, prune_mongo=True)
+            await offload_ram_to_telegram(
+                client,
+                idle_seconds=180,
+                shrink_caches=True,
+                upload_snapshot=False,
+                save_shards=False,
+                save_buckets=True,
+                prune_mongo=True,
+                cache_cap=120,
+            )
         except Exception as e:
-            logger.debug(f"Periodic RAM offload notice: {e}")
+            logger.debug(f"Periodic active-only RAM offload notice: {e}")
 
     disk = get_disk_stats()
     ram = get_ram_stats()
     cache_files, cache_mb = get_cache_size()
 
-    # Zero-Bloat Streaming Watchdog: keep Koyeb RAM light by offloading >= 45% (light) / >= 60% (full)
+    # Zero-Bloat Streaming Watchdog: full Telegram shards + snapshot sync once RAM reaches >= 45%
     if ram["percent"] >= 45.0:
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
             high_ram = ram["percent"] >= 60.0
             offload_res = await offload_ram_to_telegram(
                 client,
-                idle_seconds=120 if high_ram else 240,
-                shrink_caches=high_ram,
-                upload_snapshot=high_ram,
-                save_shards=high_ram,
-                save_buckets=high_ram,
+                idle_seconds=120,
+                shrink_caches=True,
+                upload_snapshot=True,
+                save_shards=True,
+                save_buckets=True,
                 prune_mongo=True,
-                cache_cap=200 if high_ram else 300,
+                cache_cap=100 if high_ram else 120,
             )
             if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned"):
                 logger.info(

@@ -2096,6 +2096,7 @@ async def update_vivid_user_memory(
             "group_notes": [],
             "call_names": [],
             "mood": "chill",
+            "mood_arc": ["chill"],
             "chat_vibe": "warm/friendly",
             "engagement_score": 0,
             "relationship_stage": "new",
@@ -2134,6 +2135,10 @@ async def update_vivid_user_memory(
         detected_mood = _detect_user_mood(text)
         if detected_mood:
             mem["mood"] = detected_mood
+            arc = list(mem.get("mood_arc") or [])
+            if not arc or arc[-1] != detected_mood:
+                arc.append(detected_mood)
+            mem["mood_arc"] = arc[-3:]
         vibe = _detect_chat_vibe(text)
         if vibe:
             mem["chat_vibe"] = vibe
@@ -2200,6 +2205,7 @@ async def update_vivid_user_memory(
                 "group_notes": mem.get("group_notes", []),
                 "call_names": mem.get("call_names", []),
                 "mood": mem.get("mood", "chill"),
+                "mood_arc": mem.get("mood_arc", ["chill"]),
                 "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
                 "engagement_score": mem.get("engagement_score", 0),
                 "relationship_stage": mem.get("relationship_stage", "new"),
@@ -2329,6 +2335,9 @@ async def format_vivid_user_context(
             facts_str = f" Key facts remembered: {'; '.join(facts[:5])}."
         if mem.get("mood") and mem.get("mood") != "chill":
             mood_str = f" Recent user mood: {mem['mood']}."
+        arc = [m for m in (mem.get("mood_arc") or []) if m]
+        if len(arc) >= 2:
+            mood_str += f" Mood arc: {' -> '.join(arc[-3:])}."
         if mem.get("chat_vibe"):
             mood_str += f" Vibe: {mem['chat_vibe']}."
         if mem.get("diary_card"):
@@ -2851,7 +2860,7 @@ async def offload_ram_to_telegram(
         except Exception:
             pass
 
-    cap = max(150, int(cache_cap))
+    cap = max(50, int(cache_cap))
     if shrink_caches:
         if len(_replies_cache) > cap:
             _replies_cache.sort(key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))), reverse=True)

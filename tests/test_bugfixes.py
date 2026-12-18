@@ -1862,6 +1862,152 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier5_situational_dm_tag_reactions_multi_page_cold_and_mood_arc(self):
+        import time
+        import tempfile
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        uid = 9988776655
+        bot_id = 8889
+        channel_store = {}
+        pinned_mid = [0]
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 9100 + len(channel_store) + 1
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_msg(chat_id, message_id, text, **kwargs):
+            if message_id in channel_store:
+                channel_store[message_id].text = text
+                return channel_store[message_id]
+            raise ValueError("MESSAGE_ID_INVALID")
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = int(message_id)
+            return MagicMock()
+
+        async def fake_get_msgs(chat_id, message_ids=None, pinned=None, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0])
+            if isinstance(message_ids, list):
+                return [channel_store[i] for i in message_ids if i in channel_store]
+            return channel_store.get(message_ids)
+
+        bot_cli = MagicMock(is_connected=True)
+        bot_cli.me = MagicMock(id=bot_id, first_name="Anshika", is_bot=True, username="anshika_bot")
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_msg)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_msgs)
+        bot_cli.delete_messages = AsyncMock(return_value=True)
+        bot_cli.send_reaction = AsyncMock(return_value=True)
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cs.set_cold_db_path(os.path.join(tmpdir, "cold_tier5.sqlite"))
+                cs.clear_cold_store()
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                cb._cache_loaded = True
+                cb.chatai_db._data.clear()
+                cb.qa_cache_db._data.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                await cb.clear_dm_history(uid)
+                await cb.clear_vivid_user_memory(uid)
+
+                with patch("nexichat.nexichat", bot_cli):
+                    # 1. Situational DM Emoji Reactions (Bot + Userbot + Abusive/Dry Safety)
+                    em_party, p_party = cf.pick_dm_reaction_emoji("mera exam pass ho gaya party dete hain", is_userbot=False)
+                    self.assertIn(em_party, cf._BOT_SAFE_REACTION_EMOJIS)
+                    self.assertGreaterEqual(p_party, 0.7)
+
+                    em_sad, _ = cf.pick_dm_reaction_emoji("aaj bohot udaas hu thak gaya", is_userbot=True)
+                    self.assertEqual(em_sad, "🥺")
+                    self.assertEqual(cf.pick_dm_reaction_emoji("kya?", is_userbot=True), (None, 0.0))
+                    self.assertEqual(cf.pick_dm_reaction_emoji("chup bakwas mat kar", is_userbot=True), (None, 0.0))
+
+                    dm_chai = MagicMock(id=401, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+                    reacted_em = await cf.maybe_react_dm(bot_cli, dm_chai, "chai banayi hai abhi", prob_override=1.0)
+                    self.assertIn(reacted_em, cf._BOT_SAFE_REACTION_EMOJIS)
+                    bot_cli.send_reaction.assert_awaited()
+
+                    # 2. Situational DM Tagging (_pick_situational_dm_quote + single-bubble quote delivery)
+                    # Live single casual turn -> unquoted (None, False)
+                    q_live, s_live = cf._pick_situational_dm_quote([(402, "aur batao kya haal", dm_chai)], prev_activity_ts=time.monotonic() - 5.0)
+                    self.assertIsNone(q_live)
+                    self.assertFalse(s_live)
+
+                    # Past topic callback / delayed question -> quotes even on 1-bubble reply!
+                    q_delay, s_delay = cf._pick_situational_dm_quote([(403, "wo kal exam ka kya hua?", dm_chai)], prev_activity_ts=time.monotonic() - 300.0)
+                    self.assertEqual(q_delay, 403)
+                    self.assertTrue(s_delay)
+
+                    dm_sends = []
+                    bot_cli.send_message = AsyncMock(side_effect=lambda cid, txt, **kw: dm_sends.append((txt, kw)) or MagicMock(id=990))
+                    with patch.dict(cf.TIMING_CONFIG, {"typo_edit_prob": 0.0, "bubble_gap_min": 0.01, "bubble_gap_max": 0.01}):
+                        await cf.deliver_chat_reply(
+                            bot_cli, dm_chai, "haan badhiya gaya tha", selective_quote_id=q_delay, allow_single_bubble_quote=s_delay
+                        )
+                    self.assertEqual(dm_sends[-1][1].get("reply_to_message_id"), 403)
+
+                    # Restore send_message mock for Telegram DB tests
+                    bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+
+                    # 3. 3+ Page Chained Topic Shards & Zero-RAM Cold SQLite Hydration
+                    many_75 = [
+                        {"word": f"multishard_{i}", "type": "text", "content": f"multi page shard reply {i} ji", "source": "group", "priority": 1, "score": 0}
+                        for i in range(75)
+                    ]
+                    s_map = await tg_db.save_topic_shards_to_telegram(bot_cli, many_75, {})
+                    self.assertIn("general", s_map)
+                    pages = tg_db._MASTER_INDEX_CACHE["shards"]["general"].get("pages") or []
+                    self.assertGreaterEqual(len(pages), 3)
+
+                    cb._replies_cache.clear()
+                    cs.clear_cold_store()
+                    tg_db._MASTER_INDEX_CACHE.clear()
+                    tg_db._MASTER_INDEX_LOC = (None, 0)
+                    res_idx = await tg_db.restore_from_telegram_master_index(bot_cli)
+                    self.assertGreaterEqual(res_idx.get("cold_hydrated", 0), 70)
+                    r_cnt, _q_cnt = cs.count_cold_entries()
+                    self.assertGreaterEqual(r_cnt, 70)
+
+                    # 4. cache_cap=120 Trimming + Mood Arc + Offline WH Intent Solver
+                    for k in range(145):
+                        cb._replies_cache.append({"word": f"t5_{k}", "word_norm": f"t5_{k}", "type": "text", "content": f"cache cap item {k}", "priority": 1, "source": "group", "score": 0})
+                    off_res = await cb.offload_ram_to_telegram(bot_cli, idle_seconds=60, shrink_caches=True, cache_cap=120)
+                    self.assertLessEqual(off_res["replies_after"], 120)
+
+                    await cb.update_vivid_user_memory(uid, "user", "aaj bohot sad hu yaar", user_name="Karan")
+                    await cb.update_vivid_user_memory(uid, "user", "haha ab sab badiya lag raha hai", user_name="Karan")
+                    mem_arc = await cb.get_vivid_user_memory(uid)
+                    self.assertIn("low/sad", mem_arc.get("mood_arc") or [])
+                    ctx_arc = await cb.format_vivid_user_context(uid, "Karan")
+                    self.assertIn("Mood arc:", ctx_arc)
+
+                    better_check = ai._generate_smart_offline_reply("hii", "Karan", vivid_mem=mem_arc)
+                    self.assertIn("better", better_check.lower())
+
+                    wh_ans = ai._generate_smart_offline_reply("kahan ho abhi", "Karan")
+                    self.assertIsNotNone(wh_ans)
+                    self.assertTrue("chamoli" in wh_ans.lower() or "room" in wh_ans.lower())
+
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+                await cb.clear_dm_history(uid)
+                await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()
