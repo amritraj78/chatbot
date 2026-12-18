@@ -64,3 +64,11 @@ async def add_served_user(user_id: int, client=None, user=None):
         return res
     except Exception:
         return None
+
+
+async def remove_served_user(user_id: int) -> None:
+    """Remove a blocked/deactivated user cleanly from served_users."""
+    try:
+        await usersdb.delete_one({"user_id": user_id})
+    except Exception:
+        pass

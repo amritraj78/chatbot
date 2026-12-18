@@ -57,6 +57,7 @@ from nexichat.core.chat_flow import (
     deliver_voice_turn_reply,
     extract_ephemeral_message_context,
     extract_quoted_context,
+    handle_forget_command,
     handle_misc_media_turn,
     mark_as_read,
     maybe_react_group_silent,
@@ -643,6 +644,14 @@ async def setname_command(client: Client, message: Message):
     bot_id = getattr(me, "id", None)
     await save_user_nickname(message.from_user.id, new_name, bot_id=bot_id)
     await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
+
+
+@Client.on_message(filters.command(["forget", "newchat", "clearmem"]))
+async def forget_memory_command(client: Client, message: Message):
+    """Reset the caller's own DM memory on this cloned bot and start fresh."""
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    await handle_forget_command(client, message, bot_id=bot_id)
 
 
 @Client.on_message(

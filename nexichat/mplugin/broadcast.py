@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 
+from nexichat.core.chat_flow import execute_broadcast_pass
 from nexichat.core.tg_compat import (
     escape_code,
     get_msg_arg,
@@ -94,58 +95,26 @@ async def broadcast_message(client, message):
             return await safe_send_message(client, target_id, broadcast_content)
 
         if not flags.get("-nogroup", False):
-            sent = 0
-            pin_count = 0
             chats = await get_served_cchats(bot_id)
-            for chat in chats:
-                chat_id = int(chat["chat_id"])
-                if chat_id == message.chat.id:
-                    continue
-                try:
-                    try:
-                        m = await _send_target(chat_id)
-                    except FloodWait as e:
-                        flood_time = int(e.value)
-                        if flood_time > 200:
-                            continue
-                        await asyncio.sleep(flood_time + 1)
-                        m = await _send_target(chat_id)
-                    if m is not None:
-                        sent += 1
-                    if m and (flags.get("-pin", False) or flags.get("-pinloud", False)):
-                        try:
-                            disable_notif = not flags.get("-pinloud", False)
-                            await m.pin(disable_notification=disable_notif)
-                            pin_count += 1
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
-                await asyncio.sleep(0.05)
+            chat_ids = [int(c["chat_id"]) for c in chats if int(c["chat_id"]) != message.chat.id]
+            sent, pin_count, _ = await execute_broadcast_pass(
+                chat_ids,
+                _send_target,
+                pin=flags.get("-pin", False),
+                pin_loud=flags.get("-pinloud", False),
+            )
             await safe_reply_text(
                 message,
                 f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.**",
             )
 
         if flags.get("-user", False):
-            susr = 0
             users = await get_served_cusers(bot_id)
-            for user in users:
-                uid = int(user["user_id"])
-                try:
-                    try:
-                        m = await _send_target(uid)
-                    except FloodWait as e:
-                        flood_time = int(e.value)
-                        if flood_time > 200:
-                            continue
-                        await asyncio.sleep(flood_time + 1)
-                        m = await _send_target(uid)
-                    if m is not None:
-                        susr += 1
-                except Exception:
-                    continue
-                await asyncio.sleep(0.05)
+            user_ids = [int(u["user_id"]) for u in users]
+            susr, _, _ = await execute_broadcast_pass(
+                user_ids,
+                _send_target,
+            )
             await safe_reply_text(message, f"**Broadcasted to {susr} users.**")
     finally:
         ACTIVE_BROADCASTS.pop(bot_id, None)

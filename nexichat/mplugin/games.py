@@ -101,7 +101,7 @@ async def truth_command(client: Client, message: Message):
         message,
         f"🤫 **ᴛʀᴜᴛʜ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n"
         f"• **sᴀᴡᴀʟ:** {truth}\n\n"
-        f"🌸 __Sach sach batana padega haan ji! Jhooth nahi chalega!__ 🙈",
+        f"🌸 __sach sach batana padega no cheating__",
     )
 
 
@@ -133,7 +133,7 @@ async def flirt_command(client: Client, message: Message):
         message,
         f"💖 **sᴡᴇᴇᴛ ғʟɪʀᴛ**\n\n"
         f"{flirt}\n\n"
-        f"🌸 __Hehe sharmana mat haan ji!__ 🙈",
+        f"🌸 __hehe sharmana mat batao kaisa laga__",
     )
 
 
@@ -154,9 +154,9 @@ async def roast_command(client: Client, message: Message):
     await safe_reply_text(
         message,
         f"🔥 **ғʀɪᴇɴᴅʟʏ ʀᴏᴀsᴛ**\n\n"
-        f"Arey {target}! 😂\n"
+        f"arey {target} 😂\n"
         f"{roast}\n\n"
-        f"✨ __Dil par mat lena ji, sirf mazak tha!__ 😜",
+        f"✨ __dil par mat lena sirf mazaak tha__ 😜",
     )
 
 

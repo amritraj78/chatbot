@@ -67,6 +67,7 @@ from nexichat.core.chat_flow import (
     deliver_voice_turn_reply,
     extract_ephemeral_message_context,
     extract_quoted_context,
+    handle_forget_command,
     handle_misc_media_turn,
     mark_as_read,
     maybe_react_group_silent,
@@ -621,6 +622,12 @@ async def setname_command(client: Client, message: Message):
 
     await save_user_nickname(message.from_user.id, new_name)
     await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
+
+
+@nexichat.on_message(filters.command(["forget", "newchat", "clearmem"]))
+async def forget_memory_command(client: Client, message: Message):
+    """Reset the caller's own DM memory and start fresh."""
+    await handle_forget_command(client, message)
 
 
 _NICK_STOPWORDS = {

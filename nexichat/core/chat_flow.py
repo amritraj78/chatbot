@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 TIMING_CONFIG: Dict[str, float] = {
     "debounce_quiet_s": 2.4,
     "debounce_max_wait_s": 5.0,
+    "debounce_hold_extra_s": 4.5,
     "read_delay_min": 2.5,
     "read_delay_max": 4.5,
     "idle_read_delay_min": 4.5,
@@ -981,6 +982,18 @@ async def deliver_edited_message_update(
     return chat_turn_coordinator.update_pending_dm_edit(client, message, clean_t, bot_id=bot_id)
 
 
+_WAIT_HOLD_CUE_RE = re.compile(
+    r"(?:^(?:ruko+|wait+|ek\s*min(?:ute)?|ek\s*sec(?:ond)?|1\s*min|1\s*sec|hold\s*on|sunn?o?|bata\s+r(?:aha|ahi)\s*h(?:u|oon)?)$"
+    r"|\b(?:ruko+|wait+|ek\s*min|ek\s*sec|1\s*min|1\s*sec|hold\s*on|type\s+kar\s+r(?:aha|ahi))$)",
+    re.IGNORECASE,
+)
+
+
+def is_incomplete_wait_cue(text: str) -> bool:
+    """Return True when sender texted a pause/wait cue ('ruko', 'wait', 'ek min')."""
+    return bool(text and _WAIT_HOLD_CUE_RE.search(text.strip()))
+
+
 class ChatTurnCoordinator:
     """
     Coordinates per-chat incoming turns so:
@@ -1059,6 +1072,10 @@ class ChatTurnCoordinator:
 
             quiet_s = TIMING_CONFIG["debounce_quiet_s"]
             max_wait_s = TIMING_CONFIG["debounce_max_wait_s"]
+            if quiet_s > 0 and is_incomplete_wait_cue(clean_text):
+                hold_extra = float(TIMING_CONFIG.get("debounce_hold_extra_s", 4.5))
+                quiet_s += hold_extra
+                max_wait_s += hold_extra
             while quiet_s > 0:
                 await asyncio.sleep(quiet_s)
                 current_batch = self._batches.get(key)
@@ -1267,3 +1284,84 @@ async def deliver_ask_response(
         await safe_reply_text(message, chunks[0], quote=True)
     for extra in chunks[1:3]:
         await safe_reply_text(message, extra, quote=True)
+
+
+async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[Any] = None) -> None:
+    """Shared /forget /newchat handler resetting the caller's own DM memory & vivid profile cleanly."""
+    uid = message.from_user.id if getattr(message, "from_user", None) else None
+    if not uid:
+        await safe_reply_text(message, "❌ **Sirf personal users hi apni chat memory reset kar sakte hain.**", quote=True)
+        return
+    from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
+    await clear_dm_history(uid, bot_id=bot_id)
+    await clear_vivid_user_memory(uid, bot_id=bot_id)
+    await safe_reply_text(
+        message,
+        "theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸",
+        quote=True,
+    )
+
+
+_DEAD_PEER_ERR_NAMES = frozenset({
+    "UserIsBlocked",
+    "InputUserDeactivated",
+    "PeerIdInvalid",
+    "ChatWriteForbidden",
+    "ChannelPrivate",
+    "ChatIdInvalid",
+    "UserDeactivated",
+})
+
+
+async def execute_broadcast_pass(
+    target_ids: List[int],
+    send_fn: Callable[[int], Awaitable[Any]],
+    *,
+    pin: bool = False,
+    pin_loud: bool = False,
+    prune_fn: Optional[Callable[[int], Awaitable[Any]]] = None,
+    concurrency: int = 5,
+) -> Tuple[int, int, int]:
+    """
+    Broadcast concurrently (bounded Semaphore) with FloodWait handling and dead/blocked peer cleanup.
+    Returns (sent_count, pin_count, pruned_count).
+    """
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    sent = 0
+    pinned = 0
+    pruned = 0
+
+    async def _one(tid: int) -> None:
+        nonlocal sent, pinned, pruned
+        async with sem:
+            try:
+                try:
+                    m = await send_fn(tid)
+                except Exception as fw_err:
+                    if type(fw_err).__name__ == "FloodWait":
+                        wait_s = int(getattr(fw_err, "value", 0) or 0)
+                        if wait_s > 200:
+                            return
+                        await asyncio.sleep(wait_s + 1)
+                        m = await send_fn(tid)
+                    else:
+                        raise
+                if m is not None:
+                    sent += 1
+                    if pin or pin_loud:
+                        try:
+                            await m.pin(disable_notification=(not pin_loud))
+                            pinned += 1
+                        except Exception:
+                            pass
+                await asyncio.sleep(0.03)
+            except Exception as exc:
+                if prune_fn and type(exc).__name__ in _DEAD_PEER_ERR_NAMES:
+                    try:
+                        await prune_fn(tid)
+                        pruned += 1
+                    except Exception:
+                        pass
+
+    await asyncio.gather(*(_one(t) for t in target_ids), return_exceptions=True)
+    return sent, pinned, pruned

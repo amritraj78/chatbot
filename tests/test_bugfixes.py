@@ -2874,6 +2874,95 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier12_wait_cue_forget_menu_fast_broadcast_and_games_polish(self):
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.games as mod_games
+        import nexichat.modules.helpers.read as mod_read
+        import nexichat.mplugin.helpers.read as clone_read
+
+        uid = 1122334455
+
+        async def run():
+            # 1. Item #2: 'Ruko / Wait / Ek Min' Wait Extension
+            self.assertTrue(chat_flow.is_incomplete_wait_cue("ruko"))
+            self.assertTrue(chat_flow.is_incomplete_wait_cue("ek min"))
+            self.assertTrue(chat_flow.is_incomplete_wait_cue("wait"))
+            self.assertFalse(chat_flow.is_incomplete_wait_cue("hello kaise ho"))
+
+            dm_msg = MagicMock(id=8801, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+            sleeps = []
+            async def fake_sleep(sec):
+                sleeps.append(round(sec, 2))
+            chat_flow.chat_turn_coordinator._batches.clear()
+            orig_min = chat_flow.TIMING_CONFIG["typing_min"]
+            orig_quiet = chat_flow.TIMING_CONFIG["debounce_quiet_s"]
+            try:
+                chat_flow.TIMING_CONFIG["typing_min"] = 0.01
+                chat_flow.TIMING_CONFIG["debounce_quiet_s"] = 2.4
+                with patch.object(chat_flow.asyncio, "sleep", side_effect=fake_sleep), \
+                     patch.object(chat_flow, "mark_as_read", AsyncMock()), \
+                     patch.object(chat_flow, "maybe_react_dm", AsyncMock()), \
+                     patch.object(chat_flow, "send_natural_chat_reply", AsyncMock(return_value=MagicMock(id=9901))), \
+                     patch.object(chat_flow, "maybe_send_spontaneous_sticker", AsyncMock()):
+                    await chat_flow.chat_turn_coordinator.process_text_turn(
+                        MagicMock(), dm_msg, "ruko", AsyncMock(return_value="haan bolo"), bot_id=0
+                    )
+            finally:
+                chat_flow.TIMING_CONFIG["typing_min"] = orig_min
+                chat_flow.TIMING_CONFIG["debounce_quiet_s"] = orig_quiet
+            self.assertTrue(any(s >= 6.8 for s in sleeps))
+
+            # 2. Item #3: /forget Command + Command Menu & Help Docs Parity
+            await cb.save_dm_message(uid, "user", "purani baat", user_name="Aryan", upload_to_channel=False)
+            await cb.update_vivid_user_memory(uid, "user", "mujhe cricket pasand hai", user_name="Aryan")
+            forget_msg = MagicMock(chat=MagicMock(id=uid), from_user=MagicMock(id=uid))
+            with patch.object(chat_flow, "safe_reply_text", AsyncMock()) as mock_fg_reply:
+                await chat_flow.handle_forget_command(MagicMock(), forget_msg)
+                mock_fg_reply.assert_awaited_once()
+                self.assertIn("bhool gayi", mock_fg_reply.call_args[0][1].lower())
+            self.assertEqual(await cb.get_dm_history(uid), [])
+            self.assertFalse(await cb.get_vivid_user_memory(uid))
+
+            for admin_txt in (mod_read.ADMIN_READ, clone_read.ADMIN_READ):
+                self.assertIn("/panel", admin_txt)
+                self.assertIn("/dbstats", admin_txt)
+                self.assertIn("/syncdb", admin_txt)
+            self.assertIn("/forget", mod_read.AI_CHATBOT_READ)
+            self.assertIn("/forget", clone_read.AI_CHATBOT_READ)
+
+            # 3. Item #4: Bounded-Parallel Broadcast + Dead/Blocked Peer Auto-Prune
+            class UserIsBlocked(Exception):
+                pass
+            pruned_ids = []
+            async def fake_send(tid):
+                if tid == 102:
+                    raise UserIsBlocked("blocked")
+                return MagicMock(pin=AsyncMock())
+            async def fake_prune(tid):
+                pruned_ids.append(tid)
+            sent_n, pin_n, pruned_n = await chat_flow.execute_broadcast_pass(
+                [101, 102, 103], fake_send, pin=True, prune_fn=fake_prune, concurrency=3
+            )
+            self.assertEqual((sent_n, pin_n, pruned_n), (2, 2, 1))
+            self.assertEqual(pruned_ids, [102])
+
+            # 4. Item #5: Games Natural Hinglish Polish
+            g_msg = MagicMock(chat=MagicMock(id=uid), from_user=MagicMock(id=uid, first_name="Aryan"), reply_to_message=None)
+            captured_g = []
+            with patch.object(mod_games, "safe_reply_text", AsyncMock(side_effect=lambda m, t, **kw: captured_g.append(t))):
+                await mod_games.truth_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
+                await mod_games.flirt_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
+                await mod_games.roast_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
+            self.assertEqual(len(captured_g), 3)
+            self.assertFalse(any("haan ji" in g.lower() for g in captured_g))
+            self.assertIn("ᴛʀᴜᴛʜ", captured_g[0])
+
+            chat_flow.chat_turn_coordinator._batches.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

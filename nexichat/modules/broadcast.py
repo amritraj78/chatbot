@@ -29,9 +29,10 @@ from pyrogram.types import Message
 
 from config import OWNER_ID
 from nexichat import nexichat as app, SUDOERS
+from nexichat.core.chat_flow import execute_broadcast_pass
 from nexichat.core.tg_compat import escape_code, get_msg_text, safe_edit_text, safe_reply_text
-from nexichat.database.chats import get_served_chats
-from nexichat.database.users import get_served_users
+from nexichat.database.chats import get_served_chats, remove_served_chat
+from nexichat.database.users import get_served_users, remove_served_user
 
 logger = logging.getLogger(__name__)
 
@@ -85,65 +86,31 @@ async def broadcast_message(client: Client, message: Message):
                 return await client.send_message(target_id, text=broadcast_content)
 
             if not flags.get("-nogroup", False):
-                sent = 0
-                pin_count = 0
                 chats = await get_served_chats()
-
-                for chat in chats:
-                    chat_id = int(chat["chat_id"])
-                    if chat_id == message.chat.id:
-                        continue
-                    try:
-                        try:
-                            m = await _send_target(chat_id)
-                        except FloodWait as e:
-                            flood_time = int(e.value)
-                            logger.warning(f"FloodWait of {flood_time} seconds encountered for chat {chat_id}.")
-                            if flood_time > 200:
-                                continue
-                            await asyncio.sleep(flood_time + 1)
-                            m = await _send_target(chat_id)
-                        sent += 1
-
-                        if flags.get("-pinloud", False) or flags.get("-pin", False):
-                            try:
-                                await m.pin(
-                                    disable_notification=(not flags.get("-pinloud", False))
-                                )
-                                pin_count += 1
-                            except Exception:
-                                pass
-                        await asyncio.sleep(0.05)
-                    except Exception:
-                        continue
-
+                chat_ids = [int(c["chat_id"]) for c in chats if int(c["chat_id"]) != message.chat.id]
+                sent, pin_count, pruned_c = await execute_broadcast_pass(
+                    chat_ids,
+                    _send_target,
+                    pin=flags.get("-pin", False),
+                    pin_loud=flags.get("-pinloud", False),
+                    prune_fn=remove_served_chat,
+                )
+                prune_note = f" | Cleaned `{pruned_c}` dead chats." if pruned_c else ""
                 await safe_reply_text(
                     message,
-                    f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.**"
+                    f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.{prune_note}**"
                 )
 
             if flags.get("-user", False):
-                susr = 0
                 users = await get_served_users()
-
-                for user in users:
-                    uid = int(user["user_id"])
-                    try:
-                        try:
-                            await _send_target(uid)
-                        except FloodWait as e:
-                            flood_time = int(e.value)
-                            logger.warning(f"FloodWait of {flood_time} seconds encountered for user {uid}.")
-                            if flood_time > 200:
-                                continue
-                            await asyncio.sleep(flood_time + 1)
-                            await _send_target(uid)
-                        susr += 1
-                        await asyncio.sleep(0.05)
-                    except Exception:
-                        continue
-
-                await safe_reply_text(message, f"**Broadcasted to {susr} users.**")
+                user_ids = [int(u["user_id"]) for u in users]
+                susr, _, pruned_u = await execute_broadcast_pass(
+                    user_ids,
+                    _send_target,
+                    prune_fn=remove_served_user,
+                )
+                prune_unote = f" | Cleaned `{pruned_u}` blocked/deactivated users." if pruned_u else ""
+                await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}**")
 
         finally:
             IS_BROADCASTING = False
