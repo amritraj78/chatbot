@@ -32,6 +32,7 @@ import urllib.request
 import random
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List, Union, Tuple
 from nexichat import db
 from nexichat.core.tg_compat import track_task, safe_send_message
@@ -2301,6 +2302,43 @@ _PET_NAME_RE = re.compile(
 )
 
 
+_EVENT_DAY_OFFSET_RE = re.compile(
+    r"\b(?:(aaj|today)|(kal|tomorrow)|(parso|day\s+after\s+tomorrow))\b",
+    re.IGNORECASE,
+)
+_EVENT_KIND_PATTERNS = (
+    ("exam", re.compile(r"\b(?:exam|paper|test|viva|practical)\b", re.IGNORECASE)),
+    ("interview", re.compile(r"\b(?:interview|placement)\b", re.IGNORECASE)),
+    ("birthday", re.compile(r"\b(?:birthday|bday|b'day|janamdin)\b", re.IGNORECASE)),
+    ("trip", re.compile(r"\b(?:trip|travel|train|flight|journey|tour|shimla|manali|goa|kedarnath)\b", re.IGNORECASE)),
+)
+_IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+
+
+def _extract_scheduled_events(text: str, *, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Extract dated upcoming personal events ('kal mera exam', 'parso birthday') in IST YYYY-MM-DD."""
+    if not text or len(text.strip()) < 4:
+        return []
+    m_day = _EVENT_DAY_OFFSET_RE.search(text)
+    if not m_day:
+        return []
+    # Ignore past-tense retrospectives like 'kal exam diya tha'
+    if re.search(r"\b(?:tha|thi|the|hua\s+tha|diya\s+tha|gaya\s+tha|gayi\s+thi|was|went)\b", text.lower()):
+        return []
+    matched_kind = ""
+    for kname, krx in _EVENT_KIND_PATTERNS:
+        if krx.search(text):
+            matched_kind = kname
+            break
+    if not matched_kind:
+        return []
+    offset_days = 2 if m_day.group(3) else (1 if m_day.group(2) else 0)
+    ref_dt = datetime.fromtimestamp(float(now_ts if now_ts is not None else time.time()), _IST_TIMEZONE)
+    target_date = (ref_dt + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+    snippet = " ".join(text.strip().split())[:72]
+    return [{"type": matched_kind, "target_date": target_date, "snippet": snippet, "wished": False}]
+
+
 def _extract_user_facts(text: str) -> List[str]:
     """Extract concise personal user facts from DM messages for returning-user recall."""
     if not text or len(text.strip()) < 4:
@@ -2460,6 +2498,7 @@ async def update_vivid_user_memory(
             "last_distilled_turns": 0,
             "diary_card": "",
             "last_summary": "",
+            "scheduled_events": [],
             "dialogue": [],
         }
 
@@ -2484,6 +2523,18 @@ async def update_vivid_user_memory(
         if new_facts:
             existing_facts = list(dict.fromkeys([*(mem.get("facts") or []), *new_facts]))
             mem["facts"] = existing_facts[-8:]
+        new_events = _extract_scheduled_events(text, now_ts=now)
+        if new_events:
+            cur_evts = list(mem.get("scheduled_events") or [])
+            for ne in new_events:
+                if not any(
+                    isinstance(ce, dict)
+                    and ce.get("type") == ne["type"]
+                    and ce.get("target_date") == ne["target_date"]
+                    for ce in cur_evts
+                ):
+                    cur_evts.append(ne)
+            mem["scheduled_events"] = cur_evts[-5:]
         pet_hits = [p.lower() for p in _PET_NAME_RE.findall(text)]
         if pet_hits:
             mem["call_names"] = list(dict.fromkeys([*(mem.get("call_names") or []), *pet_hits]))[-5:]
@@ -2570,6 +2621,7 @@ async def update_vivid_user_memory(
                 "last_distilled_turns": mem.get("last_distilled_turns", 0),
                 "diary_card": mem.get("diary_card", ""),
                 "last_summary": mem.get("last_summary", ""),
+                "scheduled_events": mem.get("scheduled_events", []),
                 "dialogue": mem.get("dialogue", []),
             }},
             upsert=True,
@@ -2821,6 +2873,13 @@ async def format_vivid_user_context(
             ai_notes = mem.get("ai_life_notes") or []
             if ai_notes:
                 diary_str += f" Life story/jokes: {'; '.join(ai_notes[-2:])}."
+            evts = [
+                f"{e.get('type')} on {e.get('target_date')}"
+                for e in (mem.get("scheduled_events") or [])
+                if isinstance(e, dict) and e.get("type") and e.get("target_date")
+            ]
+            if evts:
+                facts_str += f" Upcoming dates: {', '.join(evts[-3:])}."
         sp = mem.get("style_pref") or {}
         if sp.get("lang") and sp["lang"] != "hinglish":
             mood_str += f" Preferred Style: user prefers {sp['lang']} ({sp.get('len', 'short')} replies)."
@@ -3571,13 +3630,22 @@ async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
         pass
 
 
+def _has_due_scheduled_event(mem: Dict[str, Any], *, now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Return an unwished scheduled event whose IST date matches today."""
+    today_s = datetime.fromtimestamp(float(now_ts if now_ts is not None else time.time()), _IST_TIMEZONE).strftime("%Y-%m-%d")
+    for evt in (mem.get("scheduled_events") or []):
+        if isinstance(evt, dict) and not evt.get("wished") and evt.get("target_date") == today_s:
+            return evt
+    return None
+
+
 def pick_caring_followup_message(
     mem: Dict[str, Any],
     *,
     ist_hour: Optional[int] = None,
     now_ts: Optional[float] = None,
 ) -> Optional[str]:
-    """Generate one gentle, natural caring check-in DM for an engaged friend or rare Bestie morning/night warmth."""
+    """Generate one gentle, natural caring check-in DM for due scheduled events, exam/health/sad friends, or rare Bestie warmth."""
     if not isinstance(mem, dict):
         return None
     name = str(mem.get("name") or "").strip()
@@ -3585,6 +3653,17 @@ def pick_caring_followup_message(
     summary = str(mem.get("last_summary") or "").lower()
     mood = str(mem.get("mood") or "").lower()
     topics = [str(t).lower() for t in (mem.get("topics") or [])]
+
+    due_evt = _has_due_scheduled_event(mem, now_ts=now_ts)
+    if due_evt:
+        etype = due_evt.get("type")
+        if etype == "birthday":
+            return f"happy birthday{nt} 🎉 aaj enjoy karna aur party kab de rahe ho"
+        if etype == "interview":
+            return f"good morning{nt} all the best aaj ke interview ke liye tension mat lena"
+        if etype == "trip":
+            return f"hii{nt} safe journey aaj ke trip ki || ache se enjoy karna"
+        return f"good morning{nt} all the best aaj ke exam ke liye ache se likhna"
 
     if any(k in summary for k in ("exam", "test", "paper", "result", "interview")) or "studies" in topics:
         return f"arey{nt} aaj ka exam/kaam kaisa raha apka"
@@ -3600,8 +3679,7 @@ def pick_caring_followup_message(
         last_care = float(mem.get("last_care_ping_ts", 0.0) or 0.0)
         if last_care <= 0.0 or (now - last_care) >= 259200.0:
             if ist_hour is None:
-                from datetime import datetime, timezone, timedelta
-                ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+                ist_hour = datetime.now(_IST_TIMEZONE).hour
             if 7 <= int(ist_hour) <= 10:
                 return f"good morning{nt} uth gaye kya aaj"
             if 21 <= int(ist_hour) <= 23:
@@ -3673,10 +3751,12 @@ async def find_caring_followup_candidates(
             continue
         last_seen = float(mem.get("last_seen", 0.0) or 0.0)
         gap = now - last_seen
-        if not (14400.0 <= gap <= 50400.0):  # 4h to 14h since last active chat
+        has_due_evt = _has_due_scheduled_event(mem, now_ts=now) is not None
+        max_gap = 604800.0 if has_due_evt else 50400.0  # up to 7d for due events, else 4h..14h
+        if not (14400.0 <= gap <= max_gap):
             continue
         last_care = float(mem.get("last_care_ping_ts", 0.0) or 0.0)
-        if last_care > 0 and (now - last_care) < 172800.0:  # >= 48h cooldown
+        if not has_due_evt and last_care > 0 and (now - last_care) < 172800.0:  # >= 48h cooldown
             continue
         msg_txt = pick_caring_followup_message(mem, ist_hour=ist_hour, now_ts=now)
         if not msg_txt:
@@ -3694,15 +3774,27 @@ async def mark_caring_followup_sent(
     *,
     ts: Optional[float] = None,
 ) -> None:
-    """Persist timestamp of caring check-in so a user gets at most 1 follow-up per 48h."""
+    """Persist timestamp of caring check-in and mark any today scheduled events wished."""
     now = float(ts if ts is not None else time.time())
+    today_s = datetime.fromtimestamp(now, _IST_TIMEZONE).strftime("%Y-%m-%d")
     ckey = _scoped_key(user_id, bot_id)
+    updated_evts = None
     if ckey in _user_vivid_memory:
-        _user_vivid_memory[ckey]["last_care_ping_ts"] = now
+        mem = _user_vivid_memory[ckey]
+        mem["last_care_ping_ts"] = now
+        evts = mem.get("scheduled_events")
+        if isinstance(evts, list):
+            for evt in evts:
+                if isinstance(evt, dict) and evt.get("target_date") == today_s:
+                    evt["wished"] = True
+            updated_evts = evts
     try:
+        upd: Dict[str, Any] = {"last_care_ping_ts": now}
+        if updated_evts is not None:
+            upd["scheduled_events"] = updated_evts
         await user_vivid_memory_db.update_one(
             _scoped_filter("user_id", user_id, bot_id),
-            {"$set": {"last_care_ping_ts": now}},
+            {"$set": upd},
         )
     except Exception:
         pass

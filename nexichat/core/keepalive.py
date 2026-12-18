@@ -286,6 +286,63 @@ def api_profile():
     return resp
 
 
+def _build_webapp_history_payload(init_data: str, bot_token: str, *, limit: int = 24) -> dict:
+    """Return verified user's synced 14-day Telegram/SQLite DM chat history for WebApp continuity."""
+    verified_uid, _verified_name = _verify_telegram_webapp_user(init_data, bot_token)
+    if not verified_uid:
+        return {"authenticated": False, "messages": []}
+
+    rows: list = []
+    try:
+        from nexichat.database.cold_store import query_cold_timeline
+        rows = query_cold_timeline("dm", user_id=verified_uid, limit=limit)
+    except Exception:
+        rows = []
+
+    if not rows and _main_event_loop and _main_event_loop.is_running():
+        try:
+            from nexichat.database.chatbot import get_dm_history
+            fut = asyncio.run_coroutine_threadsafe(
+                get_dm_history(verified_uid, limit=limit),
+                _main_event_loop,
+            )
+            rows = fut.result(timeout=8) or []
+        except Exception:
+            rows = []
+
+    clean_msgs = []
+    for r in rows[-limit:]:
+        if not isinstance(r, dict):
+            continue
+        tx = str(r.get("text") or "").strip()
+        if not tx:
+            continue
+        role = "user" if r.get("role") == "user" else "anshika"
+        clean_msgs.append({"role": role, "text": tx[:500]})
+    return {"authenticated": True, "messages": clean_msgs}
+
+
+@app.route("/api/history", methods=["POST", "OPTIONS"])
+def api_history():
+    """Load verified user's 14-day Telegram/SQLite DM history into Telegram WebApp."""
+    if request.method == "OPTIONS":
+        resp = jsonify({"status": "ok"})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        return resp
+
+    import config
+    data = request.get_json(silent=True) or {}
+    init_data = str(data.get("init_data") or "")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    payload = _build_webapp_history_payload(init_data, bot_token)
+
+    resp = jsonify(payload)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 @app.route("/health")
 def health():
     bot_connected = False

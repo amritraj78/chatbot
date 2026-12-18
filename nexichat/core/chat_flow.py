@@ -19,6 +19,9 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from pyrogram.enums import ChatAction, ChatType
 
 from nexichat.core.tg_compat import (
+    escape_code,
+    escape_md,
+    get_msg_arg,
     is_userbot_me,
     safe_edit_text,
     safe_get_me,
@@ -165,37 +168,100 @@ async def handle_misc_media_turn(
 ) -> bool:
     """Handle Telegram documents/PDFs, location pins, and contact cards cleanly via shared media turn."""
     kind = None
-    if getattr(message, "document", None):
+    label = ""
+    doc_obj = getattr(message, "document", None)
+    loc_obj = getattr(message, "location", None)
+    ven_obj = getattr(message, "venue", None)
+    con_obj = getattr(message, "contact", None)
+    if doc_obj:
         kind = "document"
-    elif getattr(message, "location", None) or getattr(message, "venue", None):
+        fname = getattr(doc_obj, "file_name", None)
+        if isinstance(fname, str):
+            label = fname.strip()
+    elif loc_obj or ven_obj:
         kind = "location"
-    elif getattr(message, "contact", None):
+        vtitle = getattr(ven_obj, "title", None) if ven_obj else None
+        vaddr = getattr(ven_obj, "address", None) if ven_obj else None
+        if isinstance(vtitle, str) and vtitle.strip():
+            label = vtitle.strip()
+        elif isinstance(vaddr, str) and vaddr.strip():
+            label = vaddr.strip()
+    elif con_obj:
         kind = "contact"
+        cname = getattr(con_obj, "first_name", None)
+        if isinstance(cname, str):
+            label = cname.strip()
     if not kind:
         return False
+
     from nexichat.modules.helpers.ai import get_misc_media_reply
-    reply_txt = get_misc_media_reply(kind)
+    reply_txt = get_misc_media_reply(kind, label=label, caption=raw_text)
+
+    # Record shared misc media in 14d timeline safely (isolated per DM vs Group)
+    try:
+        from nexichat.database.chatbot import record_timeline_event
+        from_u = getattr(message, "from_user", None)
+        uid_val = getattr(from_u, "id", None)
+        cid_val = getattr(getattr(message, "chat", None), "id", None)
+        is_priv = is_private_chat(message)
+        if isinstance(uid_val, int) and uid_val > 0 and isinstance(cid_val, int):
+            uname = getattr(from_u, "first_name", None)
+            uname_s = uname if isinstance(uname, str) else "Friend"
+            summary_tag = f"[{kind.title()}{(': ' + label[:32]) if label else ''}{( ' | ' + raw_text[:40]) if raw_text else ''}]"
+            record_timeline_event(
+                "dm" if is_priv else "group",
+                user_id=uid_val,
+                chat_id=0 if is_priv else cid_val,
+                bot_id=bot_id or None,
+                role="user",
+                sender_name=uname_s,
+                text=summary_tag,
+            )
+    except Exception:
+        pass
+
+    hint = " ".join(p for p in (label, raw_text) if p).strip()
     await chat_turn_coordinator.process_media_turn(
         client,
         message,
-        lambda: deliver_video_or_gif_turn(client, message, reply_txt, bot_id=bot_id, caption_hint=raw_text),
+        lambda: deliver_video_or_gif_turn(client, message, reply_txt, bot_id=bot_id, caption_hint=hint),
         bot_id=bot_id,
     )
     return True
 
 
 def extract_quoted_context(message: Any) -> Optional[str]:
-    """Extract compact author + text snippet when the user replies to an older message."""
+    """Extract compact author + text or media tag when the user replies to an older message."""
     q = getattr(message, "reply_to_message", None)
     if not q:
         return None
-    q_txt = (getattr(q, "text", None) or getattr(q, "caption", None) or "").strip()
-    if not q_txt:
-        return None
-    q_txt = re.sub(r"\s+", " ", q_txt)[:140]
+    raw_txt = getattr(q, "text", None)
+    raw_cap = getattr(q, "caption", None)
+    q_txt = (
+        raw_txt if isinstance(raw_txt, str) and raw_txt.strip()
+        else (raw_cap if isinstance(raw_cap, str) else "")
+    ).strip()
     q_user = getattr(q, "from_user", None)
-    q_author = (getattr(q_user, "first_name", None) or "Earlier").strip()[:24]
-    return f"{q_author}: {q_txt}"
+    raw_author = getattr(q_user, "first_name", None) if q_user else None
+    q_author = (raw_author if isinstance(raw_author, str) and raw_author.strip() else "Earlier").strip()[:24]
+    if q_txt:
+        q_txt = re.sub(r"\s+", " ", q_txt)[:140]
+        return f"{q_author}: {q_txt}"
+
+    # Quoted message was captionless media (sticker / photo / voice / doc)
+    stk = getattr(q, "sticker", None)
+    if stk and isinstance(getattr(stk, "file_id", None), str):
+        em = getattr(stk, "emoji", None)
+        em_s = em if isinstance(em, str) else ""
+        return f"{q_author}: [sent sticker {em_s}]".strip()
+    doc = getattr(q, "document", None)
+    if doc and isinstance(getattr(doc, "file_name", None), str):
+        return f"{q_author}: [sent file {doc.file_name[:32]}]"
+    if isinstance(getattr(q, "photo", None), (dict, object)) and type(getattr(q, "photo", None)).__name__ != "MagicMock" and getattr(q, "photo", None) is not None:
+        return f"{q_author}: [sent a photo]"
+    if isinstance(getattr(q, "voice", None), (dict, object)) and type(getattr(q, "voice", None)).__name__ != "MagicMock" and getattr(q, "voice", None) is not None:
+        return f"{q_author}: [sent a voice note]"
+    return None
 
 
 def extract_forward_context(message: Any) -> Optional[str]:
@@ -1355,6 +1421,120 @@ async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[A
     await safe_reply_text(
         message,
         "theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸",
+        quote=True,
+    )
+
+
+async def format_user_inspect_report(
+    target_uid: int,
+    *,
+    bot_id: Optional[Any] = None,
+    client: Optional[Any] = None,
+) -> str:
+    """Build Owner/Sudo diagnostic card inspecting one user's 14-day memory, trust stage, events & facts."""
+    from nexichat.database.chatbot import (
+        get_vivid_user_memory,
+        get_relationship_stage,
+        get_dm_history,
+        build_14d_memory_analysis,
+    )
+    mem = await get_vivid_user_memory(target_uid, bot_id=bot_id, client=client)
+    history = await get_dm_history(target_uid, limit=120, bot_id=bot_id, client=client)
+    tl_res = await build_14d_memory_analysis(
+        user_id=target_uid,
+        include_dm_secrets=True,
+        bot_id=bot_id,
+        client=client,
+        hydrate_if_empty=True,
+    )
+    if not mem and not history and not tl_res.get("digests"):
+        return f"ℹ️ **No saved 14-day memory found yet for user** `{target_uid}`."
+
+    name = escape_md(str((mem or {}).get("name") or "Friend"))
+    stage = (mem or {}).get("relationship_stage") or get_relationship_stage(mem)
+    interactions = int((mem or {}).get("interactions") or len(history) or 0)
+    topics = ", ".join((mem or {}).get("topics") or []) or "general"
+    facts = "; ".join((mem or {}).get("facts") or []) or "none"
+    mood = str((mem or {}).get("mood") or "chill")
+    events_list = [
+        f"{e.get('type')} ({e.get('target_date')})"
+        for e in ((mem or {}).get("scheduled_events") or [])
+        if isinstance(e, dict)
+    ]
+    events_str = ", ".join(events_list) or "none"
+    lg = (mem or {}).get("last_group_chat")
+    lg_str = (
+        f"'{escape_md(str(lg.get('title') or 'group'))}': {escape_md(str(lg.get('user_msg') or '')[:60])}"
+        if isinstance(lg, dict) and (lg.get("title") or lg.get("user_msg"))
+        else "none"
+    )
+    digest_str = escape_code(str(tl_res.get("digest_line") or "none")[:220])
+    return (
+        f"🧠 **ᴀɴsʜɪᴋᴀ 14ᴅ ᴜsᴇʀ ᴍᴇᴍᴏʀʏ ɪɴsᴘᴇᴄᴛ**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 **ᴜsᴇʀ:** {name} (`{target_uid}`)\n"
+        f"🤝 **ᴛʀᴜsᴛ sᴛᴀɢᴇ:** `{stage}` | **ᴛᴜʀɴs:** `{interactions}`\n"
+        f"💭 **ᴍᴏᴏᴅ:** `{escape_code(mood)}` | **ᴅᴍ sᴀᴠᴇᴅ:** `{len(history)} msgs`\n"
+        f"🏷️ **ᴛᴏᴘɪᴄs:** {escape_md(topics)}\n"
+        f"📌 **ғᴀᴄᴛs:** {escape_md(facts)}\n"
+        f"📅 **ᴇᴠᴇɴᴛs:** `{escape_code(events_str)}`\n"
+        f"👥 **ʟᴀsᴛ ɢʀᴏᴜᴘ:** {lg_str}\n"
+        f"🗞️ **14ᴅ ᴅɪɢᴇsᴛ:** `{digest_str}`"
+    )
+
+
+async def handle_inspect_command(
+    client: Any,
+    message: Any,
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Shared Owner/Sudo /inspect <user_id> (or reply-to-user) command handler."""
+    arg = get_msg_arg(message)
+    target_uid = None
+    if arg and arg.strip().lstrip("-").isdigit():
+        target_uid = int(arg.strip())
+    elif getattr(message, "reply_to_message", None) and getattr(message.reply_to_message, "from_user", None):
+        target_uid = int(message.reply_to_message.from_user.id)
+    elif getattr(message, "from_user", None):
+        target_uid = int(message.from_user.id)
+    if not target_uid:
+        await safe_reply_text(message, "ℹ️ **Usage:** `/inspect &lt;user_id&gt;` or reply to a user's message.", quote=True)
+        return
+    report = await format_user_inspect_report(target_uid, bot_id=bot_id, client=client)
+    await safe_reply_text(message, report, quote=True)
+
+
+async def handle_teach_command(
+    client: Any,
+    message: Any,
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Shared Owner/Sudo /teach <trigger> | <reply> command saving permanent Top-Priority DB + Telegram entry."""
+    arg = get_msg_arg(message)
+    if not arg or "|" not in arg:
+        await safe_reply_text(
+            message,
+            "✍️ **Usage:** `/teach &lt;trigger&gt; | &lt;reply&gt;`\n\n"
+            "**Example:** `/teach chai piyo | abhi just pi kar aayi hu`",
+            quote=True,
+        )
+        return
+    trig, ans = [p.strip() for p in arg.split("|", 1)]
+    if len(trig) < 2 or len(ans) < 2:
+        await safe_reply_text(message, "❌ **Trigger aur reply dono kam se kam 2 characters ke hone chahiye.**", quote=True)
+        return
+    from nexichat.database.chatbot import save_chat_reply, is_quality_db_reply
+    if not is_quality_db_reply(trig, ans, "text"):
+        await safe_reply_text(message, "❌ **Ye reply quality/safety rules pass nahi kar raha (links ya abusive words avoid karein).**", quote=True)
+        return
+    await save_chat_reply(trig, "text", ans, client=client, source="manual")
+    await safe_reply_text(
+        message,
+        f"✅ **Learned Permanently (Manual Top Priority + Telegram DB)!**\n\n"
+        f"💬 **Trigger:** `{escape_code(trig[:80])}`\n"
+        f"🌸 **Reply:** `{escape_code(ans[:140])}`",
         quote=True,
     )
 

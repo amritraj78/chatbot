@@ -896,11 +896,12 @@ JOKES = [
     "😂 **दोस्त:** भाई तेरी गर्लफ्रेंड का मैसेज आया है?\n**दूसरा दोस्त:** हाँ, उसने लिखा है 'I Miss You'\n**पहला दोस्त:** तो तूने क्या रिप्लाई दिया?\n**दूसरा दोस्त:** मैंने लिखा 'Remind Me Later'! 😂",
 ]
 
+# Honest human excuses when audio transcription fails or Database Only mode is active (never pretend to have heard audio)
 VOICE_REPLIES = [
-    "aww awaz badi pyari hai apki bolo mai sun rahi hu",
-    "sun liya voice note aur batao kya scene hai",
-    "arey wah aisi voice bhejke mood acha kar diya",
-    "haan sun rahi hu ap bolo na",
+    "abhi earphones nhi hain mere pas text me batao na",
+    "abhi voice note load nhi ho raha network slow hai likh ke bhejo",
+    "arey ghar pe sab baithe hain voice nhi sun sakti abhi msg karo",
+    "abhi audio play nhi ho raha short me likh do na",
 ]
 
 PHOTO_REPLIES = [
@@ -2818,7 +2819,18 @@ async def generate_voice_note_reply(
                     )
     except Exception as e:
         logger.debug(f"Voice note smart listen notice: {redact_secrets(e)}")
-    return get_voice_reply()
+    fallback_v = get_voice_reply()
+    if user_id:
+        try:
+            is_grp_v = bool(chat_id and chat_id != user_id)
+            if not is_grp_v:
+                await save_dm_message(user_id, "user", "[Voice note sent (could not listen)]", user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                await save_dm_message(user_id, "anshika", fallback_v, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+            else:
+                await save_group_interaction_memory(user_id, "[Voice note sent]", fallback_v, user_name=user_name, chat_id=chat_id, bot_id=bot_id)
+        except Exception:
+            pass
+    return fallback_v
 
 
 async def generate_photo_vision_reply(
@@ -3157,14 +3169,50 @@ def get_video_note_reply() -> str:
     return random.choice(VIDEO_NOTE_REPLIES)
 
 
-def get_misc_media_reply(kind: str) -> str:
-    """Get natural girl reply for document, location, or contact shares."""
+def get_misc_media_reply(
+    kind: str,
+    *,
+    label: str = "",
+    caption: str = "",
+) -> str:
+    """Get context-aware natural girl reply for document, location, or contact shares."""
+    clean_lbl = re.sub(r"\s+", " ", str(label or "")).strip()[:42]
+    clean_cap = re.sub(r"\s+", " ", str(caption or "")).strip()[:55]
+    if kind == "document" and clean_lbl:
+        return f"arey ye '{clean_lbl}' file bheji hai kya abhi khul nhi rahi || short me batao kya hai isme"
+    if kind == "document" and clean_cap:
+        return f"ye file '{clean_cap}' wali abhi khul nhi rahi short me batao na"
+    if kind == "location" and clean_lbl:
+        return f"wah '{clean_lbl}' side ho kya abhi badhiya jagah hai"
+    if kind == "contact" and clean_lbl:
+        return f"ye {clean_lbl} ka contact kyu bhej diya mujhe"
     pools = {
         "document": DOCUMENT_REPLIES,
         "location": LOCATION_REPLIES,
         "contact": CONTACT_REPLIES,
     }
     return random.choice(pools.get(kind, DOCUMENT_REPLIES))
+
+
+def compute_turn_energy_hint(user_text: str, *, is_question_mode: bool = False) -> Tuple[str, int]:
+    """Mirror user message length/depth so short pings get crisp replies and deep chats get warm space."""
+    if is_question_mode:
+        return ("", 180)
+    words = (user_text or "").strip().split()
+    wc = len(words)
+    low = (user_text or "").lower()
+    is_emotional = bool(re.search(r"\b(sad|udaas|depressed|tension|problem|breakup|exam|interview|sorry|miss|hospital)\b", low))
+    if wc <= 3 and not is_emotional:
+        return (
+            "[Energy Mirror: User sent a very short casual text — reply extra crisp in 2-6 natural words matching their pace.]",
+            16,
+        )
+    if wc >= 16 or is_emotional:
+        return (
+            "[Energy Mirror: User shared something detailed/personal — give a warm empathetic 8-20 word reply without rushing.]",
+            28,
+        )
+    return ("", 25)
 
 
 def detect_language(text: str) -> str:
@@ -3359,11 +3407,12 @@ async def generate_conversational_response(
     user_context: List[Dict[str, Any]] = []
     banned_openers: Set[str] = set()
     is_group_turn = bool(chat_id and (not user_id or chat_id != user_id))
+    energy_hint, reply_word_cap = compute_turn_energy_hint(user_text, is_question_mode=is_question_mode)
 
     async def _finalize(reply_str: str) -> str:
         reply_str = clean_modern_girl_reply(
             reply_str,
-            max_words=180 if is_question_mode else 25,
+            max_words=reply_word_cap,
             single_line=not is_question_mode,
             apply_emoji_moderation=True,
             allow_casual_tum=(rel_stage == "close_bestie"),
@@ -3510,6 +3559,8 @@ async def generate_conversational_response(
             vivid_context = f"{vivid_context}\n{grp_recent}".strip()
     if lang == "english":
         vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
+    if energy_hint:
+        vivid_context = f"{vivid_context}\n{energy_hint}".strip()
     if quoted_context:
         q_clean = re.sub(r"\s+", " ", str(quoted_context)).strip()[:160]
         if q_clean:

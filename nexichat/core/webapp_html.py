@@ -544,8 +544,28 @@ WEBAPP_HTML = """<!DOCTYPE html>
       } catch (_) {}
     }
 
+    async function loadWebAppCloudHistory() {
+      try {
+        const existingSaved = JSON.parse(sessionStorage.getItem(CHAT_STORE_KEY) || '[]');
+        if (Array.isArray(existingSaved) && existingSaved.length > 0) return;
+        const res = await fetch('/api/history', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ init_data: tg?.initData || '' })
+        });
+        if (!res.ok) return;
+        const hist = await res.json();
+        if (hist && hist.authenticated && Array.isArray(hist.messages) && hist.messages.length) {
+          hist.messages.slice(-20).forEach(m => {
+            if (m && m.text && m.role) appendMessage(m.text, m.role, true);
+          });
+        }
+      } catch (_) {}
+    }
+
     loadWebAppProfile();
     restoreSessionHistory();
+    loadWebAppCloudHistory();
 
     function scrollToBottom() {
       setTimeout(() => {

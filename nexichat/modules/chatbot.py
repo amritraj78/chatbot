@@ -69,6 +69,8 @@ from nexichat.core.chat_flow import (
     extract_quoted_context,
     handle_forget_command,
     handle_incoming_media_message,
+    handle_inspect_command,
+    handle_teach_command,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
@@ -629,6 +631,24 @@ async def setname_command(client: Client, message: Message):
 async def forget_memory_command(client: Client, message: Message):
     """Reset the caller's own DM memory and start fresh."""
     await handle_forget_command(client, message)
+
+
+@nexichat.on_message(filters.command(["inspect", "meminfo", "checkuser"]))
+async def inspect_user_command(client: Client, message: Message):
+    """Creator/Sudo command inspecting a user's 14-day timeline digests, trust stage & events."""
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in SUDOERS and uid != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+    await handle_inspect_command(client, message)
+
+
+@nexichat.on_message(filters.command(["teach", "learn"]))
+async def teach_reply_command(client: Client, message: Message):
+    """Creator/Sudo command teaching a permanent high-priority trigger -> reply pair."""
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in SUDOERS and uid != int(OWNER_ID):
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
+    await handle_teach_command(client, message, bot_id=None)
 
 
 _NICK_STOPWORDS = {

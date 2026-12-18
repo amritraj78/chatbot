@@ -159,6 +159,50 @@ class InstagramChatbotClient(Client):
         return self._call_api(f"direct_v2/threads/{thread_id}/", query=query)
 
 
+def _extract_ig_item_context(msg_item: Dict[str, Any]) -> str:
+    """Extract clean human context & caption/creator hints from Instagram DMs, reels, posts, or likes."""
+    if not isinstance(msg_item, dict):
+        return ""
+    item_type = str(msg_item.get("item_type", "") or "")
+    text_piece = str(msg_item.get("text", "") or "").strip()
+    if item_type == "text" and text_piece:
+        return text_piece
+
+    if item_type in ("clip", "media_share", "felix_share", "reel_share", "xma_media_share"):
+        media_obj = None
+        if isinstance(msg_item.get("clip"), dict):
+            media_obj = msg_item["clip"].get("clip") or msg_item["clip"]
+        elif isinstance(msg_item.get("media_share"), dict):
+            media_obj = msg_item["media_share"]
+        elif isinstance(msg_item.get("felix_share"), dict):
+            media_obj = msg_item["felix_share"].get("video") or msg_item["felix_share"]
+        elif isinstance(msg_item.get("reel_share"), dict):
+            media_obj = msg_item["reel_share"]
+        cap_txt = ""
+        if isinstance(media_obj, dict):
+            cap = media_obj.get("caption")
+            if isinstance(cap, dict):
+                cap_txt = str(cap.get("text") or "").strip()
+            elif isinstance(cap, str):
+                cap_txt = cap.strip()
+            if not cap_txt:
+                cap_txt = str(media_obj.get("title") or media_obj.get("text") or "").strip()
+        cap_clean = " ".join(cap_txt.split())[:75] if cap_txt else ""
+        if text_piece and cap_clean:
+            return f"{text_piece} (reel caption: {cap_clean})"
+        if cap_clean:
+            return f"ye reel dekho: {cap_clean}"
+        return text_piece or "ye reel dekho kaisi hai"
+
+    if item_type in ("media", "raven_media"):
+        return text_piece or "photo bheji hai kaisi lagi"
+    if item_type == "voice_media":
+        return text_piece or "voice note bheja hai"
+    if item_type == "like":
+        return "❤️"
+    return ""
+
+
 class InstagramUserbot:
     """
     Controller that coordinates Instagram authentication, session caching,
@@ -374,19 +418,8 @@ class InstagramUserbot:
                             # Ignore messages sent by ourselves
                             continue
 
-                        item_type = str(msg_item.get("item_type", "") or "")
-                        text_piece = str(msg_item.get("text", "") or "").strip()
-                        if item_type == "text" and text_piece:
-                            pass
-                        elif item_type in ("clip", "media_share", "felix_share", "reel_share"):
-                            text_piece = text_piece or "ye reel dekho kaisi hai"
-                        elif item_type in ("media", "raven_media"):
-                            text_piece = text_piece or "photo bheji hai kaisi lagi"
-                        elif item_type == "voice_media":
-                            text_piece = text_piece or "voice note bheja hai"
-                        elif item_type == "like":
-                            text_piece = "❤️"
-                        else:
+                        text_piece = _extract_ig_item_context(msg_item)
+                        if not text_piece:
                             continue
 
                         bucket = pending_by_sender.setdefault(sender_id, [])
@@ -435,7 +468,31 @@ class InstagramUserbot:
                         if reply_text is None:
                             if _generate_smart_offline_reply is not None:
                                 try:
-                                    reply_text = _generate_smart_offline_reply(user_text, sender_name)
+                                    ig_uid = int(sender_id) if sender_id.isdigit() else 0
+                                    ig_vmem = None
+                                    ig_ctx = None
+                                    ig_tl = None
+                                    if ig_uid:
+                                        from nexichat.database.chatbot import (
+                                            get_vivid_user_memory,
+                                            get_dm_history,
+                                            build_14d_memory_analysis,
+                                        )
+                                        ig_vmem = await get_vivid_user_memory(ig_uid, bot_id="instagram")
+                                        ig_ctx = await get_dm_history(ig_uid, limit=20, bot_id="instagram")
+                                        ig_tl = await build_14d_memory_analysis(
+                                            user_id=ig_uid,
+                                            current_query=user_text,
+                                            include_dm_secrets=True,
+                                            bot_id="instagram",
+                                        )
+                                    reply_text = _generate_smart_offline_reply(
+                                        user_text,
+                                        sender_name,
+                                        user_context=ig_ctx,
+                                        vivid_mem=ig_vmem,
+                                        timeline_analysis=ig_tl,
+                                    )
                                 except Exception:
                                     reply_text = None
                             if not reply_text:

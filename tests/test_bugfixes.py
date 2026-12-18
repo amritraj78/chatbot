@@ -4215,6 +4215,143 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier18_honest_voice_scheduled_events_webapp_ig_inspect_teach(self):
+        """
+        Verify Next 6 World No. 1 Upgrades:
+        1. Honest VOICE_REPLIES (no fake audio compliments) & 14d timeline voice/doc/location/sticker quote context
+        2. Scheduled event extraction ('kal mera exam/birthday') -> next-day morning wish & wished=True marking
+        3. WebApp /api/history initData-verified 14d DM sync & loadWebAppCloudHistory
+        4. Instagram shared reel/post caption extractor (_extract_ig_item_context)
+        5. Owner /inspect & /teach shared commands saving manual priority DB replies & showing 14d digest
+        6. Dynamic compute_turn_energy_hint mirroring user text length & depth
+        """
+        import time
+        import hmac
+        import json
+        import hashlib
+        import urllib.parse
+        from types import SimpleNamespace
+        from pyrogram.enums import ChatType
+        import nexichat.database.cold_store as cs
+        import nexichat.database.chatbot as cb
+        import nexichat.core.chat_flow as cf
+        import nexichat.core.keepalive as keepalive
+        import nexichat.core.webapp_html as webapp_html
+        import nexichat.core.instagram_bot as ig_mod
+        import nexichat.modules.helpers.ai as ai
+
+        uid_e = 7788990011
+
+        async def run():
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            await cb.clear_dm_history(uid_e)
+            await cb.clear_vivid_user_memory(uid_e)
+
+            # 1. Honest voice fallback + media timeline + sticker quote context
+            self.assertFalse(any("awaz badi pyari" in v.lower() for v in ai.VOICE_REPLIES))
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                v_rep = await ai.generate_voice_note_reply(
+                    MagicMock(is_connected=True),
+                    SimpleNamespace(chat=SimpleNamespace(id=uid_e), caption=None),
+                    "Rohan",
+                    user_id=uid_e,
+                )
+            self.assertIn(v_rep, ai.VOICE_REPLIES)
+            self.assertTrue(any("voice note" in r["text"].lower() for r in cs.query_cold_timeline("dm", user_id=uid_e)))
+
+            doc_rep = ai.get_misc_media_reply("document", label="physics_notes.pdf")
+            self.assertIn("physics_notes.pdf", doc_rep)
+            stk_msg = SimpleNamespace(
+                reply_to_message=SimpleNamespace(
+                    text=None, caption=None, from_user=SimpleNamespace(first_name="Rohan"),
+                    sticker=SimpleNamespace(file_id="STK1", emoji="😂"),
+                    document=None, photo=None, voice=None,
+                )
+            )
+            self.assertIn("sent sticker 😂", cf.extract_quoted_context(stk_msg))
+
+            # 2. Scheduled event extraction -> next-day wish + mark_caring_followup_sent
+            now_t = time.time()
+            yesterday_t = now_t - 86400.0
+            evts = cb._extract_scheduled_events("kal mera physics exam hai", now_ts=yesterday_t)
+            self.assertEqual(len(evts), 1)
+            self.assertEqual(evts[0]["type"], "exam")
+            bestie_evt_mem = {
+                "user_id": uid_e,
+                "name": "Rohan",
+                "relationship_stage": "friendly",
+                "last_seen": yesterday_t,
+                "last_care_ping_ts": now_t - 3600.0,  # even recent generic care doesn't block scheduled event wish!
+                "scheduled_events": evts,
+                "topics": ["studies"],
+                "mood": "chill",
+                "interactions": 15,
+            }
+            cb._user_vivid_memory[cb._scoped_key(uid_e, None)] = dict(bestie_evt_mem, bot_id=None)
+            cands = await cb.find_caring_followup_candidates(now_ts=now_t, limit=5)
+            matched = [c for c in cands if c[0] == uid_e]
+            self.assertEqual(len(matched), 1)
+            self.assertIn("all the best", matched[0][1].lower())
+            await cb.mark_caring_followup_sent(uid_e, ts=now_t)
+            self.assertTrue(cb._user_vivid_memory[uid_e]["scheduled_events"][0]["wished"])
+            self.assertIsNone(cb._has_due_scheduled_event(cb._user_vivid_memory[uid_e], now_ts=now_t))
+
+            # 3. WebApp /api/history sync with Telegram DM + auth guard
+            token = "999888:WEBAPP_HIST_TOK"
+            self.assertFalse(keepalive._build_webapp_history_payload("", token)["authenticated"])
+            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid_e, "first_name": "Rohan"})}
+            data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+            secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+            init_qs = urllib.parse.urlencode({**pairs, "hash": sig})
+            hist_payload = keepalive._build_webapp_history_payload(init_qs, token)
+            self.assertTrue(hist_payload["authenticated"])
+            self.assertTrue(any("voice note" in m["text"].lower() for m in hist_payload["messages"]))
+            self.assertIn("/api/history", webapp_html.WEBAPP_HTML)
+
+            # 4. Instagram reel caption extraction
+            ig_item = {
+                "item_type": "clip",
+                "text": "",
+                "clip": {"clip": {"caption": {"text": "Kedarnath winter morning snowfall"}}},
+            }
+            self.assertIn("Kedarnath winter morning snowfall", ig_mod._extract_ig_item_context(ig_item))
+
+            # 5. Owner /inspect & /teach shared commands
+            sent_out = []
+            async def fake_reply(msg_obj, txt, **kwargs):
+                sent_out.append(txt)
+                return msg_obj
+
+            with patch.object(cf, "safe_reply_text", side_effect=fake_reply):
+                insp_msg = SimpleNamespace(command=["inspect", str(uid_e)], text=f"/inspect {uid_e}", reply_to_message=None, from_user=SimpleNamespace(id=5423666218))
+                await cf.handle_inspect_command(MagicMock(), insp_msg)
+                self.assertIn("Rohan", sent_out[-1])
+                self.assertIn("friendly", sent_out[-1])
+
+                teach_msg = SimpleNamespace(command=["teach"], text="/teach momos khaogi | haan pahadi momos toh best hote hain", from_user=SimpleNamespace(id=5423666218))
+                await cf.handle_teach_command(None, teach_msg)
+                self.assertIn("Learned Permanently", sent_out[-1])
+                learned_hit = await cb.get_chat_reply("momos khaogi")
+                self.assertIsNotNone(learned_hit)
+                self.assertEqual(learned_hit["source"], "manual")
+                self.assertIn("pahadi momos", learned_hit["content"])
+
+            # 6. Dynamic energy mirror
+            short_hint, short_cap = ai.compute_turn_energy_hint("nm u", is_question_mode=False)
+            deep_hint, deep_cap = ai.compute_turn_energy_hint("aaj mera mood bohot kharab lag raha hai aur exam ki tension bhi hai yaar kya karu", is_question_mode=False)
+            self.assertIn("extra crisp", short_hint)
+            self.assertLess(short_cap, deep_cap)
+            self.assertIn("Energy Mirror", deep_hint)
+
+            await cb.clear_dm_history(uid_e)
+            await cb.clear_vivid_user_memory(uid_e)
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

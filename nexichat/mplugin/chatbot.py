@@ -59,6 +59,8 @@ from nexichat.core.chat_flow import (
     extract_quoted_context,
     handle_forget_command,
     handle_incoming_media_message,
+    handle_inspect_command,
+    handle_teach_command,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
@@ -652,6 +654,28 @@ async def forget_memory_command(client: Client, message: Message):
     me = await safe_get_me(client)
     bot_id = getattr(me, "id", None)
     await handle_forget_command(client, message, bot_id=bot_id)
+
+
+@Client.on_message(filters.command(["inspect", "meminfo", "checkuser"]))
+async def inspect_user_command(client: Client, message: Message):
+    """Owner/Creator command inspecting a user's 14-day memory on this clone."""
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    uid = message.from_user.id if message.from_user else 0
+    if not await is_owner(bot_id, uid) and uid not in SUDOERS:
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Owner.**")
+    await handle_inspect_command(client, message, bot_id=bot_id)
+
+
+@Client.on_message(filters.command(["teach", "learn"]))
+async def teach_reply_command(client: Client, message: Message):
+    """Owner/Creator command teaching a permanent high-priority trigger -> reply pair."""
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    uid = message.from_user.id if message.from_user else 0
+    if not await is_owner(bot_id, uid) and uid not in SUDOERS:
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Owner.**")
+    await handle_teach_command(client, message, bot_id=bot_id)
 
 
 @Client.on_message(
