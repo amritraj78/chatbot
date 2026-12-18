@@ -39,6 +39,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "typing_min": 4.2,
     "typing_max": 10.5,
     "typing_char_rate": 0.17,
+    "typing_pause_s": 1.1,
     "bubble_gap_min": 1.1,
     "bubble_gap_max": 1.9,
     "dead_ack_react_prob": 0.45,
@@ -46,6 +47,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "typo_edit_delay_s": 1.2,
     "spontaneous_sticker_prob": 0.12,
     "enable_schedule_rhythm": 1.0,
+    "selective_dm_quote": 1.0,
 }
 
 
@@ -100,17 +102,28 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
 
 
 async def run_typing_indicator(client: Any, chat_id: Any, duration_s: float) -> None:
-    """Emit periodic TYPING chat actions across duration_s to mimic real typing."""
+    """
+    Emit periodic TYPING chat actions across duration_s with a realistic mid-thought pause
+    on longer replies (>= 4.0s) so typing looks genuinely human.
+    """
     remaining = max(0.0, float(duration_s))
+    pause_done = False
+    pause_len = float(TIMING_CONFIG.get("typing_pause_s", 1.1))
+    initial_total = remaining
+
     while remaining > 0.0:
         if client and hasattr(client, "send_chat_action"):
             try:
                 await client.send_chat_action(chat_id, ChatAction.TYPING)
             except Exception:
                 pass
-        chunk = min(2.6, remaining)
+        chunk = min(2.4, remaining)
         await asyncio.sleep(chunk)
         remaining -= chunk
+        if not pause_done and initial_total >= 4.0 and remaining >= 1.5 and pause_len > 0.0:
+            pause_done = True
+            # Human momentary pause to re-read / think before finishing typing
+            await asyncio.sleep(min(pause_len, 1.5))
 
 
 def split_human_bubbles(response_text: str) -> List[str]:
@@ -225,11 +238,13 @@ async def maybe_react_dm(client: Any, message: Any, text: str) -> bool:
         return False
     emoji = None
     if any(k in low for k in ("haha", "hehe", "lol", "😂", "🤣")):
-        emoji = "😂"
+        emoji = random.choice(["😂", "😭", "🤣"])
     elif any(k in low for k in ("sad", "udaas", "thak", "sorry", "🥺")):
         emoji = "🥺"
     elif any(k in low for k in ("love", "miss", "cute", "sweet", "aww", "❤️")):
-        emoji = "❤️"
+        emoji = random.choice(["❤️", "🤍"])
+    elif any(k in low for k in ("sachi", "sach me", "wait what", "kya baat", "wah")):
+        emoji = random.choice(["👀", "✨"])
     if not emoji:
         return False
     try:
@@ -248,8 +263,9 @@ async def deliver_chat_reply(
     response_text: str,
     *,
     allow_typo_edit: bool = False,
+    selective_quote_id: Optional[int] = None,
 ) -> Any:
-    """Send unquoted messages in Private DM (supporting 2-bubble splits + rare self-edited typos) and single quoted replies in Groups."""
+    """Send unquoted messages in Private DM (supporting selective multi-question quote on 2-bubble splits + rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
         bubbles = split_human_bubbles(response_text)
@@ -267,7 +283,9 @@ async def deliver_chat_reply(
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
                 await run_typing_indicator(client, chat_id, gap)
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
-            last_sent = await safe_send_message(client, chat_id, send_txt, silent_errors=True)
+            # Quote an earlier specific question ONLY on multi-question 2-bubble splits
+            qid = selective_quote_id if (idx == 0 and len(bubbles) >= 2 and isinstance(selective_quote_id, int) and selective_quote_id > 0) else None
+            last_sent = await safe_send_message(client, chat_id, send_txt, reply_to_message_id=qid, silent_errors=True)
 
         if typo_str and last_sent is not None:
             sent_mid = getattr(last_sent, "id", None)
@@ -364,13 +382,14 @@ async def send_natural_chat_reply(
     *,
     skip_read_wait: bool = False,
     allow_typo_edit: bool = True,
+    selective_quote_id: Optional[int] = None,
 ) -> Any:
     """
     Send a reply with natural human cadence:
     1. Brief notice delay -> mark message read (✓✓) BEFORE typing starts
     2. Short pause so user sees ✓✓ prior to typing indicator
-    3. Length-scaled TYPING chat action
-    4. Plain unquoted delivery in DM (with rare human typo self-edit), quoted delivery in Groups
+    3. Length-scaled TYPING chat action (with human pause on longer messages)
+    4. Plain unquoted delivery in DM (with rare human typo self-edit & selective multi-question quote), quoted delivery in Groups
     """
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     try:
@@ -382,7 +401,13 @@ async def send_natural_chat_reply(
         typing_s = _compute_typing_duration(response_text)
         if chat_id is not None:
             await run_typing_indicator(client, chat_id, typing_s)
-        return await deliver_chat_reply(client, message, response_text, allow_typo_edit=allow_typo_edit)
+        return await deliver_chat_reply(
+            client,
+            message,
+            response_text,
+            allow_typo_edit=allow_typo_edit,
+            selective_quote_id=selective_quote_id,
+        )
     except Exception as e:
         logger.debug(f"Natural chat reply delivery failed: {e}")
         return None
@@ -452,6 +477,7 @@ class ChatTurnCoordinator:
                     break
 
         async with lock:
+            selective_qid: Optional[int] = None
             if private_dm:
                 batch = self._batches.pop(key, None)
                 if not batch or not batch["items"]:
@@ -460,6 +486,14 @@ class ChatTurnCoordinator:
                 latest_msg = items[-1][2]
                 texts = [t.strip() for _, t, _ in items if t and t.strip()]
                 merged_text = "\n".join(texts) if texts else clean_text
+                if (
+                    TIMING_CONFIG.get("selective_dm_quote", 1.0)
+                    and len(items) >= 2
+                    and sum(1 for _, t, _ in items if "?" in t) >= 2
+                    and isinstance(items[0][0], int)
+                    and items[0][0] > 0
+                ):
+                    selective_qid = items[0][0]
             else:
                 latest_msg = message
                 merged_text = clean_text
@@ -483,8 +517,22 @@ class ChatTurnCoordinator:
             if not reply_text:
                 return None
 
-            # 5. Realistic typing duration + delivery + rare spontaneous mood sticker
-            await send_natural_chat_reply(client, latest_msg, reply_text, skip_read_wait=True)
+            # 5. Send real girl voice note if user explicitly asked for voice (with zero temp-file leak)
+            try:
+                from nexichat.modules.helpers.ai import maybe_send_explicit_voice_reply
+                if await maybe_send_explicit_voice_reply(client, latest_msg, merged_text, reply_text, is_private=private_dm):
+                    return reply_text
+            except Exception:
+                pass
+
+            # 6. Realistic typing duration + delivery + rare spontaneous mood sticker
+            await send_natural_chat_reply(
+                client,
+                latest_msg,
+                reply_text,
+                skip_read_wait=True,
+                selective_quote_id=selective_qid,
+            )
             await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
             return reply_text
 

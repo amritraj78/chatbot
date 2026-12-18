@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
-PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt"}
+PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt", "cold_memory.sqlite", "cold_memory.sqlite-wal", "cold_memory.sqlite-shm"}
 
 # Step-by-step milestones to notify owner
 MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95]
@@ -491,12 +491,16 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     tg_index_line = ""
     try:
         from nexichat.database.telegram_db import get_master_index_summary
+        from nexichat.database.cold_store import count_cold_entries
         idx_info = get_master_index_summary()
+        cold_r, cold_q = count_cold_entries()
         if idx_info.get("index_msg_id") or idx_info.get("shards_count") or idx_info.get("buckets_count") or idx_info.get("users_count"):
             tg_index_line = (
                 f"\n• **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx:** `#{idx_info.get('index_msg_id', 0)} | "
                 f"{idx_info.get('shards_count', 0)} shards | {idx_info.get('buckets_count', 0)} buckets | {idx_info.get('users_count', 0)} hot users`"
             )
+        if cold_r or cold_q:
+            tg_index_line += f"\n• **ᴅɪsᴋ ᴄᴏʟᴅ sǫʟɪᴛᴇ:** `{cold_r} replies | {cold_q} Q&A` (0 ᴍʙ ʀᴀᴍ)"
     except Exception:
         pass
 

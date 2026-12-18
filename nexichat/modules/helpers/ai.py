@@ -26,6 +26,8 @@ Kaise kaam karta hai?
 """
 
 import re
+import os
+import sys
 import json
 import random
 import requests
@@ -65,6 +67,7 @@ from nexichat.database.chatbot import (
     get_relationship_stage,
     save_conv_chain,
     get_chain_followup,
+    save_ai_life_note,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -1948,6 +1951,163 @@ async def generate_photo_vision_reply(
     return get_photo_reply()
 
 
+_VOICE_REQ_RE = re.compile(
+    r"\b(?:apni\s+awaaz\s+sunao|awaaz\s+sunao|voice\s+note\s+bhejo|voice\s+bhejo|send\s+voice|bolo\s+na\s+voice|audio\s+bhejo)\b",
+    re.IGNORECASE,
+)
+_AI_DISTILL_COOLDOWN: Dict[Any, float] = {}
+
+
+def wants_explicit_voice_reply(user_text: str) -> bool:
+    """Return True when the user explicitly asks Anshika to send a voice note."""
+    return bool(user_text and _VOICE_REQ_RE.search(user_text))
+
+
+async def maybe_send_explicit_voice_reply(
+    client: Any,
+    message: Any,
+    user_text: str,
+    reply_text: str,
+    *,
+    is_private: bool = True,
+) -> bool:
+    """
+    Generate & deliver a real sweet female voice note (zero leaked .mp3 files on Koyeb disk)
+    when user asks for Anshika's voice. Returns True on successful delivery.
+    """
+    if not client or not message or not reply_text or not wants_explicit_voice_reply(user_text):
+        return False
+    if not (hasattr(client, "send_voice") or hasattr(message, "reply_voice")):
+        return False
+
+    from nexichat.modules.helpers.media_gen import generate_voice_file
+    from pyrogram.enums import ChatAction
+
+    spoken_clean = reply_text.replace("||", ", ").strip()[:200]
+    voice_path = None
+    try:
+        voice_path = await asyncio.to_thread(generate_voice_file, spoken_clean)
+        if not voice_path or not os.path.exists(voice_path):
+            return False
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if chat_id and hasattr(client, "send_chat_action"):
+            try:
+                await client.send_chat_action(chat_id, ChatAction.RECORD_AUDIO)
+                await asyncio.sleep(0.02 if float(os.getenv("TESTING_FAST", "0") or 0) else 0.8)
+            except Exception:
+                pass
+        if is_private and chat_id and hasattr(client, "send_voice"):
+            await client.send_voice(chat_id, voice_path)
+            return True
+        if hasattr(message, "reply_voice"):
+            await message.reply_voice(voice_path)
+            return True
+    except Exception as e:
+        logger.debug(f"Explicit voice note delivery notice: {e}")
+    finally:
+        if voice_path and os.path.exists(voice_path):
+            try:
+                os.remove(voice_path)
+            except Exception:
+                pass
+    return False
+
+
+async def maybe_ai_distill_user_memory(
+    user_id: int,
+    turns: List[Dict[str, Any]],
+    user_name: str = "Friend",
+    *,
+    bot_id: Optional[Any] = None,
+) -> Optional[str]:
+    """
+    Lightweight ~45-token background LLM summary extractor: distills real-life events,
+    habits, & inside jokes from recent DM turns that static regex could never capture.
+    """
+    if not user_id or not turns or len(turns) < 6:
+        return None
+    now = time.time()
+    ckey = (bot_id, int(user_id))
+    if (now - _AI_DISTILL_COOLDOWN.get(ckey, 0.0)) < 600.0:
+        return None
+    _AI_DISTILL_COOLDOWN[ckey] = now
+    if len(_AI_DISTILL_COOLDOWN) > 500:
+        _AI_DISTILL_COOLDOWN.clear()
+
+    snippet_lines = [
+        f"{'User' if t.get('role') == 'user' else 'Anshika'}: {str(t.get('text') or '')[:90]}"
+        for t in turns[-12:]
+        if t.get("text")
+    ]
+    if len(snippet_lines) < 4:
+        return None
+
+    distill_prompt = (
+        f"Summarize key real-life facts, habits, or inside jokes about {user_name} in <=16 plain lowercase words "
+        f"(comma-separated, no emojis). If nothing notable, reply 'none'.\n" + "\n".join(snippet_lines)
+    )
+    loop = asyncio.get_running_loop()
+
+    # Try fastest Groq key first, then Gemini
+    groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
+    for _, g_key in _iter_rotated_keys("groq", groq_keys):
+        if is_key_cooling_down(g_key):
+            continue
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda k=g_key: _exec_post_guarded(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    {
+                        "model": "openai/gpt-oss-20b",
+                        "messages": [{"role": "user", "content": distill_prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": 45,
+                        "reasoning_effort": "low",
+                    },
+                    {"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                    5.0,
+                ),
+            )
+            if resp.status_code == 200:
+                txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
+                    clean_note = " ".join(txt.split())[:115]
+                    await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                    return clean_note
+                return None
+            if resp.status_code == 429:
+                set_key_cooldown(g_key, 90.0)
+        except Exception:
+            break
+
+    gem_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+    for _, ak in _iter_rotated_keys("gemini", gem_keys):
+        if is_key_cooling_down(ak):
+            continue
+        try:
+            resp = await loop.run_in_executor(
+                None,
+                lambda k=ak: _exec_post_guarded(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+                    {"contents": [{"role": "user", "parts": [{"text": distill_prompt}]}], "generationConfig": {"maxOutputTokens": 45, "thinkingConfig": {"thinkingBudget": 0}}},
+                    {"Content-Type": "application/json", "x-goog-api-key": k},
+                    5.0,
+                ),
+            )
+            if resp.status_code == 200:
+                parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
+                txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
+                    clean_note = " ".join(txt.split())[:115]
+                    await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                    return clean_note
+                return None
+        except Exception:
+            break
+    return None
+
+
 async def search_duckduckgo_lite(query: str) -> Optional[str]:
     """Search DuckDuckGo Lite to get accurate, real-world factual answers with zero keys."""
     loop = asyncio.get_running_loop()
@@ -2238,9 +2398,20 @@ async def generate_conversational_response(
                     if prev_bot:
                         save_conv_chain(prev_bot, cleaned, reply_str)
                 await update_vivid_user_memory(user_id, "user", user_text, user_name=user_name, bot_id=bot_id)
-                await update_vivid_user_memory(user_id, "anshika", reply_str, bot_id=bot_id)
+                updated_mem = await update_vivid_user_memory(user_id, "anshika", reply_str, bot_id=bot_id)
                 append_user_context(user_id, "user", user_text, bot_id=bot_id)
                 append_user_context(user_id, "anshika", reply_str, bot_id=bot_id)
+                if (
+                    updated_mem
+                    and not ("unittest" in sys.modules)
+                    and not is_question_mode
+                    and (int(updated_mem.get("interactions", 0)) - int(updated_mem.get("last_distilled_turns", 0))) >= 12
+                    and await get_chatbot_mode() != "database"
+                ):
+                    track_task(
+                        maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
+                        name=f"ai_distill_{user_id}",
+                    )
             except Exception:
                 pass
         return reply_str

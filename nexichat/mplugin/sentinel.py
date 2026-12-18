@@ -129,7 +129,7 @@ def get_ram_stats() -> Dict[str, float]:
     }
 
 
-PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt"}
+PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt", "cold_memory.sqlite", "cold_memory.sqlite-wal", "cold_memory.sqlite-shm"}
 
 
 def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:

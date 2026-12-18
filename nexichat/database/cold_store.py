@@ -1,0 +1,340 @@
+# ---------------------------------------------------------------------------------
+#  VIP REACTION & AI CHATBOT
+#  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
+#  Support Group : https://t.me/amrit_feel
+#  Updates Channel: https://t.me/privatethink
+#  Licensed under Proprietary Terms. Unauthorized copying is strictly prohibited.
+# ---------------------------------------------------------------------------------
+"""Zero-RAM ephemeral SQLite Cold Index on Koyeb disk (~2.5 GB free) for 1ms offline lookups."""
+
+import os
+import re
+import sys
+import random
+import sqlite3
+import threading
+import logging
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
+
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DEFAULT_DB_PATH = os.path.join(_BASE_DIR, "cache", "cold_memory.sqlite")
+
+_lock = threading.RLock()
+_db_path_override: Optional[str] = None
+_mem_conn: Optional[sqlite3.Connection] = None
+
+
+def _is_test_env() -> bool:
+    return ("unittest" in sys.modules) or bool(os.getenv("TESTING"))
+
+
+def get_cold_db_path() -> str:
+    if _db_path_override is not None:
+        return _db_path_override
+    if _is_test_env():
+        return ":memory:"
+    os.makedirs(os.path.dirname(_DEFAULT_DB_PATH), exist_ok=True)
+    return _DEFAULT_DB_PATH
+
+
+def set_cold_db_path(path: Optional[str]) -> None:
+    """Override SQLite cold store path (used for isolated testing)."""
+    global _db_path_override, _mem_conn
+    with _lock:
+        if _mem_conn is not None:
+            try:
+                _mem_conn.close()
+            except Exception:
+                pass
+            _mem_conn = None
+        _db_path_override = path
+
+
+def _connect() -> sqlite3.Connection:
+    global _mem_conn
+    path = get_cold_db_path()
+    if path == ":memory:":
+        if _mem_conn is None:
+            _mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            _init_schema(_mem_conn)
+        return _mem_conn
+    conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    _init_schema(conn)
+    return conn
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cold_replies (
+            word TEXT NOT NULL,
+            word_norm TEXT NOT NULL,
+            content TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'group',
+            priority INTEGER NOT NULL DEFAULT 1,
+            score INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (word, content)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_replies_norm ON cold_replies(word_norm)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cold_qa (
+            q_norm TEXT PRIMARY KEY,
+            q_raw TEXT NOT NULL,
+            a TEXT NOT NULL,
+            priority INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_qa_raw ON cold_qa(q_raw)")
+    conn.commit()
+
+
+def _maybe_close(conn: sqlite3.Connection) -> None:
+    if conn is not _mem_conn:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def upsert_cold_reply(
+    word: str,
+    word_norm: str,
+    content: str,
+    source: str = "group",
+    priority: int = 1,
+    score: int = 0,
+) -> None:
+    """Persist one validated reply into disk SQLite cold index."""
+    if not word or not content:
+        return
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO cold_replies (word, word_norm, content, source, priority, score)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(word, content) DO UPDATE SET
+                    word_norm=excluded.word_norm,
+                    source=CASE WHEN excluded.priority > cold_replies.priority THEN excluded.source ELSE cold_replies.source END,
+                    priority=MAX(cold_replies.priority, excluded.priority),
+                    score=excluded.score
+                """,
+                (word.strip().lower()[:180], (word_norm or word).strip().lower()[:180], content.strip()[:400], source, int(priority), int(score)),
+            )
+            conn.commit()
+        except Exception as e:
+            logger.debug(f"Cold store reply upsert notice: {e}")
+        finally:
+            _maybe_close(conn)
+
+
+def upsert_cold_qa(q_norm: str, q_raw: str, answer: str, priority: int = 1) -> None:
+    """Persist one Q&A entry into disk SQLite cold index."""
+    if not q_norm or not answer:
+        return
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO cold_qa (q_norm, q_raw, a, priority)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(q_norm) DO UPDATE SET
+                    a=CASE WHEN excluded.priority >= cold_qa.priority THEN excluded.a ELSE cold_qa.a END,
+                    priority=MAX(cold_qa.priority, excluded.priority)
+                """,
+                (q_norm.strip().lower()[:180], (q_raw or q_norm).strip().lower()[:180], answer.strip()[:600], int(priority)),
+            )
+            conn.commit()
+        except Exception as e:
+            logger.debug(f"Cold store Q&A upsert notice: {e}")
+        finally:
+            _maybe_close(conn)
+
+
+def flush_to_cold_store(
+    replies_list: List[Dict[str, Any]],
+    qa_dict: Dict[str, str],
+    qa_prio_dict: Optional[Dict[str, int]] = None,
+) -> int:
+    """Batch-save in-memory caches to disk SQLite before shrinking Koyeb RAM."""
+    saved = 0
+    with _lock:
+        conn = _connect()
+        try:
+            r_rows = []
+            for r in replies_list:
+                w = str(r.get("word") or "").strip().lower()
+                wn = str(r.get("word_norm") or w).strip().lower()
+                c = str(r.get("content") or "").strip()
+                if w and c:
+                    r_rows.append((w[:180], wn[:180], c[:400], r.get("source", "group"), int(r.get("priority", 1)), int(r.get("score", 0))))
+            if r_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO cold_replies (word, word_norm, content, source, priority, score)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(word, content) DO UPDATE SET
+                        priority=MAX(cold_replies.priority, excluded.priority),
+                        score=excluded.score
+                    """,
+                    r_rows,
+                )
+                saved += len(r_rows)
+
+            q_rows = []
+            for qk, ans in qa_dict.items():
+                qn = re.sub(r"[^\w\s]", "", str(qk or "").lower()).strip() or str(qk or "").strip().lower()
+                if qn and ans:
+                    p = int((qa_prio_dict or {}).get(qk, 1))
+                    q_rows.append((qn[:180], str(qk).strip().lower()[:180], str(ans).strip()[:600], p))
+            if q_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO cold_qa (q_norm, q_raw, a, priority)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(q_norm) DO UPDATE SET
+                        priority=MAX(cold_qa.priority, excluded.priority)
+                    """,
+                    q_rows,
+                )
+                saved += len(q_rows)
+            conn.commit()
+        except Exception as e:
+            logger.debug(f"Cold store flush notice: {e}")
+        finally:
+            _maybe_close(conn)
+    return saved
+
+
+def lookup_cold_reply(
+    word_clean: str,
+    word_norm: str,
+    *,
+    exclude_set: Optional[Set[str]] = None,
+    candidates_list: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fast indexed disk lookup (<1ms) when item was shrunk out of Koyeb RAM."""
+    if not word_clean and not word_norm and not candidates_list:
+        return None
+    excl = exclude_set or set()
+    probes = [p for p in [word_clean, word_norm, *(candidates_list or [])] if p]
+    with _lock:
+        conn = _connect()
+        try:
+            placeholders = ",".join("?" for _ in probes)
+            cur = conn.execute(
+                f"""
+                SELECT word, word_norm, content, source, priority, score
+                FROM cold_replies
+                WHERE (word IN ({placeholders}) OR word_norm IN ({placeholders}))
+                  AND (source = 'manual' OR score > -3)
+                ORDER BY priority DESC, score DESC
+                LIMIT 12
+                """,
+                (*probes, *probes),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            objs = [
+                {
+                    "word": r[0],
+                    "word_norm": r[1],
+                    "type": "text",
+                    "content": r[2],
+                    "source": r[3],
+                    "priority": r[4],
+                    "score": r[5],
+                }
+                for r in rows
+            ]
+            fresh = [
+                o for o in objs
+                if re.sub(r"[^\w\s]", "", o["content"].lower()) not in excl
+            ]
+            pool = fresh or objs
+            best_rank = max((o["priority"], o["score"]) for o in pool)
+            top = [o for o in pool if (o["priority"], o["score"]) == best_rank]
+            return random.choice(top)
+        except Exception:
+            return None
+        finally:
+            _maybe_close(conn)
+
+
+def lookup_cold_qa(
+    q_norm: str,
+    q_hinglish: str,
+    *,
+    exclude_set: Optional[Set[str]] = None,
+    is_valid_fn: Optional[Callable[[str], bool]] = None,
+) -> Optional[str]:
+    """Fast indexed Q&A lookup from local cold SQLite when RAM cache was shrunk."""
+    probes = [p for p in (q_norm, q_hinglish) if p]
+    if not probes:
+        return None
+    excl = exclude_set or set()
+    with _lock:
+        conn = _connect()
+        try:
+            placeholders = ",".join("?" for _ in probes)
+            cur = conn.execute(
+                f"""
+                SELECT a FROM cold_qa
+                WHERE q_norm IN ({placeholders}) OR q_raw IN ({placeholders})
+                ORDER BY priority DESC
+                LIMIT 5
+                """,
+                (*probes, *probes),
+            )
+            for (ans,) in cur.fetchall():
+                if not ans:
+                    continue
+                if re.sub(r"[^\w\s]", "", ans.strip().lower()) in excl:
+                    continue
+                if is_valid_fn and not is_valid_fn(ans):
+                    continue
+                return ans
+            return None
+        except Exception:
+            return None
+        finally:
+            _maybe_close(conn)
+
+
+def count_cold_entries() -> Tuple[int, int]:
+    """Return (replies_count, qa_count) stored in SQLite cold index."""
+    with _lock:
+        conn = _connect()
+        try:
+            r_cnt = conn.execute("SELECT COUNT(*) FROM cold_replies").fetchone()[0]
+            q_cnt = conn.execute("SELECT COUNT(*) FROM cold_qa").fetchone()[0]
+            return int(r_cnt), int(q_cnt)
+        except Exception:
+            return (0, 0)
+        finally:
+            _maybe_close(conn)
+
+
+def clear_cold_store() -> None:
+    """Reset cold SQLite tables cleanly."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM cold_replies")
+            conn.execute("DELETE FROM cold_qa")
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            _maybe_close(conn)

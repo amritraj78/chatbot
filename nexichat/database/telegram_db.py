@@ -252,6 +252,32 @@ async def fetch_telegram_messages_by_ids(
     return []
 
 
+async def delete_telegram_messages_safe(
+    client: Optional[Client],
+    chat_target: Any,
+    msg_ids: List[int],
+) -> int:
+    """Safely delete superseded backup messages in Telegram DB channel to prevent channel clutter."""
+    clean_ids = [int(m) for m in msg_ids if isinstance(m, int) and m > 0]
+    if not clean_ids or not chat_target:
+        return 0
+    from nexichat import nexichat as main_app
+    peer = normalize_peer(chat_target)
+    if not peer:
+        return 0
+    for cli in (main_app, client):
+        del_fn = getattr(cli, "delete_messages", None)
+        if cli and getattr(cli, "is_connected", False) and del_fn:
+            try:
+                res = del_fn(peer, clean_ids)
+                if inspect.isawaitable(res):
+                    await res
+                return len(clean_ids)
+            except Exception:
+                continue
+    return 0
+
+
 async def _edit_or_send_db_message(
     client: Optional[Client],
     chat_target: Any,
@@ -341,15 +367,17 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
 def format_master_index_block(index_data: Dict[str, Any]) -> str:
     """Render compact #MASTER_INDEX catalog safely under Telegram's 4096-char cap."""
     compact = {
-        "v": 3,
+        "v": 4,
         "snap": index_data.get("snap") or {},
+        "snap_hist": (index_data.get("snap_hist") or [])[-2:],
         "shards": index_data.get("shards") or {},
         "buckets": index_data.get("buckets") or {},
+        "stk": index_data.get("stk") or {},
         "users": dict(sorted(
             (index_data.get("users") or {}).items(),
             key=lambda kv: float((kv[1] or {}).get("ts", 0)),
             reverse=True,
-        )[:30]),
+        )[:25]),
     }
     payload_str = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     while len(payload_str) > 3300 and compact["users"]:
@@ -510,11 +538,12 @@ async def upsert_master_index(
     snapshot_ref: Optional[Dict[str, Any]] = None,
     shard_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    sticker_vault_ref: Optional[Dict[str, Any]] = None,
     user_ref: Optional[Tuple[int, Any, int]] = None,
 ) -> Optional[Tuple[Any, int]]:
     """
     Create or edit-in-place the single Pinned #MASTER_INDEX catalog message in Telegram DB
-    so bots can locate snapshots, topic shards, 10 user buckets, and user transcripts directly.
+    so bots can locate snapshots (auto-pruning older than 2), topic shards, 10 user buckets, sticker vault, and user transcripts directly.
     """
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
     if not _MASTER_INDEX_CACHE:
@@ -524,18 +553,44 @@ async def upsert_master_index(
             pass
 
     idx = {
-        "v": 3,
+        "v": 4,
         "snap": dict(_MASTER_INDEX_CACHE.get("snap") or {}),
+        "snap_hist": list(_MASTER_INDEX_CACHE.get("snap_hist") or []),
         "shards": dict(_MASTER_INDEX_CACHE.get("shards") or {}),
         "buckets": dict(_MASTER_INDEX_CACHE.get("buckets") or {}),
+        "stk": dict(_MASTER_INDEX_CACHE.get("stk") or {}),
         "users": dict(_MASTER_INDEX_CACHE.get("users") or {}),
     }
+    obsolete_msgs: Dict[str, List[int]] = {}
+
     if snapshot_ref:
         idx["snap"] = snapshot_ref
+        new_mid = int(snapshot_ref.get("msg_id") or 0)
+        new_peer = str(snapshot_ref.get("peer") or "")
+        if new_mid > 0 and new_peer:
+            hist = [h for h in idx["snap_hist"] if isinstance(h, dict) and h.get("msg_id")]
+            if not any(int(h["msg_id"]) == new_mid for h in hist):
+                hist.append({"peer": new_peer, "msg_id": new_mid})
+            if len(hist) > 2:
+                for old_h in hist[:-2]:
+                    old_peer = str(old_h.get("peer") or new_peer)
+                    old_mid = int(old_h.get("msg_id") or 0)
+                    if old_mid > 0 and old_mid != new_mid:
+                        obsolete_msgs.setdefault(old_peer, []).append(old_mid)
+                hist = hist[-2:]
+            idx["snap_hist"] = hist
     if shard_refs:
         idx["shards"].update(shard_refs)
     if bucket_refs:
+        for bk, bref in bucket_refs.items():
+            old_b = idx["buckets"].get(bk) or {}
+            old_mid = int(old_b.get("msg_id") or 0)
+            new_mid = int((bref or {}).get("msg_id") or 0)
+            if old_mid > 0 and new_mid > 0 and old_mid != new_mid:
+                obsolete_msgs.setdefault(str(old_b.get("peer") or bref.get("peer") or ""), []).append(old_mid)
         idx["buckets"].update(bucket_refs)
+    if sticker_vault_ref:
+        idx["stk"] = sticker_vault_ref
     if user_ref:
         uid, u_peer, u_mid = user_ref
         if uid and u_peer and isinstance(u_mid, int) and u_mid > 0:
@@ -585,6 +640,12 @@ async def upsert_master_index(
         )
     except Exception:
         pass
+    for obs_peer, obs_ids in obsolete_msgs.items():
+        if obs_peer and obs_ids:
+            try:
+                await delete_telegram_messages_safe(client, obs_peer, obs_ids)
+            except Exception:
+                pass
     return ref
 
 
@@ -996,18 +1057,100 @@ async def restore_snapshot_from_telegram(
     return result
 
 
+async def save_sticker_vault_to_telegram(
+    client: Optional[Client],
+    stickers_list: List[str],
+    mood_map: Dict[str, str],
+) -> Optional[Tuple[Any, int]]:
+    """Persist mood-tagged stickers cleanly into one editable #STICKER_VAULT Telegram DB message."""
+    if not stickers_list:
+        return None
+    if not _MASTER_INDEX_CACHE:
+        try:
+            await load_master_index_from_telegram(client)
+        except Exception:
+            pass
+    grouped: Dict[str, List[str]] = {}
+    for fid in stickers_list[-60:]:
+        if not fid:
+            continue
+        m = str(mood_map.get(fid) or "general").strip().lower()
+        grouped.setdefault(m, []).append(fid)
+
+    body_json = json.dumps(grouped, ensure_ascii=False, separators=(",", ":"))
+    while len(body_json) > 3100 and grouped:
+        longest_k = max(grouped, key=lambda k: len(grouped[k]))
+        grouped[longest_k].pop(0)
+        if not grouped[longest_k]:
+            grouped.pop(longest_k)
+        body_json = json.dumps(grouped, ensure_ascii=False, separators=(",", ":"))
+
+    cur = _MASTER_INDEX_CACHE.get("stk") or {}
+    targets = get_db_chats()
+    target_peer = cur.get("peer") or (normalize_peer(targets[0]) if targets else None)
+    existing_mid = int(cur.get("msg_id") or 0)
+    if not target_peer:
+        return None
+
+    text = (
+        f"✦ **#DATABASE #STICKER_VAULT** ✦\n"
+        f"🎨 `stickers={sum(len(v) for v in grouped.values())}`\n"
+        f"```json\n{body_json}\n```"
+    )
+    ref = await _edit_or_send_db_message(client, target_peer, existing_mid, text)
+    if ref and ref[1] > 0:
+        try:
+            await upsert_master_index(client, sticker_vault_ref={"peer": str(ref[0]), "msg_id": ref[1]})
+        except Exception:
+            pass
+    return ref
+
+
+async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -> int:
+    """Hydrate mood-tagged stickers directly from #STICKER_VAULT pointer in Pinned Master Index."""
+    idx = await load_master_index_from_telegram(client)
+    stk_ref = (idx or {}).get("stk") or {}
+    mid = int(stk_ref.get("msg_id") or 0)
+    peer = stk_ref.get("peer") or _MASTER_INDEX_LOC[0]
+    if not mid or not peer:
+        return 0
+    msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
+    added = 0
+    from nexichat.database.chatbot import save_sticker
+    for m in msgs:
+        txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+        match = re.search(r"\{[\s\S]*\}", txt)
+        if not match:
+            continue
+        try:
+            grouped = json.loads(match.group(0))
+        except Exception:
+            continue
+        if isinstance(grouped, dict):
+            for mood, fids in grouped.items():
+                if isinstance(fids, list):
+                    for fid in fids:
+                        if fid:
+                            await save_sticker(str(fid), client=None, mood=str(mood or "general"))
+                            added += 1
+    return added
+
+
 async def restore_from_telegram_master_index(client: Optional[Client] = None) -> Dict[str, Any]:
-    """Startup & /syncdb entrypoint: reads Pinned Master Index (works on Bot accounts!) and restores snapshot."""
+    """Startup & /syncdb entrypoint: reads Pinned Master Index (works on Bot accounts!) and restores snapshot + stickers."""
     idx = await load_master_index_from_telegram(client, force=True)
     if not idx:
         return {"index_found": False, "restored": False, "replies": 0, "qa": 0, "profiles": 0}
     snap_res = await restore_snapshot_from_telegram(client)
     if not snap_res.get("restored"):
-        # Hydrate at least greetings & general topic shards if snapshot unavailable
         r_count = 0
         for t_name in ("greetings", "general", "mood_feelings"):
             r_count += await fetch_topic_shard_from_telegram(t_name, client=client)
         snap_res["replies"] = r_count
+    try:
+        await restore_sticker_vault_from_telegram(client)
+    except Exception:
+        pass
     snap_res["index_found"] = True
     snap_res["indexed_users"] = len(idx.get("users") or {})
     snap_res["indexed_shards"] = len(idx.get("shards") or {})
@@ -1420,15 +1563,17 @@ def queue_dm_chat_upload(
         pass
 
 
-async def log_sticker_to_telegram(client: Optional[Client], sticker_file_id: str):
-    """Save learned sticker to Telegram database channel/group."""
+async def log_sticker_to_telegram(client: Optional[Client], sticker_file_id: str, mood: str = "general"):
+    """Save learned sticker (with mood tag) to Telegram database channel/group."""
     if not sticker_file_id:
         return
     bot_label = _get_bot_source_label(client)
+    clean_mood = (mood or "general").strip().lower()
     text = (
         f"✦ **#DATABASE #STICKER_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 **Bot:** {bot_label}\n"
+        f"🎭 **Mood:** `{clean_mood}`\n"
         f"🎨 **Sticker ID:** `{sticker_file_id}`\n"
         f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
@@ -1586,8 +1731,17 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
                 if msg_text:
                     text_lower = msg_text.lower()
 
+                    # Restore mood tags from #STICKER_LEARNED log entries
+                    if "#sticker_learned" in text_lower:
+                        fields = _parse_multiline_fields(msg_text, ["mood", "sticker id"])
+                        fid_m = (fields.get("sticker id") or "").strip("` ")
+                        mood_m = (fields.get("mood") or "general").strip("` ").lower()
+                        if fid_m:
+                            await save_sticker(fid_m, client=None, mood=mood_m)
+                            stickers_count += 1
+
                     # Restoring backed-up DM chat history & user memory
-                    if "#dm_chat" in text_lower:
+                    elif "#dm_chat" in text_lower:
                         parsed_dm = parse_dm_chat_block(msg_text)
                         if parsed_dm:
                             await restore_dm_chat_from_telegram(

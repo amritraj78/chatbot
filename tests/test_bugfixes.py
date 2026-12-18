@@ -1442,6 +1442,226 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier3_hygiene_cold_sqlite_aliases_distiller_quote_and_voice(self):
+        import io
+        import tempfile
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        uid = 9596979899
+        channel_store = {}
+        doc_bytes_by_mid = {}
+        deleted_ids = []
+        pinned_mid = [0]
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 6200 + len(channel_store) + 1
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_msg(chat_id, message_id, text, **kwargs):
+            if message_id in channel_store:
+                channel_store[message_id].text = text
+                return channel_store[message_id]
+            raise ValueError("MESSAGE_ID_INVALID")
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = int(message_id)
+            return MagicMock()
+
+        async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
+            mid = 8800 + len(channel_store) + 1
+            doc_bytes_by_mid[mid] = document.getvalue() if hasattr(document, "getvalue") else b""
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_del(chat_id, message_ids, **kwargs):
+            deleted_ids.extend(message_ids if isinstance(message_ids, list) else [message_ids])
+            return True
+
+        async def fake_get_msgs(chat_id, message_ids=None, pinned=None, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0])
+            if isinstance(message_ids, list):
+                return [channel_store[i] for i in message_ids if i in channel_store]
+            return channel_store.get(message_ids)
+
+        async def fake_download(msg, in_memory=False, **kwargs):
+            return io.BytesIO(doc_bytes_by_mid.get(getattr(msg, "id", 0), b""))
+
+        bot_cli = MagicMock(is_connected=True)
+        bot_cli.me = MagicMock(id=30303, is_bot=True, username="anshika_tier3_bot")
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_msg)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.send_document = AsyncMock(side_effect=fake_send_doc)
+        bot_cli.delete_messages = AsyncMock(side_effect=fake_del)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_msgs)
+        bot_cli.download_media = AsyncMock(side_effect=fake_download)
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cold_db_file = os.path.join(tmpdir, "test_cold.sqlite")
+                cs.set_cold_db_path(cold_db_file)
+                cs.clear_cold_store()
+
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._LAST_INDEX_LOOKUP_FAIL = 0.0
+                cb._stickers_cache.clear()
+                cb._sticker_mood_map.clear()
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                cb._cache_loaded = True
+                cb.chatai_db._data.clear()
+                cb.qa_cache_db._data.clear()
+                await cb.clear_dm_history(uid)
+                await cb.clear_vivid_user_memory(uid)
+
+                with patch("nexichat.nexichat", bot_cli):
+                    # 1. Telegram snapshot auto-hygiene (keep max 2, delete older!) + Mood Sticker Vault
+                    await cb.save_sticker("STK_LAUGH_VAULT", mood="laugh")
+                    await cb.save_sticker("STK_LOVE_VAULT", mood="love")
+                    s1 = await tg_db.upload_memory_snapshot_to_telegram(bot_cli, {"replies": [], "qa": {"q1": "a1"}}, label="S1")
+                    s2 = await tg_db.upload_memory_snapshot_to_telegram(bot_cli, {"replies": [], "qa": {"q1": "a1"}}, label="S2")
+                    s3 = await tg_db.upload_memory_snapshot_to_telegram(bot_cli, {"replies": [], "qa": {"q1": "a1"}}, label="S3")
+                    self.assertIsNotNone(s1)
+                    self.assertIsNotNone(s2)
+                    self.assertIsNotNone(s3)
+                    self.assertIn(s1[1], deleted_ids)
+                    self.assertNotIn(s3[1], deleted_ids)
+
+                    # Save sticker vault, wipe RAM stickers, restore via Master Index!
+                    await tg_db.save_sticker_vault_to_telegram(bot_cli, cb._stickers_cache, cb._sticker_mood_map)
+                    cb._stickers_cache.clear()
+                    cb._sticker_mood_map.clear()
+                    tg_db._MASTER_INDEX_CACHE.clear()
+                    tg_db._MASTER_INDEX_LOC = (None, 0)
+                    tg_db._LAST_INDEX_LOOKUP_FAIL = 0.0
+                    await tg_db.restore_from_telegram_master_index(bot_cli)
+                    self.assertEqual(cb.get_mood_sticker("haha funny joke"), "STK_LAUGH_VAULT")
+
+                    # 2. Zero-RAM Ephemeral SQLite Cold Index (<1ms) + Synonym Alias Expander
+                    await cb.save_chat_reply("chai peelo", "text", "abhi just banayi hai ap bhi peelo", client=None, source="group")
+                    await cb.save_qa_pair("cold sqlite test sawal", "ye disk sqlite se turant mil gaya", client=None, source="ai")
+                    # Seed >180 higher-priority dummy entries so 'chai peelo' gets trimmed OUT of RAM cap=150
+                    for i in range(180):
+                        cb._replies_cache.append({"word": f"hot_{i}", "word_norm": f"hot_{i}", "type": "text", "content": f"hot reply number {i}", "priority": 3, "source": "manual", "score": 5})
+
+                    off = await cb.offload_ram_to_telegram(
+                        bot_cli,
+                        idle_seconds=60,
+                        shrink_caches=True,
+                        upload_snapshot=False,
+                        save_shards=False,
+                        save_buckets=False,
+                        cache_cap=150,
+                    )
+                    self.assertEqual(off["replies_after"], 150)
+                    # Clear MongoDB & block Telegram network fetch to prove hit comes strictly from disk SQLite!
+                    cb.chatai_db._data.clear()
+                    cb.qa_cache_db._data.clear()
+                    bot_cli.get_messages.reset_mock()
+
+                    # Synonym alias lookup ('coffee peelo' matches 'chai peelo' stored in cold SQLite!)
+                    alias_hit = await cb.get_chat_reply("coffee peelo")
+                    self.assertIsNotNone(alias_hit)
+                    self.assertIn("banayi", alias_hit["content"])
+                    qa_cold = await cb.get_qa_answer("cold sqlite test sawal")
+                    self.assertEqual(qa_cold, "ye disk sqlite se turant mil gaya")
+                    bot_cli.get_messages.assert_not_called()
+
+                    # 3. Per-user Style Lock + Background 15-Token AI Life-Note Distiller
+                    for eng_line in ("hey im bored today", "what are you doing right now", "just chilling actually"):
+                        await cb.update_vivid_user_memory(uid, "user", eng_line, user_name="Riya")
+                    mem = await cb.get_vivid_user_memory(uid)
+                    self.assertEqual(mem["style_pref"]["lang"], "english")
+                    fake_distill = MagicMock(status_code=200)
+                    fake_distill.json.return_value = {"choices": [{"message": {"content": "prepares for neet exam, loves coffee"}}]}
+                    with patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy12345678901234567890"]), \
+                         patch.object(ai, "_exec_post_guarded", return_value=fake_distill):
+                        ai._AI_DISTILL_COOLDOWN.clear()
+                        note = await ai.maybe_ai_distill_user_memory(
+                            uid,
+                            [{"role": "user", "text": f"turn {k} neet prep and coffee"} for k in range(8)],
+                            user_name="Riya",
+                        )
+                    self.assertIn("neet", note)
+                    ctx_str = await cb.format_vivid_user_context(uid, "Riya")
+                    self.assertIn("english", ctx_str)
+                    self.assertIn("neet", ctx_str)
+
+                    # 4. Selective Multi-Question DM Quote Reply + Spontaneous Female Voice Reply
+                    sent_records = []
+
+                    async def fake_multi_send(cid, txt, **kwargs):
+                        sent_records.append((txt, kwargs))
+                        return MagicMock(id=999)
+
+                    dm_cli = MagicMock(is_connected=True)
+                    dm_cli.me = MagicMock(id=8888, is_bot=False)
+                    dm_cli.send_message = AsyncMock(side_effect=fake_multi_send)
+                    dm_cli.send_chat_action = AsyncMock()
+                    dm_cli.read_chat_history = AsyncMock()
+                    dm_cli.send_voice = AsyncMock(return_value=MagicMock())
+
+                    q1_msg = MagicMock(id=301, text="kahan ho?", chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+                    q2_msg = MagicMock(id=302, text="khana khaya?", chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+
+                    async def two_bubble_factory(merged, latest):
+                        return "ghar pe hi hu || haan just khaya abhi"
+
+                    fast_cfg = {
+                        "debounce_quiet_s": 0.02,
+                        "debounce_max_wait_s": 0.05,
+                        "read_delay_min": 0.01,
+                        "read_delay_max": 0.01,
+                        "post_read_min": 0.01,
+                        "post_read_max": 0.01,
+                        "typing_min": 0.02,
+                        "typing_max": 0.02,
+                        "typing_char_rate": 0.001,
+                        "bubble_gap_min": 0.01,
+                        "bubble_gap_max": 0.01,
+                        "selective_dm_quote": 1.0,
+                        "spontaneous_sticker_prob": 0.0,
+                        "typo_edit_prob": 0.0,
+                    }
+                    coord = cf.ChatTurnCoordinator()
+                    with patch.dict(cf.TIMING_CONFIG, fast_cfg):
+                        await asyncio.gather(
+                            coord.process_text_turn(dm_cli, q1_msg, q1_msg.text, two_bubble_factory, bot_id=8888),
+                            coord.process_text_turn(dm_cli, q2_msg, q2_msg.text, two_bubble_factory, bot_id=8888),
+                        )
+                    self.assertEqual(len(sent_records), 2)
+                    self.assertEqual(sent_records[0][1].get("reply_to_message_id"), 301)
+                    self.assertIsNone(sent_records[1][1].get("reply_to_message_id"))
+
+                    # Explicit voice note request creates temp mp3, sends voice, and removes temp file!
+                    temp_mp3 = os.path.join(tmpdir, "anshika_voice_test.mp3")
+                    with open(temp_mp3, "wb") as vf:
+                        vf.write(b"ID3_FAKE_MP3")
+                    with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=temp_mp3), \
+                         patch.dict(os.environ, {"TESTING_FAST": "1"}):
+                        sent_v = await ai.maybe_send_explicit_voice_reply(dm_cli, q2_msg, "apni awaaz sunao", "haan bolo kya hua", is_private=True)
+                    self.assertTrue(sent_v)
+                    dm_cli.send_voice.assert_awaited_with(uid, temp_mp3)
+                    self.assertFalse(os.path.exists(temp_mp3))
+
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+                await cb.clear_dm_history(uid)
+                await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

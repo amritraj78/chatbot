@@ -467,6 +467,42 @@ def normalize_hinglish(text: str) -> str:
     return " ".join(out)
 
 
+_HINGLISH_SYNONYM_GROUPS = (
+    ("chai", "coffee", "tea"),
+    ("khana", "dinner", "lunch", "breakfast"),
+    ("padhai", "study", "exam", "paper"),
+    ("gaana", "song", "music"),
+    ("udaas", "sad", "depressed", "lonely"),
+    ("khush", "happy", "excited"),
+    ("neend", "sleep", "sleepy", "sona"),
+    ("dost", "friend", "bestie"),
+)
+_TOKEN_SYNONYMS: Dict[str, List[str]] = {}
+for _grp in _HINGLISH_SYNONYM_GROUPS:
+    for _tok in _grp:
+        _TOKEN_SYNONYMS[_tok] = [w for w in _grp if w != _tok]
+
+
+def expand_prompt_aliases(prompt_norm: str, *, max_variants: int = 4) -> List[str]:
+    """Generate clean colloquial Hinglish/English meaning aliases without bloating DB."""
+    if not prompt_norm:
+        return []
+    words = prompt_norm.split()
+    variants: List[str] = []
+    for i, w in enumerate(words):
+        syns = _TOKEN_SYNONYMS.get(w)
+        if not syns:
+            continue
+        for syn in syns:
+            alt = words[:i] + [syn] + words[i + 1 :]
+            cand = " ".join(alt)
+            if cand and cand != prompt_norm and cand not in variants:
+                variants.append(cand)
+                if len(variants) >= max_variants:
+                    return variants
+    return variants
+
+
 async def ensure_database_indexes():
     """Create essential MongoDB indexes asynchronously to guarantee ultra-fast, lag-free queries."""
     try:
@@ -791,6 +827,17 @@ async def get_chat_reply(
     if exact_matches:
         return _pick_highest_priority_unseen(exact_matches, exclude_set)
 
+    # Synonym alias expansion check in RAM (e.g. 'coffee peeli' -> matches 'chai peeli')
+    alias_variants = expand_prompt_aliases(word_norm) if word_norm else []
+    if alias_variants:
+        alias_matches = [
+            r for r in _replies_cache
+            if _is_valid_cached_reply(r)
+            and (r.get("word_norm") or normalize_hinglish(r.get("word", ""))) in alias_variants
+        ]
+        if alias_matches:
+            return _pick_highest_priority_unseen(alias_matches, exclude_set)
+
     # High-precision normalized similarity match (avoids false 1-word hits like 'kya')
     q_tokens = set(word_norm.split())
     if len(q_tokens) >= 2:
@@ -829,6 +876,20 @@ async def get_chat_reply(
             valid_rows = [r for r in db_rows if _is_valid_cached_reply(r)]
             if valid_rows:
                 return _pick_highest_priority_unseen(valid_rows, exclude_set)
+    except Exception:
+        pass
+
+    # Zero-RAM Local Ephemeral Disk SQLite Cold Index (<1ms lookup when RAM cache shrunk)
+    try:
+        from nexichat.database.cold_store import lookup_cold_reply
+        cold_hit = lookup_cold_reply(
+            word_clean,
+            word_norm,
+            exclude_set=exclude_set,
+            candidates_list=alias_variants,
+        )
+        if cold_hit and _is_valid_cached_reply(cold_hit):
+            return cold_hit
     except Exception:
         pass
 
@@ -988,6 +1049,15 @@ async def get_qa_answer(
             db_doc = await qa_cache_db.find_one(filt)
             if db_doc and "a" in db_doc and not is_toxic_or_canned_reply(db_doc["a"]):
                 return db_doc["a"]
+    except Exception:
+        pass
+
+    # Zero-RAM Local Ephemeral Disk SQLite Cold Index (<1ms lookup when Q&A RAM cache shrunk)
+    try:
+        from nexichat.database.cold_store import lookup_cold_qa
+        cold_ans = lookup_cold_qa(q_norm, q_hinglish, exclude_set=exclude_set, is_valid_fn=_is_fresh_ok)
+        if cold_ans:
+            return cold_ans
     except Exception:
         pass
 
@@ -1161,7 +1231,7 @@ async def save_sticker(
 
     if client:
         try:
-            await log_sticker_to_telegram(client, file_id)
+            await log_sticker_to_telegram(client, file_id, mood=clean_mood)
         except Exception:
             pass
 
@@ -1535,6 +1605,12 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
                     if s and s not in cur_c:
                         cur_c.append(s)
                 _conv_chains_cache[str(ck)] = cur_c[-4:]
+
+    stickers_in = payload.get("stickers") or {}
+    if isinstance(stickers_in, dict):
+        for fid, m_tag in list(stickers_in.items())[:150]:
+            if fid:
+                await save_sticker(str(fid), client=None, mood=str(m_tag or "general"))
 
     _cache_loaded = True
     return {"replies": r_added, "qa": qa_added, "profiles": p_added}
@@ -1970,6 +2046,9 @@ async def update_vivid_user_memory(
             "chat_vibe": "warm/friendly",
             "engagement_score": 0,
             "relationship_stage": "new",
+            "style_pref": {"lang": "hinglish", "len": "short", "eng_cnt": 0, "hi_cnt": 0, "hg_cnt": 0},
+            "ai_life_notes": [],
+            "last_distilled_turns": 0,
             "diary_card": "",
             "last_summary": "",
             "dialogue": [],
@@ -2018,6 +2097,24 @@ async def update_vivid_user_memory(
                 if note not in gn:
                     gn.append(note)
                 mem["group_notes"] = gn[-3:]
+        # Learn explicit per-user language & length style preference
+        sp = mem.get("style_pref")
+        if not isinstance(sp, dict):
+            sp = {"lang": "hinglish", "len": "short", "eng_cnt": 0, "hi_cnt": 0, "hg_cnt": 0}
+        t_clean = text.strip()
+        if re.search(r"[\u0900-\u097F]", t_clean):
+            sp["hi_cnt"] = int(sp.get("hi_cnt", 0)) + 1
+        elif len(t_clean.split()) >= 2 and all(w.isascii() for w in t_clean.split()) and any(
+            w.lower() in {"what", "how", "why", "the", "you", "are", "im", "bored", "just", "nm", "hey", "really", "actually"}
+            for w in re.findall(r"\b[a-z]+\b", t_clean.lower())
+        ) and not any(w.lower() in {"hai", "kya", "ho", "kar", "rhi", "raha", "nhi", "ap", "tum", "mera"} for w in re.findall(r"\b[a-z]+\b", t_clean.lower())):
+            sp["eng_cnt"] = int(sp.get("eng_cnt", 0)) + 1
+        else:
+            sp["hg_cnt"] = int(sp.get("hg_cnt", 0)) + 1
+        counts = {"english": sp["eng_cnt"], "hindi": sp["hi_cnt"], "hinglish": sp["hg_cnt"]}
+        sp["lang"] = max(counts, key=lambda k: counts[k])
+        sp["len"] = "short" if len(t_clean.split()) <= 7 else "expressive"
+        mem["style_pref"] = sp
 
     dialogue = mem.get("dialogue", [])
     dialogue.append({"role": role, "text": text.strip()[:160], "time": now})
@@ -2053,6 +2150,9 @@ async def update_vivid_user_memory(
                 "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
                 "engagement_score": mem.get("engagement_score", 0),
                 "relationship_stage": mem.get("relationship_stage", "new"),
+                "style_pref": mem.get("style_pref") or {"lang": "hinglish", "len": "short"},
+                "ai_life_notes": mem.get("ai_life_notes", []),
+                "last_distilled_turns": mem.get("last_distilled_turns", 0),
                 "diary_card": mem.get("diary_card", ""),
                 "last_summary": mem.get("last_summary", ""),
                 "dialogue": mem.get("dialogue", []),
@@ -2063,6 +2163,44 @@ async def update_vivid_user_memory(
         pass
 
     return mem
+
+
+async def save_ai_life_note(
+    user_id: int,
+    life_note: str,
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Persist an AI-distilled personal story / inside-joke note into user memory & Diary Card."""
+    if not user_id or not life_note or len(life_note.strip()) < 4:
+        return
+    clean_n = " ".join(life_note.strip().split())[:120]
+    ckey = _scoped_key(user_id, bot_id)
+    mem = _user_vivid_memory.get(ckey) or await get_vivid_user_memory(user_id, bot_id=bot_id)
+    if not mem:
+        return
+    notes = list(mem.get("ai_life_notes") or [])
+    if clean_n not in notes:
+        notes.append(clean_n)
+    mem["ai_life_notes"] = notes[-5:]
+    mem["last_distilled_turns"] = int(mem.get("interactions", 0))
+    facts = list(dict.fromkeys([*(mem.get("facts") or []), clean_n]))[-8:]
+    mem["facts"] = facts
+    mem["diary_card"] = distill_user_diary_summary(mem)
+    _user_vivid_memory[ckey] = mem
+    try:
+        await user_vivid_memory_db.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {"$set": {
+                "ai_life_notes": mem["ai_life_notes"],
+                "facts": facts,
+                "diary_card": mem["diary_card"],
+                "last_distilled_turns": mem["last_distilled_turns"],
+            }},
+            upsert=True,
+        )
+    except Exception:
+        pass
 
 
 async def get_vivid_user_memory(
@@ -2142,6 +2280,12 @@ async def format_vivid_user_context(
             mood_str += f" Vibe: {mem['chat_vibe']}."
         if mem.get("diary_card"):
             diary_str = f" Diary: {mem['diary_card']}."
+        ai_notes = mem.get("ai_life_notes") or []
+        if ai_notes:
+            diary_str += f" Life story/jokes: {'; '.join(ai_notes[-2:])}."
+        sp = mem.get("style_pref") or {}
+        if sp.get("lang") and sp["lang"] != "hinglish":
+            mood_str += f" Preferred Style: user prefers {sp['lang']} ({sp.get('len', 'short')} replies)."
         g_notes = mem.get("group_notes") or []
         if g_notes:
             group_notes_str = f" Seen saying in groups earlier: {' | '.join(g_notes[-2:])}."
@@ -2426,7 +2570,9 @@ async def offload_ram_to_telegram(
         upload_memory_snapshot_to_telegram,
         save_topic_shards_to_telegram,
         save_user_buckets_to_telegram,
+        save_sticker_vault_to_telegram,
     )
+    from nexichat.database.cold_store import flush_to_cold_store
 
     try:
         await flush_all_dm_chat_uploads(client)
@@ -2544,15 +2690,28 @@ async def offload_ram_to_telegram(
         except Exception:
             pass
 
-    if upload_snapshot and (_replies_cache or _qa_cache or captured_profiles):
+    if upload_snapshot and (_replies_cache or _qa_cache or captured_profiles or _stickers_cache):
+        if _stickers_cache:
+            try:
+                await save_sticker_vault_to_telegram(client, _stickers_cache, _sticker_mood_map)
+            except Exception:
+                pass
         snap_payload = {
             "replies": _replies_cache[:2500],
             "qa": _qa_cache,
             "profiles": captured_profiles[:300],
             "chains": dict(list(_conv_chains_cache.items())[:250]),
+            "stickers": {fid: _sticker_mood_map.get(fid, "general") for fid in _stickers_cache[-80:]},
         }
         ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
         snapshot_uploaded = ref is not None
+
+    # Always back up in-memory caches to zero-RAM local disk SQLite before shrinking Koyeb RAM
+    if shrink_caches and (_replies_cache or _qa_cache):
+        try:
+            flush_to_cold_store(_replies_cache, _qa_cache, _qa_priority)
+        except Exception:
+            pass
 
     cap = max(150, int(cache_cap))
     if shrink_caches:

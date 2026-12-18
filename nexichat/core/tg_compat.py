@@ -364,20 +364,25 @@ async def safe_send_message(
     disable_web_page_preview: bool = False,
     reply_markup: Any = None,
     parse_mode: Any = None,
+    reply_to_message_id: Optional[int] = None,
     silent_errors: bool = False,
 ) -> Any:
-    """Cross-compatible Client.send_message with preview adaptation and FloodWait safety."""
+    """Cross-compatible Client.send_message with preview/reply adaptation and FloodWait safety."""
     fn = client.send_message
     kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
     if reply_markup is not None:
         kwargs["reply_markup"] = reply_markup
     if parse_mode is not None:
         kwargs["parse_mode"] = parse_mode
+    if isinstance(reply_to_message_id, int) and reply_to_message_id > 0:
+        if _supports_param(fn, "reply_to_message_id"):
+            kwargs["reply_to_message_id"] = reply_to_message_id
     try:
         return await fn(chat_id, text, **kwargs)
     except TypeError:
         kwargs.pop("link_preview_options", None)
         kwargs.pop("disable_web_page_preview", None)
+        kwargs.pop("reply_to_message_id", None)
         try:
             return await fn(chat_id, text, **kwargs)
         except Exception:
