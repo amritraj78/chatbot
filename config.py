@@ -79,12 +79,21 @@ INSTAGRAM = _clean_env_handle("INSTAGRAM", "ex_amrit")
 SNAPCHAT = _clean_env_handle("SNAPCHAT", "ex_amrit")
 
 # Multi-Provider AI API Keys with Automatic Failover
-_raw_groq = (getenv("GROQ_API_KEYS") or getenv("GROQ_API_KEY") or "").strip()
-GROQ_API_KEYS = [k.strip() for k in _raw_groq.split(",") if k.strip()]
+def _collect_env_keys(*env_names: str):
+    keys = []
+    for name in env_names:
+        raw = (getenv(name) or "").strip()
+        for k in raw.split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+    return keys
+
+
+GROQ_API_KEYS = _collect_env_keys("GROQ_API_KEYS", "GROQ_API_KEYS_EXTRA", "GROQ_API_KEY")
 GROQ_API_KEY = GROQ_API_KEYS[0] if GROQ_API_KEYS else None
 
-_raw_gemini = (getenv("GEMINI_API_KEYS") or getenv("GEMINI_API_KEY") or "").strip()
-GEMINI_API_KEYS = [k.strip() for k in _raw_gemini.split(",") if k.strip()]
+GEMINI_API_KEYS = _collect_env_keys("GEMINI_API_KEYS", "GEMINI_API_KEYS_EXTRA", "GEMINI_API_KEY")
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None
 
 NVIDIA_API_KEY = (getenv("NVIDIA_API_KEY") or "").strip() or None
