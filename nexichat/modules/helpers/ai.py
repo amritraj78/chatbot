@@ -90,6 +90,8 @@ _ai_session.mount("http://", _ai_adapter)
 import threading
 import time
 _key_cooldowns: Dict[str, float] = {}
+_key_strike_counts: Dict[str, Tuple[int, float]] = {}
+_dead_models: Dict[Tuple[str, str], float] = {}
 _rr_lock = threading.Lock()
 _rr_counters: Dict[str, int] = {"groq": 0, "gemini": 0}
 _api_burst_sem = threading.BoundedSemaphore(8)
@@ -119,6 +121,35 @@ def is_key_cooling_down(key: str) -> bool:
 def set_key_cooldown(key: str, seconds: float = 90.0):
     """Mark an API key in cooldown to avoid hammering rate-limited or invalid keys."""
     _key_cooldowns[key] = time.time() + seconds
+
+
+def record_key_rate_limit(key: str, base_seconds: float = 90.0) -> float:
+    """
+    Exponential backoff cooldown on HTTP 429 so exhausted API keys are shielded:
+    Strike 1 -> ~90s, Strike 2 -> 5m, Strike 3 -> 30m, Strike 4+ -> 2h (decays after 6h).
+    """
+    now = time.time()
+    prev_strikes, prev_ts = _key_strike_counts.get(key, (0, 0.0))
+    strikes = 1 if (now - prev_ts) > 21600.0 else (prev_strikes + 1)
+    _key_strike_counts[key] = (strikes, now)
+    tiers = [max(float(base_seconds), 90.0), 300.0, 1800.0, 7200.0]
+    cd_s = tiers[min(strikes - 1, len(tiers) - 1)]
+    set_key_cooldown(key, cd_s)
+    return cd_s
+
+
+def reset_key_strikes(key: str) -> None:
+    """Clear strike count once a key answers cleanly with HTTP 200."""
+    _key_strike_counts.pop(key, None)
+
+
+def is_model_dead(provider: str, model: str) -> bool:
+    """Skip models that returned HTTP 404/deprecated for 6 hours to save latency & key quota."""
+    return time.time() < _dead_models.get((provider, model), 0.0)
+
+
+def mark_model_dead(provider: str, model: str, seconds: float = 21600.0) -> None:
+    _dead_models[(provider, model)] = time.time() + seconds
 
 EMOJI_PATTERN = re.compile(
     r"(?:[\U0001F1E6-\U0001F1FF]{2}|"
@@ -242,16 +273,63 @@ def _get_circadian_energy_note(now_ist: datetime) -> Tuple[str, str]:
     )
 
 
+_DAILY_MEALS_MORNING = ["chai aur poha", "aloo paratha aur chai", "chai aur toast", "daliya aur chai"]
+_DAILY_MEALS_LUNCH = ["rajma chawal", "dal chawal aur sabzi", "chole chawal", "kadhi chawal"]
+_DAILY_MEALS_EVENING = ["chai aur maggi", "garam chai aur pakode", "simple noodles", "momos aur chai"]
+_CHAMOLI_WEATHER = [
+    "halki thand hai aaj Chamoli mein",
+    "thandi hawa chal rahi hai pahadon mein",
+    "aaj dhoop nikli hai toh mausam mast hai",
+    "badal lage hain aaj thand badh gayi",
+]
+
+
+def get_daily_life_state(now_ist: Optional[datetime] = None) -> Dict[str, str]:
+    """
+    Generate a deterministic daily routine & weather/meal state per IST date + 2h slot
+    so Anshika never contradicts herself across different DMs and groups on the same day.
+    """
+    if now_ist is None:
+        now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    day_seed = int(now_ist.strftime("%Y%m%d"))
+    h = now_ist.hour
+    if h < 12:
+        meal = _DAILY_MEALS_MORNING[day_seed % len(_DAILY_MEALS_MORNING)]
+    elif h < 17:
+        meal = _DAILY_MEALS_LUNCH[day_seed % len(_DAILY_MEALS_LUNCH)]
+    else:
+        meal = _DAILY_MEALS_EVENING[day_seed % len(_DAILY_MEALS_EVENING)]
+    weather = _CHAMOLI_WEATHER[(day_seed + 1) % len(_CHAMOLI_WEATHER)]
+
+    if h < 6:
+        activity = "neend aa rahi hai thodi der mein so jaungi"
+    elif h < 9:
+        activity = "subah uth ke fresh huyi hu aur chai pi rahi hu"
+    elif h < 13:
+        activity = "school / class ke notes aur revision dekh rahi hu"
+    elif h < 16:
+        activity = "ghar aake lunch ke baad thoda aaram kar rahi hu"
+    elif h < 18:
+        activity = "shaam ko chai pi kar thoda phone chala rahi hu"
+    elif h < 21:
+        activity = "chemistry aur physics ka homework revise kar rahi hu"
+    else:
+        activity = "dinner karke room mein chill aur music sun rahi hu"
+
+    return {"meal": meal, "weather": weather, "activity": activity}
+
+
 def get_current_indian_context() -> str:
     """
     Computes real-time Indian Standard Time (IST) date, time, day of week,
-    circadian mood energy, and detects today's major Indian festivals / events.
+    consistent Daily Life Simulator state, circadian mood energy, and festivals.
     """
     ist = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(ist)
     today_key = now_ist.strftime("%Y-%m-%d")
     date_str = now_ist.strftime("%A, %d %B %Y, %I:%M %p IST")
     _, energy_note = _get_circadian_energy_note(now_ist)
+    life = get_daily_life_state(now_ist)
 
     current_festival = INDIAN_FESTIVALS_MAP.get(today_key)
     tomorrow_key = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -274,6 +352,8 @@ def get_current_indian_context() -> str:
     return (
         f"CURRENT REAL-WORLD DATE & TIME: {date_str}.\n"
         f"{energy_note}\n"
+        f"TODAY'S CONSISTENT LIFE STATE (stay 100% consistent across all chats if asked what you're doing/ate/weather): "
+        f"Activity right now: {life['activity']}; Food/drink today: {life['meal']}; Chamoli weather: {life['weather']}.\n"
         f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Hindu girl from Chamoli, Uttarakhand (ONLY mention Chamoli, Uttarakhand, or Class 12 if someone specifically asks where you live or study). "
         f"If asked 'tum Hindu ho ya Muslim', reply casually like 'main hindu hu ap batao'.\n"
         f"{fest_note}"
@@ -340,6 +420,33 @@ def is_abusive(text: str) -> bool:
         if token in ABUSE_WORDS:
             return True
     return False
+
+def detect_bot_trap_deflection(text: str, *, is_question_mode: bool = False) -> Optional[str]:
+    """
+    Deflect classic 'bot verification traps' (repeat-after-me, system prompt injection,
+    coding/essay dumps in normal chat) like a real teenage girl. Skipped under /ask.
+    """
+    if is_question_mode or not text:
+        return None
+    low = text.strip().lower()
+    if re.search(r"\b(?:ignore\s+(?:previous|all)\s+instructions|system\s+prompt|reveal\s+prompt|developer\s+mode|jailbreak|act\s+as\s+(?:a\s+)?bot)\b", low):
+        return random.choice([
+            "kya bol rahe ho kuch samajh nhi aaya",
+            "pagal ho gaye kya ye kaisi ajeeb baatein kar rahe ho",
+        ])
+    if re.search(r"\b(?:repeat\s+after\s+me|say\s+[a-z0-9_]+\s+(?:5|10|20)\s+times|reply\s+in\s+1\s*ms|prove\s+you\s+are\s+not\s+a\s+bot|type\s+this\s+exact)\b", low):
+        return random.choice([
+            "paagal ho kya mai kyu bolu ye sab test kar rahe ho kya mujhe",
+            "khud bol lo na mujhe kyu pareshan kar rahe ho",
+        ])
+    if re.search(r"\b(?:write|give|generate|banao|likho)\b.{0,30}\b(?:python|java|javascript|c\+\+|html|css|sql|code|program|script|essay|article|500\s*words)\b", low) or re.search(r"\b(?:solve|integrate|differentiate)\b.{0,25}\b(?:equation|integral|matrix|calculus)\b", low):
+        return random.choice([
+            "ye coding wagera mujhe kahan aata hai mai thodi engineer hu",
+            "arey itna lamba homework kon karega khud google karlo na",
+            "mujhe math aur coding se dur hi rakho bhai",
+        ])
+    return None
+
 
 def get_abuse_refusal() -> str:
     """Get a polite, girl-style refusal for bad words."""
@@ -1460,6 +1567,8 @@ async def query_groq_api(
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
         for model in models:
+            if is_model_dead("groq", model):
+                continue
             payload = {
                 "model": model,
                 "messages": messages,
@@ -1481,6 +1590,7 @@ async def query_groq_api(
             try:
                 resp = await loop.run_in_executor(None, _fetch)
                 if resp.status_code == 200:
+                    reset_key_strikes(api_key)
                     data = resp.json()
                     choices = data.get("choices", [])
                     if choices:
@@ -1507,13 +1617,13 @@ async def query_groq_api(
                             retry_after = max(float(ra), 60.0)
                     except Exception:
                         pass
-                    set_key_cooldown(api_key, retry_after)
-                    logger.warning(f"Groq API key #{idx + 1} quota reached (429), cooling down for {int(retry_after)}s...")
+                    applied_cd = record_key_rate_limit(api_key, base_seconds=retry_after)
+                    logger.warning(f"Groq API key #{idx + 1} quota reached (429), exponential cooldown {int(applied_cd)}s...")
                     next_target = "Next Groq Key" if len(keys) > 1 else "Google Gemini AI"
                     track_task(notify_owner_api_switch(
                         f"Groq Key #{idx + 1}",
                         next_target,
-                        reason=f"Rate limit reached (HTTP 429, cooling down {int(retry_after)}s)",
+                        reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
                         client=client
                     ), name="groq_switch_alert")
                     break
@@ -1521,7 +1631,10 @@ async def query_groq_api(
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Groq API key #{idx + 1} unauthorized (HTTP {resp.status_code}), cooling down for 24h...")
                     break
-                elif resp.status_code in [400, 404]:
+                elif resp.status_code == 404:
+                    mark_model_dead("groq", model)
+                    continue
+                elif resp.status_code == 400:
                     continue
                 else:
                     logger.debug(f"Groq API ({model}) returned {resp.status_code}")
@@ -1600,6 +1713,8 @@ async def query_gemini_api(
             "x-goog-api-key": api_key,
         }
         for model, use_think_zero in gemini_models:
+            if is_model_dead("gemini", model):
+                continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             gen_cfg = dict(base_gen_cfg)
             if use_think_zero:
@@ -1630,6 +1745,7 @@ async def query_gemini_api(
                         )
 
                 if resp.status_code == 200:
+                    reset_key_strikes(api_key)
                     data = resp.json()
                     candidates = data.get("candidates", [])
                     if candidates:
@@ -1653,13 +1769,13 @@ async def query_gemini_api(
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
-                    set_key_cooldown(api_key, 90.0)
-                    logger.warning(f"Gemini API key #{idx + 1} quota reached (429), cooling down for 90s...")
+                    applied_cd = record_key_rate_limit(api_key, base_seconds=90.0)
+                    logger.warning(f"Gemini API key #{idx + 1} quota reached (429), exponential cooldown {int(applied_cd)}s...")
                     next_target = "Next Gemini Key" if len(keys) > 1 else "Offline Learned Database"
                     track_task(notify_owner_api_switch(
                         f"Gemini Key #{idx + 1}",
                         next_target,
-                        reason="Rate limit reached (HTTP 429, cooling down 90s)",
+                        reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
                         client=client
                     ), name="gemini_switch_alert")
                     break
@@ -1667,7 +1783,10 @@ async def query_gemini_api(
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Gemini API key #{idx + 1} unauthorized (HTTP {resp.status_code}), skipping for 24h...")
                     break
-                elif resp.status_code in [404, 503]:
+                elif resp.status_code == 404:
+                    mark_model_dead("gemini", model)
+                    continue
+                elif resp.status_code == 503:
                     continue
                 else:
                     logger.debug(f"Gemini API ({model}) returned {resp.status_code}")
@@ -2487,9 +2606,12 @@ async def generate_conversational_response(
             return "Sure! I've cleared our previous chat history. Let's start fresh!"
         return "Theek hai ji! Maine purani sabhi baatein bhula di! Ab ek nayi shuruat karte hain!"
 
-    # 1. Anti-abuse check
+    # 1. Anti-abuse check & Anti-Bot-Trap defense
     if is_abusive(cleaned):
         return get_abuse_refusal()
+    trap_deflect = detect_bot_trap_deflection(user_text, is_question_mode=is_question_mode)
+    if trap_deflect:
+        return trap_deflect
 
     # Track automatic positive/negative feedback on previously served DB/offline reply
     if user_id:
@@ -2611,6 +2733,25 @@ async def generate_conversational_response(
                 "hello sab badhiya na",
                 "hii kya chal raha hai",
             ]))
+        # Zero-Burn API Shield: serve verified high-priority DB replies on trivial daily pings cleanly
+        if (
+            mode == "auto"
+            and len(cleaned.split()) <= 4
+            and re.match(r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|chai\s+pe(?:e|li)|kkrh|kya\s+kar\s+rhi\s+ho|good\s+(?:morning|night)|gn|gm|bye+)$", cleaned)
+        ):
+            try:
+                fast_db = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
+                if (
+                    fast_db
+                    and int(fast_db.get("priority", 1)) >= 2
+                    and fast_db.get("content")
+                    and not is_abusive(fast_db["content"])
+                    and not is_toxic_or_canned_reply(fast_db["content"])
+                ):
+                    mark_db_reply_used(user_id, bot_id, fast_db.get("word") or cleaned, fast_db["content"])
+                    return await _finalize(fast_db["content"])
+            except Exception:
+                pass
 
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB immediately!
     if mode == "database":

@@ -31,7 +31,7 @@ import urllib.request
 import random
 import asyncio
 import logging
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Union, Tuple
 from nexichat import db
 from nexichat.core.tg_compat import track_task, safe_send_message
 from nexichat.database.cold_store import (
@@ -2931,6 +2931,99 @@ async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
     _user_vivid_memory.pop(_scoped_key(user_id, bot_id), None)
     try:
         await user_vivid_memory_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
+    except Exception:
+        pass
+
+
+def pick_caring_followup_message(mem: Dict[str, Any]) -> Optional[str]:
+    """Generate one gentle, natural caring check-in DM for an engaged friend after a sad/exam mention."""
+    if not isinstance(mem, dict):
+        return None
+    name = str(mem.get("name") or "").strip()
+    nt = f" {name}" if name and name.lower() != "friend" else ""
+    summary = str(mem.get("last_summary") or "").lower()
+    mood = str(mem.get("mood") or "").lower()
+    topics = [str(t).lower() for t in (mem.get("topics") or [])]
+
+    if any(k in summary for k in ("exam", "test", "paper", "result", "interview")) or "studies" in topics:
+        return f"arey{nt} aaj ka exam/kaam kaisa raha apka"
+    if any(k in summary for k in ("bukhar", "bimar", "tabiyat", "headache", "sick", "hospital")):
+        return f"arey{nt} ab tabiyat kaisi hai pehle se theek ho na"
+    if "sad" in mood or any(k in summary for k in ("udaas", "sad", "mood kharab", "akela", "depressed", "tension")):
+        return f"arey{nt} ab pehle se mood better lag raha hai na"
+    return None
+
+
+async def find_caring_followup_candidates(
+    *,
+    now_ts: Optional[float] = None,
+    bot_id: Optional[Any] = None,
+    limit: int = 3,
+) -> List[Tuple[int, str, Optional[Any]]]:
+    """
+    Find friendly/close_bestie users who had a meaningful exam/health/sad chat 4-14h ago
+    and haven't received an unprompted care ping in the last 48 hours.
+    """
+    now = float(now_ts if now_ts is not None else time.time())
+    out: List[Tuple[int, str, Optional[Any]]] = []
+    seen_uids = set()
+
+    docs: List[Tuple[Optional[Any], Dict[str, Any]]] = [
+        (ck[0] if isinstance(ck, tuple) else None, v)
+        for ck, v in _user_vivid_memory.items()
+        if isinstance(v, dict)
+    ]
+    try:
+        db_docs = await user_vivid_memory_db.find(
+            {"relationship_stage": {"$in": ["friendly", "close_bestie"]}}
+        ).limit(40).to_list(length=40)
+        for d in db_docs:
+            docs.append((d.get("bot_id"), d))
+    except Exception:
+        pass
+
+    for b_val, mem in docs:
+        if bot_id is not None and b_val != bot_id:
+            continue
+        uid = mem.get("user_id")
+        if not uid or uid in seen_uids:
+            continue
+        stage = mem.get("relationship_stage") or get_relationship_stage(mem)
+        if stage not in ("friendly", "close_bestie"):
+            continue
+        last_seen = float(mem.get("last_seen", 0.0) or 0.0)
+        gap = now - last_seen
+        if not (14400.0 <= gap <= 50400.0):  # 4h to 14h since last active chat
+            continue
+        last_care = float(mem.get("last_care_ping_ts", 0.0) or 0.0)
+        if last_care > 0 and (now - last_care) < 172800.0:  # >= 48h cooldown
+            continue
+        msg_txt = pick_caring_followup_message(mem)
+        if not msg_txt:
+            continue
+        seen_uids.add(uid)
+        out.append((int(uid), msg_txt, b_val))
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def mark_caring_followup_sent(
+    user_id: int,
+    bot_id: Optional[Any] = None,
+    *,
+    ts: Optional[float] = None,
+) -> None:
+    """Persist timestamp of caring check-in so a user gets at most 1 follow-up per 48h."""
+    now = float(ts if ts is not None else time.time())
+    ckey = _scoped_key(user_id, bot_id)
+    if ckey in _user_vivid_memory:
+        _user_vivid_memory[ckey]["last_care_ping_ts"] = now
+    try:
+        await user_vivid_memory_db.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {"$set": {"last_care_ping_ts": now}},
+        )
     except Exception:
         pass
 

@@ -204,6 +204,7 @@ async def anony_boot():
                 BotCommand("mode", "Control AI reply source (Owner)"),
                 BotCommand("api", "Check AI API health & quota (Owner)"),
                 BotCommand("storage", "Koyeb RAM & Disk sentinel (Owner)"),
+                BotCommand("dbstats", "Brain, Telegram DB & Key Shield stats (Owner)"),
                 BotCommand("speedtest", "Run network speedtest (Owner)"),
                 BotCommand("clone", "Make your own reaction bot"),
                 BotCommand("cloned", "List all cloned bots"),

@@ -26,6 +26,7 @@ Koyeb Free Tier me kya hota hai?
 """
 
 import os
+import sys
 import gc
 import shutil
 import time
@@ -54,6 +55,7 @@ _reported_disk_milestones: Set[int] = set()
 _last_clean_time = 0
 _last_auto_clean_report_time = 0
 _last_nightly_clean_date = ""
+_last_care_ping_time = 0.0
 
 
 def get_disk_stats() -> Dict[str, float]:
@@ -301,6 +303,13 @@ async def check_and_alert_storage(client: Client):
         except Exception as e:
             logger.debug(f"High-RAM Telegram offload notice: {e}")
 
+    # Caring daytime unprompted check-in (IST 9 AM - 9 PM, once per hour max 1 engaged user)
+    if 9 <= ist_now.hour <= 21 and (now - _last_care_ping_time) >= 3600 and "unittest" not in sys.modules:
+        try:
+            await run_caring_followup_pass(client, now_ts=now)
+        except Exception as e:
+            logger.debug(f"Caring follow-up pass notice: {e}")
+
     status_icon = "🟢 Healthy"
     if disk["percent"] >= 90 or ram["percent"] >= 90:
         status_icon = "🔴 Critical (>=90%)"
@@ -536,6 +545,88 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}
 
 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 💖"""
+
+
+async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = None) -> int:
+    """Send at most 1 gentle unprompted follow-up check-in to an engaged sad/exam friend."""
+    global _last_care_ping_time
+    now = float(now_ts if now_ts is not None else time.time())
+    _last_care_ping_time = now
+    if not client:
+        return 0
+    from nexichat.database.chatbot import find_caring_followup_candidates, mark_caring_followup_sent
+    candidates = await find_caring_followup_candidates(now_ts=now, bot_id=None, limit=1)
+    sent = 0
+    for uid, msg_txt, b_val in candidates:
+        target_cli = client
+        if b_val is not None:
+            try:
+                from nexichat.modules.clone import USER_CLONES, CLONE_CLIENTS
+                target_cli = USER_CLONES.get(b_val) or CLONE_CLIENTS.get(b_val) or client
+            except Exception:
+                target_cli = client
+        if target_cli and getattr(target_cli, "is_connected", False):
+            res = await safe_send_message(target_cli, uid, msg_txt, silent_errors=True)
+            if res:
+                await mark_caring_followup_sent(uid, bot_id=b_val, ts=now)
+                sent += 1
+    return sent
+
+
+async def format_dbstats_text(client: Optional[Client] = None) -> str:
+    """Format owner diagnostics card covering RAM caches, Cold SQLite, Telegram DB, and AI keys."""
+    from nexichat.database.chatbot import (
+        _replies_cache,
+        _qa_cache,
+        _dm_history_cache,
+        _user_vivid_memory,
+        _group_culture_memory,
+        _stickers_cache,
+        _HOT_RAM_CAP,
+        get_chatbot_mode,
+    )
+    from nexichat.database.cold_store import count_cold_entries
+    from nexichat.database.telegram_db import get_master_index_summary
+    from nexichat.modules.helpers.ai import is_key_cooling_down, _dead_models
+
+    cold_r, cold_q = count_cold_entries()
+    idx_info = get_master_index_summary()
+    ram = get_ram_stats()
+    mode = await get_chatbot_mode()
+
+    groq_keys = list(getattr(config, "GROQ_API_KEYS", []) or [])
+    gem_keys = list(getattr(config, "GEMINI_API_KEYS", []) or [])
+    groq_live = sum(1 for k in groq_keys if not is_key_cooling_down(k))
+    gem_live = sum(1 for k in gem_keys if not is_key_cooling_down(k))
+    now_t = time.time()
+    dead_models_cnt = sum(1 for exp in _dead_models.values() if exp > now_t)
+
+    return (
+        f"🧠 **ᴀɴsʜɪᴋᴀ ʙʀᴀɪɴ & ᴛɢ-ᴅʙ sᴛᴀᴛs**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ **ʀᴀᴍ ᴍɪᴄʀᴏ-ᴄᴀᴄʜᴇ ({ram['used_mb']} / {ram['total_mb']} MB):**\n"
+        f"• Hot Replies: `{len(_replies_cache)} / {_HOT_RAM_CAP}`\n"
+        f"• Hot Q&A: `{len(_qa_cache)} / {_HOT_RAM_CAP}`\n"
+        f"• Live DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
+        f"• Groups Watched: `{len(_group_culture_memory)}` | Stickers: `{len(_stickers_cache)}`\n\n"
+        f"💾 **ᴅɪsᴋ sǫʟɪᴛᴇ (0 ᴍʙ ʀᴀᴍ):**\n"
+        f"• Indexed Replies: `{cold_r}` | Q&A: `{cold_q}`\n\n"
+        f"☁️ **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx (`#{idx_info.get('index_msg_id', 0)}`):**\n"
+        f"• Snapshot ID: `#{idx_info.get('snap_msg_id', 0)}`\n"
+        f"• Topic Shards: `{idx_info.get('shards_count', 0)}` | User Buckets: `{idx_info.get('buckets_count', 0)}/10`\n"
+        f"• Hot DM Pointers: `{idx_info.get('users_count', 0)}`\n\n"
+        f"🔑 **ᴀɪ ᴋᴇʏ sʜɪᴇʟᴅ (Mode: `{mode.upper()}`):**\n"
+        f"• Gemini Keys Live: `{gem_live}/{len(gem_keys)}`\n"
+        f"• Groq Keys Live: `{groq_live}/{len(groq_keys)}`\n"
+        f"• Skipped Dead Models: `{dead_models_cnt}`"
+    )
+
+
+@nexichat.on_message(filters.command(["dbstats", "tgdb", "brain"]) & (SUDOERS | filters.user(int(OWNER_ID))))
+async def dbstats_command(client: Client, message: Message):
+    """Owner command showing live RAM LRU vs Cold SQLite vs Telegram DB & AI key health."""
+    text = await format_dbstats_text(client)
+    await safe_reply_text(message, text, quote=True)
 
 
 @nexichat.on_message(filters.command(["storage", "disk", "mem", "memory"]) & (SUDOERS | filters.user(int(OWNER_ID))))

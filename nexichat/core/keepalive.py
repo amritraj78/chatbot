@@ -167,8 +167,13 @@ def api_chat():
         import concurrent.futures
 
         if _main_event_loop and _main_event_loop.is_running():
+            try:
+                from nexichat import nexichat as main_bot
+                client_arg = main_bot if main_bot and getattr(main_bot, "is_connected", False) else None
+            except Exception:
+                client_arg = None
             future = asyncio.run_coroutine_threadsafe(
-                generate_conversational_response(msg, user_name=user_name, user_id=user_id),
+                generate_conversational_response(msg, user_name=user_name, user_id=user_id, client=client_arg),
                 _main_event_loop,
             )
             reply = future.result(timeout=25)
