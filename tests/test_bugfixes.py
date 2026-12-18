@@ -2312,6 +2312,166 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier8_dm_react_defer_quoted_context_speed_ranker_profile_and_fight_shield(self):
+        import time
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.modules.helpers.reaction_utils as react_utils
+        import nexichat.modules.reaction as mod_reaction
+        import nexichat.modules.stats as stats
+        import nexichat.mplugin.afk as clone_afk
+
+        uid = 9638527410
+        gid = -100777666555
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+            ai._model_perf.clear()
+            ai._dead_models.clear()
+            chat_flow._group_fight_events.clear()
+            chat_flow._group_heated_until.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+            # 1. Item #1: Non-flirty greeting emojis + Private DM deferral + Userbot non-random group guard
+            for _ in range(15):
+                self.assertIn(react_utils.detect_contextual_reaction("hi"), ("❤️", "🥰"))
+                self.assertIn(react_utils.detect_contextual_reaction("hello ji"), ("❤️", "🥰"))
+                self.assertNotIn(react_utils.detect_contextual_reaction("hi"), ("😘", "😍"))
+
+            dm_cli = MagicMock()
+            dm_cli.bot_token = "123:ABC"
+            dm_cli.send_reaction = AsyncMock()
+            dm_msg = MagicMock()
+            dm_msg.id = 101
+            dm_msg.text = "hi"
+            dm_msg.chat = MagicMock(id=uid, type=ChatType.PRIVATE)
+            dm_msg.from_user = MagicMock(id=uid, is_bot=False)
+            dm_msg.via_bot = None
+            dm_msg.media_group_id = None
+            with patch.object(mod_reaction, "safe_get_me", AsyncMock(return_value=MagicMock(id=999, is_bot=False))), \
+                 patch.object(mod_reaction, "add_served_user", AsyncMock()), \
+                 patch.object(mod_reaction, "is_reactions_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_reaction, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_reaction, "send_bot_reaction", AsyncMock()) as mock_send_react:
+                await mod_reaction.auto_react_handler(dm_cli, dm_msg)
+                mock_send_react.assert_not_awaited()
+                dm_cli.send_reaction.assert_not_awaited()
+
+            grp_msg = MagicMock()
+            grp_msg.id = 102
+            grp_msg.text = "ok bro noted"
+            grp_msg.chat = MagicMock(id=gid, type=ChatType.SUPERGROUP)
+            grp_msg.from_user = MagicMock(id=uid, is_bot=False)
+            grp_msg.via_bot = None
+            grp_msg.media_group_id = None
+            grp_cli = MagicMock(send_reaction=AsyncMock(), bot_token=None, token=None)
+            with patch.object(mod_reaction, "safe_get_me", AsyncMock(return_value=MagicMock(id=999, is_bot=False))), \
+                 patch.object(mod_reaction, "add_served_chat", AsyncMock()), \
+                 patch.object(mod_reaction, "is_reactions_enabled", AsyncMock(return_value=True)):
+                await mod_reaction.auto_react_handler(grp_cli, grp_msg)
+                grp_cli.send_reaction.assert_not_awaited()
+
+            # 2. Item #2: Quoted message context extraction & ephemeral AI injection
+            quoted_src = MagicMock(text="kal school jaogi kya?", caption=None, from_user=MagicMock(first_name="Rahul"))
+            msg_with_quote = MagicMock(reply_to_message=quoted_src)
+            q_ctx = chat_flow.extract_quoted_context(msg_with_quote)
+            self.assertEqual(q_ctx, "Rahul: kal school jaogi kya?")
+
+            captured_vivid = {}
+            async def fake_groq(prompt, user_name="Friend", context_history=None, vivid_context=None, **kwargs):
+                captured_vivid["text"] = vivid_context or ""
+                return "haan shaam ko plan hai"
+
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
+                 patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy"]), \
+                 patch.object(ai.config, "GEMINI_API_KEYS", []), \
+                 patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_groq_api", side_effect=fake_groq):
+                res_q = await ai.generate_conversational_response(
+                    "haan batao", "Rahul", user_id=uid, quoted_context=q_ctx
+                )
+                self.assertEqual(res_q, "haan shaam ko plan hai")
+                self.assertIn("Rahul: kal school jaogi kya?", captured_vivid["text"])
+
+            # 3. Item #3: Dynamic AI Model Speed Ranker
+            ai.record_model_latency("groq", "openai/gpt-oss-20b", 3.5)
+            ai.record_model_latency("groq", "qwen/qwen3.8-27b", 0.35)
+            ai.record_model_latency("groq", "openai/gpt-oss-120b", 1.8)
+            ranked = ai.rank_models("groq", ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"])
+            self.assertEqual(ranked, ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"])
+
+            ai.record_model_latency("gemini", "gemini-3.5-flash-lite", 0.4)
+            ai.record_model_latency("gemini", "gemini-3.1-flash-lite", 2.2)
+            gem_ranked = ai.rank_models("gemini", [("gemini-3.1-flash-lite", True), ("gemini-3.5-flash-lite", False)])
+            self.assertEqual(gem_ranked[0][0], "gemini-3.5-flash-lite")
+
+            # 4. Item #4: VIP Relationship & Mood Card in /profile
+            cb._user_vivid_memory[uid] = {
+                "user_id": uid,
+                "name": "Rahul",
+                "relationship_stage": "close_bestie",
+                "topics": ["music", "gaming"],
+                "mood": "happy",
+                "interactions": 45,
+                "last_seen": time.time(),
+            }
+            prof_msg = MagicMock()
+            prof_msg.from_user = MagicMock(id=uid, first_name="Rahul", username="rahul_x", mention="[Rahul](tg://user?id=1)", dc_id=5)
+            prof_msg.reply_to_message = None
+            prof_msg.text = "/profile"
+            captured_prof = {}
+            async def fake_reply(m, txt, **kwargs):
+                captured_prof["text"] = txt
+            with patch.object(stats, "safe_reply_text", side_effect=fake_reply), \
+                 patch.object(stats, "get_user_nickname", AsyncMock(return_value="Rahu")):
+                await stats.user_profile(MagicMock(), prof_msg)
+            self.assertIn("ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ", captured_prof["text"])
+            self.assertIn("ᴄʟᴏsᴇ ʙᴇsᴛɪᴇ", captured_prof["text"])
+            self.assertIn("music, gaming", captured_prof["text"])
+            self.assertIn("happy", captured_prof["text"])
+
+            # 5. Item #5: Group Fight Silence Shield + Natural ID-Clone /afk
+            self.assertFalse(chat_flow.is_group_heated(111, gid))
+            chat_flow.record_group_fight_signal(111, gid, "shut up bakwas band kar")
+            self.assertFalse(chat_flow.is_group_heated(111, gid))
+            chat_flow.record_group_fight_signal(111, gid, "nikal yahan se pagal ladai mat kar")
+            self.assertTrue(chat_flow.is_group_heated(111, gid))
+            self.assertFalse(chat_flow.should_reply_in_group(111, gid, "anshika sun", is_reply_to_bot=False, is_mentioned=False))
+            self.assertTrue(chat_flow.should_reply_in_group(111, gid, "haan", is_reply_to_bot=True, is_mentioned=False))
+
+            ub_cli = MagicMock(send_chat_action=AsyncMock())
+            afk_msg = MagicMock()
+            afk_msg.chat = MagicMock(id=gid, type=ChatType.SUPERGROUP)
+            afk_msg.from_user = MagicMock(id=uid, is_bot=False, mention="Rahul")
+            afk_msg.via_bot = None
+            afk_msg.reply_to_message = None
+            afk_msg.entities = None
+            afk_msg.caption_entities = None
+            afk_msg.text = "aa gaya wapas"
+            captured_afk = {}
+            async def fake_afk_reply(m, txt, **kwargs):
+                captured_afk["text"] = txt
+            with patch.object(clone_afk, "safe_get_me", AsyncMock(return_value=MagicMock(id=777, is_bot=False, first_name="MyID"))), \
+                 patch.object(clone_afk, "get_user_afk", AsyncMock(return_value={"time": time.time() - 120, "reason": "Busy"})), \
+                 patch.object(clone_afk, "remove_user_afk", AsyncMock()), \
+                 patch.object(clone_afk, "safe_reply_text", side_effect=fake_afk_reply):
+                await clone_afk.afk_listener(ub_cli, afk_msg)
+            self.assertIn("Wapas aa gaye", captured_afk["text"])
+            self.assertNotIn("Anshika", captured_afk["text"])
+
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            ai._model_perf.clear()
+            ai._dead_models.clear()
+            chat_flow._group_fight_events.clear()
+            chat_flow._group_heated_until.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

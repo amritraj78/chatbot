@@ -64,6 +64,12 @@ _active_dm_until: Dict[Any, float] = {}
 _last_chat_activity: Dict[Tuple[Any, Any], float] = {}
 _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
+_group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
+_group_heated_until: Dict[Tuple[Any, Any], float] = {}
+_RE_FIGHT_CUES = re.compile(
+    r"\b(?:shut up|bakwas|nikal|pagal|chup|aukat|ladai|fight|marunga|maarunga|maro|block|report|drama|fake|scam|bhaad|bhad|jhooth|jhoot)\b",
+    re.IGNORECASE,
+)
 _global_send_locks: Dict[Any, asyncio.Lock] = {}
 _last_global_send_ts: Dict[Any, float] = {}
 
@@ -85,6 +91,55 @@ def is_dm_busy(bot_id: Any = 0) -> bool:
     return time.monotonic() < _active_dm_until.get(bscope, 0.0)
 
 
+def is_group_heated(bot_id: Any, chat_id: int) -> bool:
+    """Return True while a group is in post-fight silent shield cooldown."""
+    bscope = bot_id or 0
+    return time.monotonic() < _group_heated_until.get((bscope, chat_id), 0.0)
+
+
+def extract_quoted_context(message: Any) -> Optional[str]:
+    """Extract compact author + text snippet when the user replies to an older message."""
+    q = getattr(message, "reply_to_message", None)
+    if not q:
+        return None
+    q_txt = (getattr(q, "text", None) or getattr(q, "caption", None) or "").strip()
+    if not q_txt:
+        return None
+    q_txt = re.sub(r"\s+", " ", q_txt)[:140]
+    q_user = getattr(q, "from_user", None)
+    q_author = (getattr(q_user, "first_name", None) or "Earlier").strip()[:24]
+    return f"{q_author}: {q_txt}"
+
+
+def record_group_fight_signal(
+    bot_id: Any,
+    chat_id: int,
+    text: str,
+    *,
+    is_abusive_fn: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """Track rolling hostile/fight cues in a group and activate a 180s silent shield when heated."""
+    bscope = bot_id or 0
+    gkey = (bscope, chat_id)
+    if not text:
+        return is_group_heated(bscope, chat_id)
+    is_hostile = bool(_RE_FIGHT_CUES.search(text)) or bool(is_abusive_fn and is_abusive_fn(text))
+    if not is_hostile:
+        return is_group_heated(bscope, chat_id)
+    now = time.monotonic()
+    if len(_group_heated_until) > 500:
+        _group_heated_until.clear()
+    if len(_group_fight_events) > 500:
+        _group_fight_events.clear()
+    events = [ts for ts in _group_fight_events.get(gkey, []) if (now - ts) <= 120.0]
+    events.append(now)
+    _group_fight_events[gkey] = events[-8:]
+    if len(events) >= 2:
+        _group_heated_until[gkey] = max(_group_heated_until.get(gkey, 0.0), now + 180.0)
+        return True
+    return is_group_heated(bscope, chat_id)
+
+
 def should_reply_in_group(
     bot_id: Any,
     chat_id: int,
@@ -97,11 +152,14 @@ def should_reply_in_group(
     """
     Decide if Anshika should reply to a group message:
     - If busy talking in a Private DM (Single-Human Focus), NEVER jump into groups.
+    - If the group is in heated/fight silent shield, stay quiet unless directly @mentioned or replied to.
     - If DM is idle and message quotes Anshika, @mentions her, or calls her name, reply.
     - Otherwise only chime in occasionally (~18%) respecting per-group 60s cooldown.
     """
     bscope = bot_id or 0
     if is_dm_busy(bscope):
+        return False
+    if is_group_heated(bscope, chat_id) and not is_reply_to_bot and not is_mentioned:
         return False
     low = (text or "").strip().lower()
     name_token = (bot_name or "anshika").strip().lower().split()[0] if (bot_name or "").strip() else "anshika"

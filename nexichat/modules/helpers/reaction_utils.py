@@ -10,7 +10,8 @@ EMOJI_TOKEN_RE = re.compile(
     r"(?:\u200d[\U0001F300-\U0001FAFF\u2600-\u27bf\u231A-\u23FA\u2B50-\u2B55][\ufe0f\U0001F3FB-\U0001F3FF]*)*)"
 )
 
-_RE_LOVE = re.compile(r"\b(good\s+morning|gm|suprabhat|subah|hello|hi|namaste|pyar|love)\b", re.IGNORECASE)
+_RE_GREETING = re.compile(r"\b(good\s+morning|gm|suprabhat|subah|hello|hi|namaste)\b", re.IGNORECASE)
+_RE_LOVE = re.compile(r"\b(pyar|love|jaan|sweetheart)\b", re.IGNORECASE)
 _RE_LAUGH = re.compile(r"\b(haha+|hehe+|lol+|lmao+|xd+|rofl+|haso|joke|funny)\b", re.IGNORECASE)
 _RE_QUESTION = re.compile(r"\b(kaun|kya|kaha|kyu|kaisa|why|how|what|who)\b", re.IGNORECASE)
 _RE_FIRE = re.compile(r"\b(fire|op|bawal|super|mast|king|pro|best)\b", re.IGNORECASE)
@@ -39,6 +40,8 @@ def detect_contextual_reaction(text: Optional[str]) -> Optional[str]:
     txt = text.strip()
     if _RE_LOVE.search(txt):
         return random.choice(["❤️", "🥰", "😍", "😘"])
+    if _RE_GREETING.search(txt):
+        return random.choice(["❤️", "🥰"])
     if _RE_LAUGH.search(txt):
         return random.choice(["😂", "🤣", "😁"])
     if _RE_QUESTION.search(txt) or (txt.endswith("?") and "http" not in txt.lower()):

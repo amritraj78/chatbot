@@ -62,8 +62,10 @@ from nexichat.core.chat_flow import (
     chat_turn_coordinator,
     deliver_sticker_reply,
     deliver_video_or_gif_turn,
+    extract_quoted_context,
     mark_as_read,
     maybe_react_group_silent,
+    record_group_fight_signal,
     run_media_cadence,
     send_natural_chat_reply,
     should_reply_in_group,
@@ -779,6 +781,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 ),
                 name="passive_group_obs",
             )
+        record_group_fight_signal(bot_id, chat_id, raw_text, is_abusive_fn=is_abusive)
         if replied_u and not getattr(replied_u, "is_bot", False) and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
                 return
@@ -920,12 +923,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
             return get_abuse_refusal()
 
         try:
+            quoted_ctx = extract_quoted_context(latest_msg)
             response_text = await generate_conversational_response(
                 merged_text,
                 cur_name,
                 client=client,
                 user_id=user_id,
                 chat_id=None if is_private else chat_id,
+                quoted_context=quoted_ctx,
             )
             final_resp = response_text or "hii kya chal raha hai aaj"
             if not is_private:

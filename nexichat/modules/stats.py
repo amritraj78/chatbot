@@ -36,7 +36,11 @@ from nexichat.core.tg_compat import (
 )
 from nexichat.database.chats import get_served_chats
 from nexichat.database.users import get_served_users
-from nexichat.database.chatbot import get_user_nickname
+from nexichat.database.chatbot import (
+    get_relationship_stage,
+    get_user_nickname,
+    get_vivid_user_memory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +145,19 @@ async def user_profile(client: Client, message: Message):
     nickname = await get_user_nickname(user.id)
     nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{escape_code(nickname)}`\n" if nickname else ""
 
+    vivid_mem = await get_vivid_user_memory(user.id)
+    rel_stage = (vivid_mem or {}).get("relationship_stage") or get_relationship_stage(vivid_mem)
+    stage_labels = {
+        "close_bestie": "💖 ᴄʟᴏsᴇ ʙᴇsᴛɪᴇ",
+        "friendly": "🌸 ғʀɪᴇɴᴅʟʏ",
+        "new": "✨ ɴᴇᴡ",
+    }
+    stage_str = stage_labels.get(rel_stage, "✨ ɴᴇᴡ")
+    raw_topics = [str(t) for t in ((vivid_mem or {}).get("topics") or [])[:3] if t]
+    topics_str = escape_code(", ".join(raw_topics)) if raw_topics else "general chat"
+    mood_str = escape_md(str((vivid_mem or {}).get("mood") or "chill"))
+    vibe_line = f"• **ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ:** {stage_str} (`{topics_str}` | {mood_str})\n"
+
     ig_handle = clean_handle(INSTAGRAM, "ex_amrit")
     snap_handle = clean_handle(SNAPCHAT, "ex_amrit")
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
@@ -154,7 +171,7 @@ async def user_profile(client: Client, message: Message):
 • **ɴᴀᴍᴇ:** {escape_md(user.first_name or "User")}
 • **ᴜsᴇʀ ɪᴅ:** `{user.id}`
 • **ᴜsᴇʀɴᴀᴍᴇ:** @{user.username if user.username else 'None'}
-{nick_str}• **sᴛᴀᴛᴜs:** {role}
+{nick_str}{vibe_line}• **sᴛᴀᴛᴜs:** {role}
 • **ᴅᴄ ɪᴅ:** `{getattr(user, 'dc_id', None) or 'Unknown'}`
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** `{uptime}`
 

@@ -110,6 +110,7 @@ async def afk_listener(client: Client, message: Message):
 
     chat_id = message.chat.id
     raw_text = get_msg_text(message)
+    is_ub = bool(bot_me and is_userbot_me(bot_me))
 
     # Periodic cleanup of _afk_notified cache to prevent memory leaks
     if len(_afk_notified) > 500:
@@ -128,11 +129,16 @@ async def afk_listener(client: Client, message: Message):
         except Exception:
             pass
 
+        welcome_footer = (
+            "✨ __Wapas aa gaye, great!__"
+            if is_ub
+            else "🌸 __Anshika: Aap wapas aa gaye, sach mein bohot khushi hui ji!__ 💖✨"
+        )
         text = (
             f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ!**\n\n"
             f"• **ᴜsᴇʀ:** {user.mention} ɪs ɴᴏᴡ ʙᴀᴄᴋ ᴏɴʟɪɴᴇ! 🥰\n"
             f"• **ᴀғᴋ ᴅᴜʀᴀᴛɪᴏɴ:** `{duration_str}`\n\n"
-            f"🌸 __Anshika: Aap wapas aa gaye, sach mein bohot khushi hui ji!__ 💖✨"
+            f"{welcome_footer}"
         )
         await safe_reply_text(message, text)
 
@@ -150,12 +156,17 @@ async def afk_listener(client: Client, message: Message):
                     elapsed = now - replied_afk.get("time", now)
                     dur_str = format_duration(elapsed)
                     reason_str = escape_code(replied_afk.get("reason", "Busy"))
+                    reply_footer = (
+                        "✨ __Abhi busy hain, free hote hi reply denge!__"
+                        if is_ub
+                        else "🌸 __Anshika: Unko thoda time do na ji, aate hi reply karenge!__ 🌸"
+                    )
                     text = (
                         f"💤 **ᴀғᴋ ɴᴏᴛɪᴄᴇ**\n\n"
                         f"• **ᴜsᴇʀ:** {replied_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
                         f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
                         f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                        f"🌸 __Anshika: Unko thoda time do na ji, aate hi reply karenge!__ 🌸"
+                        f"{reply_footer}"
                     )
                     await safe_reply_text(message, text)
 
@@ -184,11 +195,16 @@ async def afk_listener(client: Client, message: Message):
                         elapsed = now - t_afk.get("time", now)
                         dur_str = format_duration(elapsed)
                         reason_str = escape_code(t_afk.get("reason", "Busy"))
+                        mention_footer = (
+                            "✨ __Online aate hi message dekh lenge!__"
+                            if is_ub
+                            else "🌸 __Anshika: Jaise hi aayenge, main unhe bata dungi ji!__ 🌸"
+                        )
                         text = (
                             f"💤 **ᴀғᴋ ɴᴏᴛɪᴄᴇ**\n\n"
                             f"• **ᴜsᴇʀ:** {target_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
                             f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
                             f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                            f"🌸 __Anshika: Jaise hi aayenge, main unhe bata dungi ji!__ 🌸"
+                            f"{mention_footer}"
                         )
                         await safe_reply_text(message, text)

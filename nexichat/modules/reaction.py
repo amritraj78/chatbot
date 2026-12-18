@@ -47,9 +47,11 @@ from nexichat.core.tg_compat import (
     get_msg_text,
     is_group_chat,
     is_group_or_channel,
+    is_userbot_me,
     safe_get_me,
     safe_reply_text,
 )
+from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.database.reactions import (
     DEFAULT_EMOJIS,
     get_chat_emojis,
@@ -289,6 +291,14 @@ async def auto_react_handler(client: Client, message: Message):
         if not await is_reactions_enabled(chat_id):
             return
 
+        # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
+        if message.chat.type == ChatType.PRIVATE:
+            try:
+                if await is_chatbot_enabled(chat_id):
+                    return
+            except Exception:
+                pass
+
         # Fetch emojis configured for this chat
         emojis = await get_chat_emojis(chat_id)
         if not emojis:
@@ -298,6 +308,8 @@ async def auto_react_handler(client: Client, message: Message):
         chosen_emoji = detect_contextual_reaction(text)
 
         if not chosen_emoji:
+            if me and is_userbot_me(me):
+                return
             chosen_emoji = random.choice(emojis)
 
         # React to the message using Telegram Bot API if bot, or direct MTProto if userbot

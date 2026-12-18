@@ -44,6 +44,7 @@ from nexichat.database.reactions import (
     set_reactions_enabled,
 )
 from nexichat.database.clonestats import add_served_cchat, add_served_cuser
+from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.mplugin.helpers.cowner import is_owner
 from nexichat.modules.helpers.reaction_utils import parse_reaction_emojis, detect_contextual_reaction
 
@@ -263,12 +264,22 @@ async def clone_auto_react_handler(client: Client, message: Message):
         if not await is_reactions_enabled(chat_id, bot_id=bot_id):
             return
 
+        # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
+        if message.chat.type == ChatType.PRIVATE:
+            try:
+                if await is_chatbot_enabled(chat_id, bot_id=bot_id):
+                    return
+            except Exception:
+                pass
+
         emojis = await get_chat_emojis(chat_id, bot_id=bot_id)
         if not emojis:
             emojis = DEFAULT_EMOJIS
 
         chosen_emoji = detect_contextual_reaction(text)
         if not chosen_emoji:
+            if bot_me and is_userbot_me(bot_me):
+                return
             chosen_emoji = random.choice(emojis)
 
         token = getattr(client, "bot_token", None) or getattr(client, "token", None)

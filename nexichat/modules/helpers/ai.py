@@ -151,6 +151,29 @@ def is_model_dead(provider: str, model: str) -> bool:
 def mark_model_dead(provider: str, model: str, seconds: float = 21600.0) -> None:
     _dead_models[(provider, model)] = time.time() + seconds
 
+
+_model_perf: Dict[Tuple[str, str], float] = {}
+
+
+def record_model_latency(provider: str, model: str, elapsed_s: float) -> None:
+    """Record EWMA HTTP 200 response latency (seconds) for a provider model."""
+    key = (provider, model)
+    prev = _model_perf.get(key)
+    val = max(0.05, float(elapsed_s))
+    _model_perf[key] = val if prev is None else (0.35 * val + 0.65 * prev)
+
+
+def rank_models(provider: str, models: List[Any]) -> List[Any]:
+    """Order candidate models by fastest EWMA latency while keeping exploration order for untested models."""
+    indexed = list(enumerate(models))
+    indexed.sort(
+        key=lambda pair: _model_perf.get(
+            (provider, str(pair[1][0] if isinstance(pair[1], tuple) else pair[1])),
+            1.2 + pair[0] * 0.05,
+        )
+    )
+    return [pair[1] for pair in indexed]
+
 EMOJI_PATTERN = re.compile(
     r"(?:[\U0001F1E6-\U0001F1FF]{2}|"
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u231A-\u23FA\u2B50-\u2B55]"
@@ -1566,7 +1589,7 @@ async def query_groq_api(
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        for model in models:
+        for model in rank_models("groq", models):
             if is_model_dead("groq", model):
                 continue
             payload = {
@@ -1588,9 +1611,11 @@ async def query_groq_api(
                     6.0,
                 )
             try:
+                t0 = time.monotonic()
                 resp = await loop.run_in_executor(None, _fetch)
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
+                    record_model_latency("groq", model, time.monotonic() - t0)
                     data = resp.json()
                     choices = data.get("choices", [])
                     if choices:
@@ -1712,7 +1737,7 @@ async def query_gemini_api(
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
         }
-        for model, use_think_zero in gemini_models:
+        for model, use_think_zero in rank_models("gemini", gemini_models):
             if is_model_dead("gemini", model):
                 continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -1729,6 +1754,7 @@ async def query_gemini_api(
                 return _exec_post_guarded(m_url, m_payload, m_headers, 6.0)
 
             try:
+                t0 = time.monotonic()
                 resp = await loop.run_in_executor(None, _fetch)
                 if resp.status_code == 400:
                     err_low = str(getattr(resp, "text", "") or "").lower()
@@ -1746,6 +1772,7 @@ async def query_gemini_api(
 
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
+                    record_model_latency("gemini", model, time.monotonic() - t0)
                     data = resp.json()
                     candidates = data.get("candidates", [])
                     if candidates:
@@ -1840,7 +1867,9 @@ async def query_nvidia_api(
         "Content-Type": "application/json"
     }
 
-    for model in models:
+    for model in rank_models("nvidia", models):
+        if is_model_dead("nvidia", model):
+            continue
         payload = {
             "model": model,
             "messages": messages,
@@ -1855,8 +1884,11 @@ async def query_nvidia_api(
                 timeout=8
             )
         try:
+            t0 = time.monotonic()
             resp = await loop.run_in_executor(None, _fetch)
             if resp.status_code == 200:
+                reset_key_strikes(api_key)
+                record_model_latency("nvidia", model, time.monotonic() - t0)
                 data = resp.json()
                 choices = data.get("choices", [])
                 if choices:
@@ -1887,16 +1919,17 @@ async def query_nvidia_api(
                         retry_after = max(float(ra), 30.0)
                 except Exception:
                     pass
-                set_key_cooldown(api_key, retry_after)
-                logger.warning("NVIDIA NIM API quota reached (429), cooling down for 60s...")
+                applied_cd = record_key_rate_limit(api_key, base_seconds=retry_after)
+                logger.warning(f"NVIDIA NIM API quota reached (429), exponential cooldown {int(applied_cd)}s...")
                 track_task(notify_owner_api_switch(
                     "NVIDIA NIM AI",
                     "Free Waterfall AI",
-                    reason=f"Rate limit reached (HTTP 429, cooling down {int(retry_after)}s)",
+                    reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
                     client=client
                 ), name="nvidia_switch_alert")
                 break
             elif resp.status_code in [404, 410]:
+                mark_model_dead("nvidia", model)
                 continue
             else:
                 logger.debug(f"NVIDIA NIM API ({model}) returned {resp.status_code}")
@@ -2511,6 +2544,7 @@ async def generate_conversational_response(
     user_id: Optional[int] = None,
     bot_id: Optional[Union[int, str]] = None,
     chat_id: Optional[int] = None,
+    quoted_context: Optional[str] = None,
 ) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
@@ -2666,6 +2700,10 @@ async def generate_conversational_response(
             vivid_context = f"{vivid_context}\n{grp_recent}".strip()
     if lang == "english":
         vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
+    if quoted_context:
+        q_clean = re.sub(r"\s+", " ", str(quoted_context)).strip()[:160]
+        if q_clean:
+            vivid_context = f"{vivid_context}\n[Replying specifically to quoted message: {q_clean}]".strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
@@ -2802,6 +2840,8 @@ async def generate_conversational_response(
             smart_order = ["gemini", "groq"]
 
         async def _save_verified_ai_reply(ai_raw: str) -> None:
+            if quoted_context:
+                return
             if is_question_mode and _is_cacheable_qa(cleaned):
                 await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
             elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw):
