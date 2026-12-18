@@ -26,7 +26,7 @@ from nexichat.core.tg_compat import (
     get_msg_text,
     is_userbot_me,
     safe_get_me,
-    safe_get_user,
+    safe_get_user_cached,
     safe_reply_text,
 )
 from nexichat.database.chatbot import set_user_afk, get_user_afk, remove_user_afk
@@ -140,7 +140,7 @@ async def afk_listener(client: Client, message: Message):
             f"• **ᴀғᴋ ᴅᴜʀᴀᴛɪᴏɴ:** `{duration_str}`\n\n"
             f"{welcome_footer}"
         )
-        await safe_reply_text(message, text)
+        await safe_reply_text(message, text, silent_errors=True)
 
     # 2. Check if this message replies to an AFK user
     now = time.time()
@@ -168,7 +168,7 @@ async def afk_listener(client: Client, message: Message):
                         f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
                         f"{reply_footer}"
                     )
-                    await safe_reply_text(message, text)
+                    await safe_reply_text(message, text, silent_errors=True)
 
     # 3. Check if someone was mentioned via @username or text mention (in text or captions)
     entities = (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or [])
@@ -183,7 +183,7 @@ async def afk_listener(client: Client, message: Message):
                 if not uname or uname in seen_unames:
                     continue
                 seen_unames.add(uname)
-                target_user = await safe_get_user(client, uname)
+                target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
                 t_afk = await get_user_afk(target_user.id, bot_id=db_bot_id)
@@ -207,4 +207,4 @@ async def afk_listener(client: Client, message: Message):
                             f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
                             f"{mention_footer}"
                         )
-                        await safe_reply_text(message, text)
+                        await safe_reply_text(message, text, silent_errors=True)

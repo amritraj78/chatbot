@@ -18,12 +18,12 @@ import asyncio
 import logging
 from typing import Dict, Tuple
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import Message
 
 from nexichat.core.tg_compat import (
     escape_md,
     get_msg_arg,
+    is_chat_admin_cached,
     is_group_chat,
     safe_get_me,
     safe_reply_text,
@@ -37,27 +37,8 @@ ACTIVE_TAGALL: Dict[Tuple[int, int], object] = {}
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Check if sender is group admin, sudoer, or owner."""
-    if not message.from_user:
-        if message.sender_chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    bot_me = await safe_get_me(client)
-    bot_id = getattr(bot_me, "id", None)
-    if await is_owner(bot_id, user_id):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Check if sender is group admin, clone owner, or global sudo (cached)."""
+    return await is_chat_admin_cached(client, message, owner_check=is_owner)
 
 
 @Client.on_message(filters.command(["tagall", "mention", "all"]))

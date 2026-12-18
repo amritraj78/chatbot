@@ -1,4 +1,4 @@
-import os
+import io
 import re
 import time
 import json
@@ -6,7 +6,6 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from pyrogram import Client, filters
-from pyrogram.errors import FloodWait
 
 from nexichat.core.chat_flow import execute_broadcast_pass
 from nexichat.core.tg_compat import (
@@ -18,7 +17,12 @@ from nexichat.core.tg_compat import (
     safe_send_message,
 )
 from nexichat.mplugin.helpers import is_strict_clone_owner
-from nexichat.database.clonestats import get_served_cchats, get_served_cusers
+from nexichat.database.clonestats import (
+    get_served_cchats,
+    get_served_cusers,
+    remove_served_cchat,
+    remove_served_cuser,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,25 +101,29 @@ async def broadcast_message(client, message):
         if not flags.get("-nogroup", False):
             chats = await get_served_cchats(bot_id)
             chat_ids = [int(c["chat_id"]) for c in chats if int(c["chat_id"]) != message.chat.id]
-            sent, pin_count, _ = await execute_broadcast_pass(
+            sent, pin_count, pruned_c = await execute_broadcast_pass(
                 chat_ids,
                 _send_target,
                 pin=flags.get("-pin", False),
                 pin_loud=flags.get("-pinloud", False),
+                prune_fn=lambda cid: remove_served_cchat(bot_id, cid),
             )
+            prune_note = f" | Cleaned `{pruned_c}` dead chats." if pruned_c else ""
             await safe_reply_text(
                 message,
-                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.**",
+                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.{prune_note}**",
             )
 
         if flags.get("-user", False):
             users = await get_served_cusers(bot_id)
             user_ids = [int(u["user_id"]) for u in users]
-            susr, _, _ = await execute_broadcast_pass(
+            susr, _, pruned_u = await execute_broadcast_pass(
                 user_ids,
                 _send_target,
+                prune_fn=lambda uid: remove_served_cuser(bot_id, uid),
             )
-            await safe_reply_text(message, f"**Broadcasted to {susr} users.**")
+            prune_unote = f" | Cleaned `{pruned_u}` blocked/deactivated users." if pruned_u else ""
+            await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}**")
     finally:
         ACTIVE_BROADCASTS.pop(bot_id, None)
 
@@ -134,7 +142,7 @@ async def export_database(client, message):
         return
 
     status_msg = await safe_reply_text(message, "⏳ **Exporting clone database, please wait...**")
-    filename = f"clone_db_backup_{bot_id}_{int(time.time())}.json"
+    buf_name = f"clone_db_backup_{bot_id}_{int(time.time())}.json"
     try:
         from nexichat.database import chatbot as cb_mod
         if not cb_mod._cache_loaded:
@@ -165,21 +173,20 @@ async def export_database(client, message):
             "served_chats": [c.get("chat_id") for c in served_chats if isinstance(c, dict)],
         }
 
-        def _write_json():
-            with open(filename, "w", encoding="utf-8") as f:
-                json.dump(backup_data, f, indent=2, ensure_ascii=False)
-
-        await asyncio.to_thread(_write_json)
+        raw_bytes = json.dumps(backup_data, indent=2, ensure_ascii=False).encode("utf-8")
+        buf = io.BytesIO(raw_bytes)
+        buf.name = buf_name
 
         await message.reply_document(
-            document=filename,
+            document=buf,
+            file_name=buf_name,
             caption=(
                 f"📁 **Clone VIP Database Backup**\n\n"
                 f"👥 Users: {len(served_users)}\n"
                 f"💬 Chats: {len(served_chats)}\n"
                 f"🎭 Stickers: {len(clone_stickers)}\n"
                 f"💖 Nicknames: {len(clone_nicknames)}\n\n"
-                f"👑 **Backup Complete!**"
+                f"👑 **Backup Complete (Zero-Disk Stream)!**"
             ),
         )
         if status_msg:
@@ -192,9 +199,3 @@ async def export_database(client, message):
             await safe_edit_text(status_msg, f"❌ **Export failed:** `{escape_code(e)}`", fallback_message=message)
         else:
             await safe_reply_text(message, f"❌ **Export failed:** `{escape_code(e)}`")
-    finally:
-        if os.path.exists(filename):
-            try:
-                os.remove(filename)
-            except Exception:
-                pass

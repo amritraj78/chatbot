@@ -130,10 +130,11 @@ async def is_chat_admin_cached(
     *,
     sudoers: Any = (),
     owner_id: Any = 0,
+    owner_check: Any = None,
     ttl_s: float = 300.0,
 ) -> bool:
     """
-    Shared cached group-admin/owner/sudo check across welcome, security, and reaction modules.
+    Shared cached group-admin/owner/sudo check across welcome, security, reaction, and tagall modules.
     Caches Telegram get_chat_member lookups per (client_id, chat_id, user_id) for 5 minutes.
     """
     chat = getattr(message, "chat", None)
@@ -155,6 +156,15 @@ async def is_chat_admin_cached(
             return True
     except Exception:
         pass
+
+    if owner_check is not None:
+        try:
+            bot_me = await safe_get_me(client)
+            bot_id = getattr(bot_me, "id", None)
+            if await owner_check(bot_id, uid_int):
+                return True
+        except Exception:
+            pass
 
     if not is_group_chat(chat):
         return False
@@ -220,6 +230,15 @@ def normalize_peer(target: Any) -> Any:
     return clean_handle(s, s)
 
 
+_USER_LOOKUP_CACHE: Dict[Tuple[int, str], Tuple[Any, float]] = {}
+_MAX_USER_CACHE_ENTRIES = 3000
+
+
+def clear_user_lookup_cache() -> None:
+    """Clear cached safe_get_user_cached lookups."""
+    _USER_LOOKUP_CACHE.clear()
+
+
 async def safe_get_user(client: Any, target: Any) -> Any:
     """Safely resolve a Telegram user by username or numeric ID (int-cast for Kurigram)."""
     if not client or target is None:
@@ -238,6 +257,35 @@ async def safe_get_user(client: Any, target: Any) -> Any:
         return user
     except Exception:
         return None
+
+
+async def safe_get_user_cached(client: Any, target: Any, *, ttl_s: float = 600.0) -> Any:
+    """Cached username/ID user resolver to avoid repeated Telegram get_users RPCs in active groups."""
+    if not client or target is None:
+        return None
+    norm = str(target).strip().lstrip("@").lower()
+    if not norm:
+        return None
+    ckey = (id(client), norm)
+    now_m = time.monotonic()
+    cached = _USER_LOOKUP_CACHE.get(ckey)
+    if cached is not None:
+        user_obj, exp = cached
+        if now_m < exp:
+            return user_obj
+        _USER_LOOKUP_CACHE.pop(ckey, None)
+
+    user_obj = await safe_get_user(client, target)
+    cache_ttl = ttl_s if user_obj is not None else min(ttl_s, 120.0)
+    if cache_ttl > 0:
+        if len(_USER_LOOKUP_CACHE) >= _MAX_USER_CACHE_ENTRIES:
+            for k_old, (_, t_old) in list(_USER_LOOKUP_CACHE.items()):
+                if t_old <= now_m:
+                    _USER_LOOKUP_CACHE.pop(k_old, None)
+            if len(_USER_LOOKUP_CACHE) >= _MAX_USER_CACHE_ENTRIES:
+                _USER_LOOKUP_CACHE.pop(next(iter(_USER_LOOKUP_CACHE)), None)
+        _USER_LOOKUP_CACHE[ckey] = (user_obj, now_m + cache_ttl)
+    return user_obj
 
 
 def escape_md(text: Any) -> str:

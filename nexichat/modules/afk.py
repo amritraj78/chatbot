@@ -28,7 +28,7 @@ from pyrogram.enums import ChatAction, MessageEntityType
 from pyrogram.types import Message
 
 from nexichat import nexichat
-from nexichat.core.tg_compat import escape_code, get_msg_text, safe_get_user, safe_reply_text
+from nexichat.core.tg_compat import escape_code, get_msg_text, safe_get_user_cached, safe_reply_text
 from nexichat.database.chatbot import set_user_afk, get_user_afk, remove_user_afk
 
 # Throttle per (chat_id, target_user_id) so we don't cross-mute AFK alerts across groups
@@ -151,19 +151,19 @@ async def afk_listener(client: Client, message: Message):
                     await safe_reply_text(message, text, silent_errors=True)
 
     # 3. Check if someone was mentioned via @username or text mention (text OR caption entities)
-    entities = getattr(message, "entities", None) or getattr(message, "caption_entities", None)
+    entities = (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or [])
     if entities:
         seen_unames = set()
         for ent in entities:
             target_user = None
-            if ent.type == MessageEntityType.TEXT_MENTION and ent.user:
+            if ent.type == MessageEntityType.TEXT_MENTION and getattr(ent, "user", None):
                 target_user = ent.user
             elif ent.type == MessageEntityType.MENTION and raw_text:
                 uname = _extract_utf16_slice(raw_text, ent.offset, ent.length).lstrip("@").lower()
                 if not uname or uname in seen_unames:
                     continue
                 seen_unames.add(uname)
-                target_user = await safe_get_user(client, uname)
+                target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
                 t_afk = await get_user_afk(target_user.id)

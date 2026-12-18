@@ -25,13 +25,18 @@ import asyncio
 import logging
 from typing import Dict, Any
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.core.tg_compat import escape_md, get_msg_arg, is_group_chat, safe_get_me, safe_reply_text
+from nexichat.core.tg_compat import (
+    escape_md,
+    get_msg_arg,
+    is_chat_admin_cached,
+    is_group_chat,
+    safe_reply_text,
+    safe_send_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,25 +44,8 @@ ACTIVE_TAGALL: Dict[Any, Any] = {}
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Check if sender is group admin, sudoer, or owner."""
-    if not message.from_user:
-        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Check if sender is group admin, sudoer, or owner (cached per chat/client)."""
+    return await is_chat_admin_cached(client, message, sudoers=SUDOERS, owner_id=OWNER_ID)
 
 
 def _tagall_key(client: Client, chat_id: int) -> Any:
@@ -87,20 +75,8 @@ async def tagall_command(client: Client, message: Message):
     status_msg = None
 
     async def _send_batch(text_payload: str, count: int) -> int:
-        payload = text_payload[:4090]
-        try:
-            await client.send_message(chat_id, payload)
-            return count
-        except FloodWait as e:
-            await asyncio.sleep(int(e.value) + 1)
-            try:
-                await client.send_message(chat_id, payload)
-                return count
-            except Exception as ex:
-                logger.debug(f"Tagall retry notice: {ex}")
-        except Exception as ex:
-            logger.debug(f"Tagall send notice: {ex}")
-        return 0
+        sent = await safe_send_message(client, chat_id, text_payload[:4090], silent_errors=True)
+        return count if sent is not None else 0
 
     try:
         status_msg = await safe_reply_text(

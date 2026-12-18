@@ -16,7 +16,6 @@ Is file ka kya kaam hai?
 
 import logging
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -26,6 +25,7 @@ import config
 from nexichat.core.tg_compat import (
     clean_handle,
     escape_md,
+    is_chat_admin_cached,
     is_group_chat,
     is_userbot_me,
     safe_get_me,
@@ -41,27 +41,8 @@ logger = logging.getLogger(__name__)
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Check if sender is admin, clone owner, or global sudo."""
-    if not message.from_user:
-        if message.sender_chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    bot_me = await safe_get_me(client)
-    bot_id = getattr(bot_me, "id", None)
-    if await is_owner(bot_id, user_id):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Check if sender is admin, clone owner, or global sudo (cached)."""
+    return await is_chat_admin_cached(client, message, owner_check=is_owner)
 
 
 @Client.on_message(filters.command(["welcome"]))

@@ -126,3 +126,25 @@ async def get_served_cchats(bot_id) -> list:
         return await chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=None)
     except Exception:
         return []
+
+
+async def remove_served_cuser(bot_id, user_id: int) -> None:
+    """Remove a blocked/deactivated user cleanly from a clone's served_users collection."""
+    if bot_id is None or not user_id:
+        return
+    try:
+        usersdb = get_bot_users_collection(bot_id)
+        await usersdb.delete_one({"user_id": user_id})
+    except Exception:
+        pass
+
+
+async def remove_served_cchat(bot_id, chat_id: int) -> None:
+    """Remove a dead/kicked group cleanly from a clone's served_chats collection."""
+    if bot_id is None or not chat_id:
+        return
+    try:
+        chatsdb = get_bot_chats_collection(bot_id)
+        await chatsdb.delete_many({"chat_id": chat_id})
+    except Exception:
+        pass

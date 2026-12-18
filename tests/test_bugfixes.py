@@ -3577,6 +3577,152 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier14_clone_broadcast_pruning_cached_clone_admins_afk_cache_and_tagall_hardening(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType
+        from nexichat.core import tg_compat as tc
+        from nexichat.database import chatbot as cb
+        from nexichat.database import clonestats as cs_mod
+        from nexichat.mplugin import broadcast as clone_bcast
+        from nexichat.mplugin import tagall as clone_tagall
+        from nexichat.mplugin import security as clone_sec
+        from nexichat.mplugin import welcome as clone_wel
+        from nexichat.mplugin import reaction as clone_react
+        from nexichat.mplugin import afk as clone_afk
+        from nexichat.modules import afk as mod_afk
+        from nexichat.modules import tagall as mod_tagall
+
+        async def run():
+            bot_id = 77665544
+            dead_chat = -100991122
+            live_chat = -100991133
+            dead_user = 881122
+
+            # 1. Clone Broadcast Auto-Prune + Zero-Disk BytesIO /exportdb
+            await cs_mod.add_served_cchat(bot_id, dead_chat)
+            await cs_mod.add_served_cchat(bot_id, live_chat)
+            await cs_mod.add_served_cuser(bot_id, dead_user)
+
+            class ChatWriteForbidden(Exception):
+                pass
+
+            class UserIsBlocked(Exception):
+                pass
+
+            async def fake_c_send(client_arg, target_id, text, **kw):
+                if target_id == dead_chat:
+                    raise ChatWriteForbidden()
+                if target_id == dead_user:
+                    raise UserIsBlocked()
+                return MagicMock(id=501, pin=AsyncMock())
+
+            b_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True))
+            b_msg = MagicMock(
+                chat=MagicMock(id=999111),
+                from_user=MagicMock(id=5423666218),
+                text="/gcast -user hello clone",
+                caption=None,
+                reply_to_message=None,
+            )
+            with patch.object(clone_bcast, "safe_get_me", AsyncMock(return_value=b_cli.me)), \
+                 patch.object(clone_bcast, "is_strict_clone_owner", AsyncMock(return_value=True)), \
+                 patch.object(clone_bcast, "safe_send_message", side_effect=fake_c_send), \
+                 patch.object(clone_bcast, "safe_reply_text", AsyncMock()) as mock_brep:
+                await clone_bcast.broadcast_message(b_cli, b_msg)
+
+            self.assertFalse(await cs_mod.is_served_cchat(bot_id, dead_chat))
+            self.assertTrue(await cs_mod.is_served_cchat(bot_id, live_chat))
+            self.assertFalse(await cs_mod.is_served_cuser(bot_id, dead_user))
+            summary_all = " ".join(str(c.args[1]) for c in mock_brep.call_args_list if len(c.args) > 1)
+            self.assertIn("Cleaned `1` dead chats", summary_all)
+            self.assertIn("Cleaned `1` blocked/deactivated users", summary_all)
+
+            exp_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True))
+            exp_status = MagicMock(delete=AsyncMock())
+            exp_msg = MagicMock(from_user=MagicMock(id=5423666218), reply_document=AsyncMock())
+            with patch.object(clone_bcast, "safe_get_me", AsyncMock(return_value=exp_cli.me)), \
+                 patch.object(clone_bcast, "is_strict_clone_owner", AsyncMock(return_value=True)), \
+                 patch.object(clone_bcast, "safe_reply_text", AsyncMock(return_value=exp_status)):
+                await clone_bcast.export_database(exp_cli, exp_msg)
+            sent_buf = exp_msg.reply_document.call_args.kwargs["document"]
+            self.assertIsInstance(sent_buf, io.BytesIO)
+            self.assertEqual(json.loads(sent_buf.getvalue().decode("utf-8"))["bot_id"], bot_id)
+
+            # 2. Shared Cached Admin Check Across tagall & Clone Modules
+            tc.clear_admin_cache()
+            grp_chat = MagicMock(id=-100445566, type=ChatType.SUPERGROUP)
+            usr = MagicMock(id=22334455)
+            adm_msg = MagicMock(chat=grp_chat, from_user=usr, sender_chat=None)
+            adm_cli = MagicMock(
+                me=MagicMock(id=bot_id, is_bot=True),
+                get_chat_member=AsyncMock(return_value=SimpleNamespace(status=ChatMemberStatus.ADMINISTRATOR)),
+            )
+            with patch.object(clone_tagall, "is_owner", AsyncMock(return_value=False)), \
+                 patch.object(clone_sec, "is_owner", AsyncMock(return_value=False)), \
+                 patch.object(clone_wel, "is_owner", AsyncMock(return_value=False)), \
+                 patch.object(clone_react, "is_owner", AsyncMock(return_value=False)):
+                self.assertTrue(await clone_tagall.is_admin_or_sudo(adm_cli, adm_msg))
+                self.assertTrue(await clone_sec.is_admin_or_sudo(adm_cli, adm_msg))
+                self.assertTrue(await clone_wel.is_admin_or_sudo(adm_cli, adm_msg))
+                self.assertTrue(await clone_react.is_clone_admin_or_owner(adm_cli, adm_msg))
+                self.assertTrue(await mod_tagall.is_admin_or_sudo(adm_cli, adm_msg))
+            self.assertEqual(adm_cli.get_chat_member.await_count, 1)
+            tc.clear_admin_cache()
+
+            # 3. Cached @mention User Lookup in Main & Clone AFK Listeners + silent_errors=True
+            tc.clear_user_lookup_cache()
+            mod_afk._afk_notified.clear()
+            clone_afk._afk_notified.clear()
+            afk_uid = 33445566
+            await cb.set_user_afk(afk_uid, "busy studying", bot_id=None)
+            await cb.set_user_afk(afk_uid, "busy studying", bot_id=bot_id)
+            afk_target_obj = MagicMock(id=afk_uid, is_bot=False, mention="@Riya")
+            afk_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True), get_users=AsyncMock(return_value=afk_target_obj))
+            ent = SimpleNamespace(type=MessageEntityType.MENTION, offset=4, length=5)
+            afk_msg = MagicMock(
+                chat=grp_chat,
+                from_user=MagicMock(id=11223344, is_bot=False, mention="@Sender"),
+                via_bot=None,
+                reply_to_message=None,
+                text="hey @Riya kahan ho",
+                caption=None,
+                entities=[ent],
+                caption_entities=None,
+            )
+            with patch.object(mod_afk, "safe_reply_text", AsyncMock()) as m_rep, \
+                 patch.object(clone_afk, "safe_reply_text", AsyncMock()) as c_rep:
+                await mod_afk.afk_listener(afk_cli, afk_msg)
+                await clone_afk.afk_listener(afk_cli, afk_msg)
+            self.assertEqual(afk_cli.get_users.await_count, 1)
+            self.assertTrue(m_rep.call_args.kwargs.get("silent_errors"))
+            self.assertTrue(c_rep.call_args.kwargs.get("silent_errors"))
+            await cb.remove_user_afk(afk_uid, bot_id=None)
+            await cb.remove_user_afk(afk_uid, bot_id=bot_id)
+            tc.clear_user_lookup_cache()
+
+            # 4. Main /tagall Hardened Batch Delivery via safe_send_message
+            mod_tagall.ACTIVE_TAGALL.clear()
+            t_members = [SimpleNamespace(user=SimpleNamespace(id=i, is_bot=False, is_deleted=False, mention=f"@U{i}")) for i in range(1, 4)]
+
+            async def fake_members(_cid):
+                for m in t_members:
+                    yield m
+
+            t_cli = MagicMock(me=MagicMock(id=999, is_bot=True))
+            t_cli.get_chat_members = fake_members
+            t_msg = MagicMock(chat=grp_chat, from_user=usr, text="/tagall hello", caption=None, command=["tagall", "hello"])
+            with patch.object(mod_tagall, "is_admin_or_sudo", AsyncMock(return_value=True)), \
+                 patch.object(mod_tagall, "safe_reply_text", AsyncMock(return_value=MagicMock(delete=AsyncMock()))) as m_trep, \
+                 patch.object(mod_tagall, "safe_send_message", AsyncMock(return_value=MagicMock())) as m_tsend:
+                await mod_tagall.tagall_command(t_cli, t_msg)
+            self.assertEqual(m_tsend.await_count, 1)
+            self.assertTrue(m_tsend.call_args.kwargs.get("silent_errors"))
+            self.assertIn("Total **3** members", m_trep.call_args_list[-1].args[1])
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

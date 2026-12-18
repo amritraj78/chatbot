@@ -33,6 +33,7 @@ from pyrogram.types import (
 from nexichat.core.tg_compat import (
     escape_md,
     get_msg_text,
+    is_chat_admin_cached,
     is_group_chat,
     is_userbot_me,
     safe_edit_text,
@@ -55,27 +56,8 @@ LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", r
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Verify if user is chat admin, clone owner, or bot sudoer."""
-    if not message.from_user:
-        if message.sender_chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    bot_me = await safe_get_me(client)
-    bot_id = getattr(bot_me, "id", None)
-    if await is_owner(bot_id, user_id):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Verify if user is chat admin, clone owner, or bot sudoer (cached)."""
+    return await is_chat_admin_cached(client, message, owner_check=is_owner)
 
 
 def get_security_markup(antilink: bool, antispam: bool) -> InlineKeyboardMarkup:
