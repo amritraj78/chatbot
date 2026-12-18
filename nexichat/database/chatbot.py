@@ -47,6 +47,7 @@ from nexichat.database.cold_store import (
     clear_user_cold_timeline,
     timeline_bucket_id,
     count_cold_timeline,
+    curate_cold_store,
 )
 
 logger = logging.getLogger(__name__)
@@ -1414,6 +1415,21 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
                 stats["qa_kept"] += 1
     except Exception as e:
         logger.debug(f"DB quality purge notice: {e}")
+
+    # 3. Curate disk SQLite Cold Store & expire >14d timeline rows / >7d quarantine
+    try:
+        def _cold_reply_ok(w: str, c: str, src: str) -> bool:
+            return is_quality_db_reply(w, c, reply_type="text", require_girl_persona=(src == "group"))
+
+        def _cold_qa_ok(q: str, a: str) -> bool:
+            return is_quality_db_reply(q, a, reply_type="text")
+
+        c_res = curate_cold_store(_cold_reply_ok, _cold_qa_ok)
+        stats["cold_replies_removed"] = c_res.get("replies_removed", 0)
+        stats["cold_qa_removed"] = c_res.get("qa_removed", 0)
+        stats["timeline_expired"] = c_res.get("timeline_removed", 0)
+    except Exception:
+        pass
 
     return stats
 
@@ -2935,20 +2951,41 @@ def get_chain_followup(
     return None
 
 
+def count_consecutive_dry_turns(user_context: Optional[List[Dict[str, Any]]]) -> int:
+    """Count trailing consecutive short filler user turns ('hmm', 'ok', 'acha', 'kuch nhi')."""
+    if not user_context:
+        return 0
+    cnt = 0
+    for t in reversed(user_context):
+        if t.get("role") != "user":
+            continue
+        txt = str(t.get("text") or "").strip().lower()
+        if not txt:
+            continue
+        if _FILLER_LINE_RE.match(txt) or len(txt.split()) <= 2:
+            cnt += 1
+        else:
+            break
+    return cnt
+
+
 def record_recent_group_message(
     chat_id: int,
     sender_name: str,
     text: str,
     *,
     bot_id: Any = 0,
+    reply_to_user_name: str = "",
 ) -> None:
-    """Keep rolling window of last 12 messages in a group chat for multi-speaker awareness."""
+    """Keep rolling window of last 12 messages in a group chat with explicit (to Target) thread awareness."""
     if not chat_id or not text:
         return
     clean_t = re.sub(r"\s+", " ", text).strip()[:140]
     if not clean_t:
         return
     who = (sender_name or "User").strip()[:18]
+    r_who = (reply_to_user_name or "").strip()[:16]
+    tag = f"{who} (to {r_who})" if (r_who and r_who.lower() != who.lower()) else who
     gkey = (bot_id or 0, chat_id)
     if len(_group_recent_msgs) > 150 and gkey not in _group_recent_msgs:
         try:
@@ -2956,7 +2993,7 @@ def record_recent_group_message(
         except Exception:
             pass
     buf = _group_recent_msgs.setdefault(gkey, [])
-    line = f"{who}: {clean_t}"
+    line = f"{tag}: {clean_t}"
     if not buf or buf[-1] != line:
         buf.append(line)
     if len(buf) > 12:
@@ -3166,10 +3203,18 @@ async def record_group_observation(
     gkey = (bot_id or 0, chat_id)
     now = time.time()
 
-    # Track rolling last 12 group messages for multi-speaker awareness & 14-day SQLite/Telegram timeline
+    # Track rolling last 12 group messages (with Speaker -> ReplyTo thread) & 14-day SQLite/Telegram timeline
+    reply_target = reply_to_user_name if (reply_to_user_name and reply_to_user_id != user_id) else ""
     if user_name:
-        record_recent_group_message(chat_id, user_name, clean_t, bot_id=bot_id)
+        record_recent_group_message(
+            chat_id,
+            user_name,
+            clean_t,
+            bot_id=bot_id,
+            reply_to_user_name=reply_target,
+        )
     if not (abusive_check and abusive_check(clean_t)):
+        tl_text = f"[to {reply_target[:16]}] {clean_t}" if (reply_target and not reply_to_is_bot) else clean_t
         record_timeline_event(
             "group",
             user_id=user_id,
@@ -3178,7 +3223,7 @@ async def record_group_observation(
             role="user",
             sender_name=user_name or "User",
             chat_title=chat_title,
-            text=clean_t,
+            text=tl_text,
             ts=now,
         )
 

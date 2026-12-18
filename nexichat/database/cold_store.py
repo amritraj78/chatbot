@@ -1301,6 +1301,66 @@ def count_cold_timeline() -> Tuple[int, int, int]:
             _maybe_close(conn)
 
 
+def curate_cold_store(
+    reply_valid_fn: Optional[Callable[[str, str, str], bool]] = None,
+    qa_valid_fn: Optional[Callable[[str, str], bool]] = None,
+    *,
+    now_ts: Optional[float] = None,
+) -> Dict[str, int]:
+    """
+    Nightly / periodic SQLite Cold Store self-curation:
+    - Prunes downvoted (score <= -2) or invalid learned replies and Q&A rows.
+    - Expires stale quarantine rows older than 7 days and timeline rows older than 14 days.
+    """
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    tl_cutoff = ref_now - TIMELINE_RETENTION_SEC
+    q_cutoff = ref_now - (7 * 86400)
+    stats = {"replies_removed": 0, "qa_removed": 0, "quarantine_removed": 0, "timeline_removed": 0}
+
+    with _lock:
+        conn = _connect()
+        try:
+            cur_bad = conn.execute(
+                "DELETE FROM cold_replies WHERE source != 'manual' AND score <= -2"
+            )
+            stats["replies_removed"] += int(cur_bad.rowcount or 0)
+
+            if reply_valid_fn is not None:
+                bad_keys: List[Tuple[str, str]] = []
+                for w, c, src in conn.execute("SELECT word, content, source FROM cold_replies").fetchall():
+                    if not reply_valid_fn(str(w or ""), str(c or ""), str(src or "group")):
+                        bad_keys.append((w, c))
+                if bad_keys:
+                    conn.executemany("DELETE FROM cold_replies WHERE word=? AND content=?", bad_keys)
+                    stats["replies_removed"] += len(bad_keys)
+
+            if qa_valid_fn is not None:
+                bad_qa: List[str] = []
+                for qn, qr, ans in conn.execute("SELECT q_norm, q_raw, a FROM cold_qa").fetchall():
+                    if not qa_valid_fn(str(qr or qn or ""), str(ans or "")):
+                        bad_qa.append(qn)
+                if bad_qa:
+                    conn.executemany("DELETE FROM cold_qa WHERE q_norm=?", [(q,) for q in bad_qa])
+                    stats["qa_removed"] += len(bad_qa)
+
+            cur_q = conn.execute("DELETE FROM quarantine_replies WHERE updated_at > 0 AND updated_at < ?", (q_cutoff,))
+            stats["quarantine_removed"] = int(cur_q.rowcount or 0)
+
+            cur_tl = conn.execute("DELETE FROM cold_timeline WHERE ts < ?", (tl_cutoff,))
+            conn.execute("DELETE FROM cold_digests WHERE updated_ts < ?", (tl_cutoff,))
+            stats["timeline_removed"] = int(cur_tl.rowcount or 0)
+
+            conn.commit()
+            return stats
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return stats
+        except Exception:
+            return stats
+        finally:
+            _maybe_close(conn)
+
+
 def clear_cold_store() -> None:
     """Reset cold SQLite tables cleanly."""
     with _lock:

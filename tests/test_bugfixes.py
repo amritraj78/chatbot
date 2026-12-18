@@ -4093,6 +4093,128 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier17_world_no1_pillars(self):
+        """
+        Verify all 6 World No. 1 Upgrades:
+        1. Photo Vision memory (DM saved to DM timeline; Group photo isolated to Group timeline)
+        2. Dry reply topic steering ('hmm'/'kuch nhi' steers back to 14d Digest / topics)
+        3. Complexity-based Zero-Burn model router (light models first on casual, flagship on /ask/deep)
+        4. Bookish/stiff style scrubbing & 2-burst natural unquoted DM rhythm
+        5. Group Speaker (to Target) thread chain & cross-speaker unsolicited cooldown
+        6. Nightly Cold SQLite self-curation (curate_cold_store + purge_low_quality_db_entries)
+        """
+        import time
+        from types import SimpleNamespace
+        import nexichat.database.cold_store as cs
+        import nexichat.database.chatbot as cb
+        import nexichat.core.chat_flow as cf
+        import nexichat.modules.helpers.ai as ai
+
+        uid_a = 6677889900
+        grp_id = -1006655443
+
+        async def run():
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            await cb.clear_dm_history(uid_a)
+            await cb.clear_vivid_user_memory(uid_a)
+
+            # 1. Photo Vision saves into DM timeline when DM, and ONLY Group timeline when Group
+            fake_dm_photo = SimpleNamespace(chat=SimpleNamespace(id=uid_a), caption="sunset view")
+            fake_grp_photo = SimpleNamespace(chat=SimpleNamespace(id=grp_id), caption="bike ride")
+            fake_cli = MagicMock(is_connected=True)
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                 patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"JPGDATA")), \
+                 patch.object(ai, "react_to_image_via_gemini", AsyncMock(return_value="wow pahad mast lag rahe")):
+                p_dm = await ai.generate_photo_vision_reply(fake_cli, fake_dm_photo, "Karan", user_id=uid_a, chat_id=None)
+                p_grp = await ai.generate_photo_vision_reply(fake_cli, fake_grp_photo, "Karan", user_id=uid_a, chat_id=grp_id)
+            self.assertIn("pahad", p_dm)
+            self.assertIn("pahad", p_grp)
+            dm_tl = cs.query_cold_timeline("dm", user_id=uid_a)
+            grp_tl = cs.query_cold_timeline("group", chat_id=grp_id)
+            self.assertTrue(any("sunset view" in r["text"] for r in dm_tl))
+            self.assertFalse(any("bike ride" in r["text"] for r in dm_tl))
+            self.assertTrue(any("bike ride" in r["text"] for r in grp_tl))
+
+            # 2. Dry reply topic steering using 14-day digest/topics
+            dry_ctx = [
+                {"role": "user", "text": "hmm"},
+                {"role": "anshika", "text": "sab mast chal raha"},
+                {"role": "user", "text": "ok"},
+            ]
+            tl_fake = {"digests": [{"keywords": "olympiad,badminton", "highlights": "kal match tha"}], "flashbacks": []}
+            steered_hmm = ai._generate_smart_offline_reply(
+                "hmm", "Karan", dry_ctx, vivid_mem={"topics": ["badminton"]}, timeline_analysis=tl_fake
+            )
+            self.assertIsNotNone(steered_hmm)
+            self.assertIn("olympiad", steered_hmm.lower())
+
+            steered_kuch = ai._generate_smart_offline_reply(
+                "kuch nhi", "Karan", dry_ctx, vivid_mem={"topics": ["cricket"]}, timeline_analysis=tl_fake
+            )
+            self.assertIsNotNone(steered_kuch)
+            self.assertIn("cricket", steered_kuch.lower())
+
+            # 3. Complexity-based Zero-Burn Model Router
+            ai._model_perf.clear()
+            g_models = list(ai.DEFAULT_GROQ_MODELS)
+            simple_g = ai.select_models_for_turn("groq", g_models, prompt="hii kaise ho", is_question=False)
+            complex_g = ai.select_models_for_turn("groq", g_models, prompt="samjhao black hole kya hota hai", is_question=True)
+            self.assertNotIn("120b", simple_g[0])
+            self.assertIn("120b", complex_g[0])
+
+            gem_models = list(ai.DEFAULT_GEMINI_MODELS)
+            simple_gem = ai.select_models_for_turn("gemini", gem_models, prompt="hii", is_question=False)
+            complex_gem = ai.select_models_for_turn("gemini", gem_models, prompt="please explain quantum theory in detail", is_question=True)
+            self.assertIn("flash-lite", simple_gem[0][0])
+            self.assertNotIn("flash-lite", complex_gem[0][0])
+
+            # 4. Bookish/stiff style scrubbing & 2-burst natural unquoted DM rhythm
+            scrubbed = ai.clean_modern_girl_reply("Bas light-hearted mazak tha! Speed se reply kiya.", single_line=True)
+            self.assertNotIn("light-hearted", scrubbed.lower())
+            self.assertNotIn("speed se reply", scrubbed.lower())
+            self.assertNotIn("!", scrubbed)
+            self.assertIn("mazak", scrubbed.lower())
+
+            dummy_msg = SimpleNamespace(chat=SimpleNamespace(id=uid_a), id=10)
+            q_2msg, q_allow = cf._pick_situational_dm_quote(
+                [(11, "tum ai ho kya", dummy_msg), (12, "itna fast kyu bol rahi", dummy_msg)],
+                prev_activity_ts=time.monotonic() - 3.0,
+            )
+            self.assertIsNone(q_2msg)
+            self.assertFalse(q_allow)
+
+            # 5. Group Speaker -> Target thread chain & unsolicited cross-speaker cooldown
+            cb._group_recent_msgs.clear()
+            cb.record_recent_group_message(grp_id, "Ravi", "kal match dekhogi kya", bot_id=9, reply_to_user_name="Neha")
+            grp_txt = cb.get_recent_group_context(grp_id, bot_id=9)
+            self.assertIn("Ravi (to Neha): kal match dekhogi kya", grp_txt)
+
+            cf._last_group_reply_ts.clear()
+            cf._last_group_reply_uid.clear()
+            cf._active_dm_until.clear()
+            with patch.dict(cf.TIMING_CONFIG, {"group_cooldown_s": 0.0, "group_spontaneous_prob": 1.0}):
+                self.assertTrue(cf.should_reply_in_group(9, grp_id, "hello guys", user_id=101))
+                # Within 45s of spontaneous reply to 101, don't unsolicited-jump to user 202
+                self.assertFalse(cf.should_reply_in_group(9, grp_id, "hello everyone", user_id=202))
+                # Direct reply to bot still works immediately
+                self.assertTrue(cf.should_reply_in_group(9, grp_id, "anshika?", is_reply_to_bot=True, user_id=202))
+
+            # 6. Nightly Cold SQLite self-curation
+            cs.upsert_cold_reply("badprompt_xyz", "badprompt_xyz", "garbage downvoted", source="group", priority=1, score=-3)
+            cs.upsert_cold_reply("goodprompt_abc", "goodprompt_abc", "haan bolo kaise ho", source="group", priority=2, score=2)
+            purge_res = await cb.purge_low_quality_db_entries()
+            self.assertGreaterEqual(purge_res.get("cold_replies_removed", 0), 1)
+            self.assertIsNone(cs.lookup_cold_reply("badprompt_xyz", "badprompt_xyz"))
+            self.assertIsNotNone(cs.lookup_cold_reply("goodprompt_abc", "goodprompt_abc"))
+
+            await cb.clear_dm_history(uid_a)
+            await cb.clear_vivid_user_memory(uid_a)
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

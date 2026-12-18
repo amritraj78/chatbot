@@ -73,6 +73,7 @@ from nexichat.database.chatbot import (
     save_ai_life_note,
     get_recent_group_context,
     build_14d_memory_analysis,
+    count_consecutive_dry_turns,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -513,6 +514,43 @@ def rank_models(provider: str, models: List[Any]) -> List[Any]:
         )
     )
     return [pair[1] for pair in indexed]
+
+
+def _is_heavy_model_name(name: str) -> bool:
+    low = (name or "").lower()
+    return ("120b" in low) or ("flash-lite" not in low and ("gemini-3-flash" in low or "gemini-3.8-flash" in low))
+
+
+def select_models_for_turn(
+    provider: str,
+    models: List[Any],
+    *,
+    prompt: str = "",
+    is_question: bool = False,
+    context_len: int = 0,
+) -> List[Any]:
+    """
+    Smart Complexity-Based Zero-Burn Model Router:
+    - Simple short casual chat -> light/fast models first (preserves heavy RPD/TPM quotas 2-3x longer).
+    - Deep/emotional/long or /ask query -> flagship heavy models first, light models as seamless fallback.
+    """
+    low_p = (prompt or "").lower()
+    is_complex = bool(
+        is_question
+        or len(prompt or "") >= 90
+        or context_len >= 12
+        or re.search(r"\b(sad|udaas|breakup|depressed|tension|advice|explain|samjhao|kyu|detail|exam|interview)\b", low_p)
+    )
+    ranked = rank_models(provider, models)
+    light: List[Any] = []
+    heavy: List[Any] = []
+    for item in ranked:
+        mname = str(item[0] if isinstance(item, tuple) else item)
+        if _is_heavy_model_name(mname):
+            heavy.append(item)
+        else:
+            light.append(item)
+    return (heavy + light) if is_complex else (light + heavy)
 
 EMOJI_PATTERN = re.compile(
     r"(?:[\U0001F1E6-\U0001F1FF]{2}|"
@@ -1248,6 +1286,7 @@ def _generate_smart_offline_reply(
     exclude_replies: Optional[List[str]] = None,
     *,
     vivid_mem: Optional[Dict[str, Any]] = None,
+    timeline_analysis: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
     Context-, memory-, time-, and anti-repeat-aware offline Hinglish conversational brain
@@ -1386,15 +1425,49 @@ def _generate_smart_offline_reply(
                     ],
                     exclude_replies,
                 )
+            # Smart Topic Steering on dry fillers ('hmm', 'ok', 'acha') using 14-day digest/topics
+            dry_streak = count_consecutive_dry_turns(user_context)
+            steer_kw = ""
+            if timeline_analysis:
+                for dig in (timeline_analysis.get("digests") or []):
+                    kws = [k.strip() for k in str(dig.get("keywords") or "").split(",") if len(k.strip()) >= 4]
+                    if kws:
+                        steer_kw = kws[0]
+                        break
+            if not steer_kw and mem_topics:
+                steer_kw = str(mem_topics[0])
+            if (dry_streak >= 2 or len(words) <= 2) and steer_kw and steer_kw != "general":
+                return _pick_unseen_candidate(
+                    [
+                        f"itna shant kyu ho aaj || wo {steer_kw} wali baat ka kya update hai",
+                        f"waise ap {steer_kw} ke baare me baat kar rahe the na pehle kya hua uska",
+                    ],
+                    exclude_replies,
+                )
             return _pick_unseen_candidate(
                 [
                     "aur batao aajkal kya chal raha hai life me",
                     "hmm aur sab ghar pe badhiya na",
-                    "acha apka din kaisa gaya aaj",
+                    "acha aaj din kaisa gaya apka",
                 ],
                 exclude_replies,
             )
         if cleaned_text.strip().lower() in ("kuch nhi", "kuch nahi", "nothing", "nthng"):
+            steer_topic = mem_topics[0] if mem_topics else ""
+            if timeline_analysis and not steer_topic:
+                for dig in (timeline_analysis.get("digests") or []):
+                    kws = [k.strip() for k in str(dig.get("keywords") or "").split(",") if len(k.strip()) >= 4]
+                    if kws:
+                        steer_topic = kws[0]
+                        break
+            if steer_topic:
+                return _pick_unseen_candidate(
+                    [
+                        f"kuch nhi toh wo {steer_topic} wali baat batao na kya hua aage",
+                        f"bore mat ho yrr {steer_topic} ka kya scene chal raha aajkal",
+                    ],
+                    exclude_replies,
+                )
             return _pick_unseen_candidate(
                 [
                     "kuch nhi toh thoda music sun lo ya mere se baat karo",
@@ -2045,9 +2118,21 @@ def clean_modern_girl_reply(
         t = re.sub(r"\btu bata na\b", "tum batao na", t, flags=re.IGNORECASE)
         t = re.sub(r"\btu sunao\b", "tum sunao", t, flags=re.IGNORECASE)
 
-    # Strip formal greetings / AI prefixes
+    # Strip formal / bookish AI phrases into natural everyday girl Hinglish
     t = re.sub(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", r"\1 ", t, flags=re.IGNORECASE)
-    t = re.sub(r"\bkahiye\s+", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bkahiye\b\s*", "", t, flags=re.IGNORECASE)
+    if single_line:
+        for pat, rep_str in (
+            (r"\blight[- ]hearted\b", "mazak"),
+            (r"\bspeed se reply\b", "phone hath me tha"),
+            (r"\bsamajh sakti h[ou]n?\b", "samajh rahi hu"),
+            (r"\ba?apka din kaisa\b", "din kaisa gaya"),
+            (r"\bbatayein\b", "batao"),
+            (r"\bkariye\b", "karo"),
+            (r"\baaiye\b", "aao"),
+            (r"\bshukriya\b", "thank you"),
+        ):
+            t = re.sub(pat, rep_str, t, flags=re.IGNORECASE)
 
     _allowed_one_word = {
         "kyu", "kyu?", "kyun", "kyun?", "sachi", "sachi?", "acha", "acha?",
@@ -2081,7 +2166,7 @@ def clean_modern_girl_reply(
             t = _truncate_preserving_paragraphs(t, max_words)
 
     def _strip_casual_punct(chunk: str) -> str:
-        c = re.sub(r"\s*!+(?=\s|$)", "", chunk).strip()
+        c = re.sub(r"[!।]+", "", chunk).strip()
         c = re.sub(r"\.+(?!\d)(?=\s|$)", "", c).strip()
         c = re.sub(r",+(?=$)", "", c).strip()
         return re.sub(r"\s{2,}", " ", c).strip()
@@ -2188,7 +2273,7 @@ async def query_groq_api(
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        for model in rank_models("groq", models):
+        for model in select_models_for_turn("groq", models, prompt=prompt, is_question=is_question_mode, context_len=len(context_history or [])):
             if is_model_dead("groq", model) or is_key_model_cooling_down(api_key, model):
                 continue
             payload = {
@@ -2331,7 +2416,7 @@ async def query_gemini_api(
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
         }
-        for model, use_think_zero in rank_models("gemini", gemini_models):
+        for model, use_think_zero in select_models_for_turn("gemini", gemini_models, prompt=prompt, is_question=is_question_mode, context_len=len(context_history or [])):
             if is_model_dead("gemini", model) or is_key_model_cooling_down(api_key, model):
                 continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -2747,6 +2832,20 @@ async def generate_photo_vision_reply(
 ) -> str:
     """Look at a sent photo via Gemini Vision (with or without caption) and react naturally."""
     caption = (getattr(message, "caption", None) or "").strip()
+
+    async def _log_photo_turn(user_tag: str, bot_rep: str, include_vivid: bool = False) -> None:
+        if not user_id:
+            return
+        is_grp_photo = bool(chat_id and chat_id != user_id)
+        if not is_grp_photo:
+            await save_dm_message(user_id, "user", user_tag, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+            await save_dm_message(user_id, "anshika", bot_rep, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+            if include_vivid:
+                await update_vivid_user_memory(user_id, "user", f"photo: {caption or bot_rep[:60]}", user_name=user_name, bot_id=bot_id)
+                await update_vivid_user_memory(user_id, "anshika", bot_rep, bot_id=bot_id)
+        else:
+            await save_group_interaction_memory(user_id, user_tag, bot_rep, user_name=user_name, chat_id=chat_id, bot_id=bot_id)
+
     try:
         if await get_chatbot_mode() != "database":
             img_bytes = await _download_media_bytes_in_memory(client, message, max_bytes=3_500_000)
@@ -2762,12 +2861,8 @@ async def generate_photo_vision_reply(
                     allow_casual_tum=(rel_s == "close_bestie"),
                 )
                 if vision_reply:
-                    if user_id:
-                        tag = f"[Photo sent{(': ' + caption) if caption else ''} | visual note: {vision_reply[:70]}]"
-                        await save_dm_message(user_id, "user", tag, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
-                        await save_dm_message(user_id, "anshika", vision_reply, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
-                        await update_vivid_user_memory(user_id, "user", f"photo: {caption or vision_reply[:60]}", user_name=user_name, bot_id=bot_id)
-                        await update_vivid_user_memory(user_id, "anshika", vision_reply, bot_id=bot_id)
+                    tag = f"[Photo shared{(': ' + caption) if caption else ''} | visual note: {vision_reply[:70]}]"
+                    await _log_photo_turn(tag, vision_reply, include_vivid=True)
                     return vision_reply
     except Exception as e:
         logger.debug(f"Photo vision reply notice: {redact_secrets(e)}")
@@ -2782,7 +2877,12 @@ async def generate_photo_vision_reply(
             bot_id=bot_id,
             chat_id=chat_id,
         )
-    return get_photo_reply()
+    fallback_p = get_photo_reply()
+    try:
+        await _log_photo_turn("[Photo shared]", fallback_p, include_vivid=False)
+    except Exception:
+        pass
+    return fallback_p
 
 
 _VOICE_REQ_RE = re.compile(
@@ -3431,6 +3531,11 @@ async def generate_conversational_response(
             f"casually say in short Hinglish text that you can't send voice notes right now and prefer texting.]"
         ).strip()
     user_context = await get_dm_history(user_id, limit=24, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
+    if not is_question_mode and count_consecutive_dry_turns(user_context) >= 2:
+        vivid_context = (
+            f"{vivid_context}\n[Dry Chat Steering: User gave short dry replies twice — naturally pivot by bringing back "
+            f"an old topic/interest from their 14-Day Digest instead of asking generic 'aur batao'!]"
+        ).strip()
     has_active_chat = bool(user_context)
     recent_bot_replies = [
         str(t.get("text") or "").strip()
@@ -3540,6 +3645,27 @@ async def generate_conversational_response(
             except Exception:
                 pass
 
+    _req_tl_holder: List[Optional[Dict[str, Any]]] = [None]
+
+    async def _get_req_timeline(hydrate: bool = True) -> Optional[Dict[str, Any]]:
+        if _req_tl_holder[0] is not None:
+            return _req_tl_holder[0]
+        if not (user_id or chat_id):
+            return None
+        try:
+            _req_tl_holder[0] = await build_14d_memory_analysis(
+                user_id=user_id or 0,
+                current_query=cleaned,
+                chat_id=chat_id,
+                include_dm_secrets=not is_group_turn,
+                bot_id=bot_id,
+                client=client,
+                hydrate_if_empty=hydrate,
+            )
+        except Exception:
+            _req_tl_holder[0] = None
+        return _req_tl_holder[0]
+
     async def _resolve_db_and_14d_recall() -> Optional[str]:
         """Shared DB + Telegram Channel 14-day timeline recall pipeline for Database mode and Auto fallback."""
         await track_db_fallback_call()
@@ -3558,20 +3684,7 @@ async def generate_conversational_response(
             cleaned,
         ))
 
-        tl_analysis: Optional[Dict[str, Any]] = None
-        if user_id or chat_id:
-            try:
-                tl_analysis = await build_14d_memory_analysis(
-                    user_id=user_id or 0,
-                    current_query=cleaned,
-                    chat_id=chat_id,
-                    include_dm_secrets=not is_group_turn,
-                    bot_id=bot_id,
-                    client=client,
-                    hydrate_if_empty=True,
-                )
-            except Exception:
-                tl_analysis = None
+        tl_analysis = await _get_req_timeline(hydrate=True)
 
         if is_explicit_past_q and tl_analysis:
             fb_explicit = _generate_14d_flashback_reply(
@@ -3632,7 +3745,8 @@ async def generate_conversational_response(
             return await _finalize(db_hit)
 
         smart_offline = _generate_smart_offline_reply(
-            cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+            cleaned, user_name, user_context, recent_bot_replies,
+            vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
         )
         if smart_offline:
             return await _finalize(smart_offline)
@@ -3765,7 +3879,8 @@ async def generate_conversational_response(
 
     # 8. Context- & anti-repeat-aware Offline Natural Hinglish Brain + Core Knowledge Base
     smart_offline = _generate_smart_offline_reply(
-        cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+        cleaned, user_name, user_context, recent_bot_replies,
+        vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
     )
     if smart_offline:
         return await _finalize(smart_offline)

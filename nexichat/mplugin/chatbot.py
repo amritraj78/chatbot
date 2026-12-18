@@ -741,7 +741,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if not is_private:
         replied_msg = getattr(message, "reply_to_message", None)
         replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
-        if raw_text.strip() and not is_userbot:
+        if raw_text.strip():
             track_task(
                 record_group_observation(
                     chat_id,
@@ -756,7 +756,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     reply_to_is_bot=bool(getattr(replied_u, "is_bot", False)),
                     reply_to_text=get_msg_text(replied_msg) if replied_msg else "",
                     client=client,
-                    allow_learn=True,
+                    allow_learn=(not is_userbot),
                     abusive_check=is_abusive,
                     is_owner_sender=await is_owner(bot_id, user_id),
                 ),
@@ -774,6 +774,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             is_reply_to_bot=is_reply_to_bot,
             is_mentioned=is_mentioned,
             bot_name=bot_first_name,
+            user_id=user_id,
         ):
             if raw_text:
                 track_task(maybe_react_group_silent(client, message, raw_text, bot_id=bot_id), name="clone_grp_silent_react")

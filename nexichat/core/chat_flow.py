@@ -69,6 +69,7 @@ TIMING_CONFIG: Dict[str, float] = {
 _active_dm_until: Dict[Any, float] = {}
 _last_chat_activity: Dict[Tuple[Any, Any], float] = {}
 _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
+_last_group_reply_uid: Dict[Tuple[Any, Any], Tuple[int, float]] = {}
 _last_group_name_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
@@ -264,13 +265,14 @@ def should_reply_in_group(
     is_reply_to_bot: bool = False,
     is_mentioned: bool = False,
     bot_name: str = "anshika",
+    user_id: int = 0,
 ) -> bool:
     """
     Decide if Anshika should reply to a group message:
     - If busy talking in a Private DM (Single-Human Focus), NEVER jump into groups.
     - If the group is in heated/fight silent shield, stay quiet unless directly @mentioned or replied to.
     - If DM is idle and message quotes Anshika, @mentions her, or calls her name, reply.
-    - Otherwise only chime in occasionally (~18%) respecting per-group 60s cooldown.
+    - Otherwise avoid unsolicited cross-speaker jumping (<45s) and respect per-group 60s cooldown (~18%).
     """
     bscope = bot_id or 0
     if is_dm_busy(bscope):
@@ -284,6 +286,8 @@ def should_reply_in_group(
     gkey = (bscope, chat_id)
     if is_reply_to_bot or is_mentioned:
         _last_group_reply_ts[gkey] = now
+        if user_id:
+            _last_group_reply_uid[gkey] = (int(user_id), now)
         return True
     if called_by_name:
         name_cd = float(TIMING_CONFIG.get("group_name_cooldown_s", 12.0))
@@ -291,13 +295,21 @@ def should_reply_in_group(
             return False
         _last_group_name_reply_ts[gkey] = now
         _last_group_reply_ts[gkey] = now
+        if user_id:
+            _last_group_reply_uid[gkey] = (int(user_id), now)
         return True
     cooldown = float(TIMING_CONFIG.get("group_cooldown_s", 60.0))
     if (now - _last_group_reply_ts.get(gkey, 0.0)) < cooldown:
         return False
+    if user_id:
+        prev_uid, prev_ts = _last_group_reply_uid.get(gkey, (0, 0.0))
+        if prev_uid and int(user_id) != prev_uid and (now - prev_ts) < 45.0:
+            return False
     prob = float(TIMING_CONFIG.get("group_spontaneous_prob", 0.18))
     if prob > 0.0 and random.random() <= prob:
         _last_group_reply_ts[gkey] = now
+        if user_id:
+            _last_group_reply_uid[gkey] = (int(user_id), now)
         return True
     return False
 
@@ -569,12 +581,16 @@ def _pick_situational_dm_quote(
         q_mark_cnt = sum(1 for _, txt, _ in items if "?" in txt)
         if q_mark_cnt >= 2 and q_items:
             return (q_items[0][0], False)
-        if q_items:
-            return (q_items[0][0], True)
         if len(items) >= 3:
+            if q_items:
+                return (q_items[0][0], True)
             for mid, txt, _ in items:
                 if isinstance(mid, int) and mid > 0 and len(txt.split()) >= 2:
                     return (mid, True)
+        # For a 2-message burst of one connected thought, avoid quoting unless explicitly recalling a past topic
+        for mid, txt, _ in items:
+            if isinstance(mid, int) and mid > 0 and re.search(r"\b(wo\s+kal|uss\s+din|pehle\s+jo|yaad\s+hai|remember\s+when)\b", txt.lower()):
+                return (mid, True)
         return (None, False)
 
     mid, single_txt, latest_msg = items[0]
@@ -1448,6 +1464,21 @@ async def handle_incoming_media_message(
 
         async def _handle_sticker():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
+            try:
+                from nexichat.database.chatbot import record_timeline_event
+                if user_id:
+                    record_timeline_event(
+                        "dm" if is_private else "group",
+                        user_id=user_id,
+                        chat_id=0 if is_private else chat_id,
+                        bot_id=db_bot_id,
+                        role="user",
+                        sender_name=user_name,
+                        chat_title=getattr(getattr(message, "chat", None), "title", "") or "",
+                        text=f"[Sticker sent ({stk_mood})]",
+                    )
+            except Exception:
+                pass
             if reply_stk:
                 try:
                     await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)

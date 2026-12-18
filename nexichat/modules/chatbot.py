@@ -792,6 +792,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             is_reply_to_bot=is_reply_to_bot,
             is_mentioned=is_mentioned,
             bot_name=bot_first_name,
+            user_id=user_id,
         ):
             if raw_text:
                 track_task(maybe_react_group_silent(client, message, raw_text, bot_id=bot_id), name="grp_silent_react")
