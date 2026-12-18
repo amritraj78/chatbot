@@ -991,8 +991,10 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertTrue(uploaded_docs)
                 self.assertNotIn(uid, cb._dm_history_cache)
 
-                # Even with Mongo dm_history_db empty, get_dm_history recalls directly from Telegram DB msg_ids!
+                # Even with local Mongo + SQLite cold stores empty, get_dm_history recalls directly from Telegram DB msg_ids!
+                import nexichat.database.cold_store as cs
                 cb.dm_history_db._data.clear()
+                cs.clear_user_cold_timeline(uid)
                 recalled = await cb.get_dm_history(uid, limit=10, client=mock_bot)
                 self.assertEqual(len(recalled), 2)
                 self.assertIn("Vikram", recalled[0]["text"])
@@ -3865,6 +3867,229 @@ class TestBugfixRegressions(unittest.TestCase):
 
             await cb.clear_dm_history(uid_s)
             await cb.clear_vivid_user_memory(uid_s)
+
+        self.loop.run_until_complete(run())
+
+    def test_tier16_14day_telegram_timeline_and_privacy(self):
+        """
+        Verify 2-Week (14-Day) Telegram-Channel-First Timeline & Cons->Pros Solutions:
+        - 14d SQLite WAL timeline stores DM + Group turns, rejects >14d expired rows, dedups spam, builds daily digests
+        - Lossless #DM_CHAT segment rotation (15+ turns preserved across multiple posts instead of [-12:] truncation)
+        - Gzipped #TIMELINE_BUCKET_0..9 upload, content-hash dedup, old-doc auto-cleanup, and cold restore on wipe
+        - Offline / 'database' mode recalls 7-13 day old chats directly from Telegram Cloud Channel
+        - Strict privacy isolation: group replies NEVER see private DM memories; /forget wipes DM 14d timeline
+        - FloodWait circuit-breaker protects bot against Telegram rate limits
+        """
+        import time
+        import gzip
+        from types import SimpleNamespace
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai
+
+        uid = 5566778899
+        grp_id = -1009988776
+        channel_store = {}
+        next_mid = [1000]
+        deleted_ids = []
+        pinned_mid = [0]
+        doc_send_calls = [0]
+
+        def _alloc_mid():
+            next_mid[0] += 1
+            return next_mid[0]
+
+        async def fake_send_message(chat_id, text, **kwargs):
+            mid = _alloc_mid()
+            msg = MagicMock(id=mid, text=text, caption=None, document=None)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_message(chat_id, message_id, text, **kwargs):
+            old = channel_store.get(message_id)
+            if old:
+                old.text = text
+                return old
+            return await fake_send_message(chat_id, text)
+
+        async def fake_send_document(chat_id, document=None, caption=None, **kwargs):
+            doc_send_calls[0] += 1
+            mid = _alloc_mid()
+            raw = document.getvalue() if hasattr(document, "getvalue") else bytes(document or b"")
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(file_name=getattr(document, "name", "doc.gz")), _bytes=raw)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_download_media(msg, in_memory=True, **kwargs):
+            return getattr(msg, "_bytes", b"")
+
+        async def fake_get_messages(chat_id, message_ids=None, pinned=False, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0]) if pinned_mid[0] else None
+            ids = message_ids if isinstance(message_ids, list) else [message_ids]
+            return [channel_store[i] for i in ids if i in channel_store]
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = message_id
+
+        async def fake_delete_messages(chat_id, message_ids, **kwargs):
+            ids = message_ids if isinstance(message_ids, list) else [message_ids]
+            for i in ids:
+                deleted_ids.append(i)
+                channel_store.pop(i, None)
+
+        bot_cli = MagicMock(is_connected=True, me=SimpleNamespace(id=777000, username="AnshikaBot", first_name="Anshika", is_bot=True))
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_message)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_message)
+        bot_cli.send_document = AsyncMock(side_effect=fake_send_document)
+        bot_cli.download_media = AsyncMock(side_effect=fake_download_media)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_messages)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.delete_messages = AsyncMock(side_effect=fake_delete_messages)
+
+        async def run():
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            cb._dm_tg_refs.pop(uid, None)
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._USER_DM_EDIT_STATE.clear()
+            tg_db._DIRTY_TL_BUCKETS.clear()
+            tg_db._LAST_TL_BUCKET_STATE.clear()
+            tg_db._TL_RECALL_COOLDOWN.clear()
+            tg_db._TG_FLOODWAIT_UNTIL = 0.0
+
+            now_t = time.time()
+            with patch("nexichat.nexichat", bot_cli), \
+                 patch.object(tg_db, "get_db_chats", return_value=["-100999888"]):
+                # 1. Retention boundary: >14d expired ignored, 13d & 7d & today stored cleanly
+                self.assertFalse(cs.append_cold_timeline_turn(
+                    "dm", user_id=uid, role="user", sender_name="Kabir",
+                    text="ye 15 din purani expired baat hai", ts=now_t - 15 * 86400,
+                ))
+                cb.record_timeline_event(
+                    "dm", user_id=uid, role="user", sender_name="Kabir",
+                    text="mera physics olympiad exam aane wala hai", ts=now_t - 13 * 86400,
+                )
+                cb.record_timeline_event(
+                    "dm", user_id=uid, role="user", sender_name="Kabir",
+                    text="mera secret hostel locker code 9981 hai kisi ko mat batana", ts=now_t - 5 * 86400,
+                )
+                # Duplicate spam within 45s is ignored
+                cb.record_timeline_event(
+                    "dm", user_id=uid, role="user", sender_name="Kabir",
+                    text="mera secret hostel locker code 9981 hai kisi ko mat batana", ts=now_t - 5 * 86400 + 10,
+                )
+                # Group observation 6 days ago
+                cb.record_timeline_event(
+                    "group", user_id=uid, chat_id=grp_id, role="user", sender_name="Kabir",
+                    chat_title="Gaming Squad", text="sunday bgmi tournament squad banani hai", ts=now_t - 6 * 86400,
+                )
+                dm_cnt, grp_cnt, dig_cnt = cs.count_cold_timeline()
+                self.assertEqual(dm_cnt, 2)
+                self.assertEqual(grp_cnt, 1)
+                self.assertGreaterEqual(dig_cnt, 3)
+
+                # 2. Lossless #DM_CHAT segment rotation (15 turns -> multiple sealed posts, zero turns truncated)
+                turns_15 = [
+                    {"role": ("user" if i % 2 == 0 else "anshika"), "text": f"dm turn number {i} cricket match talk"}
+                    for i in range(15)
+                ]
+                await tg_db.log_dm_chat_to_telegram(bot_cli, uid, "Kabir", turns_15)
+                dm_posts = [m for m in channel_store.values() if m.text and "#DM_CHAT" in m.text]
+                self.assertEqual(len(dm_posts), 2)
+                joined_dm = "\n".join(m.text for m in dm_posts)
+                self.assertIn("dm turn number 0", joined_dm)
+                self.assertIn("dm turn number 14", joined_dm)
+
+                # 3. Upload 14-day gzipped #TIMELINE_BUCKET + content-hash skip + old-doc pruning
+                b_dm = cs.timeline_bucket_id("dm", user_id=uid)
+                b_grp = cs.timeline_bucket_id("group", chat_id=grp_id)
+                res_up1 = await tg_db.save_timeline_buckets_to_telegram(bot_cli)
+                self.assertIn(str(b_dm), res_up1)
+                self.assertIn(str(b_grp), res_up1)
+                first_mid_dm = res_up1[str(b_dm)]
+                sends_after_first = doc_send_calls[0]
+
+                # Second call without changes -> hash matches -> zero duplicate uploads!
+                res_up2 = await tg_db.save_timeline_buckets_to_telegram(bot_cli, bucket_ids=[b_dm, b_grp])
+                self.assertEqual(doc_send_calls[0], sends_after_first)
+                self.assertEqual(res_up2[str(b_dm)], first_mid_dm)
+
+                # Add one more turn -> new bucket upload -> old doc auto-deleted!
+                cb.record_timeline_event(
+                    "dm", user_id=uid, role="user", sender_name="Kabir",
+                    text="kal manali trip ka plan bana rahe", ts=now_t - 3600,
+                )
+                res_up3 = await tg_db.save_timeline_buckets_to_telegram(bot_cli)
+                self.assertGreater(res_up3[str(b_dm)], first_mid_dm)
+                self.assertIn(first_mid_dm, deleted_ids)
+
+                # Verify gzip payload is actually compact compressed JSON
+                doc_msg = channel_store[res_up3[str(b_dm)]]
+                decompressed = gzip.decompress(doc_msg._bytes).decode("utf-8")
+                self.assertIn("physics olympiad", decompressed)
+                self.assertIn("manali trip", decompressed)
+
+                # 4. Simulate TOTAL RAM + SQLite + MongoDB WIPE -> Restore & Offline recall directly from Telegram Channel!
+                cb._dm_history_cache.clear()
+                cb._user_vivid_memory.clear()
+                cb._group_recent_msgs.clear()
+                cb.dm_history_db._data.clear()
+                cs.clear_cold_store()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._TL_RECALL_COOLDOWN.clear()
+
+                restore_res = await tg_db.restore_from_telegram_master_index(bot_cli)
+                self.assertTrue(restore_res["index_found"])
+                self.assertGreaterEqual(restore_res["tl_turns"], 3)
+
+                # Also verify on-demand cold recall if SQLite wiped AFTER startup
+                cs.clear_cold_store()
+                tg_db._TL_RECALL_COOLDOWN.clear()
+                with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    db_reply = await ai.generate_conversational_response(
+                        "last week physics olympiad ke baare me kya baat hui thi",
+                        "Kabir",
+                        user_id=uid,
+                        client=bot_cli,
+                    )
+                self.assertIn("physics olympiad", db_reply.lower())
+
+                # 5. Strict privacy isolation: Group reply NEVER sees DM secret '9981' or 'hostel locker'!
+                grp_analysis = await cb.build_14d_memory_analysis(
+                    user_id=uid,
+                    current_query="secret hostel code tournament",
+                    chat_id=grp_id,
+                    include_dm_secrets=False,
+                    client=bot_cli,
+                )
+                grp_blob = f"{grp_analysis.get('digest_line', '')} {grp_analysis.get('flashback_line', '')}".lower()
+                self.assertIn("tournament", grp_blob)
+                self.assertNotIn("9981", grp_blob)
+                self.assertNotIn("hostel", grp_blob)
+
+                # DM context DOES remember group Gaming Squad continuity cleanly
+                dm_ctx = await cb.format_vivid_user_context(
+                    uid, "Kabir", include_dm_secrets=True, current_query="bgmi tournament", client=bot_cli
+                )
+                self.assertIn("gaming squad", dm_ctx.lower())
+
+                # 6. FloodWait circuit-breaker + /forget DM timeline wipe
+                tg_db._note_telegram_floodwait(RuntimeError("FLOOD_WAIT_12"))
+                self.assertTrue(tg_db.is_telegram_channel_cooling_down())
+                tg_db._TG_FLOODWAIT_UNTIL = 0.0
+
+                await cb.clear_dm_history(uid)
+                self.assertEqual(cs.query_cold_timeline("dm", user_id=uid), [])
+                self.assertEqual(len(cs.query_cold_timeline("group", chat_id=grp_id)), 1)
+
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
 
         self.loop.run_until_complete(run())
 

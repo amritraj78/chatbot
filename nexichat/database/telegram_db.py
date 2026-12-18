@@ -29,11 +29,12 @@ import io
 import gzip
 import json
 import time
+import hashlib
 import inspect
 import logging
 import asyncio
 from datetime import datetime
-from typing import Optional, List, Any, Dict, Tuple
+from typing import Optional, List, Any, Dict, Tuple, Set
 from pyrogram import Client
 from pyrogram.errors import FloodWait
 from pyrogram.types import User, Chat
@@ -90,6 +91,32 @@ def get_db_chats() -> List[str]:
     return clean_targets
 
 
+_TG_FLOODWAIT_UNTIL: float = 0.0
+
+
+def is_telegram_channel_cooling_down() -> bool:
+    """True when Telegram returned a recent FloodWait on DB channel operations."""
+    return time.time() < _TG_FLOODWAIT_UNTIL
+
+
+def _note_telegram_floodwait(err: Exception) -> bool:
+    """Record a global FloodWait circuit-breaker so Telegram channel reads/writes never trigger bans."""
+    global _TG_FLOODWAIT_UNTIL
+    wait_s = getattr(err, "value", None)
+    if wait_s is None:
+        m = re.search(r"FLOOD_WAIT[_\s]*(\d+)", str(err or ""), re.IGNORECASE)
+        if m:
+            wait_s = int(m.group(1))
+    if wait_s is None:
+        return False
+    try:
+        cd = min(max(int(wait_s) + 2, 3), 180)
+        _TG_FLOODWAIT_UNTIL = max(_TG_FLOODWAIT_UNTIL, time.time() + cd)
+        return True
+    except Exception:
+        return False
+
+
 async def _dispatch_to_chat_ref(
     client: Client,
     chat_target: Any,
@@ -119,6 +146,7 @@ async def _dispatch_to_chat_ref(
                 sent_id = mid
             delivered = True
     except FloodWait as fw:
+        _note_telegram_floodwait(fw)
         wait_s = int(getattr(fw, "value", 1))
         if wait_s <= 10:
             await asyncio.sleep(wait_s + 1)
@@ -131,6 +159,7 @@ async def _dispatch_to_chat_ref(
                 pass
         return None
     except Exception as e:
+        _note_telegram_floodwait(e)
         logger.debug(f"Dispatch error with client to {chat_target}: {e}")
         return None
     return (chat_target, sent_id) if delivered else None
@@ -223,7 +252,7 @@ async def fetch_telegram_messages_by_ids(
     Works for BOTH Bot accounts and Userbots (up to 200 messages per RPC call).
     """
     clean_ids = [int(mid) for mid in msg_ids if isinstance(mid, int) and mid > 0]
-    if not clean_ids or not chat_target:
+    if not clean_ids or not chat_target or is_telegram_channel_cooling_down():
         return []
 
     from nexichat import nexichat as main_app
@@ -247,7 +276,12 @@ async def fetch_telegram_messages_by_ids(
                     fetched.append(res)
             if fetched:
                 return fetched
+        except FloodWait as fw:
+            _note_telegram_floodwait(fw)
+            return []
         except Exception as e:
+            if _note_telegram_floodwait(e):
+                return []
             logger.debug(f"get_messages from Telegram DB {target_peer} failed: {e}")
     return []
 
@@ -367,11 +401,12 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
 def format_master_index_block(index_data: Dict[str, Any]) -> str:
     """Render compact #MASTER_INDEX catalog safely under Telegram's 4096-char cap."""
     compact = {
-        "v": 4,
+        "v": 5,
         "snap": index_data.get("snap") or {},
         "snap_hist": (index_data.get("snap_hist") or [])[-2:],
         "shards": index_data.get("shards") or {},
         "buckets": index_data.get("buckets") or {},
+        "tl": index_data.get("tl") or {},
         "stk": index_data.get("stk") or {},
         "grp": index_data.get("grp") or {},
         "users": dict(sorted(
@@ -398,12 +433,14 @@ def get_master_index_summary() -> Dict[str, Any]:
     snap = _MASTER_INDEX_CACHE.get("snap") or {}
     shards = _MASTER_INDEX_CACHE.get("shards") or {}
     buckets = _MASTER_INDEX_CACHE.get("buckets") or {}
+    tl_buckets = _MASTER_INDEX_CACHE.get("tl") or {}
     users = _MASTER_INDEX_CACHE.get("users") or {}
     return {
         "index_msg_id": int(_MASTER_INDEX_LOC[1] or 0),
         "snap_msg_id": int(snap.get("msg_id") or 0),
         "shards_count": len(shards),
         "buckets_count": len(buckets),
+        "tl_buckets_count": len(tl_buckets),
         "users_count": len(users),
     }
 
@@ -419,7 +456,7 @@ def record_user_pointer_in_index(user_id: int, chat_target: Any, msg_id: int) ->
     mids = [int(x) for x in cur.get("msg_ids", []) if isinstance(x, int)]
     if msg_id not in mids:
         mids.append(msg_id)
-    users[key] = {"peer": str(chat_target), "msg_ids": mids[-4:], "ts": int(time.time())}
+    users[key] = {"peer": str(chat_target), "msg_ids": mids[-12:], "ts": int(time.time())}
     _MASTER_INDEX_DIRTY = True
 
 
@@ -539,13 +576,14 @@ async def upsert_master_index(
     snapshot_ref: Optional[Dict[str, Any]] = None,
     shard_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    timeline_bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     sticker_vault_ref: Optional[Dict[str, Any]] = None,
     group_vault_ref: Optional[Dict[str, Any]] = None,
     user_ref: Optional[Tuple[int, Any, int]] = None,
 ) -> Optional[Tuple[Any, int]]:
     """
     Create or edit-in-place the single Pinned #MASTER_INDEX catalog message in Telegram DB
-    so bots can locate snapshots (auto-pruning older than 2), topic shards, 10 user buckets, sticker/group vaults, and user transcripts directly.
+    so bots can locate snapshots, topic shards, 10 user buckets, 10 14-day timeline buckets, sticker/group vaults, and user transcripts directly.
     """
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
     if not _MASTER_INDEX_CACHE:
@@ -555,11 +593,12 @@ async def upsert_master_index(
             pass
 
     idx = {
-        "v": 4,
+        "v": 5,
         "snap": dict(_MASTER_INDEX_CACHE.get("snap") or {}),
         "snap_hist": list(_MASTER_INDEX_CACHE.get("snap_hist") or []),
         "shards": dict(_MASTER_INDEX_CACHE.get("shards") or {}),
         "buckets": dict(_MASTER_INDEX_CACHE.get("buckets") or {}),
+        "tl": dict(_MASTER_INDEX_CACHE.get("tl") or {}),
         "stk": dict(_MASTER_INDEX_CACHE.get("stk") or {}),
         "grp": dict(_MASTER_INDEX_CACHE.get("grp") or {}),
         "users": dict(_MASTER_INDEX_CACHE.get("users") or {}),
@@ -592,6 +631,14 @@ async def upsert_master_index(
             if old_mid > 0 and new_mid > 0 and old_mid != new_mid:
                 obsolete_msgs.setdefault(str(old_b.get("peer") or bref.get("peer") or ""), []).append(old_mid)
         idx["buckets"].update(bucket_refs)
+    if timeline_bucket_refs:
+        for bk, tref in timeline_bucket_refs.items():
+            old_t = idx["tl"].get(bk) or {}
+            old_mid = int(old_t.get("msg_id") or 0)
+            new_mid = int((tref or {}).get("msg_id") or 0)
+            if old_mid > 0 and new_mid > 0 and old_mid != new_mid:
+                obsolete_msgs.setdefault(str(old_t.get("peer") or tref.get("peer") or ""), []).append(old_mid)
+        idx["tl"].update(timeline_bucket_refs)
     if sticker_vault_ref:
         idx["stk"] = sticker_vault_ref
     if group_vault_ref:
@@ -604,7 +651,7 @@ async def upsert_master_index(
             mids = [int(x) for x in cur.get("msg_ids", []) if isinstance(x, int)]
             if u_mid not in mids:
                 mids.append(u_mid)
-            idx["users"][key] = {"peer": str(u_peer), "msg_ids": mids[-4:], "ts": int(time.time())}
+            idx["users"][key] = {"peer": str(u_peer), "msg_ids": mids[-12:], "ts": int(time.time())}
 
     text = format_master_index_block(idx)
     peer, existing_mid = _MASTER_INDEX_LOC
@@ -803,7 +850,7 @@ def _resolve_user_dm_ref(
         if isinstance(k, tuple) and len(k) == 2 and k[1] == uid_int:
             _collect(v)
     _collect(idx_users.get(str(uid_int)))
-    return (mids[-4:], peer_out if mids else "")
+    return (mids[-24:], peer_out if mids else "")
 
 
 async def _read_bucket_map_from_msg(
@@ -1516,10 +1563,208 @@ async def restore_from_telegram_master_index(client: Optional[Client] = None) ->
         snap_res["cold_hydrated"] = await hydrate_cold_store_from_telegram_shards(client)
     except Exception:
         snap_res["cold_hydrated"] = 0
+    try:
+        tl_res = await restore_14d_timeline_from_telegram(client)
+        snap_res["tl_buckets"] = tl_res.get("buckets", 0)
+        snap_res["tl_turns"] = tl_res.get("turns", 0)
+    except Exception:
+        snap_res["tl_buckets"] = 0
+        snap_res["tl_turns"] = 0
     snap_res["index_found"] = True
     snap_res["indexed_users"] = len(idx.get("users") or {})
     snap_res["indexed_shards"] = len(idx.get("shards") or {})
     return snap_res
+
+
+_DIRTY_TL_BUCKETS: Set[int] = set()
+_LAST_TL_BUCKET_STATE: Dict[str, Tuple[int, str]] = {}
+_TL_RECALL_COOLDOWN: Dict[int, float] = {}
+_TL_RECALL_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+
+
+def mark_timeline_bucket_dirty(bucket_id: int) -> None:
+    """Flag a 0..9 14-day timeline bucket so the next periodic offload syncs it to Telegram DB."""
+    _DIRTY_TL_BUCKETS.add(abs(int(bucket_id)) % 10)
+
+
+def _get_tl_recall_lock(bucket_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = (abs(int(bucket_id)) % 10, id(loop))
+    lock = _TL_RECALL_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TL_RECALL_LOCKS[key] = lock
+    return lock
+
+
+async def save_timeline_buckets_to_telegram(
+    client: Optional[Client] = None,
+    *,
+    bucket_ids: Optional[List[int]] = None,
+    force: bool = False,
+) -> Dict[str, int]:
+    """
+    Upload changed 14-day DM+Group timeline buckets (#TIMELINE_BUCKET_0..9) as .json.gz
+    to Telegram DB Channel, deduplicated by content hash and registered in #MASTER_INDEX['tl'].
+    Auto-prunes superseded older #TIMELINE_BUCKET docs to keep the channel crystal clean.
+    """
+    if is_telegram_channel_cooling_down():
+        return {}
+    if not _MASTER_INDEX_CACHE:
+        try:
+            await load_master_index_from_telegram(client)
+        except Exception:
+            pass
+
+    from nexichat import nexichat as main_app
+    from nexichat.database.cold_store import export_14d_timeline_bucket_rows
+
+    if bucket_ids is not None:
+        target_buckets = sorted({abs(int(b)) % 10 for b in bucket_ids})
+    elif force:
+        target_buckets = list(range(10))
+    else:
+        target_buckets = sorted(_DIRTY_TL_BUCKETS)
+
+    if not target_buckets:
+        return {}
+
+    targets = get_db_chats()
+    default_peer = normalize_peer(targets[0]) if targets else None
+    existing_tl = dict(_MASTER_INDEX_CACHE.get("tl") or {})
+    changed_refs: Dict[str, Dict[str, Any]] = {}
+    uploaded_mids: Dict[str, int] = {}
+
+    for b_int in target_buckets:
+        b_key = str(b_int)
+        rows = export_14d_timeline_bucket_rows(b_int)
+        if not rows:
+            _DIRTY_TL_BUCKETS.discard(b_int)
+            continue
+
+        payload_json = json.dumps({"v": 1, "b": b_int, "rows": rows}, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha1(payload_json.encode("utf-8")).hexdigest()
+        cur_ref = existing_tl.get(b_key) or {}
+        cur_mid = int(cur_ref.get("msg_id") or 0)
+        if not force and cur_mid > 0 and _LAST_TL_BUCKET_STATE.get(b_key) == (cur_mid, digest):
+            _DIRTY_TL_BUCKETS.discard(b_int)
+            uploaded_mids[b_key] = cur_mid
+            continue
+
+        target_peer = cur_ref.get("peer") or _MASTER_INDEX_LOC[0] or default_peer
+        if not target_peer:
+            continue
+
+        gz_bytes = gzip.compress(payload_json.encode("utf-8"))
+        caption = (
+            f"✦ **#DATABASE #TIMELINE_BUCKET_{b_key}** ✦\n"
+            f"🕒 `14d_turns={len(rows)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`"
+        )
+        sent_ref = None
+        for cli in (main_app, client):
+            if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
+                try:
+                    bio = io.BytesIO(gz_bytes)
+                    bio.name = f"anshika_tl_14d_{b_key}.json.gz"
+                    sent = await cli.send_document(normalize_peer(target_peer), document=bio, caption=caption)
+                    mid = getattr(sent, "id", None)
+                    if isinstance(mid, int) and mid > 0:
+                        sent_ref = (normalize_peer(target_peer), mid)
+                        break
+                except FloodWait as fw:
+                    _note_telegram_floodwait(fw)
+                    break
+                except Exception as e:
+                    if _note_telegram_floodwait(e):
+                        break
+                    continue
+
+        if sent_ref and sent_ref[1] > 0:
+            _DIRTY_TL_BUCKETS.discard(b_int)
+            _LAST_TL_BUCKET_STATE[b_key] = (sent_ref[1], digest)
+            changed_refs[b_key] = {
+                "peer": str(sent_ref[0]),
+                "msg_id": sent_ref[1],
+                "cnt": len(rows),
+                "ts": int(time.time()),
+            }
+            uploaded_mids[b_key] = sent_ref[1]
+
+    if changed_refs:
+        try:
+            await upsert_master_index(client, timeline_bucket_refs=changed_refs)
+        except Exception:
+            pass
+    return uploaded_mids
+
+
+async def restore_timeline_bucket_from_telegram(
+    bucket_id: int,
+    client: Optional[Client] = None,
+    *,
+    force: bool = False,
+) -> int:
+    """
+    On-demand / startup FloodWait-safe single-flight recall of one 14-day #TIMELINE_BUCKET
+    (.json.gz) directly from Telegram DB Channel into local SQLite WAL cold store.
+    """
+    b_int = abs(int(bucket_id)) % 10
+    now_t = time.time()
+    if is_telegram_channel_cooling_down():
+        return 0
+    if not force and (now_t - _TL_RECALL_COOLDOWN.get(b_int, 0.0)) < 180.0:
+        return 0
+
+    async with _get_tl_recall_lock(b_int):
+        now_t = time.time()
+        if not force and (now_t - _TL_RECALL_COOLDOWN.get(b_int, 0.0)) < 180.0:
+            return 0
+        _TL_RECALL_COOLDOWN[b_int] = now_t
+
+        idx = await load_master_index_from_telegram(client, force=force)
+        if not idx:
+            return 0
+        t_ref = (idx.get("tl") or {}).get(str(b_int)) or {}
+        mid = int(t_ref.get("msg_id") or 0)
+        peer = t_ref.get("peer") or _MASTER_INDEX_LOC[0]
+        if not mid or not peer:
+            return 0
+
+        msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
+        if not msgs:
+            return 0
+        parsed = await _read_bucket_map_from_msg(msgs[0], client=client)
+        if not isinstance(parsed, dict):
+            return 0
+        rows = parsed.get("rows") or []
+        if not isinstance(rows, list) or not rows:
+            return 0
+
+        from nexichat.database.cold_store import import_14d_timeline_bucket_rows
+        return import_14d_timeline_bucket_rows(rows)
+
+
+async def restore_14d_timeline_from_telegram(
+    client: Optional[Client] = None,
+    *,
+    bucket_ids: Optional[List[int]] = None,
+    force: bool = False,
+) -> Dict[str, int]:
+    """Restore all indexed 14-day #TIMELINE_BUCKET documents from Telegram Master Index."""
+    idx = await load_master_index_from_telegram(client)
+    tl_map = (idx or {}).get("tl") or {}
+    if not tl_map:
+        return {"buckets": 0, "turns": 0}
+
+    targets = [int(k) for k in tl_map.keys() if str(k).isdigit()] if bucket_ids is None else list(bucket_ids)
+    buckets_ok = 0
+    turns_ok = 0
+    for b in targets:
+        cnt = await restore_timeline_bucket_from_telegram(b, client=client, force=force)
+        if cnt > 0:
+            buckets_ok += 1
+            turns_ok += cnt
+    return {"buckets": buckets_ok, "turns": turns_ok}
 
 
 async def upload_memory_snapshot_to_telegram(
@@ -1755,7 +2000,8 @@ async def log_dm_chat_to_telegram(
     now = time.time()
 
     ref = None
-    # Edit active rolling #DM_CHAT message in place (<= 5 edits & < 6h) to avoid flooding the channel
+    # Edit active rolling #DM_CHAT message in place ONLY while <= 12 turns, <= 5 edits, < 6h, and < 3600 chars.
+    # Otherwise seal the previous segment intact and open a brand new #DM_CHAT segment so zero history is ever truncated!
     if (
         edit_state
         and isinstance(edit_state.get("mid"), int)
@@ -1770,54 +2016,67 @@ async def log_dm_chat_to_telegram(
             if pair not in seen_t:
                 seen_t.add(pair)
                 merged_turns.append(t)
-        merged_turns = merged_turns[-12:]
-        text_edited = _format_dm_transcript_block(
-            user_id,
-            user_name,
-            merged_turns,
-            bot_id=bot_id,
-            bot_label=bot_label,
-            topics=topics,
-            facts=facts,
-            summary=summary,
-        )
-        edited_ref = await _edit_or_send_db_message(
-            dispatch_client,
-            edit_state["peer"],
-            edit_state["mid"],
-            text_edited,
-        )
-        if edited_ref and edited_ref[1] == edit_state["mid"]:
-            edit_state["turns"] = merged_turns
-            edit_state["edits"] = int(edit_state.get("edits", 0)) + 1
-            edit_state["ts"] = now
-            ref = edited_ref
+        if len(merged_turns) <= 12:
+            text_edited = _format_dm_transcript_block(
+                user_id,
+                user_name,
+                merged_turns,
+                bot_id=bot_id,
+                bot_label=bot_label,
+                topics=topics,
+                facts=facts,
+                summary=summary,
+            )
+            if len(text_edited) <= 3600:
+                edited_ref = await _edit_or_send_db_message(
+                    dispatch_client,
+                    edit_state["peer"],
+                    edit_state["mid"],
+                    text_edited,
+                )
+                if edited_ref and edited_ref[1] == edit_state["mid"]:
+                    edit_state["turns"] = merged_turns
+                    edit_state["edits"] = int(edit_state.get("edits", 0)) + 1
+                    edit_state["ts"] = now
+                    ref = edited_ref
 
     if ref is None:
-        text = _format_dm_transcript_block(
-            user_id,
-            user_name,
-            turns,
-            bot_id=bot_id,
-            bot_label=bot_label,
-            topics=topics,
-            facts=facts,
-            summary=summary,
-        )
-        ref = await send_to_telegram_db(dispatch_client, text)
-        if ref and isinstance(ref[1], int) and ref[1] > 0:
-            _USER_DM_EDIT_STATE[key] = {
-                "peer": ref[0],
-                "mid": ref[1],
-                "turns": list(turns[-12:]),
-                "edits": 0,
-                "ts": now,
-            }
-            if len(_USER_DM_EDIT_STATE) > 500:
+        # Chunk turns into sealed 12-turn #DM_CHAT segments so long sessions never drop older turns
+        chunks = [turns[i : i + 12] for i in range(0, len(turns), 12)] or [turns[-12:]]
+        for chunk_turns in chunks:
+            text = _format_dm_transcript_block(
+                user_id,
+                user_name,
+                chunk_turns,
+                bot_id=bot_id,
+                bot_label=bot_label,
+                topics=topics,
+                facts=facts,
+                summary=summary,
+            )
+            seg_ref = await send_to_telegram_db(dispatch_client, text)
+            if seg_ref and isinstance(seg_ref[1], int) and seg_ref[1] > 0:
+                ref = seg_ref
+                _USER_DM_EDIT_STATE[key] = {
+                    "peer": seg_ref[0],
+                    "mid": seg_ref[1],
+                    "turns": list(chunk_turns),
+                    "edits": 0,
+                    "ts": now,
+                }
+                if len(_USER_DM_EDIT_STATE) > 500:
+                    try:
+                        _USER_DM_EDIT_STATE.pop(next(iter(_USER_DM_EDIT_STATE)), None)
+                    except Exception:
+                        pass
+                if bot_id is None:
+                    record_user_pointer_in_index(user_id, seg_ref[0], seg_ref[1])
                 try:
-                    _USER_DM_EDIT_STATE.pop(next(iter(_USER_DM_EDIT_STATE)), None)
+                    from nexichat.database.chatbot import register_dm_telegram_ref
+                    await register_dm_telegram_ref(user_id, seg_ref[0], seg_ref[1], bot_id=bot_id)
                 except Exception:
                     pass
+        return ref
 
     if ref and isinstance(ref[1], int) and ref[1] > 0:
         if bot_id is None:
@@ -1998,7 +2257,7 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
         return None
     fields = _parse_multiline_fields(
         msg_text,
-        ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript"],
+        ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript", "date"],
     )
     raw_uid = re.sub(r"[^0-9]", "", fields.get("userid") or "")
     if not raw_uid:
@@ -2007,6 +2266,13 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
     parsed_bid: Optional[Any] = None
     if raw_bid and raw_bid not in ("main", "none"):
         parsed_bid = int(raw_bid) if raw_bid.lstrip("-").isdigit() else raw_bid
+    parsed_ts = time.time()
+    raw_date = (fields.get("date") or "").strip("` ")
+    if raw_date:
+        try:
+            parsed_ts = datetime.strptime(raw_date[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+        except Exception:
+            pass
     transcript_raw = fields.get("transcript") or ""
     parsed_turns: List[Dict[str, Any]] = []
     for line in transcript_raw.split("\n"):
@@ -2038,6 +2304,7 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
         "topics": topics_list,
         "facts": facts_list,
         "summary": (fields.get("summary") or "").strip(),
+        "ts": parsed_ts,
     }
 
 
@@ -2108,6 +2375,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
                 facts=parsed_dm["facts"],
                 summary=parsed_dm["summary"],
                 bot_id=parsed_dm["bot_id"],
+                base_ts=parsed_dm.get("ts"),
             )
             counts["dm"] += 1
     elif "#qa_learned" in text_lower:

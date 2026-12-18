@@ -391,6 +391,7 @@ async def sync_db_cmd(client: Client, message: Message):
             status_msg,
             "✅ **Telegram Master Index Sync Complete!**\n"
             f"• **Snapshot Items:** `{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A, {idx_res.get('profiles', 0)} profiles`\n"
+            f"• **14-Day Cloud Timeline:** `{idx_res.get('tl_buckets', 0)} buckets, {idx_res.get('tl_turns', 0)} turns restored`\n"
             f"• **Indexed Cloud Data:** `{idx_res.get('indexed_shards', 0)} topic shards, {idx_res.get('indexed_users', 0)} user threads`\n"
             "Bot read Telegram DB directly using Pinned Master Index!",
             fallback_message=message,
@@ -767,6 +768,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     user_name=user_name,
                     username=getattr(message.from_user, "username", "") or "",
                     bot_id=bot_id,
+                    chat_title=getattr(getattr(message, "chat", None), "title", "") or "",
                     reply_to_user_id=getattr(replied_u, "id", None),
                     reply_to_user_name=getattr(replied_u, "first_name", "") or "",
                     reply_to_is_bot=bool(getattr(replied_u, "is_bot", False)),

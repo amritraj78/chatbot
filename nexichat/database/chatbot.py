@@ -40,6 +40,13 @@ from nexichat.database.cold_store import (
     record_quarantine_reply,
     upsert_cold_reply,
     upsert_cold_qa,
+    append_cold_timeline_turn,
+    query_cold_timeline,
+    search_cold_timeline_flashbacks,
+    get_cold_14d_digests,
+    clear_user_cold_timeline,
+    timeline_bucket_id,
+    count_cold_timeline,
 )
 
 logger = logging.getLogger(__name__)
@@ -1658,6 +1665,92 @@ def clear_user_context(user_id: int, bot_id: Optional[Any] = None):
     _conversation_context.pop(_scoped_key(user_id, bot_id), None)
 
 
+_CORRUPT_TL_REPLY_RE = re.compile(
+    r"(rate\s+limit|http\s*429|quota\s+exceeded|as\s+an\s+ai|language\s+model|error\s+occurred|please\s+try\s+again\s+later|server\s+error)",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_timeline_turn(role: str, text: str) -> bool:
+    """Reject empty or corrupted API-error lines before writing to 14-day timeline storage."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return False
+    if role != "user" and _CORRUPT_TL_REPLY_RE.search(clean):
+        return False
+    return True
+
+
+def record_timeline_event(
+    scope: str,
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    bot_id: Optional[Any] = None,
+    role: str = "user",
+    sender_name: str = "",
+    chat_title: str = "",
+    text: str = "",
+    ts: Optional[float] = None,
+) -> bool:
+    """Persist one DM or Group turn into the 14-day SQLite timeline and mark its Telegram bucket dirty."""
+    if not _is_safe_timeline_turn(role, text):
+        return False
+    added = append_cold_timeline_turn(
+        scope,
+        user_id=user_id,
+        chat_id=chat_id,
+        bot_id=bot_id,
+        role=role,
+        sender_name=sender_name,
+        chat_title=chat_title,
+        text=text,
+        ts=ts,
+    )
+    if added:
+        try:
+            from nexichat.database.telegram_db import mark_timeline_bucket_dirty
+            mark_timeline_bucket_dirty(timeline_bucket_id(scope, user_id, chat_id))
+        except Exception:
+            pass
+    return added
+
+
+async def ensure_14d_timeline_hydrated_from_telegram(
+    *,
+    user_id: int = 0,
+    chat_id: Optional[int] = None,
+    include_dm: bool = True,
+    bot_id: Optional[Any] = None,
+    client: Optional[Any] = None,
+) -> int:
+    """
+    When SQLite cold_timeline is empty for a user/group (e.g. cold restart or offline mode),
+    lazily hydrate the needed #TIMELINE_BUCKET_0..9 (.json.gz) directly from Telegram DB Channel.
+    """
+    buckets_needed: List[int] = []
+    if include_dm and user_id:
+        dm_rows = query_cold_timeline("dm", user_id=user_id, bot_id=bot_id, limit=1)
+        if not dm_rows:
+            buckets_needed.append(timeline_bucket_id("dm", user_id=user_id, chat_id=0))
+    if chat_id:
+        grp_rows = query_cold_timeline("group", chat_id=chat_id, bot_id=bot_id, limit=1)
+        if not grp_rows:
+            gb = timeline_bucket_id("group", user_id=0, chat_id=chat_id)
+            if gb not in buckets_needed:
+                buckets_needed.append(gb)
+    if not buckets_needed:
+        return 0
+    total_restored = 0
+    try:
+        from nexichat.database.telegram_db import restore_timeline_bucket_from_telegram
+        for b_id in buckets_needed:
+            total_restored += await restore_timeline_bucket_from_telegram(b_id, client=client)
+    except Exception:
+        pass
+    return total_restored
+
+
 async def save_dm_message(
     user_id: int,
     role: str,
@@ -1669,8 +1762,8 @@ async def save_dm_message(
     upload_to_channel: bool = True,
 ):
     """
-    Persistently save user and Anshika messages in MongoDB Atlas + Telegram DB channel queue.
-    Caps history at 100 messages for rich long-term returning-user analysis.
+    Persistently save user and Anshika messages in 14-Day Timeline + MongoDB Atlas + Telegram DB channel queue.
+    Caps hot RAM cache at 120 active turns per user (with full 14d backed by SQLite + Telegram Cloud).
     """
     global _dm_history_cache
     if not user_id or not text:
@@ -1681,25 +1774,36 @@ async def save_dm_message(
     clean_msg = text.strip()
     turn = {"role": role, "text": clean_msg, "time": now}
 
-    if ckey not in _dm_history_cache:
-        _dm_history_cache[ckey] = []
-    _dm_history_cache[ckey].append(turn)
-    if len(_dm_history_cache[ckey]) > 100:
-        _dm_history_cache[ckey] = _dm_history_cache[ckey][-100:]
+    if _is_safe_timeline_turn(role, clean_msg):
+        if ckey not in _dm_history_cache:
+            _dm_history_cache[ckey] = []
+        _dm_history_cache[ckey].append(turn)
+        if len(_dm_history_cache[ckey]) > 120:
+            _dm_history_cache[ckey] = _dm_history_cache[ckey][-120:]
 
-    if len(_dm_history_cache) > 500:
-        try:
-            oldest_k = next(iter(_dm_history_cache))
-            _dm_history_cache.pop(oldest_k, None)
-        except Exception:
-            pass
+        if len(_dm_history_cache) > 500:
+            try:
+                oldest_k = next(iter(_dm_history_cache))
+                _dm_history_cache.pop(oldest_k, None)
+            except Exception:
+                pass
+
+        record_timeline_event(
+            "dm",
+            user_id=user_id,
+            bot_id=bot_id,
+            role=role,
+            sender_name=user_name or "Friend",
+            text=clean_msg,
+            ts=now,
+        )
 
     try:
         update_doc = {
             "$push": {
                 "messages": {
                     "$each": [turn],
-                    "$slice": -100
+                    "$slice": -120
                 }
             },
             "$set": {
@@ -1717,7 +1821,7 @@ async def save_dm_message(
     except Exception as e:
         logger.debug(f"Failed to save DM message to MongoDB: {e}")
 
-    if upload_to_channel and client is not None:
+    if upload_to_channel and client is not None and _is_safe_timeline_turn(role, clean_msg):
         try:
             from nexichat.database.telegram_db import queue_dm_chat_upload
             queue_dm_chat_upload(
@@ -1742,13 +1846,13 @@ def seed_dm_telegram_ref(
     """Synchronously seed Telegram #DM_CHAT pointer into RAM (used when reading Master Index)."""
     if not user_id or not chat_target or not msg_ids:
         return
-    clean_ids = [int(x) for x in msg_ids if isinstance(x, int) and x > 0][-10:]
+    clean_ids = [int(x) for x in msg_ids if isinstance(x, int) and x > 0][-48:]
     if not clean_ids:
         return
     ckey = _scoped_key(user_id, bot_id)
     cur = _dm_tg_refs.get(ckey) or {"chat_target": chat_target, "msg_ids": []}
     cur["chat_target"] = chat_target
-    merged = list(dict.fromkeys([*cur.get("msg_ids", []), *clean_ids]))[-10:]
+    merged = list(dict.fromkeys([*cur.get("msg_ids", []), *clean_ids]))[-48:]
     cur["msg_ids"] = merged
     _dm_tg_refs[ckey] = cur
 
@@ -1849,7 +1953,7 @@ async def register_dm_telegram_ref(
     *,
     bot_id: Optional[Any] = None,
 ) -> None:
-    """Save lightweight pointer to uploaded #DM_CHAT message_id in Telegram DB channel."""
+    """Save lightweight pointer to uploaded #DM_CHAT message_id segments (up to 48 segments) in Telegram DB."""
     if not user_id or not chat_target or not isinstance(msg_id, int) or msg_id <= 0:
         return
     ckey = _scoped_key(user_id, bot_id)
@@ -1858,7 +1962,7 @@ async def register_dm_telegram_ref(
     ids = [int(x) for x in entry.get("msg_ids", []) if isinstance(x, int)]
     if msg_id not in ids:
         ids.append(msg_id)
-    ids = ids[-10:]
+    ids = ids[-48:]
     entry["msg_ids"] = ids
     _dm_tg_refs[ckey] = entry
     if len(_dm_tg_refs) > 4000:
@@ -1883,16 +1987,29 @@ async def recall_dm_from_telegram_channel(
     bot_id: Optional[Any] = None,
     client: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    """Pull archived #DM_CHAT transcripts directly from Telegram DB channel via get_messages(msg_ids)."""
+    """Pull archived 14-day #TIMELINE_BUCKET and #DM_CHAT segments directly from Telegram DB channel."""
     if not user_id:
         return []
     ckey = _scoped_key(user_id, bot_id)
+
+    # First check compressed 14-day #TIMELINE_BUCKET_{uid%10} from Telegram Cloud
+    try:
+        await ensure_14d_timeline_hydrated_from_telegram(
+            user_id=user_id, include_dm=True, bot_id=bot_id, client=client
+        )
+        tl_rows = query_cold_timeline("dm", user_id=user_id, bot_id=bot_id, limit=max(limit, 120))
+        if tl_rows:
+            _dm_history_cache[ckey] = tl_rows[-120:]
+            return tl_rows[-limit:]
+    except Exception:
+        pass
+
     ref = _dm_tg_refs.get(ckey)
     if not ref:
         try:
             doc = await tg_archive_db.find_one(_scoped_filter("user_id", user_id, bot_id))
             if doc and doc.get("msg_ids"):
-                ref = {"chat_target": doc.get("chat_target"), "msg_ids": list(doc["msg_ids"])[-10:]}
+                ref = {"chat_target": doc.get("chat_target"), "msg_ids": list(doc["msg_ids"])[-48:]}
                 _dm_tg_refs[ckey] = ref
         except Exception:
             ref = None
@@ -1911,7 +2028,7 @@ async def recall_dm_from_telegram_channel(
 
     try:
         from nexichat.database.telegram_db import fetch_telegram_messages_by_ids, parse_dm_chat_block
-        msgs = await fetch_telegram_messages_by_ids(ref["chat_target"], ref["msg_ids"], client=client)
+        msgs = await fetch_telegram_messages_by_ids(ref["chat_target"], ref["msg_ids"][-48:], client=client)
         recalled_turns: List[Dict[str, Any]] = []
         seen = set()
         topics_all: List[str] = []
@@ -1933,13 +2050,14 @@ async def recall_dm_from_telegram_channel(
                     facts_all.append(f)
             if parsed.get("summary"):
                 last_summary = parsed["summary"]
-            for turn in parsed.get("turns") or []:
+            base_ts = float(parsed.get("ts") or time.time())
+            for t_idx, turn in enumerate(parsed.get("turns") or []):
                 pair = (turn.get("role"), turn.get("text"))
                 if pair not in seen:
                     seen.add(pair)
-                    recalled_turns.append({"role": pair[0], "text": pair[1], "time": time.time()})
+                    recalled_turns.append({"role": pair[0], "text": pair[1], "time": base_ts + t_idx})
         if recalled_turns:
-            _dm_history_cache[ckey] = recalled_turns[-100:]
+            _dm_history_cache[ckey] = recalled_turns[-120:]
             await restore_dm_chat_from_telegram(
                 user_id,
                 user_name,
@@ -1963,7 +2081,7 @@ async def get_dm_history(
     client: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Fetch persistent DM conversation history for a user from RAM, MongoDB, or Telegram DB Channel.
+    Fetch persistent DM conversation history across RAM -> 14d SQLite Timeline -> MongoDB -> Telegram DB Channel.
     Returns chronologically ordered list of conversation turns.
     """
     global _dm_history_cache
@@ -1974,15 +2092,36 @@ async def get_dm_history(
     if ckey in _dm_history_cache and _dm_history_cache[ckey]:
         return _dm_history_cache[ckey][-limit:]
 
+    # Local 14-day SQLite Cold Timeline (<1ms after RAM eviction)
+    try:
+        tl_rows = query_cold_timeline("dm", user_id=user_id, bot_id=bot_id, limit=max(limit, 120))
+        if tl_rows:
+            _dm_history_cache[ckey] = tl_rows[-120:]
+            return _dm_history_cache[ckey][-limit:]
+    except Exception:
+        pass
+
     try:
         doc = await dm_history_db.find_one(_scoped_filter("user_id", user_id, bot_id))
         if doc and "messages" in doc and isinstance(doc["messages"], list) and doc["messages"]:
-            _dm_history_cache[ckey] = doc["messages"][-100:]
+            _dm_history_cache[ckey] = doc["messages"][-120:]
+            uname = str(doc.get("user_name") or "Friend")
+            for m in doc["messages"]:
+                if isinstance(m, dict) and m.get("text"):
+                    record_timeline_event(
+                        "dm",
+                        user_id=user_id,
+                        bot_id=bot_id,
+                        role=str(m.get("role") or "user"),
+                        sender_name=uname,
+                        text=str(m.get("text") or ""),
+                        ts=float(m.get("time") or time.time()),
+                    )
             return _dm_history_cache[ckey][-limit:]
     except Exception as e:
         logger.debug(f"Failed to fetch DM history from MongoDB: {e}")
 
-    # Recall archived turns directly from Telegram Database Channel (e.g. after RAM offload / fresh dyno)
+    # Recall archived turns directly from Telegram Database Channel (#TIMELINE_BUCKET / #DM_CHAT)
     recalled = await recall_dm_from_telegram_channel(user_id, limit=limit, bot_id=bot_id, client=client)
     if recalled:
         return recalled
@@ -2003,28 +2142,41 @@ async def restore_dm_chat_from_telegram(
     facts: Optional[List[str]] = None,
     summary: str = "",
     bot_id: Optional[Any] = None,
+    base_ts: Optional[float] = None,
 ) -> None:
-    """Restore historical DM chat & memory analysis from Telegram DB channel without duplicates."""
+    """Restore historical DM chat & 14-day timeline analysis from Telegram DB channel without duplicates."""
     global _dm_history_cache, _user_vivid_memory
     if not user_id or not turns:
         return
 
     ckey = _scoped_key(user_id, bot_id)
-    existing = await get_dm_history(user_id, limit=100, bot_id=bot_id)
+    existing = await get_dm_history(user_id, limit=120, bot_id=bot_id)
     seen_pairs = {(m.get("role"), str(m.get("text") or "").strip()) for m in existing}
     now = time.time()
+    ref_base = float(base_ts) if base_ts is not None else now
     merged = list(existing)
     added = False
-    for t in turns:
+    for idx_t, t in enumerate(turns):
         role = t.get("role", "user")
         txt = str(t.get("text") or "").strip()
-        if txt and (role, txt) not in seen_pairs:
-            seen_pairs.add((role, txt))
-            merged.append({"role": role, "text": txt, "time": float(t.get("time") or now)})
-            added = True
+        t_ts = float(t.get("time") or (ref_base + idx_t))
+        if txt:
+            append_cold_timeline_turn(
+                "dm",
+                user_id=user_id,
+                bot_id=bot_id,
+                role=role,
+                sender_name=user_name or "Friend",
+                text=txt,
+                ts=t_ts,
+            )
+            if (role, txt) not in seen_pairs:
+                seen_pairs.add((role, txt))
+                merged.append({"role": role, "text": txt, "time": t_ts})
+                added = True
 
     if merged:
-        merged = merged[-100:]
+        merged = merged[-120:]
         _dm_history_cache[ckey] = merged
         if added:
             try:
@@ -2081,11 +2233,18 @@ async def restore_dm_chat_from_telegram(
 
 async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
     """
-    Clear all persistent DM history for a user when they request to reset chat or forget.
+    Clear all persistent DM history (RAM, 14-day SQLite timeline, Telegram queue state, MongoDB) on reset.
     """
     global _dm_history_cache
     _dm_history_cache.pop(_scoped_key(user_id, bot_id), None)
     clear_user_context(user_id, bot_id=bot_id)
+    try:
+        removed_tl = clear_user_cold_timeline(user_id, bot_id=bot_id)
+        if removed_tl > 0:
+            from nexichat.database.telegram_db import mark_timeline_bucket_dirty
+            mark_timeline_bucket_dirty(timeline_bucket_id("dm", user_id=user_id, chat_id=0))
+    except Exception:
+        pass
     try:
         from nexichat.database.telegram_db import _USER_DM_EDIT_STATE
         _USER_DM_EDIT_STATE.pop((bot_id, int(user_id)), None)
@@ -2480,6 +2639,121 @@ async def get_vivid_user_memory(
     return {}
 
 
+async def build_14d_memory_analysis(
+    user_id: int = 0,
+    current_query: str = "",
+    *,
+    chat_id: Optional[int] = None,
+    include_dm_secrets: bool = True,
+    bot_id: Optional[Any] = None,
+    client: Optional[Any] = None,
+    hydrate_if_empty: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Analyze 14 days of DM + Group history cleanly without token bloat:
+    1. Hydrates #TIMELINE_BUCKET_0..9 from Telegram DB Channel on cold cache if requested or client supplied.
+    2. Produces a compact 14-day Digest Line (<= 240 chars) & structured daily digests.
+    3. Retrieves top matching historical flashbacks across the 14-day archive
+       (strictly enforcing DM secret isolation when include_dm_secrets=False).
+    """
+    should_hydrate = bool(client) if hydrate_if_empty is None else bool(hydrate_if_empty)
+    if should_hydrate and (user_id or chat_id):
+        try:
+            await ensure_14d_timeline_hydrated_from_telegram(
+                user_id=user_id,
+                chat_id=chat_id,
+                include_dm=include_dm_secrets,
+                bot_id=bot_id,
+                client=client,
+            )
+        except Exception:
+            pass
+
+    cid_int = int(chat_id or 0)
+    uid_int = int(user_id or 0)
+    digests = get_cold_14d_digests(
+        user_id=uid_int,
+        chat_id=cid_int,
+        include_dm=include_dm_secrets,
+        bot_id=bot_id,
+        max_days=14,
+    )
+
+    digest_parts: List[str] = []
+    for d in digests[:6]:
+        kw = str(d.get("keywords") or "").replace(",", ", ")
+        hl = str(d.get("highlights") or "")
+        tag = f"[{d['day_key'][5:]} {'GRP' if d['scope'] == 'group' else 'DM'}]"
+        body = kw or hl[:45]
+        if body:
+            digest_parts.append(f"{tag} {body[:46]}")
+    digest_line = "; ".join(digest_parts)[:240]
+
+    _TIME_RECALL_NOISE = frozenset({
+        "kal", "parso", "pichle", "hafte", "hafta", "last", "week", "two", "pehle",
+        "baat", "hui", "huyi", "bataya", "tha", "thi", "yaad", "bhool", "gayi",
+        "baare", "bare", "din", "days", "ago", "earlier", "kuch", "batao",
+    })
+    q_norm = normalize_hinglish((current_query or "").strip().lower())
+    q_tokens = {
+        w for w in q_norm.split()
+        if len(w) >= 3 and w not in _OFFLINE_STOPWORDS and w not in _TIME_RECALL_NOISE
+    }
+
+    broad_past_q = bool(re.search(
+        r"\b(kal|parso|pichle\s+hafte|last\s+week|two\s+week|2\s+week|do\s+hafte|pehle\s+kya|kya\s+baat\s+hui|kya\s+bataya\s+tha|yaad\s+hai|bhool\s+gayi)\b",
+        q_norm,
+    ))
+    want_older_min_age = 43200.0 if re.search(r"\b(kal|parso|pichle\s+hafte|last\s+week|2\s+week|do\s+hafte)\b", q_norm) else 0.0
+    flashbacks = (
+        search_cold_timeline_flashbacks(
+            q_tokens,
+            user_id=uid_int,
+            chat_id=cid_int,
+            include_dm=include_dm_secrets,
+            bot_id=bot_id,
+            min_age_sec=0.0,
+            limit=4,
+        )
+        if q_tokens
+        else []
+    )
+    if not flashbacks and broad_past_q:
+        flashbacks = search_cold_timeline_flashbacks(
+            set(),
+            user_id=uid_int,
+            chat_id=cid_int,
+            include_dm=include_dm_secrets,
+            bot_id=bot_id,
+            min_age_sec=want_older_min_age,
+            limit=4,
+        )
+        if not flashbacks and want_older_min_age > 0.0:
+            flashbacks = search_cold_timeline_flashbacks(
+                set(),
+                user_id=uid_int,
+                chat_id=cid_int,
+                include_dm=include_dm_secrets,
+                bot_id=bot_id,
+                min_age_sec=0.0,
+                limit=4,
+            )
+
+    fb_snippets: List[str] = []
+    for fb in flashbacks[:3]:
+        loc = f"Grp '{fb['chat_title'][:16]}'" if fb.get("scope") == "group" and fb.get("chat_title") else ("Group" if fb.get("scope") == "group" else "DM")
+        who = fb.get("sender_name") or ("User" if fb.get("role") == "user" else "Anshika")
+        txt = str(fb.get("text") or "")[:75]
+        fb_snippets.append(f"[{fb.get('age_label', 'earlier')} {loc} - {who}]: {txt}")
+
+    return {
+        "digests": digests,
+        "digest_line": digest_line,
+        "flashbacks": flashbacks,
+        "flashback_line": " || ".join(fb_snippets)[:260],
+    }
+
+
 async def format_vivid_user_context(
     user_id: int,
     user_name: str = "",
@@ -2488,9 +2762,10 @@ async def format_vivid_user_context(
     client: Optional[Any] = None,
     chat_id: Optional[int] = None,
     include_dm_secrets: bool = True,
+    current_query: str = "",
 ) -> str:
     """
-    Analyze long-term returning-user history (DM + Cross-Chat Group notes + Group Culture),
+    Analyze long-term returning-user history (14-Day DM/Group Digest + Semantic Flashbacks + Cross-Chat Notes),
     relationship stage, diary card, extracted facts, and mood for rich human continuity.
     When include_dm_secrets=False (public group reply), private DM logs & diaries are excluded.
     """
@@ -2504,6 +2779,7 @@ async def format_vivid_user_context(
     group_notes_str = ""
     group_culture_str = ""
     older_highlights = ""
+    timeline_14d_str = ""
     rel_stage = "new"
 
     if mem:
@@ -2569,6 +2845,27 @@ async def format_vivid_user_context(
         except Exception:
             pass
 
+    # 14-Day Multi-Week Digest & Semantic Flashback Analysis (enforcing DM secret isolation in Groups)
+    try:
+        tl_analysis = await build_14d_memory_analysis(
+            user_id=user_id,
+            current_query=current_query,
+            chat_id=chat_id,
+            include_dm_secrets=include_dm_secrets,
+            bot_id=bot_id,
+            client=client,
+            hydrate_if_empty=bool(client),
+        )
+        tl_parts: List[str] = []
+        if tl_analysis.get("digest_line"):
+            tl_parts.append(f"14-Day Digest: {tl_analysis['digest_line']}")
+        if tl_analysis.get("flashback_line"):
+            tl_parts.append(f"Relevant Flashbacks: {tl_analysis['flashback_line']}")
+        if tl_parts:
+            timeline_14d_str = " " + " | ".join(tl_parts) + "."
+    except Exception:
+        pass
+
     stage_hint = (
         "Close Bestie (warm, playful teasing allowed, may mix natural friendly 'tum')"
         if rel_stage == "close_bestie"
@@ -2586,7 +2883,7 @@ async def format_vivid_user_context(
     ctx_hdr = "DM Memory Analysis" if include_dm_secrets else "Group Context Analysis"
     context_str = (
         f"[{ctx_hdr} — {name} ({status_label}, Stage: {stage_hint}, {interactions} past turns): "
-        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{group_notes_str}{group_culture_str}{older_highlights} "
+        f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{group_notes_str}{group_culture_str}{older_highlights}{timeline_14d_str} "
         f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
     return context_str
@@ -2645,10 +2942,10 @@ def record_recent_group_message(
     *,
     bot_id: Any = 0,
 ) -> None:
-    """Keep rolling window of last 8 messages in a group chat for multi-speaker awareness."""
+    """Keep rolling window of last 12 messages in a group chat for multi-speaker awareness."""
     if not chat_id or not text:
         return
-    clean_t = re.sub(r"\s+", " ", text).strip()[:110]
+    clean_t = re.sub(r"\s+", " ", text).strip()[:140]
     if not clean_t:
         return
     who = (sender_name or "User").strip()[:18]
@@ -2659,14 +2956,28 @@ def record_recent_group_message(
         except Exception:
             pass
     buf = _group_recent_msgs.setdefault(gkey, [])
-    buf.append(f"{who}: {clean_t}")
-    if len(buf) > 8:
-        del buf[:-8]
+    line = f"{who}: {clean_t}"
+    if not buf or buf[-1] != line:
+        buf.append(line)
+    if len(buf) > 12:
+        del buf[:-12]
 
 
-def get_recent_group_context(chat_id: int, *, bot_id: Any = 0, limit: int = 8) -> str:
-    """Format rolling last 8 group messages for prompt context."""
-    buf = _group_recent_msgs.get((bot_id or 0, chat_id)) or []
+def get_recent_group_context(chat_id: int, *, bot_id: Any = 0, limit: int = 12) -> str:
+    """Format rolling last 12 group messages (falling back to 14-day SQLite timeline on cold RAM)."""
+    if not chat_id:
+        return ""
+    buf = list(_group_recent_msgs.get((bot_id or 0, chat_id)) or [])
+    if not buf:
+        try:
+            tl_rows = query_cold_timeline("group", chat_id=chat_id, bot_id=(bot_id or None), limit=limit)
+            for row in tl_rows:
+                who = (row.get("sender_name") or ("Anshika" if row.get("role") != "user" else "User"))[:18]
+                txt = str(row.get("text") or "").strip()[:140]
+                if txt:
+                    buf.append(f"{who}: {txt}")
+        except Exception:
+            pass
     if not buf:
         return ""
     return "[Recent Group Chat:\n" + "\n".join(buf[-limit:]) + "]"
@@ -2783,6 +3094,30 @@ async def save_group_interaction_memory(
     if summary_note and summary_note not in gn:
         gn.append(summary_note[:100])
     mem["group_notes"] = gn[-4:]
+    if chat_id:
+        record_timeline_event(
+            "group",
+            user_id=user_id,
+            chat_id=chat_id,
+            bot_id=bot_id,
+            role="user",
+            sender_name=user_name or mem.get("name") or "User",
+            chat_title=title_clean,
+            text=user_text,
+            ts=now_t,
+        )
+        if clean_b:
+            record_timeline_event(
+                "group",
+                user_id=user_id,
+                chat_id=chat_id,
+                bot_id=bot_id,
+                role="anshika",
+                sender_name="Anshika",
+                chat_title=title_clean,
+                text=bot_reply,
+                ts=now_t + 0.01,
+            )
     ckey = _scoped_key(user_id, bot_id)
     _user_vivid_memory[ckey] = mem
     try:
@@ -2806,6 +3141,7 @@ async def record_group_observation(
     user_name: str = "",
     username: str = "",
     bot_id: Any = 0,
+    chat_title: str = "",
     reply_to_user_id: Optional[int] = None,
     reply_to_user_name: str = "",
     reply_to_is_bot: bool = False,
@@ -2817,7 +3153,7 @@ async def record_group_observation(
 ) -> None:
     """
     Learn from ALL group chats cleanly:
-    1. Builds Group Social Graph / Culture Cards (active speakers, topics, inside phrases, friend pairs).
+    1. Records non-abusive group turns into the 14-day timeline & Group Social Graph / Culture Cards.
     2. Builds cross-chat vivid user profile + group_notes for every speaker.
     3. Learns girl-appropriate chat pairs with 2-Step Quarantine for short/borderline replies (<4 words).
     """
@@ -2830,9 +3166,21 @@ async def record_group_observation(
     gkey = (bot_id or 0, chat_id)
     now = time.time()
 
-    # Track rolling last 8 group messages for multi-speaker awareness
+    # Track rolling last 12 group messages for multi-speaker awareness & 14-day SQLite/Telegram timeline
     if user_name:
         record_recent_group_message(chat_id, user_name, clean_t, bot_id=bot_id)
+    if not (abusive_check and abusive_check(clean_t)):
+        record_timeline_event(
+            "group",
+            user_id=user_id,
+            chat_id=chat_id,
+            bot_id=bot_id or None,
+            role="user",
+            sender_name=user_name or "User",
+            chat_title=chat_title,
+            text=clean_t,
+            ts=now,
+        )
 
     # Track Group Culture Card + Social Friend Graph
     if allow_learn and not (abusive_check and abusive_check(clean_t)):
@@ -2976,6 +3324,7 @@ async def offload_ram_to_telegram(
         save_user_buckets_to_telegram,
         save_sticker_vault_to_telegram,
         save_group_vault_to_telegram,
+        save_timeline_buckets_to_telegram,
     )
     from nexichat.database.cold_store import flush_to_cold_store
 
@@ -2989,6 +3338,7 @@ async def offload_ram_to_telegram(
     mongo_pruned = 0
     shards_saved = 0
     buckets_saved = 0
+    timeline_buckets_saved = 0
     snapshot_uploaded = False
     group_vault_saved = False
 
@@ -3106,6 +3456,13 @@ async def offload_ram_to_telegram(
         except Exception:
             pass
 
+    if save_buckets or save_shards or upload_snapshot or shrink_caches:
+        try:
+            tl_map = await save_timeline_buckets_to_telegram(client, force=False)
+            timeline_buckets_saved = len(tl_map)
+        except Exception:
+            pass
+
     if upload_snapshot and (_replies_cache or _qa_cache or captured_profiles or _stickers_cache):
         if _stickers_cache:
             try:
@@ -3149,6 +3506,7 @@ async def offload_ram_to_telegram(
         "mongo_pruned": mongo_pruned,
         "shards_saved": shards_saved,
         "buckets_saved": buckets_saved,
+        "timeline_buckets_saved": timeline_buckets_saved,
         "group_vault_saved": group_vault_saved,
         "replies_before": replies_before,
         "replies_after": len(_replies_cache),

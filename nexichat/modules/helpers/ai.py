@@ -72,6 +72,7 @@ from nexichat.database.chatbot import (
     get_chain_followup,
     save_ai_life_note,
     get_recent_group_context,
+    build_14d_memory_analysis,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -1423,7 +1424,7 @@ def _generate_smart_offline_reply(
             "mic thoda ajeeb chal raha hai abhi text me hi chat karte hain",
         ], exclude_replies)
     if re.search(r"\b(kya\s+kar\s+rah[ei]+|kya\s+chal\s+raha|abhi\s+kya\s+kar|wyd|what\s+are\s+you\s+doing)\b", norm_text):
-        act_opts = [f"bas abhi {life['activity']}", "bas phone chala rahi hu yahi room me"]
+        act_opts = [f"bas abhi {life['activity']}", f"yahi room me hu || {life['activity']}"]
         if is_trusted_stage:
             act_opts.append(f"yahi Chamoli me {life['weather']} ke beech {life['activity']}")
         return _pick_unseen_candidate(act_opts, exclude_replies)
@@ -1503,6 +1504,92 @@ _INDIC_OFFLINE_TOPICS: Dict[str, Dict[str, List[str]]] = {
         ],
     },
 }
+
+
+def _is_reply_safe_for_offline_stage(reply_text: str, query_clean: str, rel_stage: str) -> bool:
+    """Block accidental personal address/phone/location leaks from learned DB in stranger/acquaintance offline replies."""
+    if not reply_text:
+        return False
+    if rel_stage in ("friendly", "close_bestie"):
+        return True
+    low = reply_text.lower()
+    if re.search(r"(\+?\d[\d\s\-]{7,}\d|pincode|pin\s*code|exact\s+address|home\s+address|whatsapp\s+no|insta\s+id)", low):
+        return False
+    if rel_stage == "new" and re.search(r"\b(chamoli|uttarakhand|class\s*12|12th|school)\b", low):
+        if re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|live)\b", query_clean or ""):
+            return False
+    return True
+
+
+def _generate_14d_flashback_reply(
+    cleaned_text: str,
+    user_name: str,
+    timeline_analysis: Optional[Dict[str, Any]],
+    *,
+    exclude_replies: Optional[List[str]] = None,
+    include_dm_secrets: bool = True,
+    rel_stage: str = "new",
+    force_broad: bool = False,
+) -> Optional[str]:
+    """
+    Generate a natural human-girl callback from 14-day DM/Group Telegram & SQLite history
+    for offline / database-only / auto-fallback replies while enforcing DM secret isolation in groups.
+    """
+    if not timeline_analysis:
+        return None
+    excl = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
+    name_bit = user_name.strip() if (user_name and user_name.strip().lower() != "friend") else ""
+    flashbacks = list(timeline_analysis.get("flashbacks") or [])
+    digests = list(timeline_analysis.get("digests") or [])
+
+    safe_fbs = [
+        fb for fb in flashbacks
+        if (include_dm_secrets or fb.get("scope") == "group")
+        and fb.get("text")
+        and not re.search(r"(\+?\d[\d\s\-]{7,}\d|address|pincode)", str(fb.get("text") or ""), re.IGNORECASE)
+        and re.sub(r"[^\w\s]", "", str(fb.get("text") or "").lower()) not in excl
+    ]
+
+    # Prefer user turns >= 3 words, or at least >= 1h old for implicit callbacks
+    now_t = time.time()
+    older_user_fbs = [
+        fb for fb in safe_fbs
+        if fb.get("role") == "user"
+        and len(str(fb.get("text") or "").split()) >= 3
+        and (force_broad or (now_t - float(fb.get("ts") or now_t)) >= 1800.0)
+    ]
+    chosen = older_user_fbs[0] if older_user_fbs else (safe_fbs[0] if force_broad and safe_fbs else None)
+
+    if chosen:
+        age = chosen.get("age_label") or "pehle"
+        snip = " ".join(str(chosen.get("text") or "").split())[:68].rstrip(" .,!?")
+        if chosen.get("scope") == "group":
+            gtitle = str(chosen.get("chat_title") or "group")[:22]
+            cands = [
+                f"haan {name_bit} group '{gtitle}' me {age} ap bole the '{snip}' yaad hai mujhe".strip(),
+                f"arey haan {age} '{gtitle}' me '{snip}' wali baat chali thi na || ab kya haal".strip(),
+            ]
+        else:
+            cands = [
+                f"haan {name_bit} {age} tumne bola tha '{snip}' yaad hai mujhe".strip() if rel_stage == "close_bestie"
+                else f"haan {name_bit} {age} ap bole the '{snip}' yaad hai mujhe".strip(),
+                f"arey {age} ap '{snip}' ke baare me baat kar rahe the na || ab kya update hai",
+            ]
+        fresh = [c for c in cands if re.sub(r"[^\w\s]", "", c.lower()) not in excl]
+        return random.choice(fresh or cands)
+
+    if force_broad and digests:
+        safe_digests = [d for d in digests if (include_dm_secrets or d.get("scope") == "group") and (d.get("highlights") or d.get("keywords"))]
+        if safe_digests:
+            top_d = safe_digests[0]
+            hl = str(top_d.get("highlights") or top_d.get("keywords") or "").split(" | ")[0][:62].strip()
+            day_s = str(top_d.get("day_key") or "pehle")[5:]
+            if hl:
+                return f"haan {name_bit} {day_s} ko '{hl}' pe baat hui thi na || aur batao ab kya chal raha".strip()
+    return None
 
 
 def _compose_modular_offline_reply(
@@ -1790,11 +1877,11 @@ async def query_pollinations_free_ai(
     }
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-16:]:
+        for turn in context_history[-20:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
-                messages.append({"role": role, "content": t[:300]})
+                messages.append({"role": role, "content": t[:240]})
     messages.append({"role": "user", "content": prompt.strip()})
 
     def _is_banner(raw: str) -> bool:
@@ -2083,11 +2170,11 @@ async def query_groq_api(
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-16:]:
+        for turn in context_history[-20:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
-                messages.append({"role": role, "content": t[:250]})
+                messages.append({"role": role, "content": t[:220]})
 
     messages.append({"role": "user", "content": prompt.strip()})
 
@@ -2212,14 +2299,14 @@ async def query_gemini_api(
     contents = []
     if context_history:
         last_role = None
-        for turn in context_history[-16:]:
+        for turn in context_history[-20:]:
             role = "user" if turn.get("role") == "user" else "model"
             t = str(turn.get("text") or "").strip()
             if t:
                 if role == last_role and contents:
-                    contents[-1]["parts"][0]["text"] += f"\n{t[:250]}"
+                    contents[-1]["parts"][0]["text"] += f"\n{t[:220]}"
                 else:
-                    contents.append({"role": role, "parts": [{"text": t[:250]}]})
+                    contents.append({"role": role, "parts": [{"text": t[:220]}]})
                     last_role = role
 
     while contents and contents[0]["role"] != "user":
@@ -2360,11 +2447,11 @@ async def query_nvidia_api(
 
     messages = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-16:]:
+        for turn in context_history[-20:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
-                messages.append({"role": role, "content": t[:250]})
+                messages.append({"role": role, "content": t[:220]})
 
     messages.append({"role": "user", "content": prompt.strip()})
 
@@ -3312,12 +3399,13 @@ async def generate_conversational_response(
         await format_vivid_user_context(
             user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id,
             include_dm_secrets=not is_group_turn,
+            current_query=cleaned,
         )
         if user_id
         else ""
     )
     if is_group_turn:
-        grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=8)
+        grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=12)
         if grp_recent:
             vivid_context = f"{vivid_context}\n{grp_recent}".strip()
     if lang == "english":
@@ -3342,7 +3430,7 @@ async def generate_conversational_response(
             f"{vivid_context}\n[Voice Note Disabled Rule: NEVER promise or send an audio/voice note; "
             f"casually say in short Hinglish text that you can't send voice notes right now and prefer texting.]"
         ).strip()
-    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
+    user_context = await get_dm_history(user_id, limit=24, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
         str(t.get("text") or "").strip()
@@ -3452,20 +3540,59 @@ async def generate_conversational_response(
             except Exception:
                 pass
 
-    # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + Telegram Cloud immediately!
-    if mode == "database":
+    async def _resolve_db_and_14d_recall() -> Optional[str]:
+        """Shared DB + Telegram Channel 14-day timeline recall pipeline for Database mode and Auto fallback."""
         await track_db_fallback_call()
-        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
-        if cached_answer and not is_toxic_or_canned_reply(cached_answer):
-            return await _finalize(cached_answer)
 
-        # In stranger/new stages, check contextual trust-guarded offline brain BEFORE raw DB snippets so personal guards work
+        # Stranger/acquaintance personal-boundary questions are answered carefully before raw learned snippets
         if not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned):
             smart_early = _generate_smart_offline_reply(
                 cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
             )
             if smart_early:
-                return await _finalize(smart_early)
+                return smart_early
+
+        is_explicit_past_q = bool(re.search(
+            r"\b(kal|parso|pichle\s+hafte|last\s+week|two\s+week|2\s+week|do\s+hafte|"
+            r"pehle\s+kya|kya\s+baat\s+hui|kya\s+bataya\s+tha|yaad\s+hai|bhool\s+gayi|yaad\s+hu)\b",
+            cleaned,
+        ))
+
+        tl_analysis: Optional[Dict[str, Any]] = None
+        if user_id or chat_id:
+            try:
+                tl_analysis = await build_14d_memory_analysis(
+                    user_id=user_id or 0,
+                    current_query=cleaned,
+                    chat_id=chat_id,
+                    include_dm_secrets=not is_group_turn,
+                    bot_id=bot_id,
+                    client=client,
+                    hydrate_if_empty=True,
+                )
+            except Exception:
+                tl_analysis = None
+
+        if is_explicit_past_q and tl_analysis:
+            fb_explicit = _generate_14d_flashback_reply(
+                cleaned,
+                user_name,
+                tl_analysis,
+                exclude_replies=recent_bot_replies,
+                include_dm_secrets=not is_group_turn,
+                rel_stage=rel_stage,
+                force_broad=True,
+            )
+            if fb_explicit:
+                return fb_explicit
+
+        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
+        if (
+            cached_answer
+            and not is_toxic_or_canned_reply(cached_answer)
+            and _is_reply_safe_for_offline_stage(cached_answer, cleaned, rel_stage)
+        ):
+            return cached_answer
 
         try:
             learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
@@ -3473,11 +3600,36 @@ async def generate_conversational_response(
                 learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
-                if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
+                if (
+                    c
+                    and not is_abusive(c)
+                    and not is_toxic_or_canned_reply(c)
+                    and _is_reply_safe_for_offline_stage(c, cleaned, rel_stage)
+                ):
                     mark_db_reply_used(user_id, bot_id, learned.get("word") or cleaned, c)
-                    return await _finalize(c)
+                    return c
         except Exception:
             pass
+
+        if tl_analysis:
+            fb_implicit = _generate_14d_flashback_reply(
+                cleaned,
+                user_name,
+                tl_analysis,
+                exclude_replies=recent_bot_replies,
+                include_dm_secrets=not is_group_turn,
+                rel_stage=rel_stage,
+                force_broad=False,
+            )
+            if fb_implicit:
+                return fb_implicit
+        return None
+
+    # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + 14-Day Telegram Cloud immediately!
+    if mode == "database":
+        db_hit = await _resolve_db_and_14d_recall()
+        if db_hit:
+            return await _finalize(db_hit)
 
         smart_offline = _generate_smart_offline_reply(
             cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
@@ -3582,7 +3734,7 @@ async def generate_conversational_response(
         return ""
 
     # =========================================================================
-    # 7. AUTOMATIC DATABASE FALLBACK (IN AUTO MODE)
+    # 7. AUTOMATIC DATABASE + 14-DAY TELEGRAM CLOUD FALLBACK (IN AUTO MODE)
     # =========================================================================
     if mode == "auto":
         if rate_limit_tracker["hit"]:
@@ -3592,23 +3744,9 @@ async def generate_conversational_response(
                 reason="All AI API Quotas Exhausted (HTTP 429)",
                 client=client
             ), name="all_api_exhausted_alert")
-        await track_db_fallback_call()
-
-        cached_answer = await get_qa_answer(cleaned, exclude_replies=recent_bot_replies, client=client)
-        if cached_answer and not is_toxic_or_canned_reply(cached_answer):
-            return await _finalize(cached_answer)
-
-        try:
-            learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
-            if not learned:
-                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
-            if learned and learned.get("content"):
-                c = learned.get("content", "").strip()
-                if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
-                    mark_db_reply_used(user_id, bot_id, learned.get("word") or cleaned, c)
-                    return await _finalize(c)
-        except Exception:
-            pass
+        auto_db_hit = await _resolve_db_and_14d_recall()
+        if auto_db_hit:
+            return await _finalize(auto_db_hit)
 
     # Factual fallback for explicit /ask questions if AI APIs & cache missed
     if is_question_mode and mode != "database":

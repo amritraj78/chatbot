@@ -587,11 +587,12 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
         _HOT_RAM_CAP,
         get_chatbot_mode,
     )
-    from nexichat.database.cold_store import count_cold_entries
+    from nexichat.database.cold_store import count_cold_entries, count_cold_timeline
     from nexichat.database.telegram_db import get_master_index_summary
     from nexichat.modules.helpers.ai import is_key_cooling_down, _dead_models, get_key_model_health_summary
 
     cold_r, cold_q = count_cold_entries()
+    tl_dm, tl_grp, tl_dig = count_cold_timeline()
     idx_info = get_master_index_summary()
     ram = get_ram_stats()
     mode = await get_chatbot_mode()
@@ -613,10 +614,11 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
         f"• Live DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
         f"• Groups Watched: `{len(_group_culture_memory)}` | Stickers: `{len(_stickers_cache)}`\n\n"
         f"💾 **ᴅɪsᴋ sǫʟɪᴛᴇ (0 ᴍʙ ʀᴀᴍ):**\n"
-        f"• Indexed Replies: `{cold_r}` | Q&A: `{cold_q}`\n\n"
+        f"• Indexed Replies: `{cold_r}` | Q&A: `{cold_q}`\n"
+        f"• 14-Day Timeline: `{tl_dm} DM` / `{tl_grp} Group` | Digests: `{tl_dig}`\n\n"
         f"☁️ **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx (`#{idx_info.get('index_msg_id', 0)}`):**\n"
         f"• Snapshot ID: `#{idx_info.get('snap_msg_id', 0)}`\n"
-        f"• Topic Shards: `{idx_info.get('shards_count', 0)}` | User Buckets: `{idx_info.get('buckets_count', 0)}/10`\n"
+        f"• Topic Shards: `{idx_info.get('shards_count', 0)}` | User Buckets: `{idx_info.get('buckets_count', 0)}/10` | 14d Cloud Buckets: `{idx_info.get('tl_buckets_count', 0)}/10`\n"
         f"• Hot DM Pointers: `{idx_info.get('users_count', 0)}`\n\n"
         f"🔑 **ᴀɪ ᴋᴇʏ sʜɪᴇʟᴅ (Mode: `{mode.upper()}`):**\n"
         f"• Gemini Keys Live: `{gem_live}/{len(gem_keys)}` (Slots: `{slot_h['gemini_ready_slots']}/{slot_h['gemini_total_slots']}`)\n"
@@ -711,13 +713,14 @@ async def format_master_panel_text(client: Optional[Client] = None, notice: str 
         _user_vivid_memory,
         get_chatbot_mode,
     )
-    from nexichat.database.cold_store import count_cold_entries
+    from nexichat.database.cold_store import count_cold_entries, count_cold_timeline
     from nexichat.database.telegram_db import get_master_index_summary
     from nexichat.modules.helpers.ai import _dead_models, _model_perf, is_key_cooling_down, get_key_model_health_summary
 
     ram = get_ram_stats()
     mode = await get_chatbot_mode()
     cold_r, cold_q = count_cold_entries()
+    tl_dm, tl_grp, _tl_dig = count_cold_timeline()
     idx_info = get_master_index_summary()
 
     groq_keys = list(getattr(config, "GROQ_API_KEYS", []) or [])
@@ -762,7 +765,8 @@ async def format_master_panel_text(client: Optional[Client] = None, notice: str 
         f"• Groq Keys: `{groq_live}/{len(groq_keys)}` (Slots `{slot_h['groq_ready_slots']}/{slot_h['groq_total_slots']}`)\n"
         f"• Dead Models Skipped: `{dead_cnt}` | Hot Replies: `{len(_replies_cache)}`\n"
         f"• DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
-        f"• Cold SQLite: `{cold_r}R / {cold_q}Q` | TG Snapshot: `#{idx_info.get('snap_msg_id', 0)}`"
+        f"• Cold SQLite: `{cold_r}R / {cold_q}Q` | 14d Timeline: `{tl_dm} DM / {tl_grp} Grp`\n"
+        f"• TG Snapshot: `#{idx_info.get('snap_msg_id', 0)}` | 14d Cloud Buckets: `{idx_info.get('tl_buckets_count', 0)}/10`"
     )
 
 

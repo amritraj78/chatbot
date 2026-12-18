@@ -17,7 +17,20 @@ import random
 import sqlite3
 import threading
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+TIMELINE_RETENTION_DAYS = 14
+TIMELINE_RETENTION_SEC = TIMELINE_RETENTION_DAYS * 86400
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+_TL_WRITE_COUNTER = 0
+_TL_STOPWORDS = frozenset({
+    "hai", "ho", "hu", "hoon", "kya", "ko", "ka", "ki", "ke", "me", "mein",
+    "se", "na", "toh", "aur", "bhi", "yeh", "ye", "wo", "woh", "ap", "aap",
+    "mai", "main", "tum", "kar", "karo", "raha", "rahi", "tha", "thi",
+    "the", "and", "for", "you", "with", "this", "that", "from", "have",
+    "are", "was", "nhi", "nahi", "haan", "hmm", "ok", "okay", "acha",
+})
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +170,44 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             hits INTEGER NOT NULL DEFAULT 1,
             updated_at REAL NOT NULL DEFAULT 0,
             PRIMARY KEY (word_norm, content)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cold_timeline (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope TEXT NOT NULL,
+            user_id INTEGER NOT NULL DEFAULT 0,
+            chat_id INTEGER NOT NULL DEFAULT 0,
+            bot_id TEXT NOT NULL DEFAULT 'main',
+            role TEXT NOT NULL,
+            sender_name TEXT NOT NULL DEFAULT '',
+            chat_title TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            norm_text TEXT NOT NULL DEFAULT '',
+            ts REAL NOT NULL,
+            day_key TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_user_scope_ts ON cold_timeline(scope, user_id, bot_id, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_chat_ts ON cold_timeline(scope, chat_id, bot_id, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_ts ON cold_timeline(ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_norm ON cold_timeline(norm_text)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cold_digests (
+            scope TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            bot_id TEXT NOT NULL DEFAULT 'main',
+            day_key TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            highlights TEXT NOT NULL DEFAULT '',
+            keywords TEXT NOT NULL DEFAULT '',
+            msg_count INTEGER NOT NULL DEFAULT 0,
+            updated_ts REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, entity_id, bot_id, day_key)
         )
         """
     )
@@ -600,6 +651,656 @@ def count_cold_entries() -> Tuple[int, int]:
             _maybe_close(conn)
 
 
+def _tl_bot_key(bot_id: Optional[Any]) -> str:
+    return "main" if bot_id is None else str(bot_id)
+
+
+def _tl_norm(text: str) -> str:
+    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    return " ".join(clean.split())[:260]
+
+
+def _ist_day_key(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), _IST_TZ).strftime("%Y-%m-%d")
+
+
+def _format_age_label(ts: float, now_ts: Optional[float] = None) -> str:
+    ref = float(now_ts if now_ts is not None else time.time())
+    diff = max(0.0, ref - float(ts))
+    if diff < 3600:
+        mins = max(1, int(diff // 60))
+        return f"{mins}m ago" if mins > 2 else "abhi"
+    if diff < 86400:
+        hrs = max(1, int(diff // 3600))
+        return f"{hrs}h ago"
+    days = max(1, int(diff // 86400))
+    return "kal" if days == 1 else f"{days}d ago"
+
+
+def timeline_bucket_id(scope: str, user_id: int = 0, chat_id: int = 0) -> int:
+    """Compute consistent 0..9 shard bucket ID for 14-day Telegram timeline sync."""
+    if scope == "dm" or not chat_id:
+        entity = abs(int(user_id or 0))
+    else:
+        entity = abs(int(chat_id or 0))
+    return entity % 10
+
+
+def _update_digest_row(
+    conn: sqlite3.Connection,
+    *,
+    scope: str,
+    entity_id: int,
+    bot_key: str,
+    day_key: str,
+    title: str,
+    text: str,
+    role: str,
+    ts: float,
+) -> None:
+    if not entity_id or not day_key:
+        return
+    norm = _tl_norm(text)
+    toks = [w for w in norm.split() if len(w) >= 4 and w not in _TL_STOPWORDS and not w.isdigit()]
+    is_meaningful = (role == "user" and len(norm.split()) >= 3)
+    snip = " ".join(text.split())[:72] if is_meaningful else ""
+
+    row = conn.execute(
+        "SELECT title, highlights, keywords, msg_count FROM cold_digests WHERE scope=? AND entity_id=? AND bot_id=? AND day_key=?",
+        (scope, entity_id, bot_key, day_key),
+    ).fetchone()
+
+    if row:
+        old_title, old_hl, old_kw, old_cnt = row
+        cur_title = old_title or title
+        kw_list = [k for k in str(old_kw or "").split(",") if k]
+        for t in toks:
+            if t not in kw_list:
+                kw_list.append(t)
+        kw_list = kw_list[-8:]
+        hl_list = [h for h in str(old_hl or "").split(" | ") if h]
+        if snip and snip not in hl_list:
+            hl_list.append(snip)
+        hl_list = hl_list[-3:]
+        new_cnt = int(old_cnt or 0) + 1
+    else:
+        cur_title = title
+        kw_list = list(dict.fromkeys(toks))[:8]
+        hl_list = [snip] if snip else []
+        new_cnt = 1
+
+    conn.execute(
+        """
+        INSERT INTO cold_digests (scope, entity_id, bot_id, day_key, title, highlights, keywords, msg_count, updated_ts)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope, entity_id, bot_id, day_key) DO UPDATE SET
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE cold_digests.title END,
+            highlights = excluded.highlights,
+            keywords = excluded.keywords,
+            msg_count = excluded.msg_count,
+            updated_ts = excluded.updated_ts
+        """,
+        (scope, entity_id, bot_key, day_key, cur_title[:60], " | ".join(hl_list)[:210], ",".join(kw_list)[:120], new_cnt, float(ts)),
+    )
+
+
+def append_cold_timeline_turn(
+    scope: str,
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    bot_id: Optional[Any] = None,
+    role: str = "user",
+    sender_name: str = "",
+    chat_title: str = "",
+    text: str = "",
+    ts: Optional[float] = None,
+) -> bool:
+    """Append a DM or Group turn into the 14-day SQLite timeline index + rolling daily digest."""
+    global _TL_WRITE_COUNTER
+    clean_text = " ".join(str(text or "").split())[:260]
+    if not clean_text:
+        return False
+    sc = "group" if scope == "group" else "dm"
+    uid = int(user_id or 0)
+    cid = int(chat_id or 0)
+    if sc == "dm" and uid <= 0:
+        return False
+    if sc == "group" and cid == 0 and uid <= 0:
+        return False
+
+    now_ts = float(ts if ts is not None else time.time())
+    cutoff = time.time() - TIMELINE_RETENTION_SEC
+    if now_ts < cutoff:
+        return False
+
+    bkey = _tl_bot_key(bot_id)
+    dkey = _ist_day_key(now_ts)
+    ntext = _tl_norm(clean_text)
+    sname = " ".join(str(sender_name or "").split())[:32]
+    ctitle = " ".join(str(chat_title or "").split())[:42]
+
+    with _lock:
+        conn = _connect()
+        try:
+            # Dedup consecutive identical turns within 45s (anti-spam & anti-double-write shield)
+            dup = conn.execute(
+                """
+                SELECT 1 FROM cold_timeline
+                WHERE scope=? AND user_id=? AND chat_id=? AND bot_id=? AND role=? AND text=? AND ABS(ts - ?) < 45
+                LIMIT 1
+                """,
+                (sc, uid, cid, bkey, role, clean_text, now_ts),
+            ).fetchone()
+            if dup:
+                return False
+
+            conn.execute(
+                """
+                INSERT INTO cold_timeline (scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, norm_text, ts, day_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sc, uid, cid, bkey, role, sname, ctitle, clean_text, ntext, now_ts, dkey),
+            )
+
+            entity_id = uid if sc == "dm" else cid
+            _update_digest_row(
+                conn,
+                scope=sc,
+                entity_id=entity_id,
+                bot_key=bkey,
+                day_key=dkey,
+                title=ctitle if sc == "group" else sname,
+                text=clean_text,
+                role=role,
+                ts=now_ts,
+            )
+
+            _TL_WRITE_COUNTER += 1
+            if (_TL_WRITE_COUNTER % 20) == 0:
+                conn.execute("DELETE FROM cold_timeline WHERE ts < ?", (cutoff,))
+                conn.execute("DELETE FROM cold_digests WHERE updated_ts < ?", (cutoff,))
+                # Per-entity cap (600 turns over 14d keeps disk compact against noisy flooders)
+                if sc == "dm":
+                    conn.execute(
+                        """
+                        DELETE FROM cold_timeline
+                        WHERE scope='dm' AND user_id=? AND bot_id=? AND id NOT IN (
+                            SELECT id FROM cold_timeline WHERE scope='dm' AND user_id=? AND bot_id=?
+                            ORDER BY ts DESC, id DESC LIMIT 600
+                        )
+                        """,
+                        (uid, bkey, uid, bkey),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        DELETE FROM cold_timeline
+                        WHERE scope='group' AND chat_id=? AND bot_id=? AND id NOT IN (
+                            SELECT id FROM cold_timeline WHERE scope='group' AND chat_id=? AND bot_id=?
+                            ORDER BY ts DESC, id DESC LIMIT 750
+                        )
+                        """,
+                        (cid, bkey, cid, bkey),
+                    )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
+        finally:
+            _maybe_close(conn)
+
+
+def query_cold_timeline(
+    scope: str,
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    bot_id: Optional[Any] = None,
+    limit: int = 120,
+    days: int = TIMELINE_RETENTION_DAYS,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve chronologically ordered turns within the last N days (up to 14d) for DM or Group."""
+    sc = "group" if scope == "group" else "dm"
+    bkey = _tl_bot_key(bot_id)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - (max(1, int(days)) * 86400)
+    lim = max(1, min(600, int(limit)))
+
+    with _lock:
+        conn = _connect()
+        try:
+            if sc == "dm":
+                if not user_id:
+                    return []
+                cur = conn.execute(
+                    """
+                    SELECT role, text, ts, sender_name, chat_title, day_key
+                    FROM cold_timeline
+                    WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (int(user_id), bkey, cutoff, lim),
+                )
+            else:
+                if not chat_id:
+                    return []
+                cur = conn.execute(
+                    """
+                    SELECT role, text, ts, sender_name, chat_title, day_key
+                    FROM cold_timeline
+                    WHERE scope='group' AND chat_id=? AND bot_id=? AND ts >= ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (int(chat_id), bkey, cutoff, lim),
+                )
+            rows = cur.fetchall()
+            out = [
+                {
+                    "role": r[0],
+                    "text": r[1],
+                    "time": float(r[2]),
+                    "sender_name": r[3],
+                    "chat_title": r[4],
+                    "day_key": r[5],
+                }
+                for r in reversed(rows)
+            ]
+            return out
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def get_cold_14d_digests(
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    include_dm: bool = True,
+    bot_id: Optional[Any] = None,
+    max_days: int = TIMELINE_RETENTION_DAYS,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch day-by-day 14-day digest cards (enforcing private DM isolation when include_dm=False)."""
+    bkey = _tl_bot_key(bot_id)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    lim = max(1, min(14, int(max_days)))
+
+    with _lock:
+        conn = _connect()
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if include_dm and user_id:
+                clauses.append("(scope='dm' AND entity_id=? AND bot_id=? AND updated_ts >= ?)")
+                params.extend([int(user_id), bkey, cutoff])
+            if chat_id:
+                clauses.append("(scope='group' AND entity_id=? AND bot_id=? AND updated_ts >= ?)")
+                params.extend([int(chat_id), bkey, cutoff])
+            if not clauses:
+                return []
+
+            sql = f"""
+                SELECT scope, entity_id, day_key, title, highlights, keywords, msg_count, updated_ts
+                FROM cold_digests
+                WHERE {' OR '.join(clauses)}
+                ORDER BY day_key DESC, updated_ts DESC
+                LIMIT ?
+            """
+            params.append(lim)
+            rows = conn.execute(sql, params).fetchall()
+            return [
+                {
+                    "scope": r[0],
+                    "entity_id": int(r[1]),
+                    "day_key": r[2],
+                    "title": r[3],
+                    "highlights": r[4],
+                    "keywords": r[5],
+                    "msg_count": int(r[6] or 0),
+                    "updated_ts": float(r[7] or 0.0),
+                }
+                for r in rows
+            ]
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def search_cold_timeline_flashbacks(
+    query_tokens: Set[str],
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    include_dm: bool = True,
+    bot_id: Optional[Any] = None,
+    min_age_sec: float = 0.0,
+    limit: int = 4,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Search up to 14 days of DM + Group timeline history in SQLite (<2ms).
+    Strictly isolates DM secrets when include_dm=False (groups only see scope='group').
+    """
+    bkey = _tl_bot_key(bot_id)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    max_ts = ref_now - max(0.0, float(min_age_sec))
+    toks = {t for t in (query_tokens or set()) if len(t) >= 3 and t not in _TL_STOPWORDS}
+
+    with _lock:
+        conn = _connect()
+        try:
+            # Strict privacy gate: include_dm=False NEVER queries scope='dm'
+            if not include_dm:
+                if chat_id and user_id:
+                    scope_sql = "scope='group' AND bot_id=? AND (chat_id=? OR user_id=?)"
+                    scope_params: List[Any] = [bkey, int(chat_id), int(user_id)]
+                elif chat_id:
+                    scope_sql = "scope='group' AND bot_id=? AND chat_id=?"
+                    scope_params = [bkey, int(chat_id)]
+                elif user_id:
+                    scope_sql = "scope='group' AND bot_id=? AND user_id=?"
+                    scope_params = [bkey, int(user_id)]
+                else:
+                    return []
+            else:
+                if user_id and chat_id:
+                    scope_sql = "bot_id=? AND ((scope='dm' AND user_id=?) OR (scope='group' AND (user_id=? OR chat_id=?)))"
+                    scope_params = [bkey, int(user_id), int(user_id), int(chat_id)]
+                elif user_id:
+                    scope_sql = "bot_id=? AND ((scope='dm' AND user_id=?) OR (scope='group' AND user_id=?))"
+                    scope_params = [bkey, int(user_id), int(user_id)]
+                elif chat_id:
+                    scope_sql = "scope='group' AND bot_id=? AND chat_id=?"
+                    scope_params = [bkey, int(chat_id)]
+                else:
+                    return []
+
+            probes = sorted(toks, key=len, reverse=True)[:5]
+            if probes:
+                like_sql = " OR ".join("norm_text LIKE ?" for _ in probes)
+                like_params = [f"%{p}%" for p in probes]
+                sql = f"""
+                    SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
+                    FROM cold_timeline
+                    WHERE ({scope_sql}) AND ts >= ? AND ts <= ? AND ({like_sql})
+                    ORDER BY ts DESC
+                    LIMIT 80
+                """
+                rows = conn.execute(sql, [*scope_params, cutoff, max_ts, *like_params]).fetchall()
+            else:
+                sql = f"""
+                    SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
+                    FROM cold_timeline
+                    WHERE ({scope_sql}) AND ts >= ? AND ts <= ? AND role='user' AND LENGTH(text) >= 12
+                    ORDER BY ts DESC
+                    LIMIT 30
+                """
+                rows = conn.execute(sql, [*scope_params, cutoff, max_ts]).fetchall()
+
+            if not rows and not probes:
+                return []
+
+            scored: List[Tuple[float, Dict[str, Any]]] = []
+            seen_txt: Set[str] = set()
+            for sc, r_uid, r_cid, role, sname, ctitle, txt, ntxt, r_ts, dkey in rows:
+                low_key = txt.strip().lower()[:60]
+                if low_key in seen_txt:
+                    continue
+                row_toks = set(str(ntxt or "").split()) - _TL_STOPWORDS
+                shared = toks & row_toks if toks else set()
+                if probes and not shared:
+                    continue
+                seen_txt.add(low_key)
+                age_days = max(0.0, (ref_now - float(r_ts)) / 86400.0)
+                recency_w = max(0.15, 1.0 - (age_days / 16.0))
+                overlap_w = (len(shared) / float(max(1, len(toks)))) if toks else 0.4
+                role_w = 0.15 if role == "user" else 0.0
+                score = overlap_w * 2.0 + recency_w * 0.5 + role_w
+                scored.append((
+                    score,
+                    {
+                        "scope": sc,
+                        "user_id": int(r_uid),
+                        "chat_id": int(r_cid),
+                        "role": role,
+                        "sender_name": sname,
+                        "chat_title": ctitle,
+                        "text": txt,
+                        "ts": float(r_ts),
+                        "day_key": dkey,
+                        "age_label": _format_age_label(float(r_ts), ref_now),
+                    },
+                ))
+
+            scored.sort(key=lambda pair: (pair[0], pair[1]["ts"]), reverse=True)
+            return [item for _, item in scored[:max(1, int(limit))]]
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def export_14d_timeline_bucket_rows(
+    bucket_id: int,
+    *,
+    now_ts: Optional[float] = None,
+    max_rows: int = 4500,
+) -> List[Dict[str, Any]]:
+    """Export compact non-expired (<=14d) timeline rows for bucket_id (0..9) for gzip Telegram DB backup."""
+    b_int = abs(int(bucket_id)) % 10
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+
+    with _lock:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                SELECT scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, ts
+                FROM cold_timeline
+                WHERE ts >= ?
+                  AND (CASE WHEN scope = 'dm' OR chat_id = 0 THEN ABS(user_id) ELSE ABS(chat_id) END) % 10 = ?
+                ORDER BY ts DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff, b_int, max(100, int(max_rows))),
+            )
+            rows = cur.fetchall()
+            out: List[Dict[str, Any]] = []
+            for sc, uid, cid, bid, role, sname, ctitle, txt, r_ts in reversed(rows):
+                rec: Dict[str, Any] = {
+                    "s": "g" if sc == "group" else "d",
+                    "u": int(uid),
+                    "r": "u" if role == "user" else "a",
+                    "tx": str(txt)[:240],
+                    "ts": int(round(float(r_ts))),
+                }
+                if cid:
+                    rec["c"] = int(cid)
+                if bid and bid != "main":
+                    rec["b"] = str(bid)
+                if sname:
+                    rec["n"] = str(sname)[:28]
+                if ctitle:
+                    rec["ti"] = str(ctitle)[:36]
+                out.append(rec)
+            return out
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def import_14d_timeline_bucket_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    now_ts: Optional[float] = None,
+) -> int:
+    """Import compact gzip bucket rows restored from Telegram #TIMELINE_BUCKET into SQLite without duplicates."""
+    if not rows:
+        return 0
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    inserted = 0
+
+    with _lock:
+        conn = _connect()
+        try:
+            for rec in rows:
+                if not isinstance(rec, dict):
+                    continue
+                txt = str(rec.get("tx") or rec.get("text") or "").strip()[:260]
+                if not txt:
+                    continue
+                r_ts = float(rec.get("ts") or 0.0)
+                if r_ts < cutoff:
+                    continue
+                sc = "group" if str(rec.get("s") or "").lower().startswith("g") else "dm"
+                uid = int(rec.get("u") or 0)
+                cid = int(rec.get("c") or 0)
+                if sc == "dm" and uid <= 0:
+                    continue
+                if sc == "group" and cid == 0 and uid <= 0:
+                    continue
+                bkey = str(rec.get("b") or "main")
+                role = "user" if str(rec.get("r") or "u").lower().startswith("u") else "anshika"
+                sname = str(rec.get("n") or "")[:32]
+                ctitle = str(rec.get("ti") or "")[:42]
+                dkey = _ist_day_key(r_ts)
+                ntext = _tl_norm(txt)
+
+                exists = conn.execute(
+                    """
+                    SELECT 1 FROM cold_timeline
+                    WHERE scope=? AND user_id=? AND chat_id=? AND bot_id=? AND role=? AND text=? AND ABS(ts - ?) <= 5
+                    LIMIT 1
+                    """,
+                    (sc, uid, cid, bkey, role, txt, r_ts),
+                ).fetchone()
+                if exists:
+                    continue
+
+                conn.execute(
+                    """
+                    INSERT INTO cold_timeline (scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, norm_text, ts, day_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (sc, uid, cid, bkey, role, sname, ctitle, txt, ntext, r_ts, dkey),
+                )
+                entity_id = uid if sc == "dm" else cid
+                _update_digest_row(
+                    conn,
+                    scope=sc,
+                    entity_id=entity_id,
+                    bot_key=bkey,
+                    day_key=dkey,
+                    title=ctitle if sc == "group" else sname,
+                    text=txt,
+                    role=role,
+                    ts=r_ts,
+                )
+                inserted += 1
+            if inserted:
+                conn.commit()
+            return inserted
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return 0
+        except Exception:
+            return 0
+        finally:
+            _maybe_close(conn)
+
+
+def clear_user_cold_timeline(user_id: int, bot_id: Optional[Any] = None) -> int:
+    """Erase a user's private DM 14-day timeline & DM digests cleanly on /forget."""
+    if not user_id:
+        return 0
+    bkey = _tl_bot_key(bot_id)
+    uid = int(user_id)
+    with _lock:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM cold_timeline WHERE scope='dm' AND user_id=? AND bot_id=?",
+                (uid, bkey),
+            )
+            conn.execute(
+                "DELETE FROM cold_digests WHERE scope='dm' AND entity_id=? AND bot_id=?",
+                (uid, bkey),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return 0
+        except Exception:
+            return 0
+        finally:
+            _maybe_close(conn)
+
+
+def prune_expired_timeline(*, now_ts: Optional[float] = None) -> int:
+    """Purge rows strictly older than 14 days."""
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    with _lock:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM cold_timeline WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM cold_digests WHERE updated_ts < ?", (cutoff,))
+            conn.commit()
+            return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return 0
+        except Exception:
+            return 0
+        finally:
+            _maybe_close(conn)
+
+
+def count_cold_timeline() -> Tuple[int, int, int]:
+    """Return (dm_turns_14d, group_turns_14d, digest_days) stored locally."""
+    with _lock:
+        conn = _connect()
+        try:
+            dm_cnt = conn.execute("SELECT COUNT(*) FROM cold_timeline WHERE scope='dm'").fetchone()[0]
+            grp_cnt = conn.execute("SELECT COUNT(*) FROM cold_timeline WHERE scope='group'").fetchone()[0]
+            dig_cnt = conn.execute("SELECT COUNT(*) FROM cold_digests").fetchone()[0]
+            return (int(dm_cnt), int(grp_cnt), int(dig_cnt))
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return (0, 0, 0)
+        except Exception:
+            return (0, 0, 0)
+        finally:
+            _maybe_close(conn)
+
+
 def clear_cold_store() -> None:
     """Reset cold SQLite tables cleanly."""
     with _lock:
@@ -608,6 +1309,8 @@ def clear_cold_store() -> None:
             conn.execute("DELETE FROM cold_replies")
             conn.execute("DELETE FROM cold_qa")
             conn.execute("DELETE FROM quarantine_replies")
+            conn.execute("DELETE FROM cold_timeline")
+            conn.execute("DELETE FROM cold_digests")
             conn.commit()
         except sqlite3.Error:
             _invalidate_conn(conn)

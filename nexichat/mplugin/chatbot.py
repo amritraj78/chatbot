@@ -393,7 +393,7 @@ async def sync_db_cmd(client: Client, message: Message):
     if await sync_using_owner_userbot(USER_CLONES) or idx_res.get("index_found"):
         await safe_edit_text(
             status_msg,
-            f"✅ **Telegram Cloud Sync Complete!** (`{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A`)",
+            f"✅ **Telegram Cloud Sync Complete!** (`{idx_res.get('replies', 0)} replies, {idx_res.get('qa', 0)} Q&A, {idx_res.get('tl_turns', 0)} 14d timeline`)",
             fallback_message=message,
         )
     else:
@@ -750,6 +750,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     user_name=message.from_user.first_name or "Friend",
                     username=getattr(message.from_user, "username", "") or "",
                     bot_id=bot_id,
+                    chat_title=getattr(getattr(message, "chat", None), "title", "") or "",
                     reply_to_user_id=getattr(replied_u, "id", None),
                     reply_to_user_name=getattr(replied_u, "first_name", "") or "",
                     reply_to_is_bot=bool(getattr(replied_u, "is_bot", False)),
