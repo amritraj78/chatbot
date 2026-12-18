@@ -2752,6 +2752,128 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier11_welcome_guard_webapp_bubbles_ig_split_name_bait_and_ask_split(self):
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.core.instagram_bot as ig_mod
+        import nexichat.core.webapp_html as webapp_html
+        import nexichat.modules.welcome as mod_welcome
+        import nexichat.mplugin.welcome as clone_welcome
+
+        uid = 8899776655
+        gid = -100555444333
+
+        async def run():
+            chat_flow._last_group_name_reply_ts.clear()
+            chat_flow._last_group_reply_ts.clear()
+            chat_flow._active_dm_until.clear()
+            chat_flow._group_heated_until.clear()
+
+            # 1. Item #1: Welcome Identity Leak Guard (ID-Clone silent + Chatbot-ON short human greeting)
+            ub_msg = MagicMock()
+            ub_msg.chat = MagicMock(id=gid, type=ChatType.SUPERGROUP, title="Friends")
+            ub_msg.new_chat_members = [MagicMock(id=777, is_bot=False, mention="@clone"), MagicMock(id=uid, is_bot=False, mention="@rahul")]
+            with patch.object(clone_welcome, "safe_get_me", AsyncMock(return_value=MagicMock(id=777, is_bot=False))), \
+                 patch.object(clone_welcome, "add_served_cchat", AsyncMock()), \
+                 patch.object(clone_welcome, "is_welcome_enabled", AsyncMock(return_value=True)), \
+                 patch.object(clone_welcome, "safe_reply_text", AsyncMock()) as mock_ub_wreply:
+                await clone_welcome.new_member_welcome(MagicMock(), ub_msg)
+                mock_ub_wreply.assert_not_awaited()
+
+            w_msg = MagicMock()
+            w_msg.chat = MagicMock(id=gid, type=ChatType.SUPERGROUP, title="Friends")
+            w_msg.new_chat_members = [MagicMock(id=uid, is_bot=False, mention="Rahul")]
+            captured_w = {}
+            async def fake_w_reply(m, txt, **kwargs):
+                captured_w["text"] = txt
+                captured_w["kb"] = kwargs.get("reply_markup")
+            with patch.object(mod_welcome, "safe_get_me", AsyncMock(return_value=MagicMock(id=999, is_bot=True, first_name="Anshika"))), \
+                 patch.object(mod_welcome, "is_welcome_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_welcome, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_welcome, "add_served_user", AsyncMock()), \
+                 patch.object(mod_welcome, "safe_reply_text", side_effect=fake_w_reply):
+                await mod_welcome.new_member_welcome(MagicMock(), w_msg)
+            self.assertIn("welcome", captured_w["text"].lower())
+            self.assertNotIn("ᴄʀᴇᴀᴛᴏʀ", captured_w["text"])
+            self.assertIsNone(captured_w["kb"])
+
+            # 2. Item #2: WebApp Live /api/profile + || Split Bubbles + SessionStorage
+            self.assertIn("fetch('/api/profile'", webapp_html.WEBAPP_HTML)
+            self.assertIn("appendAnshikaReply", webapp_html.WEBAPP_HTML)
+            self.assertIn("split('||')", webapp_html.WEBAPP_HTML)
+            self.assertIn("anshika_webapp_chat_v1", webapp_html.WEBAPP_HTML)
+            self.assertNotIn("Main ekdum mast hoon yrr! Tum sunao?", webapp_html.WEBAPP_HTML)
+
+            # 3. Item #3: Instagram Bot Burst Merge + || Split Delivery + Reel Reaction
+            ig_bot = ig_mod.InstagramUserbot("u", "p", poll_interval=0.02, session_file="cache/test_t11.json")
+            ig_cli = MagicMock()
+            ig_cli.authenticated_user_id = "99999"
+            empty_in = {"inbox": {"threads": []}}
+            burst_in = {
+                "inbox": {
+                    "threads": [{
+                        "thread_id": "t_11",
+                        "users": [{"pk": 12345, "username": "r_user", "full_name": "Rohan"}],
+                        "items": [
+                            {"item_id": "i2", "user_id": 12345, "item_type": "text", "text": "kaisi ho"},
+                            {"item_id": "i1", "user_id": 12345, "item_type": "text", "text": "hii"},
+                        ],
+                    }]
+                }
+            }
+            reel_in = {
+                "inbox": {
+                    "threads": [{
+                        "thread_id": "t_12",
+                        "users": [{"pk": 12345, "username": "r_user", "full_name": "Rohan"}],
+                        "items": [{"item_id": "i3", "user_id": 12345, "item_type": "clip", "text": ""}],
+                    }]
+                }
+            }
+            ig_cli.get_inbox_threads.side_effect = [empty_in, burst_in, reel_in, reel_in]
+            ig_cli.send_direct_text = MagicMock(return_value={"status": "ok"})
+            ig_bot.client = ig_cli
+            ig_bot.is_running = True
+            mock_ig_ai = AsyncMock(side_effect=["ekdam mast hu || ap batao", "haha sahi reel h"])
+            with patch.object(ig_mod, "generate_conversational_response", mock_ig_ai):
+                task = asyncio.create_task(ig_bot.worker_loop())
+                await asyncio.sleep(0.12)
+                ig_bot.is_running = False
+                await task
+            # Burst combined ("hii\nkaisi ho"), || split into 2 DMs, and clip/reel handled!
+            sent_texts = [c.kwargs["text"] for c in ig_cli.send_direct_text.call_args_list]
+            self.assertIn("ekdam mast hu", sent_texts)
+            self.assertIn("ap batao", sent_texts)
+            self.assertIn("haha sahi reel h", sent_texts)
+            self.assertFalse(any("||" in t for t in sent_texts))
+            self.assertEqual(mock_ig_ai.call_args_list[0].kwargs["user_text"], "hii\nkaisi ho")
+            self.assertEqual(mock_ig_ai.call_args_list[1].kwargs["user_text"], "ye reel dekho kaisi hai")
+
+            # 4. Item #4: Group Name-Spam Anti-Bait Cooldown (direct mention/quote still immediate)
+            self.assertTrue(chat_flow.should_reply_in_group(222, gid, "anshika suno", bot_name="Anshika"))
+            self.assertFalse(chat_flow.should_reply_in_group(222, gid, "anshika kahan ho", bot_name="Anshika"))
+            self.assertTrue(chat_flow.should_reply_in_group(222, gid, "anshika reply", is_reply_to_bot=True, bot_name="Anshika"))
+
+            # 5. Item #5: /ask Long Answer Splitting + chat_id Awareness
+            ask_msg = MagicMock()
+            ask_msg.chat = MagicMock(id=gid, type=ChatType.SUPERGROUP)
+            ask_msg.from_user = MagicMock(id=uid, first_name="Rohan")
+            ask_status = MagicMock()
+            long_ans = "A" * 4100
+            ask_ai = AsyncMock(return_value=long_ans)
+            with patch.object(chat_flow, "safe_reply_text", AsyncMock(return_value=ask_status)) as mock_ask_reply, \
+                 patch.object(chat_flow, "safe_edit_text", AsyncMock()) as mock_ask_edit:
+                await chat_flow.deliver_ask_response(MagicMock(send_chat_action=AsyncMock()), ask_msg, "explain python", ai_fn=ask_ai)
+            self.assertEqual(ask_ai.call_args.kwargs["chat_id"], gid)
+            # Last safe_edit_text gets 3950 chars, overflow 150 chars sent via safe_reply_text
+            self.assertEqual(len(mock_ask_edit.call_args_list[-1].args[1]), 3950)
+            self.assertEqual(len(mock_ask_reply.call_args_list[-1].args[1]), 150)
+
+            chat_flow._last_group_name_reply_ts.clear()
+            chat_flow._last_group_reply_ts.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

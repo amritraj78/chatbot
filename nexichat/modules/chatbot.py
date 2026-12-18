@@ -60,6 +60,7 @@ from nexichat.core.tg_compat import (
 from nexichat.core.chat_flow import (
     TIMING_CONFIG,
     chat_turn_coordinator,
+    deliver_ask_response,
     deliver_edited_message_update,
     deliver_sticker_reply,
     deliver_video_or_gif_turn,
@@ -456,25 +457,7 @@ async def ask_ai_command(client: Client, message: Message):
             "**Example:** `/ask how day is long`"
         )
 
-    user_name = message.from_user.first_name if message.from_user else "Friend"
-    user_id = message.from_user.id if message.from_user else None
-
-    try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
-
-    response = await generate_conversational_response(query, user_name, is_question_mode=True, client=client, user_id=user_id)
-
-    try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
-        if status_msg:
-            await safe_edit_text(status_msg, "💭 **sᴏᴄʜ ʀᴀʜɪ ʜᴏᴏɴ...** ✨")
-        await asyncio.sleep(0.5)
-    except Exception:
-        pass
-    await safe_edit_text(status_msg, response, fallback_message=message)
+    await deliver_ask_response(client, message, query, ai_fn=generate_conversational_response)
 
 
 @nexichat.on_message(filters.command(["love", "crush"]))

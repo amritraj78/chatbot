@@ -31,7 +31,9 @@ from pyrogram.types import (
 import config
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.core.tg_compat import clean_handle, escape_md, is_group_chat, safe_get_me, safe_reply_text
+from nexichat.core.tg_compat import clean_handle, escape_md, is_group_chat, is_userbot_me, safe_get_me, safe_reply_text
+from nexichat.core.chat_flow import build_natural_group_welcome
+from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.database.reactions import is_welcome_enabled, set_welcome_enabled
 from nexichat.database.chats import add_served_chat
 from nexichat.database.users import add_served_user
@@ -99,6 +101,7 @@ async def new_member_welcome(client: Client, message: Message):
     chat_id = message.chat.id
     bot_info = await safe_get_me(client)
     bot_id = getattr(bot_info, "id", None)
+    is_ub = bool(bot_info and is_userbot_me(bot_info))
     bot_name = escape_md(getattr(bot_info, "first_name", None) or "VIP AI")
 
     # Always register served chat when bot itself is added, even if welcome cards are disabled
@@ -106,8 +109,10 @@ async def new_member_welcome(client: Client, message: Message):
         if bot_id and member.id == bot_id:
             await add_served_chat(chat_id, client=client, chat=message.chat)
 
-    if not await is_welcome_enabled(chat_id):
+    if is_ub or not await is_welcome_enabled(chat_id):
         return
+
+    chatbot_on = await is_chatbot_enabled(chat_id)
 
     support_h = clean_handle(config.SUPPORT_GRP, "amrit_feel")
     update_h = clean_handle(config.UPDATE_CHNL, "privatethink")
@@ -131,12 +136,16 @@ async def new_member_welcome(client: Client, message: Message):
                 ]
             ])
             text = (
-                f"🌸 **ʜᴇʟʟᴏ {chat_title}!** 💖\n\n"
-                f"ɪ ᴀᴍ **{bot_name}**, ʏᴏᴜʀ sᴍᴀʀᴛ **ᴀɪ ɢɪʀʟғʀɪᴇɴᴅ & ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴ ʙᴏᴛ**! ✨\n"
-                f"Main sabhi messages par cute emojis react karungi aur pyari baatein karungi! 🥰\n\n"
-                f"• **ᴄᴏᴍᴍᴀɴᴅs:** `/help`, `/chatbot on`, `/reactions on`"
+                f"hii {chat_title} 🌸 `/chatbot` aur `/reactions` commands on hain ✨"
+                if chatbot_on
+                else (
+                    f"🌸 **ʜᴇʟʟᴏ {chat_title}!** 💖\n\n"
+                    f"ɪ ᴀᴍ **{bot_name}**, ʏᴏᴜʀ sᴍᴀʀᴛ **ᴀɪ ɢɪʀʟғʀɪᴇɴᴅ & ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴ ʙᴏᴛ**! ✨\n"
+                    f"Main sabhi messages par cute emojis react karungi aur pyari baatein karungi! 🥰\n\n"
+                    f"• **ᴄᴏᴍᴍᴀɴᴅs:** `/help`, `/chatbot on`, `/reactions on`"
+                )
             )
-            await safe_reply_text(message, text, reply_markup=btn, disable_web_page_preview=True, silent_errors=True)
+            await safe_reply_text(message, text, reply_markup=None if chatbot_on else btn, disable_web_page_preview=True, silent_errors=True)
             continue
 
         if getattr(member, "is_bot", False):
@@ -144,6 +153,9 @@ async def new_member_welcome(client: Client, message: Message):
 
         # Normal user joined
         await add_served_user(member.id, client=client, user=member)
+        if chatbot_on:
+            await safe_reply_text(message, build_natural_group_welcome(member.mention), silent_errors=True)
+            continue
         btn = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🌸 Support Group 🌸", url=f"https://t.me/{support_h}"),
@@ -185,13 +197,14 @@ async def new_member_welcome(client: Client, message: Message):
 async def member_left_goodbye(client: Client, message: Message):
     """Sweet goodbye note when someone leaves."""
     chat_id = message.chat.id
-    if not await is_welcome_enabled(chat_id):
+    bot_info = await safe_get_me(client)
+    if (bot_info and is_userbot_me(bot_info)) or not await is_welcome_enabled(chat_id):
         return
 
     left_user = message.left_chat_member
     if left_user and not getattr(left_user, "is_bot", False):
-        await safe_reply_text(
-            message,
-            f"🥺 **Alvida {left_user.mention}!** Apna khayal rakhna aur jaldi wapas aana ji! 🌸👋",
-            silent_errors=True,
-        )
+        if await is_chatbot_enabled(chat_id):
+            txt = build_natural_group_welcome(left_user.mention, is_leaving=True)
+        else:
+            txt = f"🥺 **Alvida {left_user.mention}!** Apna khayal rakhna aur jaldi wapas aana ji! 🌸👋"
+        await safe_reply_text(message, txt, silent_errors=True)

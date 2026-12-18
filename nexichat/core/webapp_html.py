@@ -420,10 +420,10 @@ WEBAPP_HTML = """<!DOCTYPE html>
         </div>
       </div>
       <div class="chips-row">
-        <span class="chip">🏔️ Chamoli (UK)</span>
-        <span class="chip">📚 Class 12</span>
-        <span class="chip">💬 Natural Hinglish</span>
-        <span class="chip">🌸 Friendly & Witty</span>
+        <span class="chip" id="vibeChip">✨ New Friend</span>
+        <span class="chip" id="moodChip">💭 chill</span>
+        <span class="chip" id="topicChip">💬 general chat</span>
+        <span class="chip">🏔️ Chamoli</span>
       </div>
     </div>
 
@@ -503,6 +503,49 @@ WEBAPP_HTML = """<!DOCTYPE html>
     }
 
     document.getElementById('initTime').textContent = getCurrentTime();
+    const CHAT_STORE_KEY = 'anshika_webapp_chat_v1';
+
+    async function loadWebAppProfile() {
+      try {
+        const res = await fetch('/api/profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ init_data: tg?.initData || '' })
+        });
+        if (!res.ok) return;
+        const prof = await res.json();
+        const vibeEl = document.getElementById('vibeChip');
+        const moodEl = document.getElementById('moodChip');
+        const topicEl = document.getElementById('topicChip');
+        if (vibeEl && prof.stage_label) vibeEl.textContent = prof.stage_label;
+        if (moodEl && prof.mood) moodEl.textContent = '💭 ' + prof.mood;
+        if (topicEl && Array.isArray(prof.topics) && prof.topics.length) {
+          topicEl.textContent = '💬 ' + prof.topics.slice(0, 2).join(', ');
+        }
+      } catch (_) {}
+    }
+
+    function restoreSessionHistory() {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(CHAT_STORE_KEY) || '[]');
+        if (Array.isArray(saved) && saved.length) {
+          saved.slice(-20).forEach(item => {
+            if (item && item.text && item.sender) appendMessage(item.text, item.sender, false);
+          });
+        }
+      } catch (_) {}
+    }
+
+    function saveHistoryTurn(text, sender) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(CHAT_STORE_KEY) || '[]');
+        saved.push({ text, sender });
+        sessionStorage.setItem(CHAT_STORE_KEY, JSON.stringify(saved.slice(-20)));
+      } catch (_) {}
+    }
+
+    loadWebAppProfile();
+    restoreSessionHistory();
 
     function scrollToBottom() {
       setTimeout(() => {
@@ -510,7 +553,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       }, 50);
     }
 
-    function appendMessage(text, sender) {
+    function appendMessage(text, sender, persist = true) {
       const row = document.createElement('div');
       row.className = `msg-row ${sender}`;
 
@@ -535,6 +578,24 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
       chatContainer.insertBefore(row, typingIndicator);
       scrollToBottom();
+      if (persist) saveHistoryTurn(text, sender);
+    }
+
+    function appendAnshikaReply(replyText) {
+      const parts = String(replyText || '').split('||').map(s => s.trim()).filter(Boolean);
+      if (parts.length <= 1) {
+        appendMessage(parts[0] || String(replyText || ''), 'anshika');
+        return;
+      }
+      appendMessage(parts[0], 'anshika');
+      const rest = parts.slice(1).join(' ');
+      if (rest) {
+        typingIndicator.classList.add('active');
+        setTimeout(() => {
+          typingIndicator.classList.remove('active');
+          appendMessage(rest, 'anshika');
+        }, 450);
+      }
     }
 
     function escapeHtml(string) {
@@ -591,17 +652,17 @@ WEBAPP_HTML = """<!DOCTYPE html>
         typingIndicator.classList.remove('active');
 
         if (!response.ok) {
-          const errMsg = (data && data.reply) || "Thoda ruk jao yaar, abhi network busy hai! 🌸";
-          appendMessage(errMsg, 'anshika');
+          const errMsg = (data && data.reply) || "thoda ruk jao yaar network busy lag raha 🌸";
+          appendAnshikaReply(errMsg);
         } else if (data && data.reply) {
-          appendMessage(data.reply, 'anshika');
+          appendAnshikaReply(data.reply);
           if (tg?.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
         } else {
-          appendMessage("Main ekdum mast hoon yrr! Tum sunao?", 'anshika');
+          appendAnshikaReply("main ekdum mast hu yrr ap sunao");
         }
       } catch (err) {
         typingIndicator.classList.remove('active');
-        appendMessage("Arey lagta hai connection slow hai thoda! Fir se bolo na?", 'anshika');
+        appendAnshikaReply("arey lagta hai connection slow hai thoda fir se bolo na");
       } finally {
         isSending = false;
         if (sendBtn) sendBtn.disabled = false;

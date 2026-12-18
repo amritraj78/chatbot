@@ -20,6 +20,7 @@ from pyrogram.enums import ChatAction, ChatType
 
 from nexichat.core.tg_compat import (
     is_userbot_me,
+    safe_edit_text,
     safe_get_me,
     safe_reply_sticker,
     safe_reply_text,
@@ -49,6 +50,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "global_cross_chat_gap_s": 4.5,
     "group_spontaneous_prob": 0.18,
     "group_cooldown_s": 60.0,
+    "group_name_cooldown_s": 12.0,
     "group_silent_react_prob": 0.15,
     "group_silent_react_cooldown_s": 45.0,
     "dead_ack_react_prob": 0.45,
@@ -63,6 +65,7 @@ TIMING_CONFIG: Dict[str, float] = {
 _active_dm_until: Dict[Any, float] = {}
 _last_chat_activity: Dict[Tuple[Any, Any], float] = {}
 _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
+_last_group_name_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
 _group_heated_until: Dict[Tuple[Any, Any], float] = {}
@@ -273,7 +276,14 @@ def should_reply_in_group(
     called_by_name = bool(len(name_token) >= 3 and re.search(rf"\b{re.escape(name_token)}\b", low))
     now = time.monotonic()
     gkey = (bscope, chat_id)
-    if is_reply_to_bot or is_mentioned or called_by_name:
+    if is_reply_to_bot or is_mentioned:
+        _last_group_reply_ts[gkey] = now
+        return True
+    if called_by_name:
+        name_cd = float(TIMING_CONFIG.get("group_name_cooldown_s", 12.0))
+        if (now - _last_group_name_reply_ts.get(gkey, 0.0)) < name_cd:
+            return False
+        _last_group_name_reply_ts[gkey] = now
         _last_group_reply_ts[gkey] = now
         return True
     cooldown = float(TIMING_CONFIG.get("group_cooldown_s", 60.0))
@@ -1194,3 +1204,66 @@ class ChatTurnCoordinator:
 
 
 chat_turn_coordinator = ChatTurnCoordinator()
+
+
+def build_natural_group_welcome(member_mention: str, *, is_leaving: bool = False) -> str:
+    """Return short casual girl greeting/goodbye when chatbot mode is active (no bot promo cards)."""
+    if is_leaving:
+        return random.choice([
+            f"arey bye {member_mention} apna dhyan rakhna 🌸",
+            f"bye {member_mention} fir milte hain 🌸",
+        ])
+    return random.choice([
+        f"hii {member_mention} welcome group me kaise ho 🌸",
+        f"heyy {member_mention} welcome to the group 🌸",
+    ])
+
+
+async def deliver_ask_response(
+    client: Any,
+    message: Any,
+    query_text: str,
+    *,
+    ai_fn: Any,
+    bot_id: Any = None,
+) -> None:
+    """Shared /ask handler logic: typing cadence, chat_id context, and safe >4000-char splitting."""
+    user_name = message.from_user.first_name if getattr(message, "from_user", None) else "Friend"
+    user_id = message.from_user.id if getattr(message, "from_user", None) else None
+    raw_cid = getattr(getattr(message, "chat", None), "id", None)
+    ctx_chat_id = None if is_private_chat(message) else raw_cid
+
+    try:
+        if raw_cid is not None:
+            await client.send_chat_action(raw_cid, ChatAction.TYPING)
+    except Exception:
+        pass
+    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
+
+    kw: Dict[str, Any] = {
+        "is_question_mode": True,
+        "client": client,
+        "user_id": user_id,
+        "chat_id": ctx_chat_id,
+    }
+    if bot_id is not None:
+        kw["bot_id"] = bot_id
+    response = str(await ai_fn(query_text, user_name, **kw) or "mujhe abhi samajh nhi aaya ap firse pucho")
+
+    try:
+        if raw_cid is not None:
+            await client.send_chat_action(raw_cid, ChatAction.TYPING)
+        if status_msg:
+            await safe_edit_text(status_msg, "💭 **sᴏᴄʜ ʀᴀʜɪ ʜᴏᴏɴ...** ✨")
+        is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+        await asyncio.sleep(0.02 if is_fast_test else 0.5)
+    except Exception:
+        pass
+
+    chunks = [response[i : i + 3950] for i in range(0, len(response), 3950)] or [response]
+    if status_msg:
+        await safe_edit_text(status_msg, chunks[0], fallback_message=message)
+    else:
+        await safe_reply_text(message, chunks[0], quote=True)
+    for extra in chunks[1:3]:
+        await safe_reply_text(message, extra, quote=True)

@@ -43,6 +43,16 @@ try:
 except ImportError:
     generate_conversational_response = None
 
+try:
+    from nexichat.core.chat_flow import split_human_bubbles
+except ImportError:
+    def split_human_bubbles(response_text: str):
+        raw = str(response_text or "").strip()
+        if "||" not in raw:
+            return [raw] if raw else []
+        parts = [p.strip() for p in raw.split("||") if p and p.strip()]
+        return [parts[0], " ".join(parts[1:]).strip()] if len(parts) > 1 else [raw.replace("||", " ").strip()]
+
 import config
 
 LOGGER = logging.getLogger("nexichat.instagram")
@@ -330,6 +340,7 @@ class InstagramUserbot:
                     if not items:
                         continue
 
+                    pending_by_sender: Dict[str, Any] = {}
                     for msg_item in reversed(items):
                         item_id = str(msg_item.get("item_id", ""))
                         if not item_id or item_id in self.seen_message_ids:
@@ -343,11 +354,26 @@ class InstagramUserbot:
                             # Ignore messages sent by ourselves
                             continue
 
-                        item_type = msg_item.get("item_type", "")
-                        user_text = msg_item.get("text", "")
-                        if item_type != "text" or not user_text:
-                            # Only text messages are answered for now
+                        item_type = str(msg_item.get("item_type", "") or "")
+                        text_piece = str(msg_item.get("text", "") or "").strip()
+                        if item_type == "text" and text_piece:
+                            pass
+                        elif item_type in ("clip", "media_share", "felix_share", "reel_share"):
+                            text_piece = text_piece or "ye reel dekho kaisi hai"
+                        elif item_type in ("media", "raven_media"):
+                            text_piece = text_piece or "photo bheji hai kaisi lagi"
+                        elif item_type == "voice_media":
+                            text_piece = text_piece or "voice note bheja hai"
+                        elif item_type == "like":
+                            text_piece = "❤️"
+                        else:
                             continue
+
+                        bucket = pending_by_sender.setdefault(sender_id, [])
+                        bucket.append(text_piece)
+
+                    for sender_id, pieces in pending_by_sender.items():
+                        user_text = "\n".join(pieces) if len(pieces) > 1 else pieces[0]
 
                         # Determine sender name for friendly persona addressing
                         sender_name = "Friend"
@@ -379,26 +405,31 @@ class InstagramUserbot:
                                 LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
 
                         if not reply_text:
-                            reply_text = "Hii! Kaise ho aap? 😊"
+                            reply_text = "hii kaise ho ap"
 
-                        # Natural human delay before sending reply
-                        typing_delay = 0.01 if self.poll_interval < 5 else random.uniform(2.0, 4.0)
-                        await asyncio.sleep(typing_delay)
-                        if not self.is_running:
-                            break
-
-                        # Send reply back to thread
-                        try:
-                            await asyncio.to_thread(
-                                self.client.send_direct_text,
-                                text=reply_text,
-                                thread_id=thread_id,
+                        bubbles = split_human_bubbles(reply_text) or [reply_text]
+                        for b_idx, bubble in enumerate(bubbles):
+                            # Natural human delay before sending reply
+                            typing_delay = (
+                                0.01
+                                if self.poll_interval < 5
+                                else (random.uniform(1.0, 2.0) if b_idx > 0 else random.uniform(2.0, 4.0))
                             )
-                            LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{reply_text}'")
-                        except (ClientCookieExpiredError, ClientLoginRequiredError, ClientThrottledError, ClientSentryBlockError):
-                            raise
-                        except Exception as send_err:
-                            LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
+                            await asyncio.sleep(typing_delay)
+                            if not self.is_running:
+                                break
+
+                            try:
+                                await asyncio.to_thread(
+                                    self.client.send_direct_text,
+                                    text=bubble,
+                                    thread_id=thread_id,
+                                )
+                                LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{bubble}'")
+                            except (ClientCookieExpiredError, ClientLoginRequiredError, ClientThrottledError, ClientSentryBlockError):
+                                raise
+                            except Exception as send_err:
+                                LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
 
             except (ClientCookieExpiredError, ClientLoginRequiredError) as auth_err:
                 LOGGER.warning(f"🔑 [Instagram] Session expired ({auth_err}). Attempting re-login...")
