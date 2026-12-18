@@ -29,6 +29,7 @@ import re
 import os
 import sys
 import json
+import hashlib
 import random
 import requests
 import asyncio
@@ -122,6 +123,7 @@ def is_key_cooling_down(key: str) -> bool:
 def set_key_cooldown(key: str, seconds: float = 90.0):
     """Mark an API key in cooldown to avoid hammering rate-limited or invalid keys."""
     _key_cooldowns[key] = time.time() + seconds
+    _schedule_runtime_persist(urgent=True)
 
 
 def record_key_rate_limit(key: str, base_seconds: float = 90.0) -> float:
@@ -141,7 +143,10 @@ def record_key_rate_limit(key: str, base_seconds: float = 90.0) -> float:
 
 def reset_key_strikes(key: str) -> None:
     """Clear strike count once a key answers cleanly with HTTP 200."""
+    had_prev = (key in _key_strike_counts) or (key in _key_cooldowns)
     _key_strike_counts.pop(key, None)
+    if had_prev:
+        _schedule_runtime_persist(urgent=False)
 
 
 def is_model_dead(provider: str, model: str) -> bool:
@@ -151,9 +156,188 @@ def is_model_dead(provider: str, model: str) -> bool:
 
 def mark_model_dead(provider: str, model: str, seconds: float = 21600.0) -> None:
     _dead_models[(provider, model)] = time.time() + seconds
+    _schedule_runtime_persist(urgent=True)
 
 
 _model_perf: Dict[Tuple[str, str], float] = {}
+_runtime_persist_mode: Optional[str] = None
+_runtime_persist_urgent_event: Optional[asyncio.Event] = None
+
+
+def _key_fingerprint(key: str) -> str:
+    """One-way salted fingerprint so raw API secrets are never written to any database."""
+    return hashlib.sha256(f"nexichat_key_fp_v1:{key}".encode("utf-8")).hexdigest()[:20]
+
+
+def _collect_configured_api_keys() -> List[str]:
+    """Gather unique configured provider keys for fingerprint re-hydration on startup."""
+    seen: List[str] = []
+    for attr in ("GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_API_KEY"):
+        raw = getattr(config, attr, None)
+        items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+        for item in items:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.append(cleaned)
+    return seen
+
+
+def export_runtime_state_snapshot(now: Optional[float] = None) -> Dict[str, Any]:
+    """Export active key cooldowns/strikes (hashed), dead models, and EWMA model latencies."""
+    now_t = time.time() if now is None else float(now)
+    cooldowns: Dict[str, float] = {}
+    for k, exp in list(_key_cooldowns.items()):
+        if exp > now_t and k:
+            cooldowns[_key_fingerprint(k)] = round(float(exp), 2)
+        elif exp <= now_t:
+            _key_cooldowns.pop(k, None)
+
+    strikes: Dict[str, List[float]] = {}
+    for k, (cnt, ts) in list(_key_strike_counts.items()):
+        if (now_t - ts) <= 21600.0 and cnt > 0 and k:
+            strikes[_key_fingerprint(k)] = [int(cnt), round(float(ts), 2)]
+        elif (now_t - ts) > 21600.0:
+            _key_strike_counts.pop(k, None)
+
+    dead: Dict[str, float] = {}
+    for (prov, mdl), exp in list(_dead_models.items()):
+        if exp > now_t:
+            dead[f"{prov}||{mdl}"] = round(float(exp), 2)
+        else:
+            _dead_models.pop((prov, mdl), None)
+
+    perf = {
+        f"{prov}||{mdl}": round(float(lat), 4)
+        for (prov, mdl), lat in _model_perf.items()
+        if isinstance(lat, (int, float)) and lat > 0
+    }
+    return {
+        "cooldowns": cooldowns,
+        "strikes": strikes,
+        "dead_models": dead,
+        "model_perf": perf,
+        "updated_at": round(now_t, 2),
+    }
+
+
+def apply_runtime_state_snapshot(
+    state: Dict[str, Any],
+    keys_override: Optional[List[str]] = None,
+    now: Optional[float] = None,
+) -> int:
+    """Restore persisted hashed cooldowns, strikes, dead models, and model latencies into RAM."""
+    if not isinstance(state, dict) or not state:
+        return 0
+    now_t = time.time() if now is None else float(now)
+    restored = 0
+    live_keys = keys_override if keys_override is not None else _collect_configured_api_keys()
+    fp_to_key = {_key_fingerprint(k): k for k in live_keys if k}
+
+    for fp, exp in (state.get("cooldowns") or {}).items():
+        live_k = fp_to_key.get(fp)
+        try:
+            exp_f = float(exp)
+        except (TypeError, ValueError):
+            continue
+        if live_k and exp_f > now_t:
+            _key_cooldowns[live_k] = max(_key_cooldowns.get(live_k, 0.0), exp_f)
+            restored += 1
+
+    for fp, pair in (state.get("strikes") or {}).items():
+        live_k = fp_to_key.get(fp)
+        if not live_k or not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            continue
+        try:
+            cnt_i, ts_f = int(pair[0]), float(pair[1])
+        except (TypeError, ValueError):
+            continue
+        if cnt_i > 0 and (now_t - ts_f) <= 21600.0:
+            prev_cnt, prev_ts = _key_strike_counts.get(live_k, (0, 0.0))
+            if ts_f > prev_ts or (ts_f == prev_ts and cnt_i > prev_cnt):
+                _key_strike_counts[live_k] = (cnt_i, ts_f)
+                restored += 1
+
+    for composite, exp in (state.get("dead_models") or {}).items():
+        if "||" not in str(composite):
+            continue
+        prov, mdl = str(composite).split("||", 1)
+        try:
+            exp_f = float(exp)
+        except (TypeError, ValueError):
+            continue
+        if prov and mdl and exp_f > now_t:
+            _dead_models[(prov, mdl)] = max(_dead_models.get((prov, mdl), 0.0), exp_f)
+            restored += 1
+
+    for composite, lat in (state.get("model_perf") or {}).items():
+        if "||" not in str(composite):
+            continue
+        prov, mdl = str(composite).split("||", 1)
+        try:
+            lat_f = float(lat)
+        except (TypeError, ValueError):
+            continue
+        if prov and mdl and lat_f > 0 and (prov, mdl) not in _model_perf:
+            _model_perf[(prov, mdl)] = lat_f
+            restored += 1
+
+    return restored
+
+
+async def persist_runtime_state_now() -> bool:
+    """Immediately save current hashed AI cooldowns, dead models, and latencies to DB."""
+    from nexichat.database.chatbot import save_ai_runtime_state
+    return await save_ai_runtime_state(export_runtime_state_snapshot())
+
+
+async def load_runtime_state_from_db(keys_override: Optional[List[str]] = None) -> int:
+    """Load persisted AI cooldowns, dead models, and model latencies on bot startup."""
+    from nexichat.database.chatbot import load_ai_runtime_state
+    state = await load_ai_runtime_state()
+    restored = apply_runtime_state_snapshot(state, keys_override=keys_override)
+    if restored:
+        logger.info(f"⚡ Restored {restored} persisted AI cooldown/latency entries across restart.")
+    return restored
+
+
+def _schedule_runtime_persist(urgent: bool = False) -> None:
+    """Debounced async persistence trigger safe to call inside or outside an event loop."""
+    global _runtime_persist_mode, _runtime_persist_urgent_event
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if _runtime_persist_mode is not None:
+        if urgent and _runtime_persist_mode != "urgent":
+            _runtime_persist_mode = "urgent"
+            if _runtime_persist_urgent_event is not None:
+                _runtime_persist_urgent_event.set()
+        return
+
+    _runtime_persist_mode = "urgent" if urgent else "lazy"
+    ev = asyncio.Event()
+    _runtime_persist_urgent_event = ev
+
+    async def _flush_later():
+        global _runtime_persist_mode, _runtime_persist_urgent_event
+        try:
+            delay = 1.5 if _runtime_persist_mode == "urgent" else 25.0
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=delay)
+                # Upgraded to urgent while sleeping; give 1.0s to batch consecutive 429s
+                await asyncio.sleep(1.0)
+            except asyncio.TimeoutError:
+                pass
+            await persist_runtime_state_now()
+        except Exception:
+            pass
+        finally:
+            _runtime_persist_mode = None
+            _runtime_persist_urgent_event = None
+
+    track_task(_flush_later(), name="ai_runtime_state_persist")
 
 
 def record_model_latency(provider: str, model: str, elapsed_s: float) -> None:
@@ -162,6 +346,7 @@ def record_model_latency(provider: str, model: str, elapsed_s: float) -> None:
     prev = _model_perf.get(key)
     val = max(0.05, float(elapsed_s))
     _model_perf[key] = val if prev is None else (0.35 * val + 0.65 * prev)
+    _schedule_runtime_persist(urgent=False)
 
 
 def rank_models(provider: str, models: List[Any]) -> List[Any]:

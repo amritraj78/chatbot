@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+import atexit
 import difflib
 import random
 import sqlite3
@@ -26,6 +27,8 @@ _DEFAULT_DB_PATH = os.path.join(_BASE_DIR, "cache", "cold_memory.sqlite")
 _lock = threading.RLock()
 _db_path_override: Optional[str] = None
 _mem_conn: Optional[sqlite3.Connection] = None
+_disk_conn: Optional[sqlite3.Connection] = None
+_disk_conn_path: Optional[str] = None
 
 
 def _is_test_env() -> bool:
@@ -41,31 +44,59 @@ def get_cold_db_path() -> str:
     return _DEFAULT_DB_PATH
 
 
+def close_cold_store() -> None:
+    """Safely close cached SQLite connections (called on shutdown or path change)."""
+    global _mem_conn, _disk_conn, _disk_conn_path
+    with _lock:
+        for c in (_mem_conn, _disk_conn):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        _mem_conn = None
+        _disk_conn = None
+        _disk_conn_path = None
+
+
+atexit.register(close_cold_store)
+
+
 def set_cold_db_path(path: Optional[str]) -> None:
     """Override SQLite cold store path (used for isolated testing)."""
-    global _db_path_override, _mem_conn
+    global _db_path_override
     with _lock:
-        if _mem_conn is not None:
-            try:
-                _mem_conn.close()
-            except Exception:
-                pass
-            _mem_conn = None
+        close_cold_store()
         _db_path_override = path
 
 
 def _connect() -> sqlite3.Connection:
-    global _mem_conn
+    global _mem_conn, _disk_conn, _disk_conn_path
     path = get_cold_db_path()
     if path == ":memory:":
         if _mem_conn is None:
             _mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
             _init_schema(_mem_conn)
         return _mem_conn
+    if _disk_conn is not None and _disk_conn_path == path:
+        return _disk_conn
+    if _disk_conn is not None:
+        try:
+            _disk_conn.close()
+        except Exception:
+            pass
+        _disk_conn = None
+        _disk_conn_path = None
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     _init_schema(conn)
+    _disk_conn = conn
+    _disk_conn_path = path
     return conn
 
 
@@ -132,8 +163,24 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _invalidate_conn(conn: Optional[sqlite3.Connection]) -> None:
+    """Reset cached SQLite handle if an error leaves it closed or invalid."""
+    global _mem_conn, _disk_conn, _disk_conn_path
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+    if conn is _mem_conn:
+        _mem_conn = None
+    if conn is _disk_conn:
+        _disk_conn = None
+        _disk_conn_path = None
+
+
 def _maybe_close(conn: sqlite3.Connection) -> None:
-    if conn is not _mem_conn:
+    if conn is not _mem_conn and conn is not _disk_conn:
         try:
             conn.close()
         except Exception:
@@ -171,6 +218,9 @@ def upsert_cold_reply(
                 (word.strip().lower()[:180], wn, wskel, content.strip()[:400], source, int(priority), int(score)),
             )
             conn.commit()
+        except sqlite3.Error as e:
+            _invalidate_conn(conn)
+            logger.debug(f"Cold store reply upsert notice: {e}")
         except Exception as e:
             logger.debug(f"Cold store reply upsert notice: {e}")
         finally:
@@ -216,6 +266,10 @@ def record_quarantine_reply(
                 )
             conn.commit()
             return hits
+        except sqlite3.Error as e:
+            _invalidate_conn(conn)
+            logger.debug(f"Cold store quarantine notice: {e}")
+            return 0
         except Exception as e:
             logger.debug(f"Cold store quarantine notice: {e}")
             return 0
@@ -241,6 +295,9 @@ def upsert_cold_qa(q_norm: str, q_raw: str, answer: str, priority: int = 1) -> N
                 (q_norm.strip().lower()[:180], (q_raw or q_norm).strip().lower()[:180], answer.strip()[:600], int(priority)),
             )
             conn.commit()
+        except sqlite3.Error as e:
+            _invalidate_conn(conn)
+            logger.debug(f"Cold store Q&A upsert notice: {e}")
         except Exception as e:
             logger.debug(f"Cold store Q&A upsert notice: {e}")
         finally:
@@ -297,6 +354,9 @@ def flush_to_cold_store(
                 )
                 saved += len(q_rows)
             conn.commit()
+        except sqlite3.Error as e:
+            _invalidate_conn(conn)
+            logger.debug(f"Cold store flush notice: {e}")
         except Exception as e:
             logger.debug(f"Cold store flush notice: {e}")
         finally:
@@ -390,6 +450,9 @@ def lookup_cold_reply(
             best_rank = max((o["priority"], o["score"]) for o in pool)
             top = [o for o in pool if (o["priority"], o["score"]) == best_rank]
             return random.choice(top)
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return None
         except Exception:
             return None
         finally:
@@ -430,6 +493,9 @@ def lookup_cold_qa(
                     continue
                 return ans
             return None
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return None
         except Exception:
             return None
         finally:
@@ -444,6 +510,9 @@ def count_cold_entries() -> Tuple[int, int]:
             r_cnt = conn.execute("SELECT COUNT(*) FROM cold_replies").fetchone()[0]
             q_cnt = conn.execute("SELECT COUNT(*) FROM cold_qa").fetchone()[0]
             return int(r_cnt), int(q_cnt)
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return (0, 0)
         except Exception:
             return (0, 0)
         finally:
@@ -459,6 +528,8 @@ def clear_cold_store() -> None:
             conn.execute("DELETE FROM cold_qa")
             conn.execute("DELETE FROM quarantine_replies")
             conn.commit()
+        except sqlite3.Error:
+            _invalidate_conn(conn)
         except Exception:
             pass
         finally:

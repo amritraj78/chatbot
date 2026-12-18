@@ -3427,6 +3427,50 @@ async def track_db_fallback_call():
         pass
 
 
+AI_RUNTIME_STATE_DATE_KEY = "__ai_runtime_state__"
+
+
+async def save_ai_runtime_state(state: Dict[str, Any]) -> bool:
+    """Persist hashed AI key cooldowns/strikes, dead models, and EWMA latencies across restarts."""
+    if not isinstance(state, dict):
+        return False
+    payload = {
+        "date": AI_RUNTIME_STATE_DATE_KEY,
+        "cooldowns": dict(state.get("cooldowns") or {}),
+        "strikes": dict(state.get("strikes") or {}),
+        "dead_models": dict(state.get("dead_models") or {}),
+        "model_perf": dict(state.get("model_perf") or {}),
+        "updated_at": float(state.get("updated_at") or time.time()),
+    }
+    try:
+        await api_usage_db.update_one(
+            {"date": AI_RUNTIME_STATE_DATE_KEY},
+            {"$set": payload},
+            upsert=True,
+        )
+        return True
+    except Exception as e:
+        logger.debug(f"AI runtime state save notice: {e}")
+        return False
+
+
+async def load_ai_runtime_state() -> Dict[str, Any]:
+    """Load persisted hashed AI key cooldowns/strikes, dead models, and EWMA latencies."""
+    try:
+        doc = await api_usage_db.find_one({"date": AI_RUNTIME_STATE_DATE_KEY})
+        if isinstance(doc, dict):
+            return {
+                "cooldowns": dict(doc.get("cooldowns") or {}),
+                "strikes": dict(doc.get("strikes") or {}),
+                "dead_models": dict(doc.get("dead_models") or {}),
+                "model_perf": dict(doc.get("model_perf") or {}),
+                "updated_at": float(doc.get("updated_at") or 0.0),
+            }
+    except Exception as e:
+        logger.debug(f"AI runtime state load notice: {e}")
+    return {}
+
+
 async def get_api_usage_stats() -> Dict[str, Any]:
     """Calculate live usage counts and remaining percentage for today."""
     today = await _ensure_daily_usage_loaded()

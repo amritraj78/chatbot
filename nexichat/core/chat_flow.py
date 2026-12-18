@@ -59,6 +59,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "typo_edit_delay_s": 1.2,
     "spontaneous_sticker_prob": 0.12,
     "sticker_only_media_prob": 0.15,
+    "sticker_min_gap_s": 45.0,
     "enable_schedule_rhythm": 1.0,
     "selective_dm_quote": 1.0,
 }
@@ -77,6 +78,7 @@ _RE_FIGHT_CUES = re.compile(
 )
 _global_send_locks: Dict[Any, asyncio.Lock] = {}
 _last_global_send_ts: Dict[Any, float] = {}
+_last_sent_sticker_by_chat: Dict[Tuple[Any, Any], Tuple[str, float]] = {}
 
 
 def mark_dm_active(bot_id: Any = 0, window_s: Optional[float] = None) -> None:
@@ -765,6 +767,74 @@ async def deliver_chat_reply(
     return await safe_reply_text(message, combined, quote=True, silent_errors=True)
 
 
+async def _deliver_mood_sticker(
+    client: Any,
+    message: Any,
+    text_hint: str,
+    *,
+    bot_id: Any = 0,
+    default_mood: str = "general",
+    allow_general_fallback: bool = False,
+    sleep_range: Tuple[float, float] = (0.75, 0.75),
+) -> bool:
+    """
+    Shared mood-matched sticker sender with per-chat anti-repeat dedup, cooldown, and clone fallback.
+    """
+    try:
+        from nexichat.database.chatbot import (
+            detect_sticker_mood,
+            _stickers_cache,
+            _bot_stickers_cache,
+            _sticker_mood_map,
+        )
+
+        mood = detect_sticker_mood(text_hint) if text_hint else default_mood
+        if not allow_general_fallback and mood == "general":
+            return False
+
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        ckey = (bot_id or 0, chat_id)
+        now_mono = time.monotonic()
+        min_gap = float(TIMING_CONFIG.get("sticker_min_gap_s", 45.0))
+        prev_fid, prev_ts = _last_sent_sticker_by_chat.get(ckey, ("", 0.0))
+        if chat_id is not None and min_gap > 0 and prev_ts > 0 and (now_mono - prev_ts) < min_gap:
+            return False
+
+        scope_bid = bot_id if bot_id else None
+        primary_pool = list(_bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache)
+        global_pool = list(_stickers_cache or [])
+
+        candidates = [s for s in primary_pool if _sticker_mood_map.get(s) == mood]
+        if not candidates and scope_bid is not None and global_pool:
+            candidates = [s for s in global_pool if _sticker_mood_map.get(s) == mood]
+        if not candidates and allow_general_fallback:
+            candidates = primary_pool or global_pool
+        if not candidates:
+            return False
+
+        fresh = [s for s in candidates if s != prev_fid] if (prev_fid and len(candidates) > 1) else candidates
+        picked = random.choice(fresh or candidates)
+
+        if chat_id and hasattr(client, "send_chat_action"):
+            try:
+                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+            except Exception:
+                pass
+
+        delay_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(*sleep_range)
+        await asyncio.sleep(delay_s)
+        sent = await deliver_sticker_reply(client, message, picked)
+        if sent and chat_id is not None:
+            if len(_last_sent_sticker_by_chat) >= 2000:
+                oldest_key = next(iter(_last_sent_sticker_by_chat), None)
+                if oldest_key is not None:
+                    _last_sent_sticker_by_chat.pop(oldest_key, None)
+            _last_sent_sticker_by_chat[ckey] = (picked, time.monotonic())
+        return bool(sent)
+    except Exception:
+        return False
+
+
 async def maybe_send_spontaneous_sticker(
     client: Any,
     message: Any,
@@ -781,32 +851,15 @@ async def maybe_send_spontaneous_sticker(
     prob = float(TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12))
     if prob <= 0.0 or random.random() > prob:
         return False
-    try:
-        from nexichat.database.chatbot import (
-            detect_sticker_mood,
-            _stickers_cache,
-            _bot_stickers_cache,
-            _sticker_mood_map,
-        )
-        mood = detect_sticker_mood(reply_text)
-        if mood == "general":
-            return False
-        scope_bid = bot_id if bot_id else None
-        pool = _bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache
-        mood_hits = [s for s in (pool or []) if _sticker_mood_map.get(s) == mood]
-        if not mood_hits:
-            return False
-        picked = random.choice(mood_hits)
-        chat_id = getattr(getattr(message, "chat", None), "id", None)
-        if chat_id and hasattr(client, "send_chat_action"):
-            try:
-                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-            except Exception:
-                pass
-        await asyncio.sleep(0.02 if float(TIMING_CONFIG.get("typing_min", 4.2)) < 0.5 else 0.75)
-        return await deliver_sticker_reply(client, message, picked)
-    except Exception:
-        return False
+    return await _deliver_mood_sticker(
+        client,
+        message,
+        reply_text,
+        bot_id=bot_id,
+        default_mood="general",
+        allow_general_fallback=False,
+        sleep_range=(0.75, 0.75),
+    )
 
 
 async def maybe_send_sticker_only(
@@ -825,30 +878,15 @@ async def maybe_send_sticker_only(
     prob = float(TIMING_CONFIG.get("sticker_only_media_prob", 0.15))
     if prob <= 0.0 or random.random() > prob:
         return False
-    try:
-        from nexichat.database.chatbot import (
-            detect_sticker_mood,
-            _stickers_cache,
-            _bot_stickers_cache,
-            _sticker_mood_map,
-        )
-        mood = detect_sticker_mood(text_hint) if text_hint else "laugh"
-        scope_bid = bot_id if bot_id else None
-        pool = _bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache
-        if not pool:
-            return False
-        mood_hits = [s for s in pool if _sticker_mood_map.get(s) == mood]
-        picked = random.choice(mood_hits or pool)
-        chat_id = getattr(getattr(message, "chat", None), "id", None)
-        if chat_id and hasattr(client, "send_chat_action"):
-            try:
-                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-            except Exception:
-                pass
-        await asyncio.sleep(0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(1.5, 3.0))
-        return await deliver_sticker_reply(client, message, picked)
-    except Exception:
-        return False
+    return await _deliver_mood_sticker(
+        client,
+        message,
+        text_hint,
+        bot_id=bot_id,
+        default_mood="laugh",
+        allow_general_fallback=True,
+        sleep_range=(1.5, 3.0),
+    )
 
 
 async def deliver_video_or_gif_turn(

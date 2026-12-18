@@ -3078,6 +3078,176 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier8_runtime_persistence_caches_incremental_scan_and_sticker_dedup(self):
+        import time
+        import json
+        import sqlite3
+        import tempfile
+        import pyrogram
+        from pyrogram.enums import ChatType
+        from pyrogram.errors import UserNotParticipant
+        from nexichat.database import chatbot as cb
+        from nexichat.database import cold_store as cs
+        from nexichat.database import telegram_db as tg_db
+        from nexichat.modules.helpers import ai
+        from nexichat.modules import must_join as m_mj
+        from nexichat.core import chat_flow as cf
+
+        async def run():
+            # 1. Persistent Hashed AI Runtime State (Zero Secret Leakage)
+            fake_key = "test_provider_key_tier8_001"
+            ai._key_cooldowns.clear()
+            ai._key_strike_counts.clear()
+            ai._dead_models.clear()
+            ai._model_perf.clear()
+            ai.record_key_rate_limit(fake_key, base_seconds=120.0)
+            ai.mark_model_dead("groq", "dead-model-v0", seconds=3600.0)
+            ai.record_model_latency("groq", "fast-m", 0.25)
+            ai.record_model_latency("groq", "slow-m", 2.5)
+
+            self.assertTrue(await ai.persist_runtime_state_now())
+            raw_doc = await cb.api_usage_db.find_one({"date": cb.AI_RUNTIME_STATE_DATE_KEY})
+            self.assertIsNotNone(raw_doc)
+            self.assertNotIn(fake_key, json.dumps(raw_doc))
+
+            ai._key_cooldowns.clear()
+            ai._key_strike_counts.clear()
+            ai._dead_models.clear()
+            ai._model_perf.clear()
+            restored_cnt = await ai.load_runtime_state_from_db(keys_override=[fake_key])
+            self.assertGreaterEqual(restored_cnt, 4)
+            self.assertTrue(ai.is_key_cooling_down(fake_key))
+            self.assertTrue(ai.is_model_dead("groq", "dead-model-v0"))
+            self.assertEqual(ai.rank_models("groq", ["slow-m", "fast-m"])[0], "fast-m")
+
+            # 2. Must-Join Short-TTL Verified Cache & Unjoined/Left Cache Bypass
+            from types import SimpleNamespace
+            m_mj.clear_must_join_cache()
+            app_mj = MagicMock()
+            app_mj.get_chat_member = AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(name="MEMBER")))
+            app_mj.get_chat = AsyncMock(return_value=MagicMock(username="test_chnl"))
+            dm_ok_msg = MagicMock(from_user=MagicMock(id=991122, is_bot=False, mention="@ok"), reply_photo=AsyncMock())
+            with patch.object(m_mj, "MUST_JOIN", "test_chnl"):
+                await m_mj.must_join_channel(app_mj, dm_ok_msg)
+                await m_mj.must_join_channel(app_mj, dm_ok_msg)
+            self.assertEqual(app_mj.get_chat_member.await_count, 1)
+
+            app_mj.get_chat_member = AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(name="LEFT")))
+            dm_left_msg = MagicMock(
+                from_user=MagicMock(id=991144, is_bot=False, mention="@left"),
+                reply_photo=AsyncMock(),
+                stop_propagation=MagicMock(side_effect=pyrogram.StopPropagation),
+            )
+            with patch.object(m_mj, "MUST_JOIN", "test_chnl"):
+                with self.assertRaises(pyrogram.StopPropagation):
+                    await m_mj.must_join_channel(app_mj, dm_left_msg)
+            self.assertFalse(m_mj._is_join_cached("test_chnl", 991144, time.monotonic()))
+
+            app_mj.get_chat_member = AsyncMock(side_effect=UserNotParticipant)
+            dm_bad_msg = MagicMock(
+                from_user=MagicMock(id=991133, is_bot=False, mention="@bad"),
+                reply_photo=AsyncMock(),
+                stop_propagation=MagicMock(side_effect=pyrogram.StopPropagation),
+            )
+            with patch.object(m_mj, "MUST_JOIN", "test_chnl"):
+                with self.assertRaises(pyrogram.StopPropagation):
+                    await m_mj.must_join_channel(app_mj, dm_bad_msg)
+                with self.assertRaises(pyrogram.StopPropagation):
+                    await m_mj.must_join_channel(app_mj, dm_bad_msg)
+            self.assertEqual(app_mj.get_chat_member.await_count, 2)
+            m_mj.clear_must_join_cache()
+
+            # 3. Persistent Disk SQLite Connection Reuse in cold_store.py
+            with tempfile.TemporaryDirectory() as tmpdir:
+                disk_db = f"{tmpdir}/cold_reuse.sqlite"
+                cs.set_cold_db_path(disk_db)
+                try:
+                    c1 = cs._connect()
+                    c2 = cs._connect()
+                    self.assertIs(c1, c2)
+                    with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as spy_connect:
+                        cs.upsert_cold_qa("chai pini h", "chai pini h", "haan adrak wali pilao", priority=2)
+                        ans = cs.lookup_cold_qa("chai pini h", "chai pini h")
+                        self.assertEqual(ans, "haan adrak wali pilao")
+                        spy_connect.assert_not_called()
+                finally:
+                    cs.set_cold_db_path(None)
+
+            # 4. Incremental Telegram Archive Scanner (Skips idle empty rescans, catches new top range)
+            await cb.tg_archive_db.delete_one({"_meta": "scan_cursor", "peer": "-100999888"})
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            cb._qa_cache.clear()
+            cb._replies_cache.clear()
+            archive = {
+                5: MagicMock(id=5, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: old sawal t8\nAnswer: purana jawab t8"),
+                20: MagicMock(id=20, empty=False, sticker=None, text="✦ #MASTER_INDEX ✦"),
+                24: MagicMock(id=24, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: naya sawal t8\nAnswer: bilkul naya jawab"),
+            }
+            fetched_batches = []
+
+            async def fake_scan_get(chat_id, message_ids=None, **kw):
+                if isinstance(message_ids, list):
+                    fetched_batches.append(list(message_ids))
+                    return [archive[i] for i in message_ids if i in archive]
+                return archive.get(message_ids)
+
+            scan_cli = MagicMock(is_connected=True, me=MagicMock(id=777, is_bot=True))
+            scan_cli.get_messages = AsyncMock(side_effect=fake_scan_get)
+            tg_db._MASTER_INDEX_LOC = ("-100999888", 20)
+            tg_db._MASTER_INDEX_CACHE = {"v": 4, "snap": {"msg_id": 20}, "shards": {}, "buckets": {}, "users": {}}
+
+            res1 = await tg_db.scan_telegram_archive_by_ids(scan_cli, max_batches=4, batch_size=40)
+            self.assertEqual(res1["qa"], 1)
+            self.assertNotIn(20, fetched_batches[0])
+            self.assertEqual(await cb.get_qa_answer("old sawal t8"), "purana jawab t8")
+
+            fetched_batches.clear()
+            res2 = await tg_db.scan_telegram_archive_by_ids(scan_cli, max_batches=4, batch_size=40)
+            self.assertEqual(res2["scanned"], 0)
+            self.assertEqual(len(fetched_batches), 0)
+
+            tg_db._MASTER_INDEX_CACHE["snap"] = {"msg_id": 26}
+            res3 = await tg_db.scan_telegram_archive_by_ids(scan_cli, max_batches=4, batch_size=40)
+            self.assertEqual(res3["qa"], 1)
+            self.assertEqual(fetched_batches[0], [21, 22, 23, 24, 25])
+            self.assertEqual(await cb.get_qa_answer("naya sawal t8"), "bilkul naya jawab")
+
+            # 5. Sticker Dedup, Cooldown & Clone Fallback Pool
+            cb._stickers_cache.clear()
+            cb._bot_stickers_cache.clear()
+            cb._sticker_mood_map.clear()
+            cf._last_sent_sticker_by_chat.clear()
+            await cb.save_sticker("STK_T8_LAUGH_1", mood="laugh")
+            await cb.save_sticker("STK_T8_LAUGH_2", mood="laugh")
+
+            clone_bot_id = 889977
+            stk_chat_id = 55667788
+            stk_msg = MagicMock(id=901, chat=MagicMock(id=stk_chat_id, type=ChatType.PRIVATE))
+            stk_cli = MagicMock(send_sticker=AsyncMock(return_value=MagicMock()), send_chat_action=AsyncMock())
+
+            with patch.dict(cf.TIMING_CONFIG, {"spontaneous_sticker_prob": 1.0, "typing_min": 0.02, "sticker_min_gap_s": 0.0}):
+                self.assertTrue(await cf.maybe_send_spontaneous_sticker(stk_cli, stk_msg, "haha bahut hasi aayi", bot_id=clone_bot_id))
+                first_stk = stk_cli.send_sticker.call_args_list[-1][0][1]
+                self.assertTrue(await cf.maybe_send_spontaneous_sticker(stk_cli, stk_msg, "haha mast joke", bot_id=clone_bot_id))
+                second_stk = stk_cli.send_sticker.call_args_list[-1][0][1]
+                self.assertNotEqual(first_stk, second_stk)
+
+            with patch.dict(cf.TIMING_CONFIG, {"spontaneous_sticker_prob": 1.0, "typing_min": 0.02, "sticker_min_gap_s": 45.0}):
+                self.assertFalse(await cf.maybe_send_spontaneous_sticker(stk_cli, stk_msg, "haha ek aur joke", bot_id=clone_bot_id))
+
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            cf._last_sent_sticker_by_chat.clear()
+            ai._key_cooldowns.clear()
+            ai._key_strike_counts.clear()
+            ai._dead_models.clear()
+            ai._model_perf.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

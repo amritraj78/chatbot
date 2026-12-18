@@ -121,6 +121,11 @@ async def anony_boot():
         from nexichat.database.chatbot import ensure_database_indexes, load_replies_cache
         track_task(ensure_database_indexes(), name="db_indexes")
         track_task(load_replies_cache(), name="db_cache_preload")
+        try:
+            from nexichat.modules.helpers.ai import load_runtime_state_from_db
+            await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
+        except Exception as ex:
+            LOGGER.debug(f"AI runtime state restore notice: {ex}")
         from nexichat.database.telegram_db import (
             sync_database_from_telegram,
             sync_using_owner_userbot,
@@ -236,6 +241,11 @@ async def anony_boot():
     finally:
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
         try:
+            from nexichat.modules.helpers.ai import persist_runtime_state_now
+            await asyncio.wait_for(persist_runtime_state_now(), timeout=3.0)
+        except Exception as e:
+            LOGGER.debug(f"AI runtime state flush notice: {e}")
+        try:
             from nexichat.database.telegram_db import flush_all_dm_chat_uploads
             await asyncio.wait_for(flush_all_dm_chat_uploads(nexichat), timeout=5.0)
         except Exception as e:
@@ -244,6 +254,11 @@ async def anony_boot():
             await cancel_tracked_tasks()
         except Exception as e:
             LOGGER.debug(f"Background task cancellation notice: {e}")
+        try:
+            from nexichat.database.cold_store import close_cold_store
+            close_cold_store()
+        except Exception:
+            pass
         try:
             from nexichat.core.instagram_bot import stop_instagram_bot
             await stop_instagram_bot()

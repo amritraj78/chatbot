@@ -24,6 +24,7 @@ Kaise kaam karta hai?
 import asyncio
 import logging
 import time
+from typing import Any, Dict, Optional, Tuple
 from pyrogram import Client, filters
 try:
     from pyrogram import StopPropagation
@@ -39,6 +40,64 @@ from config import UPDATE_CHNL as MUST_JOIN, OWNER_ID
 logger = logging.getLogger(__name__)
 _last_admin_warning = 0
 
+MUST_JOIN_CACHE_TTL_S = 600.0
+INVITE_LINK_CACHE_TTL_S = 1800.0
+_MAX_JOIN_CACHE_SIZE = 5000
+_verified_join_cache: Dict[Tuple[str, int], float] = {}
+_invite_link_cache: Dict[Tuple[int, str], Tuple[Optional[str], float]] = {}
+
+
+def clear_must_join_cache() -> None:
+    """Clear verified member and invite-link caches (mainly for tests/admin resets)."""
+    _verified_join_cache.clear()
+    _invite_link_cache.clear()
+
+
+def _is_join_cached(channel_key: str, user_id: int, now: float) -> bool:
+    key = (channel_key, user_id)
+    exp = _verified_join_cache.get(key)
+    if exp is None:
+        return False
+    if now < exp:
+        return True
+    _verified_join_cache.pop(key, None)
+    return False
+
+
+def _mark_join_cached(channel_key: str, user_id: int, now: float) -> None:
+    if len(_verified_join_cache) >= _MAX_JOIN_CACHE_SIZE:
+        for k, exp in list(_verified_join_cache.items()):
+            if exp <= now:
+                _verified_join_cache.pop(k, None)
+        if len(_verified_join_cache) >= _MAX_JOIN_CACHE_SIZE:
+            overflow = len(_verified_join_cache) - _MAX_JOIN_CACHE_SIZE + 1
+            for k in list(_verified_join_cache.keys())[:overflow]:
+                _verified_join_cache.pop(k, None)
+    _verified_join_cache[(channel_key, user_id)] = now + MUST_JOIN_CACHE_TTL_S
+
+
+async def _resolve_channel_link(app: Client, channel_peer: Any, now: float) -> Optional[str]:
+    if isinstance(channel_peer, str):
+        return f"https://t.me/{channel_peer}"
+    cache_key = (id(app), str(channel_peer))
+    cached = _invite_link_cache.get(cache_key)
+    if cached and now < cached[1]:
+        return cached[0]
+    link = None
+    try:
+        chat_info = await app.get_chat(channel_peer)
+        uname = getattr(chat_info, "username", None)
+        inv = getattr(chat_info, "invite_link", None)
+        if inv:
+            link = inv
+        elif uname:
+            link = f"https://t.me/{uname}"
+    except Exception:
+        link = None
+    if link:
+        _invite_link_cache[cache_key] = (link, now + INVITE_LINK_CACHE_TTL_S)
+    return link
+
 
 @app.on_message(filters.incoming & filters.private, group=-1)
 async def must_join_channel(app: Client, msg: Message):
@@ -47,31 +106,29 @@ async def must_join_channel(app: Client, msg: Message):
         return
 
     # Don't restrict the bot owner
-    if msg.from_user.id == int(OWNER_ID):
+    user_id = int(msg.from_user.id)
+    if user_id == int(OWNER_ID):
         return
 
     channel_peer = normalize_peer(MUST_JOIN)
     if not channel_peer:
         return
 
+    channel_key = str(channel_peer)
+    now_mono = time.monotonic()
+    if _is_join_cached(channel_key, user_id, now_mono):
+        return
+
     try:
         try:
-            await app.get_chat_member(channel_peer, msg.from_user.id)
+            member = await app.get_chat_member(channel_peer, user_id)
+            status_name = getattr(getattr(member, "status", None), "name", None)
+            if isinstance(status_name, str) and status_name.upper() in ("LEFT", "BANNED"):
+                raise UserNotParticipant
+            _mark_join_cached(channel_key, user_id, now_mono)
         except UserNotParticipant:
-            link = None
-            if isinstance(channel_peer, str):
-                link = f"https://t.me/{channel_peer}"
-            else:
-                try:
-                    chat_info = await app.get_chat(channel_peer)
-                    uname = getattr(chat_info, "username", None)
-                    inv = getattr(chat_info, "invite_link", None)
-                    if inv:
-                        link = inv
-                    elif uname:
-                        link = f"https://t.me/{uname}"
-                except Exception:
-                    link = None
+            _verified_join_cache.pop((channel_key, user_id), None)
+            link = await _resolve_channel_link(app, channel_peer, now_mono)
 
             if link and link.startswith(("https://", "http://", "tg://")):
                 notice_caption = (

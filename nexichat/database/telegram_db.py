@@ -2152,17 +2152,40 @@ def _resolve_archive_anchor_mid() -> int:
     return anchor
 
 
+def _known_index_meta_mids() -> set:
+    """Return known Master Index / JSON vault message IDs so archive scans skip re-fetching them."""
+    mids = set()
+    loc_mid = int(_MASTER_INDEX_LOC[1] or 0)
+    if loc_mid > 0:
+        mids.add(loc_mid)
+    idx = _MASTER_INDEX_CACHE or {}
+    for k in ("snap", "stk", "grp"):
+        val = int((idx.get(k) or {}).get("msg_id") or 0)
+        if val > 0:
+            mids.add(val)
+    for group_key in ("shards", "buckets"):
+        for ref in (idx.get(group_key) or {}).values():
+            if isinstance(ref, dict):
+                for fld in ("msg_id", "next_msg_id"):
+                    val = int(ref.get(fld) or 0)
+                    if val > 0:
+                        mids.add(val)
+    return mids
+
+
 async def scan_telegram_archive_by_ids(
     client: Optional[Client],
     *,
     max_batches: int = 4,
     batch_size: int = 40,
     to_cold_only: bool = True,
+    force: bool = False,
 ) -> Dict[str, int]:
     """
-    Bot-API compatible historical Telegram DB scanner (`get_messages` by ID ranges):
-    Walks backwards through old #QA_LEARNED, #REPLY_LEARNED, #STICKER_LEARNED & #DM_CHAT
-    storage messages without calling Userbot-only `get_chat_history` and indexes straight to Cold SQLite.
+    Bot-API compatible incremental historical Telegram DB scanner (`get_messages` by ID ranges):
+    - Scans unvisited history backwards down to msg_id 1 without calling Userbot `get_chat_history`.
+    - Once caught up, skips idle empty re-scans when anchor_mid has not advanced, and scans only
+      newly arrived IDs above high_water_mid.
     """
     totals = {"qa": 0, "replies": 0, "stickers": 0, "dm": 0, "scanned": 0}
     if not client or not hasattr(client, "get_messages"):
@@ -2182,47 +2205,111 @@ async def scan_telegram_archive_by_ids(
 
     from nexichat.database.chatbot import tg_archive_db
 
+    history_done = False
+    high_water_mid = 0
+    delta_cur = 0
+    delta_top = 0
     cur_mid = anchor_mid
-    try:
-        cursor_doc = await tg_archive_db.find_one({"_meta": "scan_cursor", "peer": str(chat_target)})
-        if cursor_doc:
-            saved_next = int(cursor_doc.get("next_scan_mid") or 0)
-            if 1 <= saved_next <= anchor_mid:
-                cur_mid = saved_next
-    except Exception:
-        pass
+    if not force:
+        try:
+            cursor_doc = await tg_archive_db.find_one({"_meta": "scan_cursor", "peer": str(chat_target)})
+            if cursor_doc:
+                history_done = bool(cursor_doc.get("history_done", False))
+                high_water_mid = int(cursor_doc.get("high_water_mid") or 0)
+                delta_cur = int(cursor_doc.get("delta_cur") or 0)
+                delta_top = int(cursor_doc.get("delta_top") or 0)
+                saved_next = int(cursor_doc.get("next_scan_mid") or 0)
+                if history_done:
+                    cur_mid = 0
+                elif 1 <= saved_next <= anchor_mid:
+                    cur_mid = saved_next
+        except Exception:
+            pass
+
+    if history_done and anchor_mid <= high_water_mid and delta_cur <= 0:
+        return totals
+
+    if high_water_mid <= 0:
+        high_water_mid = anchor_mid
 
     step = max(10, min(50, int(batch_size)))
-    for _b in range(max(1, int(max_batches))):
+    batches_left = max(1, int(max_batches))
+    skip_meta_mids = _known_index_meta_mids()
+
+    async def _scan_window(low_bound: int, top_mid: int) -> int:
+        nonlocal batches_left
+        cursor = top_mid
+        while batches_left > 0 and cursor >= low_bound:
+            start_id = max(low_bound, cursor - step + 1)
+            raw_ids = list(range(start_id, cursor + 1))
+            id_batch = [mid for mid in raw_ids if mid not in skip_meta_mids]
+            if id_batch:
+                msgs = await fetch_telegram_messages_by_ids(chat_target, id_batch, client=client)
+                totals["scanned"] += len(id_batch)
+                for m in msgs:
+                    res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only)
+                    for k in ("qa", "replies", "stickers", "dm"):
+                        totals[k] += res[k]
+            batches_left -= 1
+            cursor = start_id - 1
+        return cursor
+
+    # 1. Scan any newly arrived messages above previous high_water_mid first
+    if delta_cur > high_water_mid or anchor_mid > high_water_mid:
+        if delta_cur <= high_water_mid:
+            delta_cur = anchor_mid
+            delta_top = anchor_mid
+        elif delta_top <= high_water_mid:
+            delta_top = delta_cur
+        rem_delta = await _scan_window(high_water_mid + 1, delta_cur)
+        if rem_delta <= high_water_mid:
+            high_water_mid = max(high_water_mid, delta_top)
+            delta_cur = 0
+            delta_top = 0
+            if anchor_mid > high_water_mid and batches_left > 0:
+                delta_cur = anchor_mid
+                delta_top = anchor_mid
+                rem_delta2 = await _scan_window(high_water_mid + 1, delta_cur)
+                if rem_delta2 <= high_water_mid:
+                    high_water_mid = anchor_mid
+                    delta_cur = 0
+                    delta_top = 0
+                else:
+                    delta_cur = rem_delta2
+        else:
+            delta_cur = rem_delta
+
+    # 2. Continue historical backwards scan if not yet finished down to msg_id 1
+    if not history_done and batches_left > 0 and cur_mid >= 1:
+        cur_mid = await _scan_window(1, cur_mid)
         if cur_mid < 1:
-            cur_mid = anchor_mid
-            break
-        start_id = max(1, cur_mid - step + 1)
-        id_batch = list(range(start_id, cur_mid + 1))
-        msgs = await fetch_telegram_messages_by_ids(chat_target, id_batch, client=client)
-        totals["scanned"] += len(id_batch)
-        for m in msgs:
-            res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only)
-            for k in ("qa", "replies", "stickers", "dm"):
-                totals[k] += res[k]
-        cur_mid = start_id - 1
-        if cur_mid < 1:
-            cur_mid = anchor_mid
-            break
+            history_done = True
+            cur_mid = 0
 
     try:
         await tg_archive_db.update_one(
             {"_meta": "scan_cursor", "peer": str(chat_target)},
-            {"$set": {"next_scan_mid": cur_mid, "anchor_mid": anchor_mid, "updated_at": time.time()}},
+            {
+                "$set": {
+                    "next_scan_mid": max(0, int(cur_mid)),
+                    "anchor_mid": anchor_mid,
+                    "high_water_mid": high_water_mid,
+                    "delta_cur": max(0, int(delta_cur)),
+                    "delta_top": max(0, int(delta_top)),
+                    "history_done": history_done,
+                    "updated_at": time.time(),
+                }
+            },
             upsert=True,
         )
     except Exception:
         pass
 
-    logger.info(
-        f"Telegram Bot-API archive range scan complete: scanned={totals['scanned']} IDs, "
-        f"qa={totals['qa']}, replies={totals['replies']}, stickers={totals['stickers']}, dm={totals['dm']}."
-    )
+    if totals["scanned"] > 0:
+        logger.info(
+            f"Telegram Bot-API archive range scan complete: scanned={totals['scanned']} IDs, "
+            f"qa={totals['qa']}, replies={totals['replies']}, stickers={totals['stickers']}, dm={totals['dm']}."
+        )
     return totals
 
 
