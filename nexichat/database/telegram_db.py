@@ -1923,31 +1923,227 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
     }
 
 
-async def sync_database_from_telegram(client: Client, limit: int = 200):
+async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = False) -> Dict[str, int]:
     """
-    Synchronizes memories from Telegram Database group & channel into RAM:
-    Restores Q&A cache, word replies, stickers, and served users/chats.
-    Note: Telegram Bot API forbids bot accounts from calling get_chat_history.
-    Third-party user clones are never hijacked for central DB syncing.
+    Parse one archived Telegram DB storage message (#STICKER_LEARNED, #DM_CHAT, #QA_LEARNED,
+    #REPLY_LEARNED, Manual Q:/Trigger:, #NEW_USER, #NEW_CHAT) cleanly into RAM or Cold SQLite.
     """
-    if not client:
-        return
+    counts = {"qa": 0, "replies": 0, "stickers": 0, "dm": 0}
+    if not msg or getattr(msg, "empty", False) is True:
+        return counts
 
     from nexichat.database.chatbot import (
         save_qa_pair,
         save_chat_reply,
         save_sticker,
         restore_dm_chat_from_telegram,
+        normalize_hinglish,
+        is_quality_db_reply,
     )
+    from nexichat.database.cold_store import upsert_cold_reply, upsert_cold_qa
     from nexichat.database.users import add_served_user
     from nexichat.database.chats import add_served_chat
 
-    # Telegram forbids bot accounts from calling messages.getHistory (BOT_METHOD_INVALID).
-    # Keep test mocks working (MagicMock.me.is_bot is not a bool instance).
+    if getattr(msg, "sticker", None) and getattr(msg.sticker, "file_id", None):
+        await save_sticker(msg.sticker.file_id, client=None)
+        counts["stickers"] += 1
+
+    msg_text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    if not msg_text:
+        return counts
+    text_lower = msg_text.lower()
+
+    async def _store_qa(q_str: str, a_str: str, src: str) -> None:
+        if to_cold_only:
+            if is_quality_db_reply(q_str, a_str, "text"):
+                q_norm = re.sub(r"[^\w\s]", "", q_str.strip().lower()).strip() or q_str.strip().lower()
+                prio = 3 if src == "manual" else 2
+                upsert_cold_qa(q_norm, q_str.strip().lower(), a_str.strip(), priority=prio)
+        else:
+            await save_qa_pair(q_str, a_str, client=None, source=src)
+
+    async def _store_reply(w_str: str, rtype: str, c_str: str, src: str) -> None:
+        if to_cold_only:
+            if is_quality_db_reply(w_str, c_str, reply_type=rtype, require_girl_persona=(src == "group")):
+                w_low = w_str.strip().lower()
+                w_norm = normalize_hinglish(w_low) or w_low
+                prio = 3 if src == "manual" else (2 if src == "ai" else 1)
+                upsert_cold_reply(w_low, w_norm, c_str.strip(), source=src, priority=prio)
+        else:
+            await save_chat_reply(w_str, rtype, c_str, client=None, source=src)
+
+    if "#sticker_learned" in text_lower:
+        fields = _parse_multiline_fields(msg_text, ["mood", "sticker id"])
+        fid_m = (fields.get("sticker id") or "").strip("` ")
+        mood_m = (fields.get("mood") or "general").strip("` ").lower()
+        if fid_m:
+            await save_sticker(fid_m, client=None, mood=mood_m)
+            counts["stickers"] += 1
+    elif "#dm_chat" in text_lower:
+        parsed_dm = parse_dm_chat_block(msg_text)
+        if parsed_dm:
+            await restore_dm_chat_from_telegram(
+                parsed_dm["user_id"],
+                parsed_dm["user_name"],
+                parsed_dm["turns"],
+                topics=parsed_dm["topics"],
+                facts=parsed_dm["facts"],
+                summary=parsed_dm["summary"],
+                bot_id=parsed_dm["bot_id"],
+            )
+            counts["dm"] += 1
+    elif "#qa_learned" in text_lower:
+        fields = _parse_multiline_fields(msg_text, ["question", "answer"])
+        q_match = fields.get("question")
+        a_match = fields.get("answer")
+        if q_match and a_match:
+            await _store_qa(q_match, a_match, "ai")
+            counts["qa"] += 1
+    elif "#reply_learned" in text_lower:
+        fields = _parse_multiline_fields(msg_text, ["trigger", "type", "content"])
+        w_match = fields.get("trigger")
+        t_match = fields.get("type") or "text"
+        c_match = fields.get("content")
+        if w_match and c_match:
+            await _store_reply(w_match, t_match, c_match, "group")
+            counts["replies"] += 1
+    elif ("q:" in text_lower or "question:" in text_lower) and ("a:" in text_lower or "answer:" in text_lower):
+        fields = _parse_multiline_fields(msg_text, ["q", "question", "a", "answer"])
+        q_match = fields.get("question") or fields.get("q")
+        a_match = fields.get("answer") or fields.get("a")
+        if q_match and a_match:
+            await _store_qa(q_match, a_match, "manual")
+            counts["qa"] += 1
+    elif "trigger:" in text_lower and "reply:" in text_lower:
+        fields = _parse_multiline_fields(msg_text, ["trigger", "reply"])
+        w_match = fields.get("trigger")
+        c_match = fields.get("reply")
+        if w_match and c_match:
+            await _store_reply(w_match, "text", c_match, "manual")
+            counts["replies"] += 1
+    elif "#new_user" in text_lower:
+        for line in msg_text.split("\n"):
+            m = re.search(r"id:\s*(?:\*\*)?`?(\d+)`?", line, re.IGNORECASE)
+            if m:
+                await add_served_user(int(m.group(1)))
+    elif "#new_chat" in text_lower:
+        for line in msg_text.split("\n"):
+            m = re.search(r"id:\s*(?:\*\*)?`?(-\d+|\d+)`?", line, re.IGNORECASE)
+            if m:
+                await add_served_chat(int(m.group(1)))
+
+    return counts
+
+
+def _resolve_archive_anchor_mid() -> int:
+    """Find highest known message_id in Telegram DB channel from #MASTER_INDEX pointers."""
+    anchor = int(_MASTER_INDEX_LOC[1] or 0)
+    idx = _MASTER_INDEX_CACHE or {}
+    snap_mid = int((idx.get("snap") or {}).get("msg_id") or 0)
+    anchor = max(anchor, snap_mid)
+    for k in ("stk", "grp"):
+        anchor = max(anchor, int((idx.get(k) or {}).get("msg_id") or 0))
+    for sref in (idx.get("shards") or {}).values():
+        if isinstance(sref, dict):
+            anchor = max(anchor, int(sref.get("msg_id") or 0), int(sref.get("next_msg_id") or 0))
+    for bref in (idx.get("buckets") or {}).values():
+        if isinstance(bref, dict):
+            anchor = max(anchor, int(bref.get("msg_id") or 0))
+    for uref in (idx.get("users") or {}).values():
+        if isinstance(uref, dict):
+            for umid in (uref.get("msg_ids") or []):
+                if isinstance(umid, int):
+                    anchor = max(anchor, umid)
+    return anchor
+
+
+async def scan_telegram_archive_by_ids(
+    client: Optional[Client],
+    *,
+    max_batches: int = 4,
+    batch_size: int = 40,
+    to_cold_only: bool = True,
+) -> Dict[str, int]:
+    """
+    Bot-API compatible historical Telegram DB scanner (`get_messages` by ID ranges):
+    Walks backwards through old #QA_LEARNED, #REPLY_LEARNED, #STICKER_LEARNED & #DM_CHAT
+    storage messages without calling Userbot-only `get_chat_history` and indexes straight to Cold SQLite.
+    """
+    totals = {"qa": 0, "replies": 0, "stickers": 0, "dm": 0, "scanned": 0}
+    if not client or not hasattr(client, "get_messages"):
+        return totals
+
+    if not _MASTER_INDEX_CACHE:
+        try:
+            await load_master_index_from_telegram(client)
+        except Exception:
+            pass
+
+    anchor_mid = _resolve_archive_anchor_mid()
+    targets = get_db_chats()
+    chat_target = _MASTER_INDEX_LOC[0] or (normalize_peer(targets[0]) if targets else None)
+    if not chat_target or anchor_mid <= 0:
+        return totals
+
+    from nexichat.database.chatbot import tg_archive_db
+
+    cur_mid = anchor_mid
+    try:
+        cursor_doc = await tg_archive_db.find_one({"_meta": "scan_cursor", "peer": str(chat_target)})
+        if cursor_doc:
+            saved_next = int(cursor_doc.get("next_scan_mid") or 0)
+            if 1 <= saved_next <= anchor_mid:
+                cur_mid = saved_next
+    except Exception:
+        pass
+
+    step = max(10, min(50, int(batch_size)))
+    for _b in range(max(1, int(max_batches))):
+        if cur_mid < 1:
+            cur_mid = anchor_mid
+            break
+        start_id = max(1, cur_mid - step + 1)
+        id_batch = list(range(start_id, cur_mid + 1))
+        msgs = await fetch_telegram_messages_by_ids(chat_target, id_batch, client=client)
+        totals["scanned"] += len(id_batch)
+        for m in msgs:
+            res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only)
+            for k in ("qa", "replies", "stickers", "dm"):
+                totals[k] += res[k]
+        cur_mid = start_id - 1
+        if cur_mid < 1:
+            cur_mid = anchor_mid
+            break
+
+    try:
+        await tg_archive_db.update_one(
+            {"_meta": "scan_cursor", "peer": str(chat_target)},
+            {"$set": {"next_scan_mid": cur_mid, "anchor_mid": anchor_mid, "updated_at": time.time()}},
+            upsert=True,
+        )
+    except Exception:
+        pass
+
+    logger.info(
+        f"Telegram Bot-API archive range scan complete: scanned={totals['scanned']} IDs, "
+        f"qa={totals['qa']}, replies={totals['replies']}, stickers={totals['stickers']}, dm={totals['dm']}."
+    )
+    return totals
+
+
+async def sync_database_from_telegram(client: Client, limit: int = 200):
+    """
+    Synchronizes memories from Telegram Database group & channel:
+    - On Userbots: reads recent history directly via get_chat_history.
+    - On Bot API accounts: runs Bot-API compatible ID range scanner into Cold SQLite.
+    """
+    if not client:
+        return
+
     sync_client = client
     me = getattr(client, "me", None)
     if me is not None and isinstance(getattr(me, "is_bot", None), bool) and me.is_bot:
-        logger.debug("Telegram Cloud DB history sync skipped: Bot accounts cannot call get_chat_history.")
+        await scan_telegram_archive_by_ids(sync_client, max_batches=4, batch_size=40, to_cold_only=True)
         return
 
     qa_count = 0
@@ -1968,90 +2164,11 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
 
             # Process oldest-to-newest so latest entries take precedence
             for msg in reversed(history_msgs):
-                # 1. Stickers
-                if getattr(msg, "sticker", None) and getattr(msg.sticker, "file_id", None):
-                    await save_sticker(msg.sticker.file_id, client=None)
-                    stickers_count += 1
-
-                # 2. Text / caption logs
-                msg_text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
-                if msg_text:
-                    text_lower = msg_text.lower()
-
-                    # Restore mood tags from #STICKER_LEARNED log entries
-                    if "#sticker_learned" in text_lower:
-                        fields = _parse_multiline_fields(msg_text, ["mood", "sticker id"])
-                        fid_m = (fields.get("sticker id") or "").strip("` ")
-                        mood_m = (fields.get("mood") or "general").strip("` ").lower()
-                        if fid_m:
-                            await save_sticker(fid_m, client=None, mood=mood_m)
-                            stickers_count += 1
-
-                    # Restoring backed-up DM chat history & user memory
-                    elif "#dm_chat" in text_lower:
-                        parsed_dm = parse_dm_chat_block(msg_text)
-                        if parsed_dm:
-                            await restore_dm_chat_from_telegram(
-                                parsed_dm["user_id"],
-                                parsed_dm["user_name"],
-                                parsed_dm["turns"],
-                                topics=parsed_dm["topics"],
-                                facts=parsed_dm["facts"],
-                                summary=parsed_dm["summary"],
-                                bot_id=parsed_dm["bot_id"],
-                            )
-                            dm_count += 1
-
-                    # Standard #QA_LEARNED format
-                    elif "#qa_learned" in text_lower:
-                        fields = _parse_multiline_fields(msg_text, ["question", "answer"])
-                        q_match = fields.get("question")
-                        a_match = fields.get("answer")
-                        if q_match and a_match:
-                            await save_qa_pair(q_match, a_match, client=None, source="ai")
-                            qa_count += 1
-
-                    # Standard #REPLY_LEARNED format
-                    elif "#reply_learned" in text_lower:
-                        fields = _parse_multiline_fields(msg_text, ["trigger", "type", "content"])
-                        w_match = fields.get("trigger")
-                        t_match = fields.get("type") or "text"
-                        c_match = fields.get("content")
-                        if w_match and c_match:
-                            await save_chat_reply(w_match, t_match, c_match, client=None, source="group")
-                            replies_count += 1
-
-                    # Manual training pair format (highest priority: manual=3)
-                    elif ("q:" in text_lower or "question:" in text_lower) and ("a:" in text_lower or "answer:" in text_lower):
-                        fields = _parse_multiline_fields(msg_text, ["q", "question", "a", "answer"])
-                        q_match = fields.get("question") or fields.get("q")
-                        a_match = fields.get("answer") or fields.get("a")
-                        if q_match and a_match:
-                            await save_qa_pair(q_match, a_match, client=None, source="manual")
-                            qa_count += 1
-
-                    # Manual trigger format (highest priority: manual=3)
-                    elif "trigger:" in text_lower and "reply:" in text_lower:
-                        fields = _parse_multiline_fields(msg_text, ["trigger", "reply"])
-                        w_match = fields.get("trigger")
-                        c_match = fields.get("reply")
-                        if w_match and c_match:
-                            await save_chat_reply(w_match, "text", c_match, client=None, source="manual")
-                            replies_count += 1
-
-                    # Track served users from logs (works with or without backticks)
-                    elif "#new_user" in text_lower:
-                        for line in msg_text.split("\n"):
-                            m = re.search(r"id:\s*(?:\*\*)?`?(\d+)`?", line, re.IGNORECASE)
-                            if m:
-                                await add_served_user(int(m.group(1)))
-
-                    # Track served chats from logs (works with or without backticks)
-                    elif "#new_chat" in text_lower:
-                        for line in msg_text.split("\n"):
-                            m = re.search(r"id:\s*(?:\*\*)?`?(-\d+|\d+)`?", line, re.IGNORECASE)
-                            if m:
-                                await add_served_chat(int(m.group(1)))
+                res = await _ingest_telegram_archive_message(msg, to_cold_only=False)
+                qa_count += res["qa"]
+                replies_count += res["replies"]
+                stickers_count += res["stickers"]
+                dm_count += res["dm"]
         except Exception as e:
             logger.debug(f"Sync from Telegram DB {target} skipped: {e}")
 

@@ -603,8 +603,25 @@ async def delete_all_user_clones_cmd(client, message):
         await message.reply_text(f"❌ **Error deleting all ID clones:** `{e}`")
 
 
+_FATAL_CLONE_SESSION_TOKENS = (
+    "AUTH_KEY_DUPLICATED",
+    "AUTH_KEY_UNREGISTERED",
+    "SESSION_REVOKED",
+    "USER_DEACTIVATED",
+    "USER_DEACTIVATED_BAN",
+    "AUTH_KEY_INVALID",
+    "ACCESS_TOKEN_EXPIRED",
+    "ACCESS_TOKEN_INVALID",
+)
+
+
+def _is_fatal_clone_error(err: Exception) -> bool:
+    err_upper = str(err or "").upper()
+    return any(tok in err_upper for tok in _FATAL_CLONE_SESSION_TOKENS)
+
+
 async def restart_user_clones():
-    """Restart all saved user ID clones on bot startup."""
+    """Restart all saved user ID clones on bot startup, auto-cleaning dead/revoked sessions."""
     global USER_CLONES
     try:
         logging.info("Restarting all cloned user IDs...")
@@ -632,7 +649,30 @@ async def restart_user_clones():
                 USER_CLONES[uid] = uc
                 logging.info(f"ID Clone user {uid} successfully restarted.")
             except Exception as e:
-                logging.warning(f"Could not restart ID Clone user {uid}: {e}")
+                try:
+                    if getattr(uc, "is_connected", False):
+                        await uc.stop()
+                except Exception:
+                    pass
+                if _is_fatal_clone_error(e):
+                    USER_CLONES.pop(uid, None)
+                    try:
+                        await cloneuserdb.delete_one({"user_id": uid})
+                    except Exception:
+                        pass
+                    logging.warning(f"Auto-removed dead ID Clone user {uid} session ({type(e).__name__}: {e})")
+                    if OWNER_ID and getattr(app, "is_connected", False):
+                        try:
+                            await safe_send_message(
+                                app,
+                                OWNER_ID,
+                                f"🧹 **Dead ID Clone Cleaned**\n\n• **User ID:** `{uid}`\n• **Reason:** Session invalidated/duplicated (`{type(e).__name__}`). Re-clone with /idclone if needed.",
+                                silent_errors=True,
+                            )
+                        except Exception:
+                            pass
+                else:
+                    logging.warning(f"Could not restart ID Clone user {uid}: {e}")
 
         await asyncio.gather(*(restart_user(u) for u in users))
         logging.info(f"Restarted {len(USER_CLONES)} ID clones.")
@@ -681,7 +721,11 @@ async def restart_bots():
                     await ai.stop()
                 except Exception:
                     pass
-                logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                if _is_fatal_clone_error(e):
+                    await clonebotdb.delete_one({"token": bot_token})
+                    logging.warning(f"Auto-removed dead cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                else:
+                    logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
             
         await asyncio.gather(*(restart_bot(bot) for bot in bots))
         

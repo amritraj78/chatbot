@@ -58,10 +58,13 @@ from nexichat.core.tg_compat import (
     track_task,
 )
 from nexichat.core.chat_flow import (
+    TIMING_CONFIG,
     chat_turn_coordinator,
     deliver_sticker_reply,
     deliver_video_or_gif_turn,
     mark_as_read,
+    maybe_react_group_silent,
+    run_media_cadence,
     send_natural_chat_reply,
     should_reply_in_group,
 )
@@ -788,6 +791,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
             is_mentioned=is_mentioned,
             bot_name=bot_first_name,
         ):
+            if raw_text:
+                track_task(maybe_react_group_silent(client, message, raw_text, bot_id=bot_id), name="grp_silent_react")
             return
 
     # ========================================================
@@ -805,12 +810,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
         )
 
         async def _handle_sticker():
-            await asyncio.sleep(random.uniform(1.5, 2.8))
-            await mark_as_read(client, message)
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
             if reply_stk:
                 try:
                     await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                    await asyncio.sleep(random.uniform(1.8, 3.0))
+                    choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
+                    await asyncio.sleep(choose_s)
                     if await deliver_sticker_reply(client, message, reply_stk):
                         return
                 except Exception:
@@ -832,8 +837,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # ========================================================
     if getattr(message, "voice", None) or getattr(message, "audio", None):
         async def _handle_voice():
-            await asyncio.sleep(random.uniform(1.4, 2.4))
-            await mark_as_read(client, message)
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
             v_reply = await generate_voice_note_reply(
                 client,
                 message,
@@ -851,8 +855,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # ========================================================
     if getattr(message, "photo", None):
         async def _handle_photo():
-            await asyncio.sleep(random.uniform(1.5, 2.6))
-            await mark_as_read(client, message)
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text or "cute")
             p_reply = await generate_photo_vision_reply(
                 client,
                 message,

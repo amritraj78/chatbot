@@ -2008,6 +2008,129 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier6_clone_cleanup_media_cadence_bot_range_scanner_and_silent_group_react(self):
+        import time
+        import tempfile
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.core.chat_flow as cf
+        import nexichat.modules.clone as cl
+
+        bot_id = 6655
+        uid = 9911223344
+        grp_id = -10055443322
+
+        async def run():
+            # 1. Item #2: Dead/Duplicate ID Clone Session Auto-Cleanup
+            self.assertTrue(cl._is_fatal_clone_error(Exception("[406 AUTH_KEY_DUPLICATED]")))
+            self.assertFalse(cl._is_fatal_clone_error(TimeoutError("network timeout")))
+            cl.USER_CLONES.clear()
+            cl.cloneuserdb._data = [{"user_id": 5826138732, "session": "DEAD_SESSION_STR"}]
+            bad_uc = MagicMock(is_connected=True)
+            bad_uc.start = AsyncMock(side_effect=Exception("Telegram says: [406 AUTH_KEY_DUPLICATED]"))
+            bad_uc.stop = AsyncMock()
+            with patch.object(cl, "Client", return_value=bad_uc), \
+                 patch.object(cl.app, "is_connected", False):
+                await cl.restart_user_clones()
+            bad_uc.stop.assert_awaited()
+            self.assertNotIn(5826138732, cl.USER_CLONES)
+            self.assertIsNone(await cl.cloneuserdb.find_one({"user_id": 5826138732}))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cs.set_cold_db_path(os.path.join(tmpdir, "cold_tier6.sqlite"))
+                cs.clear_cold_store()
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                cb._cache_loaded = True
+                cb.chatai_db._data.clear()
+                cb.qa_cache_db._data.clear()
+                cb.tg_archive_db._data.clear()
+                cf._active_dm_until.clear()
+                cf._last_group_react_ts.clear()
+                cf._last_chat_activity.clear()
+                cf._last_global_send_ts.clear()
+
+                # 2. Item #3: run_media_cadence & process_media_turn DM focus + TIMING_CONFIG
+                dm_msg = MagicMock(id=701, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+                ub_cli = MagicMock(is_connected=True)
+                ub_cli.me = MagicMock(id=bot_id, is_bot=False)
+                ub_cli.read_chat_history = AsyncMock()
+                ub_cli.send_reaction = AsyncMock(return_value=True)
+                sleep_log = []
+
+                async def fake_sleep(s):
+                    sleep_log.append(s)
+
+                with patch("nexichat.core.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
+                     patch.object(cf, "get_human_timing_multiplier", return_value=1.0):
+                    await cf.chat_turn_coordinator.process_media_turn(
+                        ub_cli,
+                        dm_msg,
+                        lambda: cf.run_media_cadence(ub_cli, dm_msg, bot_id=bot_id, text_hint="chai peete hain"),
+                        bot_id=bot_id,
+                    )
+                self.assertTrue(cf.is_dm_busy(bot_id))
+                self.assertGreaterEqual(sleep_log[0], 4.4)
+                ub_cli.read_chat_history.assert_awaited()
+
+                # 3. Item #5A: Silent Group Reaction (15% vibe react + 45s cooldown + safety)
+                grp_msg = MagicMock(id=801, chat=MagicMock(id=grp_id, type=ChatType.GROUP), from_user=MagicMock(id=uid))
+                bot_react_cli = MagicMock(is_connected=True)
+                bot_react_cli.me = MagicMock(id=bot_id, is_bot=True)
+                bot_react_cli.send_reaction = AsyncMock(return_value=True)
+                em_g = await cf.maybe_react_group_silent(bot_react_cli, grp_msg, "mera result aa gaya pass ho gaya", bot_id=bot_id, prob_override=1.0)
+                self.assertIn(em_g, cf._BOT_SAFE_REACTION_EMOJIS)
+                # Immediate second call in same group obeys 45s cooldown -> None
+                em_g2 = await cf.maybe_react_group_silent(bot_react_cli, grp_msg, "party dete hain", bot_id=bot_id, prob_override=1.0)
+                self.assertIsNone(em_g2)
+
+                # 4. Item #5B: Near-Duplicate Reply Filter
+                self.assertTrue(cb._is_near_duplicate_reply("haan mai theek hu", "haan theek hu"))
+                self.assertFalse(cb._is_near_duplicate_reply("unique girl reply 1", "unique girl reply 2"))
+                await cb.save_chat_reply("kaise ho ap", "text", "haan theek hu mai aajkal", source="group")
+                await cb.save_chat_reply("kaise ho ap", "text", "haan mai theek hu aajkal", source="group")
+                same_cnt = [r for r in cb._replies_cache if r.get("word") == "kaise ho ap"]
+                self.assertEqual(len(same_cnt), 1)
+
+                # 5. Item #4: Bot-API ID Range Scanner (works with me.is_bot=True without get_chat_history!)
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                archive_msgs = {
+                    12: MagicMock(id=12, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: bot range scanner sawal\nAnswer: range scan se turant mila"),
+                    15: MagicMock(id=15, empty=False, sticker=None, text="Trigger: range trigger test\nReply: haan mai yahi hu na"),
+                }
+
+                async def fake_bot_get_msgs(chat_id, message_ids=None, **kw):
+                    if isinstance(message_ids, list):
+                        return [archive_msgs[i] for i in message_ids if i in archive_msgs]
+                    return archive_msgs.get(message_ids)
+
+                bot_scan_cli = MagicMock(is_connected=True)
+                bot_scan_cli.me = MagicMock(id=bot_id, is_bot=True)
+                bot_scan_cli.get_chat_history = AsyncMock()
+                bot_scan_cli.get_messages = AsyncMock(side_effect=fake_bot_get_msgs)
+
+                tg_db._MASTER_INDEX_LOC = ("-10012345", 25)
+                tg_db._MASTER_INDEX_CACHE = {"v": 4, "snap": {"msg_id": 25}, "shards": {}, "buckets": {}, "users": {}}
+                with patch("nexichat.nexichat", bot_scan_cli):
+                    await tg_db.sync_database_from_telegram(bot_scan_cli)
+                bot_scan_cli.get_chat_history.assert_not_called()
+                self.assertEqual(len(cb._replies_cache), 0)  # Zero RAM bloat!
+                self.assertEqual(await cb.get_qa_answer("bot range scanner sawal"), "range scan se turant mila")
+                hit_r = await cb.get_chat_reply("range trigger test")
+                self.assertIsNotNone(hit_r)
+                self.assertEqual(hit_r["content"], "haan mai yahi hu na")
+
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -627,6 +627,28 @@ async def load_replies_cache():
             pass
 
 
+_FILLER_WORDS_DEDUP = {"mai", "mein", "me", "toh", "to", "bas", "ji", "na", "yrr", "yr", "yaar"}
+
+
+def _is_near_duplicate_reply(a: str, b: str) -> bool:
+    """Return True if two replies for the same trigger say nearly the exact same thing."""
+    if not a or not b:
+        return False
+    na = re.sub(r"[^\w\s]", "", normalize_hinglish(a.lower())).strip()
+    nb = re.sub(r"[^\w\s]", "", normalize_hinglish(b.lower())).strip()
+    if not na or not nb:
+        return False
+    if re.findall(r"\d+", na) != re.findall(r"\d+", nb):
+        return False
+    if na == nb:
+        return True
+    toks_a = [w for w in na.split() if w not in _FILLER_WORDS_DEDUP]
+    toks_b = [w for w in nb.split() if w not in _FILLER_WORDS_DEDUP]
+    if toks_a and toks_a == toks_b:
+        return True
+    return len(na) >= 8 and len(nb) >= 8 and difflib.SequenceMatcher(None, na, nb).ratio() >= 0.88
+
+
 async def save_chat_reply(
     word: str,
     reply_type: str,
@@ -638,7 +660,7 @@ async def save_chat_reply(
     """
     Save quality-validated learned reply data into chatai collection AND Telegram Database.
     Priority tiers: 'manual' (3) > 'ai' (2) > 'group' (1).
-    Passive 'group' learning rejects masculine slang/verbs so Anshika stays natural.
+    Passive 'group' learning rejects masculine slang/verbs and near-duplicate replies.
     """
     global _replies_cache
     if not word or not content:
@@ -663,6 +685,19 @@ async def save_chat_reply(
     word_skel = consonant_skeleton(word_norm)
 
     same_word_variants = [r for r in _replies_cache if r.get("word") == word_clean]
+    for r in list(same_word_variants):
+        existing_c = str(r.get("content") or "")
+        if existing_c == content_clean:
+            continue
+        if _is_near_duplicate_reply(existing_c, content_clean):
+            if prio <= int(r.get("priority", 1)):
+                return
+            try:
+                _replies_cache.remove(r)
+                same_word_variants.remove(r)
+            except ValueError:
+                pass
+
     if len(same_word_variants) >= 3 and all(r.get("content") != content_clean for r in same_word_variants):
         lowest = min(same_word_variants, key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))))
         if prio <= int(lowest.get("priority", 1)):

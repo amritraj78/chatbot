@@ -49,6 +49,8 @@ TIMING_CONFIG: Dict[str, float] = {
     "global_cross_chat_gap_s": 4.5,
     "group_spontaneous_prob": 0.18,
     "group_cooldown_s": 60.0,
+    "group_silent_react_prob": 0.15,
+    "group_silent_react_cooldown_s": 45.0,
     "dead_ack_react_prob": 0.45,
     "typo_edit_prob": 0.05,
     "typo_edit_delay_s": 1.2,
@@ -61,6 +63,7 @@ TIMING_CONFIG: Dict[str, float] = {
 _active_dm_until: Dict[Any, float] = {}
 _last_chat_activity: Dict[Tuple[Any, Any], float] = {}
 _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
+_last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
 _global_send_locks: Dict[Any, asyncio.Lock] = {}
 _last_global_send_ts: Dict[Any, float] = {}
 
@@ -438,6 +441,94 @@ async def maybe_react_dm(
         return emoji
     except Exception:
         return None
+
+
+async def maybe_react_group_silent(
+    client: Any,
+    message: Any,
+    text: str,
+    *,
+    bot_id: Any = 0,
+    prob_override: Optional[float] = None,
+) -> Optional[str]:
+    """
+    When staying silent in a Group Chat (DM busy or cooldown), occasionally drop a single
+    natural mood reaction (~15% with 45s per-group cooldown) instead of text spam.
+    """
+    if not client or not message or is_private_chat(message):
+        return None
+    if not hasattr(client, "send_reaction"):
+        return None
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return None
+
+    bscope = bot_id or 0
+    gkey = (bscope, chat_id)
+    now_m = time.monotonic()
+    cd = float(TIMING_CONFIG.get("group_silent_react_cooldown_s", 45.0))
+    if (now_m - _last_group_react_ts.get(gkey, 0.0)) < cd:
+        return None
+
+    me = await safe_get_me(client)
+    is_ub = is_userbot_me(me) if me else True
+    emoji, _ = pick_dm_reaction_emoji(text, is_userbot=is_ub)
+    if not emoji:
+        return None
+    prob = float(prob_override if prob_override is not None else TIMING_CONFIG.get("group_silent_react_prob", 0.15))
+    if prob <= 0.0 or random.random() > prob:
+        return None
+    try:
+        res = client.send_reaction(chat_id, message.id, emoji)
+        if inspect.isawaitable(res):
+            await res
+        _last_group_react_ts[gkey] = time.monotonic()
+        return emoji
+    except Exception:
+        return None
+
+
+async def run_media_cadence(
+    client: Any,
+    message: Any,
+    *,
+    bot_id: Any = 0,
+    text_hint: str = "",
+) -> None:
+    """
+    Apply realistic human read delay, Single-Human DM focus lock, ✓✓ read receipt,
+    thinking pause, and situational DM reaction cleanly for stickers/voice/photos.
+    """
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return
+    bscope = bot_id or 0
+    private_dm = is_private_chat(message)
+    key = (bscope, chat_id)
+    is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+    mult = get_human_timing_multiplier()
+    now_mono = time.monotonic()
+    last_act = _last_chat_activity.get(key, 0.0)
+    is_idle = last_act <= 0.0 or (now_mono - last_act) > 60.0
+
+    if is_fast_test:
+        notice_delay = random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"])
+    else:
+        r_min = TIMING_CONFIG.get("idle_read_delay_min", 4.5) if is_idle else TIMING_CONFIG["read_delay_min"]
+        r_max = TIMING_CONFIG.get("idle_read_delay_max", 8.5) if is_idle else TIMING_CONFIG["read_delay_max"]
+        notice_delay = random.uniform(r_min, r_max) * mult
+        if not private_dm:
+            notice_delay += float(TIMING_CONFIG.get("group_extra_delay_s", 3.0))
+    await asyncio.sleep(notice_delay)
+
+    if private_dm:
+        mark_dm_active(bscope)
+    await mark_as_read(client, message)
+    if private_dm and text_hint:
+        await maybe_react_dm(client, message, text_hint)
+
+    post_delay = random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult
+    await asyncio.sleep(post_delay)
 
 
 async def deliver_chat_reply(
@@ -823,13 +914,32 @@ class ChatTurnCoordinator:
         *,
         bot_id: Any = 0,
     ) -> Any:
-        """Serialize stickers/photos/voice/GIFs under the same per-chat lock so media never overlaps text."""
+        """Serialize media under per-chat lock + global cross-chat gap & DM focus tracking."""
         chat_id = getattr(getattr(message, "chat", None), "id", None)
         if chat_id is None:
             return None
-        lock = self._get_lock((bot_id or 0, chat_id))
+        bscope = bot_id or 0
+        key = (bscope, chat_id)
+        private_dm = is_private_chat(message)
+        is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+        lock = self._get_lock(key)
         async with lock:
-            return await handler_coro_factory()
+            glock = _global_send_locks.get(bscope)
+            if glock is None:
+                glock = asyncio.Lock()
+                _global_send_locks[bscope] = glock
+            async with glock:
+                gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
+                if gap_s > 0.0:
+                    elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
+                    if elapsed < gap_s:
+                        await asyncio.sleep(gap_s - elapsed)
+                res = await handler_coro_factory()
+                _last_global_send_ts[bscope] = time.monotonic()
+                _last_chat_activity[key] = _last_global_send_ts[bscope]
+                if private_dm:
+                    mark_dm_active(bscope)
+                return res
 
 
 chat_turn_coordinator = ChatTurnCoordinator()
