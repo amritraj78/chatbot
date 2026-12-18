@@ -31,7 +31,7 @@ from nexichat.core.tg_compat import (
     safe_get_me,
     safe_reply_text,
 )
-from nexichat.core.chat_flow import build_natural_group_welcome
+from nexichat.core.chat_flow import build_natural_group_welcome, build_smart_member_welcome
 from nexichat.mplugin.helpers import is_owner
 from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.database.reactions import is_welcome_enabled, set_welcome_enabled
@@ -143,26 +143,25 @@ async def new_member_welcome(client: Client, message: Message):
             continue
 
         await add_served_cuser(bot_id, member.id, client=log_client, user=member)
-        if chatbot_on:
-            await safe_reply_text(message, build_natural_group_welcome(member.mention), silent_errors=True)
-            continue
-        btn = None if is_ub else InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("🌸 Support Group 🌸", url=f"https://t.me/{support_grp}"),
-                InlineKeyboardButton("✨ Updates ✨", url=f"https://t.me/{update_chnl}"),
-            ],
-            [
-                InlineKeyboardButton("📷 ɪɴsᴛᴀɢʀᴀᴍ", url=f"https://instagram.com/{ig_handle}"),
-                InlineKeyboardButton("👻 sɴᴀᴘᴄʜᴀᴛ", url=f"https://snapchat.com/add/{snap_handle}"),
-            ]
-        ])
-        text = (
-            f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ {chat_title}** 🌸\n\n"
-            f"💖 **ʜᴇʏ {member.mention}! ᴡᴇʟᴄᴏᴍᴇ ʙᴀʙʏ** 🥰\n\n"
-            f"ɪ ᴀᴍ **{bot_name}**, ʏᴏᴜʀ ᴀɪ ɢɪʀʟғʀɪᴇɴᴅ & ᴄᴏᴍᴘᴀɴɪᴏɴ! ✨\n\n"
-            f"• **ᴍᴇᴍʙᴇʀ ɪᴅ:** `{member.id}`\n"
-            f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_uname}) 👑"
+        text, btn = await build_smart_member_welcome(
+            member.id,
+            member.mention,
+            chat_title,
+            chatbot_on=chatbot_on,
+            bot_name=bot_name,
+            support_h=support_grp,
+            update_h=update_chnl,
+            owner_h=owner_uname,
+            ig_h=ig_handle,
+            snap_h=snap_handle,
+            bot_id=bot_id,
+            client=log_client,
+            button_cls=InlineKeyboardButton,
+            markup_cls=InlineKeyboardMarkup,
         )
+        if chatbot_on or is_ub:
+            await safe_reply_text(message, text, silent_errors=True)
+            continue
         user_photo = None
         if not bulk_join:
             try:

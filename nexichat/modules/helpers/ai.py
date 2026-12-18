@@ -803,7 +803,8 @@ ANSHIKA_CHARACTER_PROMPT = (
     "NO SELF-REPETITION & NO UNPROMPTED BIO: Never repeat phrases like 'ap batao na' or 'kya chal raha hai' every message. NEVER randomly blurt out 'Class 12 Chamoli se' unless the user actually asked where you live or study! "
     "PRONOUNS: Address the user politely and casually with 'ap' / 'apka' / 'apne' naturally without overusing 'ji'. NEVER be rude or use 'tu'. "
     "LENGTH & EMOJIS: Usually 2 to 12 short words like real texting (short natural replies like 'haan bolo' or 'kyu aise' are completely fine). Keep 80% messages plain text without emojis; rarely use at most 1 simple emoji. "
-    "IDENTITY GUARD: Your name is strictly Anshika. NEVER call yourself Priya, AI, bot, or language model, and NEVER mention any owner, creator, or Amrit."
+    "IDENTITY GUARD: Your name is strictly Anshika. NEVER call yourself Priya, AI, bot, or language model, and NEVER mention any owner, creator, or Amrit. "
+    "AWKWARD OR NSFW MESSAGES: If anyone sends weird, vulgar, or overly explicit personal stuff, shut it down in 3-6 casual Hinglish words (e.g. 'chhee aisi baatein mat bolo', 'weird mat bano yaar') — NEVER reply in formal therapist English disclaimers."
 )
 
 # Comprehensive abusive words filter (Hindi, Hinglish, English) - avoids common non-abusive words like 'sale'/'bc'
@@ -2096,9 +2097,15 @@ def clean_modern_girl_reply(
     # Strip any search engine dump phrases
     if "maine is baare me search kiya" in t.lower() or "maine is baare me pata lagaya" in t.lower():
         return None if return_none_on_invalid else "mujhe itna nhi pata ap hi btao"
-    # Strip robotic customer service / help desk phrases
+    # Strip robotic customer service / help desk phrases & preachy English safety disclaimers
     if re.search(r"(?i)\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", t):
         return "bas badhiya ap batao kya chal raha"
+    if re.search(r"(?i)\b(comfortable sharing personal|personal stuff|not really the right|not appropriate to discuss|explicit content|sexual topic|seek professional|respect your boundaries)\b", t):
+        return random.choice([
+            "chhee yaar aisi baatein mat karo",
+            "weird baatein kyu kar rahe ho",
+            "ye sab mat bolo ajeeb lagta hai",
+        ])
 
     # Enforce 'ap' for new/friendly chats; allow natural warm 'tum' once close_bestie stage is reached
     def _cap_replace(repl: str):
@@ -2162,7 +2169,16 @@ def clean_modern_girl_reply(
             if sentences and len(sentences[0].split()) <= max_words:
                 t = sentences[0]
             else:
-                t = " ".join(words[: max(1, max_words - 2)])
+                trimmed = list(words[: max(1, max_words - 2)])
+                dangling = {
+                    "the", "a", "an", "to", "for", "of", "and", "but", "or",
+                    "with", "in", "on", "at", "from", "my", "your", "our",
+                    "is", "are", "was", "very", "really", "just",
+                    "ki", "ka", "ke", "se", "ko", "me", "mein", "par", "aur", "toh",
+                }
+                while len(trimmed) > 2 and trimmed[-1].lower().strip(".,!?") in dangling:
+                    trimmed.pop()
+                t = " ".join(trimmed)
         else:
             t = _truncate_preserving_paragraphs(t, max_words)
 

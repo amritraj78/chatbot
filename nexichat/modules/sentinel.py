@@ -412,12 +412,22 @@ async def check_and_alert_storage(client: Client):
 
 
 async def sentinel_monitor_loop(client: Client):
-    """Background task monitoring storage and server health every 10 minutes."""
+    """Background task monitoring storage, server health, and clone watchdog every 10 minutes."""
     logger.info("Storage & RAM Sentinel Monitor active with 10%-90% milestone tracking.")
     while True:
         try:
             await asyncio.sleep(600)  # Check every 10 minutes
             await check_and_alert_storage(client)
+            try:
+                from nexichat.modules.clone import heal_disconnected_clones
+                wd = await heal_disconnected_clones(client)
+                if wd.get("reconnected", 0) > 0 and OWNER_ID and getattr(client, "is_connected", False):
+                    await client.send_message(
+                        int(OWNER_ID),
+                        f"🔧 **Clone Watchdog:** Auto-reconnected `{wd['reconnected']}` disconnected clone(s)/ID clone(s) seamlessly! ✅",
+                    )
+            except Exception as wd_err:
+                logger.debug(f"Clone watchdog cycle notice: {wd_err}")
         except asyncio.CancelledError:
             break
         except Exception as e:

@@ -57,6 +57,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "group_name_cooldown_s": 12.0,
     "group_silent_react_prob": 0.15,
     "group_silent_react_cooldown_s": 45.0,
+    "dm_react_cooldown_s": 25.0,
     "dead_ack_react_prob": 0.45,
     "typo_edit_prob": 0.05,
     "typo_edit_delay_s": 1.2,
@@ -75,6 +76,7 @@ _last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_reply_uid: Dict[Tuple[Any, Any], Tuple[int, float]] = {}
 _last_group_name_reply_ts: Dict[Tuple[Any, Any], float] = {}
 _last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
+_last_dm_react_ts: Dict[Tuple[Any, Any], float] = {}
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
 _group_heated_until: Dict[Tuple[Any, Any], float] = {}
 _seen_chatbot_albums: Dict[Tuple[Any, Any, str], float] = {}
@@ -503,6 +505,38 @@ def make_natural_typo(text: str) -> Optional[str]:
     return None
 
 
+async def _record_dead_ack_memory(
+    message: Any,
+    user_text: str,
+    emoji: str,
+    *,
+    bot_id: Any = 0,
+) -> None:
+    """Persist silent dead-ack emoji turn into DM timeline & last_seen without forcing chatter."""
+    user_obj = getattr(message, "from_user", None)
+    uid = getattr(user_obj, "id", None)
+    if not uid:
+        return
+    scope_bid = bot_id if bot_id else None
+    uname = str(getattr(user_obj, "first_name", None) or "Friend")
+    username = str(getattr(user_obj, "username", None) or "")
+    try:
+        from nexichat.database.chatbot import save_dm_message, update_vivid_user_memory
+        await save_dm_message(uid, "user", user_text, user_name=uname, bot_id=scope_bid, upload_to_channel=False)
+        await save_dm_message(uid, "assistant", emoji, user_name="Anshika", bot_id=scope_bid, upload_to_channel=False)
+        await update_vivid_user_memory(
+            uid,
+            "user",
+            user_text,
+            user_name=uname,
+            username=username,
+            bot_id=scope_bid,
+            is_group=False,
+        )
+    except Exception:
+        pass
+
+
 async def maybe_handle_dead_ack_dm(
     client: Any,
     message: Any,
@@ -512,7 +546,8 @@ async def maybe_handle_dead_ack_dm(
 ) -> bool:
     """
     When user sends a dry dead acknowledgment ('ok', 'kk', '👍') in DM and no question is pending,
-    sometimes (~45%) just react with a warm emoji like a real human instead of forcing text chatter.
+    sometimes (~45%) just react with a warm emoji like a real human instead of forcing text chatter,
+    and still record the interaction into 14d memory / last_seen.
     """
     if not client or not message or not is_private_chat(message):
         return False
@@ -551,6 +586,7 @@ async def maybe_handle_dead_ack_dm(
         else:
             emoji = random.choice(["👍", "❤️", "👌"])
         await client.send_reaction(message.chat.id, message.id, emoji)
+        await _record_dead_ack_memory(message, stripped, emoji, bot_id=bot_id)
         return True
     except Exception:
         return False
@@ -682,13 +718,22 @@ async def maybe_react_dm(
     message: Any,
     text: str,
     *,
+    bot_id: Any = 0,
     prob_override: Optional[float] = None,
 ) -> Optional[str]:
-    """Leave a situational human emoji reaction on an incoming DM message (Userbot + Bot API)."""
+    """Leave a situational human emoji reaction on an incoming DM message with anti-spam cooldown."""
     if not client or not message or not is_private_chat(message):
         return None
     if not hasattr(client, "send_reaction"):
         return None
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    bscope = bot_id or 0
+    dkey = (bscope, chat_id)
+    cd = float(TIMING_CONFIG.get("dm_react_cooldown_s", 25.0))
+    now_m = time.monotonic()
+    if chat_id is not None and cd > 0 and (now_m - _last_dm_react_ts.get(dkey, 0.0)) < cd:
+        return None
+
     me = await safe_get_me(client)
     is_ub = is_userbot_me(me) if me else True
     emoji, base_prob = pick_dm_reaction_emoji(text, is_userbot=is_ub)
@@ -701,6 +746,10 @@ async def maybe_react_dm(
         res = client.send_reaction(message.chat.id, message.id, emoji)
         if inspect.isawaitable(res):
             await res
+        if chat_id is not None:
+            if len(_last_dm_react_ts) > 1000:
+                _last_dm_react_ts.clear()
+            _last_dm_react_ts[dkey] = time.monotonic()
         return emoji
     except Exception:
         return None
@@ -1250,7 +1299,7 @@ class ChatTurnCoordinator:
             if private_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
                 _last_chat_activity[key] = time.monotonic()
                 return None
-            await maybe_react_dm(client, latest_msg, merged_text)
+            reacted_this_turn = bool(await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id))
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
             await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
@@ -1258,7 +1307,8 @@ class ChatTurnCoordinator:
             if _absorb_late_dm_batch():
                 latest_id = getattr(latest_msg, "id", None)
                 await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
-                await maybe_react_dm(client, latest_msg, merged_text)
+                if not reacted_this_turn:
+                    await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id)
 
             # 4. Generate context-aware reply
             reply_text = await response_factory(merged_text, latest_msg)
@@ -1339,17 +1389,200 @@ class ChatTurnCoordinator:
 chat_turn_coordinator = ChatTurnCoordinator()
 
 
-def build_natural_group_welcome(member_mention: str, *, is_leaving: bool = False) -> str:
+def build_natural_group_welcome(
+    member_mention: str,
+    *,
+    is_leaving: bool = False,
+    is_returning: bool = False,
+) -> str:
     """Return short casual girl greeting/goodbye when chatbot mode is active (no bot promo cards)."""
     if is_leaving:
         return random.choice([
             f"arey bye {member_mention} apna dhyan rakhna 🌸",
             f"bye {member_mention} fir milte hain 🌸",
         ])
+    if is_returning:
+        return random.choice([
+            f"arey {member_mention} wapas aa gaye welcome back group me 🌸",
+            f"oh hii {member_mention} welcome back phir se join kar liya 🌸",
+        ])
     return random.choice([
         f"hii {member_mention} welcome group me kaise ho 🌸",
         f"heyy {member_mention} welcome to the group 🌸",
     ])
+
+
+def build_natural_afk_set_text(
+    user_mention: str,
+    reason: str,
+    *,
+    chatbot_on: bool = True,
+    is_userbot: bool = False,
+) -> str:
+    """Format human casual /afk set reply when chatbot is active, or clean utility notice otherwise."""
+    clean_r = (reason or "Busy with life / offline").strip()
+    is_generic = clean_r.lower() in ("", "busy with life / offline", "busy")
+    if chatbot_on:
+        if is_generic:
+            return f"theek hai {user_mention} apna kaam niptao fir aana"
+        return f"theek hai {user_mention} jaao aaram se ({escape_md(clean_r[:80])}) free ho ke message karna"
+    return (
+        f"😴 **ᴀғᴋ sᴛᴀᴛᴜs sᴇᴛ**\n\n"
+        f"• **ᴜsᴇʀ:** {user_mention}\n"
+        f"• **ʀᴇᴀsᴏɴ:** `{escape_code(clean_r)}`\n\n"
+        f"✨ __Kaam khatam karke wapas aana!__"
+    )
+
+
+def build_natural_afk_return_text(
+    user_mention: str,
+    duration_str: str,
+    prev_reason: str = "",
+    *,
+    chatbot_on: bool = True,
+    is_userbot: bool = False,
+) -> str:
+    """Format reason-aware human welcome-back text (preserving 'Wapas aa gaye' without 'Anshika:' label)."""
+    low_r = str(prev_reason or "").lower()
+    if chatbot_on and not is_userbot:
+        if any(k in low_r for k in ("exam", "padhai", "study", "class", "college", "school", "test")):
+            return f"Wapas aa gaye {user_mention} ({duration_str}) padhai kaisi chali?"
+        if any(k in low_r for k in ("khana", "dinner", "lunch", "food", "chai", "breakfast")):
+            return f"Wapas aa gaye {user_mention} ({duration_str}) khana ho gaya?"
+        if any(k in low_r for k in ("sleep", "neend", "sone", "nap")):
+            return f"Wapas aa gaye {user_mention} ({duration_str}) neend puri hui?"
+        return f"Wapas aa gaye {user_mention} ({duration_str}) ab sab badhiya?"
+    return (
+        f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ!**\n\n"
+        f"• **ᴜsᴇʀ:** {user_mention} ɪs ɴᴏᴡ ʙᴀᴄᴋ ᴏɴʟɪɴᴇ\n"
+        f"• **ᴀғᴋ ᴅᴜʀᴀᴛɪᴏɴ:** `{duration_str}`\n\n"
+        f"✨ __Wapas aa gaye, good to see you!__"
+    )
+
+
+def build_natural_afk_notice_text(
+    target_mention: str,
+    reason: str,
+    dur_str: str,
+    *,
+    chatbot_on: bool = True,
+    is_userbot: bool = False,
+) -> str:
+    """Format mention/reply AFK notice naturally when chatbot is active, or clean card otherwise."""
+    clean_r = (reason or "Busy").strip()
+    if chatbot_on and not is_userbot:
+        return f"{target_mention} abhi offline/busy hai ({escape_md(clean_r[:70])}, {dur_str} se) online aayenge toh dekh lenge"
+    return (
+        f"💤 **ᴀғᴋ ɴᴏᴛɪᴄᴇ**\n\n"
+        f"• **ᴜsᴇʀ:** {target_mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ\n"
+        f"• **ʀᴇᴀsᴏɴ:** `{escape_code(clean_r)}`\n"
+        f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
+        f"✨ __Online aate hi message dekh lenge!__"
+    )
+
+
+async def save_afk_reason_to_memory(
+    user_id: int,
+    reason: str,
+    *,
+    user_name: str = "",
+    username: str = "",
+    bot_id: Optional[Any] = None,
+) -> None:
+    """Save non-generic AFK reason into user's 14d memory so Anshika remembers why they stepped away."""
+    clean_r = " ".join(str(reason or "").split()).strip()
+    if not user_id or not clean_r or clean_r.lower() in ("busy with life / offline", "busy", "offline"):
+        return
+    try:
+        from nexichat.database.chatbot import (
+            update_vivid_user_memory,
+            user_vivid_memory_db,
+            _scoped_filter,
+        )
+        mem = await update_vivid_user_memory(
+            user_id,
+            "user",
+            f"went afk: {clean_r[:120]}",
+            user_name=user_name,
+            username=username,
+            bot_id=bot_id,
+            is_group=True,
+        )
+        if isinstance(mem, dict):
+            afk_fact = f"afk: {clean_r[:80]}"
+            facts = [f for f in (mem.get("facts") or []) if not str(f).lower().startswith("afk:")]
+            facts.append(afk_fact)
+            mem["facts"] = facts[-8:]
+            try:
+                await user_vivid_memory_db.update_one(
+                    _scoped_filter("user_id", user_id, bot_id),
+                    {"$set": {"facts": mem["facts"]}},
+                    upsert=True,
+                )
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+async def build_smart_member_welcome(
+    member_id: int,
+    member_mention: str,
+    chat_title: str,
+    *,
+    chatbot_on: bool,
+    bot_name: str,
+    support_h: str,
+    update_h: str,
+    owner_h: str,
+    ig_h: str,
+    snap_h: str,
+    bot_id: Optional[Any] = None,
+    client: Optional[Any] = None,
+    button_cls: Optional[Any] = None,
+    markup_cls: Optional[Any] = None,
+) -> Tuple[str, Optional[Any]]:
+    """Build shared group welcome text & keyboard, recognizing returning members & avoiding stranger 'baby'."""
+    is_returning = False
+    try:
+        from nexichat.database.chatbot import get_vivid_user_memory
+        mem = await get_vivid_user_memory(member_id, bot_id=bot_id, client=client)
+        if isinstance(mem, dict) and (int(mem.get("interactions") or 0) >= 2 or mem.get("last_group_chat")):
+            is_returning = True
+    except Exception:
+        is_returning = False
+
+    if chatbot_on:
+        return (build_natural_group_welcome(member_mention, is_returning=is_returning), None)
+
+    if button_cls is None or markup_cls is None:
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        button_cls = button_cls or InlineKeyboardButton
+        markup_cls = markup_cls or InlineKeyboardMarkup
+    btn = markup_cls([
+        [
+            button_cls("🌸 Support Group 🌸", url=f"https://t.me/{support_h}"),
+            button_cls("✨ Updates ✨", url=f"https://t.me/{update_h}"),
+        ],
+        [
+            button_cls("📷 ɪɴsᴛᴀɢʀᴀᴍ", url=f"https://instagram.com/{ig_h}"),
+            button_cls("👻 sɴᴀᴘᴄʜᴀᴛ", url=f"https://snapchat.com/add/{snap_h}"),
+        ],
+    ])
+    greet_head = (
+        f"💖 **ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ {member_mention}!** 🌸"
+        if is_returning
+        else f"💖 **ʜᴇʏ {member_mention}! ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ {chat_title}** 🌸"
+    )
+    text = (
+        f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ {chat_title}** 🌸\n\n"
+        f"{greet_head}\n\n"
+        f"ɪ ᴀᴍ **{bot_name}**, ʏᴏᴜʀ sᴍᴀʀᴛ ᴀɪ ᴄᴏᴍᴘᴀɴɪᴏɴ ✨\n"
+        f"Masti se chat karo, stickers bhejo aur pyari baatein karo!\n\n"
+        f"• **ᴍᴇᴍʙᴇʀ ɪᴅ:** `{member_id}`\n"
+        f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_h}) 👑"
+    )
+    return (text, btn)
 
 
 async def deliver_ask_response(

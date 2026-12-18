@@ -4352,6 +4352,209 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier19_natural_afk_welcome_dm_react_clone_watchdog_webapp_and_spoiler_fix(self):
+        """
+        Verify Tier 19 Upgrades + Production Screenshot Fixes:
+        1. #DM_CHAT spoiler fix ('||' -> ' / ') & English therapist disclaimer + dangling word scrub
+        2. Reason-aware natural /afk + returning member /welcome without stranger 'baby'
+        3. DM reaction anti-spam cooldown + dead-ack memory sync
+        4. Cloned bot & Main bot command menu sync + Clone Watchdog auto-reconnect + live stats
+        5. WebApp /api/forget verified reset + Reset/Retry UI buttons
+        """
+        import time
+        import hmac
+        import json
+        import hashlib
+        import pathlib
+        import urllib.parse
+        from types import SimpleNamespace
+        from pyrogram.enums import ChatType
+        import nexichat.database.cold_store as cs
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tgdb
+        import nexichat.core.chat_flow as cf
+        import nexichat.core.keepalive as keepalive
+        import nexichat.core.webapp_html as webapp_html
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.modules.afk as mod_afk
+        import nexichat.modules.welcome as mod_welcome
+        import nexichat.modules.clone as mod_clone
+
+        uid_t = 8899001122
+
+        async def run():
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            await cb.clear_dm_history(uid_t)
+            await cb.clear_vivid_user_memory(uid_t)
+            cf._last_dm_react_ts.clear()
+
+            # 1a. #DM_CHAT must sanitize '||' so Telegram never renders giant spoiler noise blocks
+            block_txt = tgdb._format_dm_transcript_block(
+                uid_t,
+                "Lexyy",
+                [
+                    {"role": "user", "text": "Meri bestie banogi?"},
+                    {"role": "assistant", "text": "haan bilkul yaar || koi tension nahi"},
+                    {"role": "user", "text": "secret sunogi?"},
+                    {"role": "assistant", "text": "i'm all ears || batao kya baat hai"},
+                ],
+                bot_id=101,
+                bot_label="@testbot",
+            )
+            self.assertNotIn("||", block_txt)
+            self.assertIn("haan bilkul yaar / koi tension nahi", block_txt)
+            parsed_dm = tgdb.parse_dm_chat_block(block_txt)
+            self.assertIsNotNone(parsed_dm)
+            self.assertEqual(len(parsed_dm["turns"]), 4)
+
+            # 1b. English therapist refusal scrub & clean truncation without trailing dangling word
+            discl = ai.clean_modern_girl_reply(
+                "i get that you're comfortable sharing personal stuff, but i'm not really the",
+                return_none_on_invalid=False,
+            )
+            self.assertNotIn("comfortable sharing", discl.lower())
+            self.assertNotIn("not really the", discl.lower())
+            trunc = ai.clean_modern_girl_reply(
+                "kal subah school jaane se pehle main the",
+                max_words=6,
+                return_none_on_invalid=False,
+            )
+            self.assertFalse(trunc.lower().endswith(" the"))
+
+            # 2a. Reason-aware AFK memory save & natural return
+            await cf.save_afk_reason_to_memory(uid_t, "exam ke liye padh raha hu", user_name="Aarav")
+            afk_mem = await cb.get_vivid_user_memory(uid_t)
+            self.assertTrue(any("exam" in f.lower() for f in afk_mem.get("facts", [])))
+            ret_txt = cf.build_natural_afk_return_text("Aarav", "5 minutes", prev_reason="exam ke liye padh raha hu", chatbot_on=True)
+            self.assertIn("Wapas aa gaye", ret_txt)
+            self.assertIn("padhai", ret_txt.lower())
+            self.assertNotIn("Anshika:", ret_txt)
+
+            # 2b. Group welcome removes stranger 'baby' & recognizes returning friends
+            cold_txt, _ = await cf.build_smart_member_welcome(
+                991122334,
+                "@Stranger",
+                "ChillGrp",
+                chatbot_on=False,
+                bot_name="Anshika",
+                support_h="amrit_feel",
+                update_h="privatethink",
+                owner_h="Villanns",
+                ig_h="ex_amrit",
+                snap_h="ex_amrit",
+            )
+            self.assertNotIn("baby", cold_txt.lower())
+            cb._user_vivid_memory[cb._scoped_key(uid_t, None)] = {
+                "user_id": uid_t,
+                "name": "Aarav",
+                "interactions": 6,
+                "topics": ["studies"],
+            }
+            ret_w, _ = await cf.build_smart_member_welcome(
+                uid_t,
+                "@Aarav",
+                "ChillGrp",
+                chatbot_on=True,
+                bot_name="Anshika",
+                support_h="amrit_feel",
+                update_h="privatethink",
+                owner_h="Villanns",
+                ig_h="ex_amrit",
+                snap_h="ex_amrit",
+            )
+            self.assertIn("welcome back", ret_w.lower())
+
+            # 3. DM Reaction Anti-Spam Cooldown + Dead-Ack Memory Sync
+            dm_cli = MagicMock(
+                me=MagicMock(id=9001, is_bot=False),
+                send_reaction=AsyncMock(),
+            )
+            msg_food = MagicMock(
+                id=501,
+                chat=MagicMock(id=uid_t, type=ChatType.PRIVATE),
+                from_user=MagicMock(id=uid_t, first_name="Aarav", username="aarav"),
+            )
+            with patch.dict(cf.TIMING_CONFIG, {"dm_react_cooldown_s": 30.0}):
+                first_em = await cf.maybe_react_dm(dm_cli, msg_food, "chai bana rahi hu abhi", bot_id=9001, prob_override=1.0)
+                second_em = await cf.maybe_react_dm(dm_cli, msg_food, "maggi bhi khani hai", bot_id=9001, prob_override=1.0)
+                self.assertIsNotNone(first_em)
+                self.assertIsNone(second_em)
+
+            msg_ack = MagicMock(
+                id=502,
+                chat=MagicMock(id=uid_t, type=ChatType.PRIVATE),
+                from_user=MagicMock(id=uid_t, first_name="Aarav", username="aarav"),
+            )
+            with patch.dict(cf.TIMING_CONFIG, {"dead_ack_react_prob": 1.0}):
+                swallowed = await cf.maybe_handle_dead_ack_dm(dm_cli, msg_ack, "okk", bot_id=9001)
+                self.assertTrue(swallowed)
+            ack_hist = await cb.get_dm_history(uid_t, limit=10, bot_id=9001)
+            self.assertTrue(any(t.get("text") == "okk" for t in ack_hist))
+
+            # 4. Command Menus Sync + Clone Watchdog + Live Stats
+            with patch.object(mod_clone, "BotCommand", side_effect=lambda cmd, desc: SimpleNamespace(command=cmd, description=desc)):
+                clone_cmd_names = {c.command for c in mod_clone._clone_commands()}
+            for expected_cmd in ("setname", "forget", "dbstats", "panel", "syncdb", "inspect", "teach"):
+                self.assertIn(expected_cmd, clone_cmd_names)
+
+            main_py_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("nexichat", "__main__.py").read_text(encoding="utf-8")
+            self.assertIn('BotCommand("inspect"', main_py_src)
+            self.assertIn('BotCommand("teach"', main_py_src)
+
+            mod_clone.CLONE_STATS.clear()
+            dead_cli = MagicMock(is_connected=False, stop=AsyncMock())
+            reconn_cli = MagicMock(
+                is_connected=True,
+                start=AsyncMock(),
+                get_me=AsyncMock(return_value=SimpleNamespace(id=556677, is_bot=True)),
+                set_bot_commands=AsyncMock(),
+                stop=AsyncMock(),
+            )
+            mod_clone.CLONE_CLIENTS[556677] = dead_cli
+            fake_bot_cursor = MagicMock(to_list=AsyncMock(return_value=[{"bot_id": 556677, "token": "556677:FAKE_RECONN"}]))
+            fake_user_cursor = MagicMock(to_list=AsyncMock(return_value=[]))
+            with patch.object(mod_clone.clonebotdb, "find", return_value=fake_bot_cursor), \
+                 patch.object(mod_clone.cloneuserdb, "find", return_value=fake_user_cursor), \
+                 patch.object(mod_clone, "Client", return_value=reconn_cli):
+                wd_res = await mod_clone.heal_disconnected_clones()
+            self.assertEqual(wd_res["reconnected"], 1)
+            self.assertIn(556677, mod_clone.CLONES)
+            mod_clone.record_clone_reply_stat(556677, is_userbot=False)
+            badge = mod_clone.get_clone_stat_summary("bot", 556677)
+            self.assertIn("💬 `1`", badge)
+            self.assertIn("🔁 `1`", badge)
+            mod_clone.CLONE_CLIENTS.pop(556677, None)
+            mod_clone.CLONES.discard(556677)
+
+            # 5. WebApp /api/forget + UI Reset/Retry
+            tok = "888999:FORGET_TOK"
+            unauth_res, unauth_code = keepalive._build_webapp_forget_payload("", tok)
+            self.assertEqual(unauth_code, 401)
+            self.assertFalse(unauth_res["cleared"])
+
+            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid_t, "first_name": "Aarav"})}
+            data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+            secret = hmac.new(b"WebAppData", tok.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+            signed_init = urllib.parse.urlencode({**pairs, "hash": sig})
+
+            await cb.save_dm_message(uid_t, "user", "hello before forget", user_name="Aarav", upload_to_channel=False)
+            ok_res, ok_code = keepalive._build_webapp_forget_payload(signed_init, tok)
+            self.assertEqual(ok_code, 200)
+            self.assertTrue(ok_res["cleared"])
+            self.assertEqual(cb._dm_history_cache.get(cb._scoped_key(uid_t, None)), None)
+            self.assertIn("/api/forget", webapp_html.WEBAPP_HTML)
+            self.assertIn("resetWebAppChat", webapp_html.WEBAPP_HTML)
+            self.assertIn("retryLastMessage", webapp_html.WEBAPP_HTML)
+
+            await cb.clear_dm_history(uid_t)
+            await cb.clear_vivid_user_memory(uid_t)
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

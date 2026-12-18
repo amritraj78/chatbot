@@ -146,15 +146,19 @@ def _check_chat_rate_limit(req: Any, user_id: Any = None, *, limit: int = 20, wi
     return False, rate_key
 
 
+def _cors_preflight_response():
+    resp = jsonify({"status": "ok"})
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    return resp
+
+
 @app.route("/api/chat", methods=["POST", "OPTIONS"])
 def api_chat():
     """Live AI Chat endpoint for the Telegram WebApp."""
     if request.method == "OPTIONS":
-        resp = jsonify({"status": "ok"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        return resp
+        return _cors_preflight_response()
 
     # Parse JSON & verify Telegram WebApp identity BEFORE rate-limiting so Koyeb proxy users don't share one bucket
     data = request.get_json(silent=True) or {}
@@ -204,9 +208,8 @@ def api_chat():
                 new_loop = asyncio.new_event_loop()
                 try:
                     asyncio.set_event_loop(new_loop)
-                    # Force memory-free call if main loop is not active so Motor never fails cross-loop
                     return new_loop.run_until_complete(
-                        generate_conversational_response(msg, user_name=user_name, user_id=None)
+                        generate_conversational_response(msg, user_name=user_name, user_id=user_id)
                     )
                 finally:
                     new_loop.close()
@@ -269,11 +272,7 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
 def api_profile():
     """Return verified user's live Anshika friendship stage, topics & mood for Telegram WebApp."""
     if request.method == "OPTIONS":
-        resp = jsonify({"status": "ok"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        return resp
+        return _cors_preflight_response()
 
     import config
     data = request.get_json(silent=True) or {}
@@ -326,11 +325,7 @@ def _build_webapp_history_payload(init_data: str, bot_token: str, *, limit: int 
 def api_history():
     """Load verified user's 14-day Telegram/SQLite DM history into Telegram WebApp."""
     if request.method == "OPTIONS":
-        resp = jsonify({"status": "ok"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        return resp
+        return _cors_preflight_response()
 
     import config
     data = request.get_json(silent=True) or {}
@@ -341,6 +336,78 @@ def api_history():
     resp = jsonify(payload)
     resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp
+
+
+def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, int]:
+    """Verify Telegram WebApp user and reset their DM memory & 14-day timeline cleanly."""
+    verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
+    if not verified_uid:
+        return (
+            {
+                "authenticated": False,
+                "cleared": False,
+                "error": "Telegram WebApp authentication required.",
+            },
+            401,
+        )
+
+    async def _do_clear():
+        from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
+        await clear_dm_history(verified_uid)
+        await clear_vivid_user_memory(verified_uid)
+
+    def _run_fresh_loop():
+        new_loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(new_loop)
+            return new_loop.run_until_complete(_do_clear())
+        finally:
+            new_loop.close()
+
+    try:
+        if _main_event_loop and _main_event_loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(_do_clear(), _main_event_loop)
+            fut.result(timeout=8)
+        else:
+            try:
+                asyncio.get_running_loop()
+                has_running_loop = True
+            except RuntimeError:
+                has_running_loop = False
+            if has_running_loop:
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                    ex.submit(_run_fresh_loop).result(timeout=8)
+            else:
+                _run_fresh_loop()
+    except Exception as e:
+        logger.debug(f"WebApp /api/forget clear notice: {e}")
+
+    return (
+        {
+            "authenticated": True,
+            "cleared": True,
+            "reply": "theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸",
+        },
+        200,
+    )
+
+
+@app.route("/api/forget", methods=["POST", "OPTIONS"])
+def api_forget():
+    """Reset verified user's DM chat history and vivid memory from Telegram WebApp."""
+    if request.method == "OPTIONS":
+        return _cors_preflight_response()
+
+    import config
+    data = request.get_json(silent=True) or {}
+    init_data = str(data.get("init_data") or "")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    payload, status_code = _build_webapp_forget_payload(init_data, bot_token)
+
+    resp = jsonify(payload)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp, status_code
 
 
 @app.route("/health")

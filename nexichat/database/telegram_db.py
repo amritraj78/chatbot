@@ -1878,13 +1878,21 @@ async def log_chat_to_telegram(client: Optional[Client], chat: Chat):
     await send_to_telegram_db(client, text)
 
 
+def _sanitize_tg_backup_text(raw: str) -> str:
+    """Prevent 2-bubble '||' separators from triggering Telegram Markdown spoiler formatting."""
+    cleaned = redact_secrets((raw or "").replace("\n", " ").strip())
+    while "||" in cleaned:
+        cleaned = re.sub(r"\s*\|\|\s*", " / ", cleaned)
+    return cleaned.strip()
+
+
 async def log_qa_to_telegram(client: Optional[Client], question: str, answer: str):
     """Save learned question & answer to Telegram database channel/group."""
     if not question or not answer:
         return
     bot_label = _get_bot_source_label(client)
-    q_safe = redact_secrets(question)
-    a_safe = redact_secrets(answer)
+    q_safe = _sanitize_tg_backup_text(question)
+    a_safe = _sanitize_tg_backup_text(answer)
     text = (
         f"✦ **#DATABASE #QA_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1903,8 +1911,8 @@ async def log_reply_to_telegram(client: Optional[Client], word: str, reply_type:
     if not word or not content:
         return
     bot_label = _get_bot_source_label(client)
-    w_safe = redact_secrets(word)
-    c_safe = redact_secrets(content)
+    w_safe = _sanitize_tg_backup_text(word)
+    c_safe = _sanitize_tg_backup_text(content)
     text = (
         f"✦ **#DATABASE #REPLY_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1934,19 +1942,19 @@ def _format_dm_transcript_block(
     summary: str = "",
 ) -> str:
     """Format a compact, parseable DM transcript entry for Telegram DB channel backup."""
-    safe_name = redact_secrets((user_name or "Friend").replace("\n", " ").strip())[:60]
+    safe_name = _sanitize_tg_backup_text(user_name or "Friend")[:60]
     bot_id_str = str(bot_id) if bot_id is not None else "main"
     topics_str = ", ".join(topics[:6]) if topics else "general"
-    facts_str = "; ".join(redact_secrets(f) for f in (facts or [])[:5]) or "none"
-    summary_str = redact_secrets((summary or "").replace("\n", " ").strip())[:240]
+    facts_str = "; ".join(_sanitize_tg_backup_text(f) for f in (facts or [])[:5]) or "none"
+    summary_str = _sanitize_tg_backup_text(summary or "")[:240]
 
     lines = []
     for turn in turns[-12:]:
         speaker = "User" if turn.get("role") == "user" else "Anshika"
-        raw_t = str(turn.get("text") or "").replace("\n", " ").strip()
+        raw_t = _sanitize_tg_backup_text(str(turn.get("text") or ""))[:220]
         if not raw_t:
             continue
-        lines.append(f"{speaker}: {redact_secrets(raw_t)[:220]}")
+        lines.append(f"{speaker}: {raw_t}")
 
     transcript_body = "\n".join(lines)
     if len(transcript_body) > 2600:

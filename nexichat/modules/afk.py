@@ -28,8 +28,14 @@ from pyrogram.enums import ChatAction, MessageEntityType
 from pyrogram.types import Message
 
 from nexichat import nexichat
-from nexichat.core.tg_compat import escape_code, get_msg_text, safe_get_user_cached, safe_reply_text
-from nexichat.database.chatbot import set_user_afk, get_user_afk, remove_user_afk
+from nexichat.core.tg_compat import escape_code, escape_md, get_msg_text, safe_get_user_cached, safe_reply_text
+from nexichat.core.chat_flow import (
+    build_natural_afk_notice_text,
+    build_natural_afk_return_text,
+    build_natural_afk_set_text,
+    save_afk_reason_to_memory,
+)
+from nexichat.database.chatbot import is_chatbot_enabled, set_user_afk, get_user_afk, remove_user_afk
 
 # Throttle per (chat_id, target_user_id) so we don't cross-mute AFK alerts across groups
 _afk_notified: Dict[Any, float] = {}
@@ -61,19 +67,26 @@ async def afk_command(client: Client, message: Message):
 
     reason = " ".join(message.command[1:]).strip() if len(message.command) > 1 else "Busy with life / offline"
     await set_user_afk(user.id, reason)
+    await save_afk_reason_to_memory(
+        user.id,
+        reason,
+        user_name=getattr(user, "first_name", None) or "",
+        username=getattr(user, "username", None) or "",
+    )
 
     try:
         await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
 
-    text = (
-        f"😴 **ᴀғᴋ sᴛᴀᴛᴜs sᴇᴛ**\n\n"
-        f"• **ᴜsᴇʀ:** {user.mention}\n"
-        f"• **sᴛᴀᴛᴜs:** Away From Keyboard (AFK)\n"
-        f"• **ʀᴇᴀsᴏɴ:** `{escape_code(reason)}`\n\n"
-        f"🌸 __Anshika: Jaldi aana ji, hum sab aapko bohot miss karenge!__ ✨"
-    )
+    chatbot_on = True
+    try:
+        if message.chat and isinstance(message.chat.id, int):
+            chatbot_on = await is_chatbot_enabled(message.chat.id)
+    except Exception:
+        chatbot_on = True
+
+    text = build_natural_afk_set_text(user.mention, reason, chatbot_on=chatbot_on, is_userbot=False)
     await safe_reply_text(message, text)
 
 
@@ -118,11 +131,19 @@ async def afk_listener(client: Client, message: Message):
         except Exception:
             pass
 
-        text = (
-            f"🌸 **ᴡᴇʟᴄᴏᴍᴇ ʙᴀᴄᴋ!**\n\n"
-            f"• **ᴜsᴇʀ:** {user.mention} ɪs ɴᴏᴡ ʙᴀᴄᴋ ᴏɴʟɪɴᴇ! 🥰\n"
-            f"• **ᴀғᴋ ᴅᴜʀᴀᴛɪᴏɴ:** `{duration_str}`\n\n"
-            f"✨ __Wapas aa gaye, good to see you!__"
+        chatbot_on = True
+        try:
+            if message.chat and isinstance(message.chat.id, int):
+                chatbot_on = await is_chatbot_enabled(message.chat.id)
+        except Exception:
+            chatbot_on = True
+
+        text = build_natural_afk_return_text(
+            user.mention,
+            duration_str,
+            prev_reason=str(user_afk.get("reason") or ""),
+            chatbot_on=chatbot_on,
+            is_userbot=False,
         )
         await safe_reply_text(message, text, silent_errors=True)
 
@@ -140,13 +161,18 @@ async def afk_listener(client: Client, message: Message):
                     _afk_notified[tkey] = now
                     elapsed = now - replied_afk.get("time", now)
                     dur_str = format_duration(elapsed)
-                    reason_str = escape_code(replied_afk.get("reason", "Busy"))
-                    text = (
-                        f"💤 **ᴀғᴋ ɴᴏᴛɪᴄᴇ**\n\n"
-                        f"• **ᴜsᴇʀ:** {replied_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
-                        f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
-                        f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                        f"✨ __Abhi busy hain, free hote hi reply denge!__"
+                    chatbot_on = True
+                    try:
+                        if isinstance(chat_id, int) and chat_id != 0:
+                            chatbot_on = await is_chatbot_enabled(chat_id)
+                    except Exception:
+                        chatbot_on = True
+                    text = build_natural_afk_notice_text(
+                        replied_user.mention,
+                        str(replied_afk.get("reason", "Busy")),
+                        dur_str,
+                        chatbot_on=chatbot_on,
+                        is_userbot=False,
                     )
                     await safe_reply_text(message, text, silent_errors=True)
 
@@ -174,12 +200,17 @@ async def afk_listener(client: Client, message: Message):
                         _afk_notified[tkey] = now
                         elapsed = now - t_afk.get("time", now)
                         dur_str = format_duration(elapsed)
-                        reason_str = escape_code(t_afk.get("reason", "Busy"))
-                        text = (
-                            f"💤 **ᴀғᴋ ɴᴏᴛɪᴄᴇ**\n\n"
-                            f"• **ᴜsᴇʀ:** {target_user.mention} ɪs ᴄᴜʀʀᴇɴᴛʟʏ ᴀғᴋ!\n"
-                            f"• **ʀᴇᴀsᴏɴ:** `{reason_str}`\n"
-                            f"• **sɪɴᴄᴇ:** `{dur_str} ago`\n\n"
-                            f"✨ __Online aate hi message dekh lenge!__"
+                        chatbot_on = True
+                        try:
+                            if isinstance(chat_id, int) and chat_id != 0:
+                                chatbot_on = await is_chatbot_enabled(chat_id)
+                        except Exception:
+                            chatbot_on = True
+                        text = build_natural_afk_notice_text(
+                            target_user.mention,
+                            str(t_afk.get("reason", "Busy")),
+                            dur_str,
+                            chatbot_on=chatbot_on,
+                            is_userbot=False,
                         )
                         await safe_reply_text(message, text, silent_errors=True)

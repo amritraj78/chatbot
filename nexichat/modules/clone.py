@@ -21,8 +21,9 @@ import logging
 import os
 import sys
 import asyncio
+import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Dict, Optional, Tuple
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType
 from pyrogram.errors import PeerIdInvalid
@@ -39,17 +40,78 @@ logger = logging.getLogger(__name__)
 CLONES = set()
 CLONE_CLIENTS = {}
 USER_CLONES = {}
+CLONE_STATS: Dict[Tuple[str, Any], Dict[str, Any]] = {}
 cloneownerdb = mongodb.clone_owners
 clonebotdb = mongodb.clonebotdb
 cloneuserdb = mongodb.cloneuserdb
 
-    
+
+def mark_clone_online(kind: str, cid: Any, *, is_reconnect: bool = False) -> None:
+    """Record clone/ID-clone connection timestamp and reconnect count."""
+    if not cid:
+        return
+    now = time.time()
+    key = (str(kind), cid)
+    entry = CLONE_STATS.get(key)
+    if entry is None:
+        CLONE_STATS[key] = {
+            "started_at": now,
+            "last_ok_ts": now,
+            "replies": 0,
+            "reconnects": 1 if is_reconnect else 0,
+        }
+    else:
+        entry["last_ok_ts"] = now
+        if is_reconnect:
+            entry["started_at"] = now
+            entry["reconnects"] = int(entry.get("reconnects", 0)) + 1
+
+
+def record_clone_reply_stat(cid: Any, *, is_userbot: bool = False) -> None:
+    """Increment live reply counter for a cloned bot or ID clone."""
+    if not cid:
+        return
+    kind = "id" if is_userbot else "bot"
+    key = (kind, cid)
+    now = time.time()
+    entry = CLONE_STATS.setdefault(key, {"started_at": now, "last_ok_ts": now, "replies": 0, "reconnects": 0})
+    entry["replies"] = int(entry.get("replies", 0)) + 1
+    entry["last_ok_ts"] = now
+
+
+def _format_clone_uptime(started_at: float) -> str:
+    secs = max(0, int(time.time() - float(started_at or time.time())))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hrs = mins // 60
+    if hrs < 24:
+        return f"{hrs}h {mins % 60}m"
+    return f"{hrs // 24}d {hrs % 24}h"
+
+
+def get_clone_stat_summary(kind: str, cid: Any) -> str:
+    """Return compact uptime/replies/reconnect badge for /clonestats & /idclones."""
+    entry = CLONE_STATS.get((str(kind), cid))
+    if not entry:
+        return ""
+    up = _format_clone_uptime(entry.get("started_at", time.time()))
+    reps = int(entry.get("replies", 0))
+    recons = int(entry.get("reconnects", 0))
+    rc_part = f" | 🔁 `{recons}`" if recons > 0 else ""
+    return f"⏱️ `{up}` | 💬 `{reps}`{rc_part}"
+
+
 def _clone_commands():
     return [
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Get the help menu"),
         BotCommand("reactions", "Toggle reactions (/reactions on|off)"),
         BotCommand("chatbot", "Toggle AI chatbot (/chatbot on|off)"),
+        BotCommand("setname", "Set your custom nickname for AI"),
+        BotCommand("forget", "Reset your own DM chat memory 🧹"),
         BotCommand("ask", "Ask AI any question"),
         BotCommand("couples", "Couple of the day game 💍"),
         BotCommand("propose", "Group propose game 💕"),
@@ -65,6 +127,11 @@ def _clone_commands():
         BotCommand("antispam", "Toggle group flood protector"),
         BotCommand("mode", "Control AI reply source (Owner)"),
         BotCommand("api", "Check AI API health & quota (Owner)"),
+        BotCommand("dbstats", "Brain, Telegram DB & Key Shield stats (Owner)"),
+        BotCommand("panel", "Live Master Control Panel (Owner) 🎛️"),
+        BotCommand("syncdb", "Re-sync memories from Telegram DB (Owner)"),
+        BotCommand("inspect", "Inspect user's 14d memory (Owner)"),
+        BotCommand("teach", "Teach reply pair to Anshika (Owner)"),
         BotCommand("truth", "Fun spicy truth game"),
         BotCommand("dare", "Exciting dare game"),
         BotCommand("flirt", "Sweet romantic flirt"),
@@ -160,6 +227,7 @@ async def clone_txt(client, message):
                 await clonebotdb.insert_one(details)
             CLONES.add(bot.id)
             CLONE_CLIENTS[bot.id] = ai
+            mark_clone_online("bot", bot.id)
             cloned_bots_list = await clonebotdb.find().to_list(length=None)
             total_clones = len(cloned_bots_list)
 
@@ -253,11 +321,13 @@ async def clone_fleet_stats_cmd(client, message):
             b_chats = len(await get_served_cchats(bid))
             total_users += b_users
             total_chats += b_chats
-            is_live = "🟢 Live" if bid in CLONES else "🔴 Idle"
+            is_live = "🟢 Live" if (bid in CLONE_CLIENTS and getattr(CLONE_CLIENTS[bid], "is_connected", False)) else ("🟡 Loaded" if bid in CLONES else "🔴 Idle")
+            stat_badge = get_clone_stat_summary("bot", bid)
+            stat_line = f"\n  {stat_badge}" if stat_badge else ""
             lines.append(
                 f"• @{bot.get('username', 'Bot')}\n"
                 f"  🆔 `{bid}` | {is_live}\n"
-                f"  👥 Users: `{b_users}` | 💬 Chats: `{b_chats}`"
+                f"  👥 Users: `{b_users}` | 💬 Chats: `{b_chats}`{stat_line}"
             )
 
         fleet_text = (
@@ -430,6 +500,7 @@ async def id_clone_txt(client, message):
         await cloneuserdb.update_one({"user_id": me.id}, {"$set": details}, upsert=True)
         await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
+        mark_clone_online("id", me.id)
 
         cloned_users_list = await cloneuserdb.find().to_list(length=None)
         total_users = len(cloned_users_list)
@@ -569,8 +640,10 @@ async def list_id_clones(client, message):
             uid = c.get("user_id")
             name = escape_md(c.get("name", "Unknown"))
             uname = f"@{c['username']}" if c.get("username") else "No username"
-            status = "🟢 Live" if uid in USER_CLONES else "🔴 Offline"
-            lines.append(f"• **{name}** ({uname})\n  🆔 `{uid}` | Status: {status}")
+            status = "🟢 Live" if (uid in USER_CLONES and getattr(USER_CLONES[uid], "is_connected", False)) else "🔴 Offline"
+            stat_badge = get_clone_stat_summary("id", uid)
+            stat_part = f" | {stat_badge}" if stat_badge else ""
+            lines.append(f"• **{name}** ({uname})\n  🆔 `{uid}` | Status: {status}{stat_part}")
 
         text = (
             f"👤 **ᴀᴄᴛɪᴠᴇ ɪᴅ ᴄʟᴏɴᴇs**\n\n"
@@ -663,6 +736,7 @@ async def restart_user_clones():
             try:
                 await uc.start()
                 USER_CLONES[uid] = uc
+                mark_clone_online("id", uid)
                 logging.info(f"ID Clone user {uid} successfully restarted.")
             except Exception as e:
                 try:
@@ -720,6 +794,7 @@ async def restart_bots():
 
                 CLONES.add(bot_info.id)
                 CLONE_CLIENTS[bot_info.id] = ai
+                mark_clone_online("bot", bot_info.id)
 
             except (AccessTokenExpired, AccessTokenInvalid) as tok_err:
                 try:
@@ -774,3 +849,161 @@ async def delete_all_cloned_bots(client, message):
     except Exception as e:
         await a.edit_text(f"**An error occurred while deleting all cloned bots.** {e}")
         logging.exception(e)
+
+
+async def heal_disconnected_clones(
+    main_client: Optional[Client] = None,
+    *,
+    max_per_cycle: int = 5,
+) -> Dict[str, int]:
+    """
+    Runtime Watchdog: Detect disconnected bot clones / user ID clones and auto-reconnect them
+    (or auto-clean fatally expired/revoked tokens/sessions with an owner alert).
+    """
+    summary = {"checked": 0, "reconnected": 0, "cleaned": 0}
+    reconn_budget = max(1, int(max_per_cycle))
+
+    try:
+        bots = await clonebotdb.find().to_list(length=None)
+    except Exception:
+        bots = []
+
+    for bot in bots:
+        bid = bot.get("bot_id")
+        token = bot.get("token")
+        if not bid or not token:
+            continue
+        summary["checked"] += 1
+        existing_cli = CLONE_CLIENTS.get(bid)
+        if existing_cli and getattr(existing_cli, "is_connected", False):
+            mark_clone_online("bot", bid)
+            continue
+        if reconn_budget <= 0:
+            continue
+        reconn_budget -= 1
+        if existing_cli:
+            try:
+                await existing_cli.stop()
+            except Exception:
+                pass
+            CLONE_CLIENTS.pop(bid, None)
+
+        ai = Client(
+            name=f"clone_heal_{bid}_{int(time.time())}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            bot_token=token,
+            plugins=dict(root="nexichat/mplugin"),
+            workers=4,
+            in_memory=True,
+        )
+        try:
+            await ai.start()
+            me = await ai.get_me()
+            try:
+                await ai.set_bot_commands(_clone_commands())
+            except Exception:
+                pass
+            real_bid = getattr(me, "id", bid)
+            CLONES.add(real_bid)
+            CLONE_CLIENTS[real_bid] = ai
+            mark_clone_online("bot", real_bid, is_reconnect=True)
+            summary["reconnected"] += 1
+            logging.info(f"Watchdog auto-reconnected cloned bot {real_bid}")
+        except (AccessTokenExpired, AccessTokenInvalid) as tok_err:
+            try:
+                await ai.stop()
+            except Exception:
+                pass
+            await clonebotdb.delete_one({"token": token})
+            CLONES.discard(bid)
+            CLONE_CLIENTS.pop(bid, None)
+            summary["cleaned"] += 1
+            await _notify_owner_dead_clone(
+                "Dead Cloned Bot Cleaned",
+                "Bot ID",
+                bid,
+                f"Bot token expired/revoked during watchdog check (`{type(tok_err).__name__}`).",
+            )
+        except Exception as e:
+            try:
+                await ai.stop()
+            except Exception:
+                pass
+            if _is_fatal_clone_error(e):
+                await clonebotdb.delete_one({"token": token})
+                CLONES.discard(bid)
+                CLONE_CLIENTS.pop(bid, None)
+                summary["cleaned"] += 1
+                await _notify_owner_dead_clone(
+                    "Dead Cloned Bot Cleaned",
+                    "Bot ID",
+                    bid,
+                    f"Fatal clone error during watchdog check (`{type(e).__name__}`).",
+                )
+            else:
+                logging.debug(f"Watchdog bot reconnect skipped for {bid}: {e}")
+
+    try:
+        users = await cloneuserdb.find().to_list(length=None)
+    except Exception:
+        users = []
+
+    for udoc in users:
+        uid = udoc.get("user_id")
+        session_str = udoc.get("session")
+        if not uid or not session_str:
+            continue
+        summary["checked"] += 1
+        existing_uc = USER_CLONES.get(uid)
+        if existing_uc and getattr(existing_uc, "is_connected", False):
+            mark_clone_online("id", uid)
+            continue
+        if reconn_budget <= 0:
+            continue
+        reconn_budget -= 1
+        if existing_uc:
+            try:
+                await existing_uc.stop()
+            except Exception:
+                pass
+            USER_CLONES.pop(uid, None)
+
+        uc = Client(
+            name=f"user_heal_{uid}_{int(time.time())}",
+            api_id=API_ID,
+            api_hash=API_HASH,
+            session_string=session_str,
+            plugins=dict(root="nexichat/mplugin"),
+            workers=4,
+            in_memory=True,
+        )
+        try:
+            await uc.start()
+            USER_CLONES[uid] = uc
+            mark_clone_online("id", uid, is_reconnect=True)
+            summary["reconnected"] += 1
+            logging.info(f"Watchdog auto-reconnected ID clone {uid}")
+        except Exception as e:
+            try:
+                if getattr(uc, "is_connected", False):
+                    await uc.stop()
+            except Exception:
+                pass
+            if _is_fatal_clone_error(e):
+                USER_CLONES.pop(uid, None)
+                try:
+                    await cloneuserdb.delete_one({"user_id": uid})
+                except Exception:
+                    pass
+                summary["cleaned"] += 1
+                await _notify_owner_dead_clone(
+                    "Dead ID Clone Cleaned",
+                    "User ID",
+                    uid,
+                    f"Session invalidated during watchdog check (`{type(e).__name__}`).",
+                )
+            else:
+                logging.debug(f"Watchdog ID clone reconnect skipped for {uid}: {e}")
+
+    return summary

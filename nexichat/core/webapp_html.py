@@ -135,6 +135,38 @@ WEBAPP_HTML = """<!DOCTYPE html>
       font-size: 16px;
     }
 
+    .reset-btn {
+      margin-left: auto;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .reset-btn:hover, .reset-btn.confirming {
+      background: rgba(236, 72, 153, 0.22);
+      border-color: rgba(236, 72, 153, 0.55);
+      color: #f9a8d4;
+    }
+
+    .retry-btn {
+      display: inline-block;
+      margin-top: 6px;
+      background: rgba(236, 72, 153, 0.22);
+      border: 1px solid rgba(236, 72, 153, 0.45);
+      color: #f9a8d4;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+
     .profile-tagline {
       font-size: 12.5px;
       color: var(--text-muted);
@@ -414,6 +446,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
           <div class="profile-name-row">
             <h1 class="profile-name">Anshika</h1>
             <span class="flower-badge">🌸</span>
+            <button type="button" class="reset-btn" id="resetChatBtn" onclick="resetWebAppChat()">🧹 Reset</button>
           </div>
           <div class="profile-tagline">17yo Student • Chamoli, Uttarakhand</div>
           <div class="profile-status">● Active & Ready to Chat</div>
@@ -557,7 +590,15 @@ WEBAPP_HTML = """<!DOCTYPE html>
         const hist = await res.json();
         if (hist && hist.authenticated && Array.isArray(hist.messages) && hist.messages.length) {
           hist.messages.slice(-20).forEach(m => {
-            if (m && m.text && m.role) appendMessage(m.text, m.role, true);
+            if (m && m.text && m.role) {
+              if (m.role === 'anshika' && String(m.text).includes('||')) {
+                String(m.text).split('||').map(s => s.trim()).filter(Boolean).forEach(p => {
+                  appendMessage(p, 'anshika', true);
+                });
+              } else {
+                appendMessage(m.text, m.role, true);
+              }
+            }
           });
         }
       } catch (_) {}
@@ -631,6 +672,78 @@ WEBAPP_HTML = """<!DOCTYPE html>
     }
 
     let isSending = false;
+    let lastFailedText = '';
+    let resetConfirmTimer = null;
+
+    function resetChatRowsToGreeting(greetingText) {
+      Array.from(chatContainer.querySelectorAll('.msg-row')).forEach(el => el.remove());
+      appendMessage(greetingText, 'anshika', true);
+    }
+
+    async function resetWebAppChat() {
+      const btn = document.getElementById('resetChatBtn');
+      if (!btn) return;
+      if (!btn.classList.contains('confirming')) {
+        btn.classList.add('confirming');
+        btn.textContent = 'Sure?';
+        clearTimeout(resetConfirmTimer);
+        resetConfirmTimer = setTimeout(() => {
+          btn.classList.remove('confirming');
+          btn.textContent = '🧹 Reset';
+        }, 3000);
+        return;
+      }
+      clearTimeout(resetConfirmTimer);
+      btn.classList.remove('confirming');
+      btn.textContent = '⏳...';
+      try {
+        sessionStorage.removeItem(CHAT_STORE_KEY);
+      } catch (_) {}
+      let freshMsg = 'theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸';
+      if (tg?.initData) {
+        try {
+          const res = await fetch('/api/forget', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ init_data: tg.initData })
+          });
+          if (res.ok) {
+            const d = await res.json();
+            if (d && d.reply) freshMsg = d.reply;
+          }
+        } catch (_) {}
+      }
+      resetChatRowsToGreeting(freshMsg);
+      loadWebAppProfile();
+      btn.textContent = '🧹 Reset';
+    }
+
+    function appendRetryBubble(errMsg, failedText) {
+      lastFailedText = failedText || '';
+      const row = document.createElement('div');
+      row.className = 'msg-row anshika';
+      row.innerHTML = `
+        <div class="msg-avatar">
+          <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+        </div>
+        <div class="msg-bubble">
+          ${escapeHtml(errMsg)}
+          <div><button type="button" class="retry-btn" onclick="retryLastMessage(this)">🔄 Retry</button></div>
+          <div class="msg-time">${getCurrentTime()}</div>
+        </div>
+      `;
+      chatContainer.insertBefore(row, typingIndicator);
+      scrollToBottom();
+    }
+
+    function retryLastMessage(btnEl) {
+      if (isSending || !lastFailedText) return;
+      if (btnEl) btnEl.disabled = true;
+      const txt = lastFailedText;
+      lastFailedText = '';
+      chatInput.value = txt;
+      sendMessage();
+    }
 
     function sendSuggestion(text) {
       if (isSending) return;
@@ -679,8 +792,9 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
         if (!response.ok) {
           const errMsg = (data && (data.reply || data.error)) || "thoda ruk jao yaar network busy lag raha 🌸";
-          appendAnshikaReply(errMsg);
+          appendRetryBubble(errMsg, text);
         } else if (data && data.reply) {
+          lastFailedText = '';
           appendAnshikaReply(data.reply);
           if (tg?.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
         } else {
@@ -688,7 +802,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         }
       } catch (err) {
         typingIndicator.classList.remove('active');
-        appendAnshikaReply("arey lagta hai connection slow hai thoda fir se bolo na");
+        appendRetryBubble("arey lagta hai connection slow hai thoda fir se bolo na", text);
       } finally {
         isSending = false;
         if (sendBtn) sendBtn.disabled = false;

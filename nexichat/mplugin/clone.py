@@ -6,7 +6,6 @@ from pyrogram import Client, filters
 from pyrogram.enums import ChatType
 from pyrogram.errors import PeerIdInvalid
 from pyrogram.errors.exceptions.bad_request_400 import AccessTokenExpired, AccessTokenInvalid
-from pyrogram.types import BotCommand
 from config import API_HASH, API_ID, OWNER_ID
 from nexichat import (
     SUDOERS,
@@ -28,7 +27,14 @@ from nexichat.core.tg_compat import (
     safe_send_message,
 )
 
-from nexichat.modules.clone import CLONES, CLONE_CLIENTS, USER_CLONES
+from nexichat.modules.clone import (
+    CLONES,
+    CLONE_CLIENTS,
+    USER_CLONES,
+    _clone_commands,
+    get_clone_stat_summary,
+    mark_clone_online,
+)
 cloneownerdb = mongodb.clone_owners
 clonebotdb = mongodb.clonebotdb
 cloneuserdb = mongodb.cloneuserdb
@@ -89,27 +95,7 @@ async def clone_txt(client, message):
         bot_id = bot.id
         await save_clonebot_owner(bot_id, user_id)
         try:
-            await ai.set_bot_commands([
-                BotCommand("start", "Start the bot"),
-                BotCommand("help", "Get the help menu"),
-                BotCommand("reactions", "Check or toggle reactions (/reactions on|off)"),
-                BotCommand("chatbot", "Toggle AI chatbot (/chatbot on|off)"),
-                BotCommand("ask", "Ask AI any question"),
-                BotCommand("voice", "Girl voice note generator"),
-                BotCommand("draw", "Free AI image generator"),
-                BotCommand("couples", "Couple of the day game 💍"),
-                BotCommand("propose", "Group propose game 💕"),
-                BotCommand("afk", "Set AFK status 😴"),
-                BotCommand("tagall", "Mention all members in batches 📢"),
-                BotCommand("cancel", "Cancel tag-all process 🛑"),
-                BotCommand("love", "Love compatibility calculator"),
-                BotCommand("shayri", "Poetic shayari generator"),
-                BotCommand("clone", "Make your own reaction bot"),
-                BotCommand("ping", "Check bot latency"),
-                BotCommand("id", "Get user/chat ID"),
-                BotCommand("stats", "Check bot stats"),
-                BotCommand("gcast", "Broadcast message to groups/users"),
-            ])
+            await ai.set_bot_commands(_clone_commands())
         except Exception as cmd_err:
             logging.debug(f"set_bot_commands skipped for @{getattr(bot, 'username', None)}: {cmd_err}")
     except (AccessTokenExpired, AccessTokenInvalid):
@@ -147,6 +133,7 @@ async def clone_txt(client, message):
         await clonebotdb.update_one({"bot_id": bot.id}, {"$set": details}, upsert=True)
         CLONES.add(bot.id)
         CLONE_CLIENTS[bot.id] = ai
+        mark_clone_online("bot", bot.id)
         cloned_bots_list = await clonebotdb.find().to_list(length=None)
         total_clones = len(cloned_bots_list)
 
@@ -394,6 +381,7 @@ async def id_clone_txt(client, message):
         await cloneuserdb.update_one({"user_id": me.id}, {"$set": details}, upsert=True)
         await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
+        mark_clone_online("id", me.id)
 
         cloned_users_list = await cloneuserdb.find().to_list(length=None)
         total_users = len(cloned_users_list)
@@ -528,8 +516,10 @@ async def list_id_clones(client, message):
             uid = c.get("user_id")
             name = escape_md(c.get("name", "Unknown"))
             uname = f"@{clean_handle(c['username'])}" if c.get("username") else "No username"
-            status = "🟢 Live" if uid in USER_CLONES else "🔴 Offline"
-            lines.append(f"• **{name}** ({uname})\n  🆔 `{uid}` | Status: {status}")
+            status = "🟢 Live" if (uid in USER_CLONES and getattr(USER_CLONES[uid], "is_connected", False)) else "🔴 Offline"
+            stat_badge = get_clone_stat_summary("id", uid)
+            stat_part = f" | {stat_badge}" if stat_badge else ""
+            lines.append(f"• **{name}** ({uname})\n  🆔 `{uid}` | Status: {status}{stat_part}")
 
         text = (
             f"👤 **ᴀᴄᴛɪᴠᴇ ɪᴅ ᴄʟᴏɴᴇs**\n\n"

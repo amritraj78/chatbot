@@ -899,6 +899,11 @@ async def auto_chatbot_listener(client: Client, message: Message):
             if response_text == "":
                 return ""
             final_resp = response_text or "hii kya chal raha hai aaj"
+            try:
+                from nexichat.modules.clone import record_clone_reply_stat
+                record_clone_reply_stat(bot_id, is_userbot=is_userbot)
+            except Exception:
+                pass
             if not is_private:
                 record_recent_group_message(chat_id, getattr(bot_me, "first_name", None) or "Anshika", final_resp, bot_id=bot_id)
             return final_resp
