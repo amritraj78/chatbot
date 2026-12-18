@@ -2451,10 +2451,12 @@ async def format_vivid_user_context(
     *,
     client: Optional[Any] = None,
     chat_id: Optional[int] = None,
+    include_dm_secrets: bool = True,
 ) -> str:
     """
     Analyze long-term returning-user history (DM + Cross-Chat Group notes + Group Culture),
     relationship stage, diary card, extracted facts, and mood for rich human continuity.
+    When include_dm_secrets=False (public group reply), private DM logs & diaries are excluded.
     """
     mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
     name = user_name or "Friend"
@@ -2476,7 +2478,7 @@ async def format_vivid_user_context(
         if topics:
             topics_str = ", ".join(topics)
         facts = mem.get("facts", [])
-        if facts:
+        if facts and include_dm_secrets:
             facts_str = f" Key facts remembered: {'; '.join(facts[:5])}."
         if mem.get("mood") and mem.get("mood") != "chill":
             mood_str = f" Recent user mood: {mem['mood']}."
@@ -2485,11 +2487,12 @@ async def format_vivid_user_context(
             mood_str += f" Mood arc: {' -> '.join(arc[-3:])}."
         if mem.get("chat_vibe"):
             mood_str += f" Vibe: {mem['chat_vibe']}."
-        if mem.get("diary_card"):
-            diary_str = f" Diary: {mem['diary_card']}."
-        ai_notes = mem.get("ai_life_notes") or []
-        if ai_notes:
-            diary_str += f" Life story/jokes: {'; '.join(ai_notes[-2:])}."
+        if include_dm_secrets:
+            if mem.get("diary_card"):
+                diary_str = f" Diary: {mem['diary_card']}."
+            ai_notes = mem.get("ai_life_notes") or []
+            if ai_notes:
+                diary_str += f" Life story/jokes: {'; '.join(ai_notes[-2:])}."
         sp = mem.get("style_pref") or {}
         if sp.get("lang") and sp["lang"] != "hinglish":
             mood_str += f" Preferred Style: user prefers {sp['lang']} ({sp.get('len', 'short')} replies)."
@@ -2502,21 +2505,22 @@ async def format_vivid_user_context(
         if gc_txt:
             group_culture_str = f" {gc_txt}"
 
-    # Summarize turns older than the 14 recent turns sent verbatim to the LLM
-    try:
-        all_turns = await get_dm_history(user_id, limit=40, bot_id=bot_id)
-        if len(all_turns) > 14:
-            older_user_msgs = [
-                str(t.get("text") or "").strip()[:80]
-                for t in all_turns[:-14]
-                if t.get("role") == "user"
-                and not _FILLER_LINE_RE.match(str(t.get("text") or "").strip())
-                and len(str(t.get("text") or "").split()) >= 3
-            ]
-            if older_user_msgs:
-                older_highlights = " Earlier past messages from them: " + " | ".join(older_user_msgs[-5:]) + "."
-    except Exception:
-        pass
+    # Summarize turns older than the 14 recent turns sent verbatim to the LLM (DM only)
+    if include_dm_secrets:
+        try:
+            all_turns = await get_dm_history(user_id, limit=40, bot_id=bot_id)
+            if len(all_turns) > 14:
+                older_user_msgs = [
+                    str(t.get("text") or "").strip()[:80]
+                    for t in all_turns[:-14]
+                    if t.get("role") == "user"
+                    and not _FILLER_LINE_RE.match(str(t.get("text") or "").strip())
+                    and len(str(t.get("text") or "").split()) >= 3
+                ]
+                if older_user_msgs:
+                    older_highlights = " Earlier past messages from them: " + " | ".join(older_user_msgs[-5:]) + "."
+        except Exception:
+            pass
 
     stage_hint = (
         "Close Bestie (warm, playful teasing allowed, may mix natural friendly 'tum')"
@@ -2524,8 +2528,9 @@ async def format_vivid_user_context(
         else ("Friendly acquaintance" if rel_stage == "friendly" else "New chat (keep polite casual 'ap')")
     )
     status_label = "Returning friend" if interactions > 4 else "New/recent chat"
+    ctx_hdr = "DM Memory Analysis" if include_dm_secrets else "Group Context Analysis"
     context_str = (
-        f"[DM Memory Analysis — {name} ({status_label}, Stage: {stage_hint}, {interactions} past turns): "
+        f"[{ctx_hdr} — {name} ({status_label}, Stage: {stage_hint}, {interactions} past turns): "
         f"Topics discussed: {topics_str}.{facts_str}{mood_str}{diary_str}{group_notes_str}{group_culture_str}{older_highlights} "
         f"Read the recent messages and respond directly in context without repeating yourself.]"
     )
@@ -3437,6 +3442,7 @@ async def save_ai_runtime_state(state: Dict[str, Any]) -> bool:
     payload = {
         "date": AI_RUNTIME_STATE_DATE_KEY,
         "cooldowns": dict(state.get("cooldowns") or {}),
+        "model_cooldowns": dict(state.get("model_cooldowns") or {}),
         "strikes": dict(state.get("strikes") or {}),
         "dead_models": dict(state.get("dead_models") or {}),
         "model_perf": dict(state.get("model_perf") or {}),
@@ -3461,6 +3467,7 @@ async def load_ai_runtime_state() -> Dict[str, Any]:
         if isinstance(doc, dict):
             return {
                 "cooldowns": dict(doc.get("cooldowns") or {}),
+                "model_cooldowns": dict(doc.get("model_cooldowns") or {}),
                 "strikes": dict(doc.get("strikes") or {}),
                 "dead_models": dict(doc.get("dead_models") or {}),
                 "model_perf": dict(doc.get("model_perf") or {}),
@@ -3717,6 +3724,23 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     except Exception:
         tg_status = "🟡 sᴛᴀɴᴅʙʏ"
 
+    slot_health = {}
+    try:
+        from nexichat.modules.helpers.ai import get_key_model_health_summary
+        slot_health = get_key_model_health_summary()
+    except Exception:
+        slot_health = {}
+
+    gem_slots_line = ""
+    if slot_health.get("gemini_total_slots"):
+        gem_slots_line = f"\n  • Model Slots Ready: `{slot_health['gemini_ready_slots']} / {slot_health['gemini_total_slots']}`"
+    groq_slots_line = ""
+    if slot_health.get("groq_total_slots"):
+        groq_hint = ""
+        if slot_health.get("groq_min_req_rem") is not None:
+            groq_hint = f" (min req rem: `{int(slot_health['groq_min_req_rem'])}`)"
+        groq_slots_line = f"\n  • Model Slots Ready: `{slot_health['groq_ready_slots']} / {slot_health['groq_total_slots']}`{groq_hint}"
+
     return (
         f"📊 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ & ʜᴇᴀʟᴛʜ**\n\n"
         f"👑 **ᴄʀᴇᴀᴛᴏʀ:** ᴀᴍʀɪᴛ ʀᴀᴊ (@Villanns)\n"
@@ -3726,12 +3750,12 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"⏱️ **ʟᴀsᴛ ᴄʜᴇᴄᴋᴇᴅ:** `{now_ist}` ɪsᴛ (ʟɪᴠᴇ)\n\n"
         f"✦ **ɢᴏᴏɢʟᴇ ɢᴇᴍɪɴɪ ᴀɪ:** (ᴍᴜʟᴛɪ-ᴋᴇʏ ʙᴀʟᴀɴᴄᴇᴅ)\n"
         f"  • Live Status: {gemini_status}\n"
-        f"  • Active Pool: {gemini_pool}\n"
+        f"  • Active Pool: {gemini_pool}{gem_slots_line}\n"
         f"  • Used Today: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` requests\n"
         f"  • Quota: `{stats['gemini_used_pct']}%` used  |  `{stats['gemini_left_pct']}%` left\n\n"
         f"✦ **ɢʀᴏǫ ᴀɪ ᴇɴɢɪɴᴇ:** (ʟʟᴀᴍᴀ / ǫᴡᴇɴ ʟᴘᴜ ⚡)\n"
         f"  • Live Status: {groq_status}\n"
-        f"  • Active Pool: {groq_pool}\n"
+        f"  • Active Pool: {groq_pool}{groq_slots_line}\n"
         f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests\n"
         f"  • Quota: `{stats['groq_used_pct']}%` used  |  `{stats['groq_left_pct']}%` left\n\n"
         f"✦ **ɴᴠɪᴅɪᴀ ɴɪᴍ ᴀɪ:** {nvidia_info.get('status', '⚪ sᴛᴀɴᴅʙʏ')} (`{stats['nvidia_calls']}` requests)\n"

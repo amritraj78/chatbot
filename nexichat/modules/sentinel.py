@@ -587,7 +587,7 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
     )
     from nexichat.database.cold_store import count_cold_entries
     from nexichat.database.telegram_db import get_master_index_summary
-    from nexichat.modules.helpers.ai import is_key_cooling_down, _dead_models
+    from nexichat.modules.helpers.ai import is_key_cooling_down, _dead_models, get_key_model_health_summary
 
     cold_r, cold_q = count_cold_entries()
     idx_info = get_master_index_summary()
@@ -600,6 +600,7 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
     gem_live = sum(1 for k in gem_keys if not is_key_cooling_down(k))
     now_t = time.time()
     dead_models_cnt = sum(1 for exp in _dead_models.values() if exp > now_t)
+    slot_h = get_key_model_health_summary()
 
     return (
         f"🧠 **ᴀɴsʜɪᴋᴀ ʙʀᴀɪɴ & ᴛɢ-ᴅʙ sᴛᴀᴛs**\n"
@@ -616,8 +617,8 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
         f"• Topic Shards: `{idx_info.get('shards_count', 0)}` | User Buckets: `{idx_info.get('buckets_count', 0)}/10`\n"
         f"• Hot DM Pointers: `{idx_info.get('users_count', 0)}`\n\n"
         f"🔑 **ᴀɪ ᴋᴇʏ sʜɪᴇʟᴅ (Mode: `{mode.upper()}`):**\n"
-        f"• Gemini Keys Live: `{gem_live}/{len(gem_keys)}`\n"
-        f"• Groq Keys Live: `{groq_live}/{len(groq_keys)}`\n"
+        f"• Gemini Keys Live: `{gem_live}/{len(gem_keys)}` (Slots: `{slot_h['gemini_ready_slots']}/{slot_h['gemini_total_slots']}`)\n"
+        f"• Groq Keys Live: `{groq_live}/{len(groq_keys)}` (Slots: `{slot_h['groq_ready_slots']}/{slot_h['groq_total_slots']}`)\n"
         f"• Skipped Dead Models: `{dead_models_cnt}`"
     )
 
@@ -710,7 +711,7 @@ async def format_master_panel_text(client: Optional[Client] = None, notice: str 
     )
     from nexichat.database.cold_store import count_cold_entries
     from nexichat.database.telegram_db import get_master_index_summary
-    from nexichat.modules.helpers.ai import _dead_models, _model_perf, is_key_cooling_down
+    from nexichat.modules.helpers.ai import _dead_models, _model_perf, is_key_cooling_down, get_key_model_health_summary
 
     ram = get_ram_stats()
     mode = await get_chatbot_mode()
@@ -723,6 +724,7 @@ async def format_master_panel_text(client: Optional[Client] = None, notice: str 
     gem_live = sum(1 for k in gem_keys if not is_key_cooling_down(k))
     now_t = time.time()
     dead_cnt = sum(1 for exp in _dead_models.values() if exp > now_t)
+    slot_h = get_key_model_health_summary()
 
     clones_cnt = 0
     u_clones_cnt = 0
@@ -754,7 +756,8 @@ async def format_master_panel_text(client: Optional[Client] = None, notice: str 
         f"⚡ **ᴛᴏᴘ ᴍᴏᴅᴇʟ sᴘᴇᴇᴅs (ᴇᴡᴍᴀ):**\n"
         f"{speed_lines}\n\n"
         f"🔑 **ᴀᴘɪ & ᴅʙ sᴛᴀᴛᴜs (Mode: `{mode.upper()}`):**\n"
-        f"• Gemini Keys: `{gem_live}/{len(gem_keys)}` | Groq Keys: `{groq_live}/{len(groq_keys)}`\n"
+        f"• Gemini Keys: `{gem_live}/{len(gem_keys)}` (Slots `{slot_h['gemini_ready_slots']}/{slot_h['gemini_total_slots']}`)\n"
+        f"• Groq Keys: `{groq_live}/{len(groq_keys)}` (Slots `{slot_h['groq_ready_slots']}/{slot_h['groq_total_slots']}`)\n"
         f"• Dead Models Skipped: `{dead_cnt}` | Hot Replies: `{len(_replies_cache)}`\n"
         f"• DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
         f"• Cold SQLite: `{cold_r}R / {cold_q}Q` | TG Snapshot: `#{idx_info.get('snap_msg_id', 0)}`"

@@ -92,11 +92,22 @@ _ai_session.mount("http://", _ai_adapter)
 import threading
 import time
 _key_cooldowns: Dict[str, float] = {}
+_key_model_cooldowns: Dict[Tuple[str, str], float] = {}
+_key_model_quota: Dict[Tuple[str, str], Dict[str, float]] = {}
 _key_strike_counts: Dict[str, Tuple[int, float]] = {}
 _dead_models: Dict[Tuple[str, str], float] = {}
 _rr_lock = threading.Lock()
 _rr_counters: Dict[str, int] = {"groq": 0, "gemini": 0}
 _api_burst_sem = threading.BoundedSemaphore(8)
+
+DEFAULT_GROQ_MODELS: List[str] = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+DEFAULT_GEMINI_MODELS: List[Tuple[str, bool]] = [
+    ("gemini-3.1-flash-lite", True),
+    ("gemini-3.5-flash-lite", False),
+    ("gemini-flash-lite-latest", False),
+    ("gemini-3-flash-preview", True),
+    ("gemini-3.8-flash", True),
+]
 
 
 def _iter_rotated_keys(provider: str, keys: List[str]):
@@ -120,10 +131,130 @@ def is_key_cooling_down(key: str) -> bool:
     return time.time() < _key_cooldowns.get(key, 0.0)
 
 
+def is_key_model_cooling_down(key: str, model: str) -> bool:
+    """Check if either the API key globally or this specific (key, model) slot is cooling down."""
+    if is_key_cooling_down(key):
+        return True
+    return time.time() < _key_model_cooldowns.get((key, model), 0.0)
+
+
 def set_key_cooldown(key: str, seconds: float = 90.0):
     """Mark an API key in cooldown to avoid hammering rate-limited or invalid keys."""
     _key_cooldowns[key] = time.time() + seconds
     _schedule_runtime_persist(urgent=True)
+
+
+def set_key_model_cooldown(key: str, model: str, seconds: float = 45.0) -> None:
+    """Cooldown only the specific (key, model) slot so sibling models on the same key stay active."""
+    if not key or not model:
+        return
+    _key_model_cooldowns[(key, model)] = time.time() + max(5.0, float(seconds))
+    _schedule_runtime_persist(urgent=True)
+
+
+def _parse_rate_limit_cooldown(resp: Any, default_s: float = 35.0) -> Tuple[float, bool]:
+    """
+    Distinguish brief per-minute TPM/RPM pauses from true per-day (RPD) exhaustion.
+    Returns (cooldown_seconds, is_daily_exhausted).
+    """
+    ra_val = 0.0
+    try:
+        headers = getattr(resp, "headers", None) or {}
+        ra_raw = headers.get("retry-after") if hasattr(headers, "get") else None
+        if ra_raw is not None:
+            ra_val = max(0.0, float(ra_raw))
+    except (TypeError, ValueError):
+        ra_val = 0.0
+
+    body_low = str(getattr(resp, "text", "") or "").lower()
+    is_daily = any(
+        tok in body_low
+        for tok in ("requests per day", "per day (rpd)", "rpd)", "daily limit", "tokens per day", "tpd)")
+    )
+    if is_daily:
+        cd_s = min(max(ra_val, 1800.0), 14400.0)
+        return (cd_s, True)
+
+    cd_s = min(max((ra_val + 2.0) if ra_val > 0 else float(default_s), 15.0), 95.0)
+    return (cd_s, False)
+
+
+def _record_rate_limit_headers(key: str, model: str, resp: Any) -> None:
+    """Inspect x-ratelimit-remaining-* headers and preemptively shift load before HTTP 429 occurs."""
+    headers = getattr(resp, "headers", None) or {}
+    if not hasattr(headers, "get"):
+        return
+
+    def _flt(hname: str) -> Optional[float]:
+        try:
+            v = headers.get(hname)
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    req_rem = _flt("x-ratelimit-remaining-requests")
+    req_lim = _flt("x-ratelimit-limit-requests")
+    tok_rem = _flt("x-ratelimit-remaining-tokens")
+    if req_rem is None and tok_rem is None:
+        return
+
+    snap: Dict[str, float] = {"ts": time.time()}
+    if req_rem is not None:
+        snap["req_rem"] = req_rem
+    if req_lim is not None:
+        snap["req_lim"] = req_lim
+    if tok_rem is not None:
+        snap["tok_rem"] = tok_rem
+    _key_model_quota[(key, model)] = snap
+
+    if req_rem is not None and req_rem <= 0:
+        # Daily RPD exhausted (~100) vs short RPM window
+        cool_s = 1800.0 if (req_lim is not None and req_lim >= 50) else 65.0
+        set_key_model_cooldown(key, model, cool_s)
+    elif tok_rem is not None and tok_rem < 1100:
+        set_key_model_cooldown(key, model, 25.0)
+
+
+def get_key_model_health_summary() -> Dict[str, Any]:
+    """Compute live ready vs cooling (key, model) slot counts and min observed remaining requests."""
+    now_t = time.time()
+    groq_keys = [
+        k for k in (getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else []))
+        if k
+    ]
+    gem_keys = [
+        k for k in (getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else []))
+        if k
+    ]
+    groq_models = [m for m in DEFAULT_GROQ_MODELS if not is_model_dead("groq", m)] or list(DEFAULT_GROQ_MODELS)
+    gem_models = [m for m, _ in DEFAULT_GEMINI_MODELS if not is_model_dead("gemini", m)] or [m for m, _ in DEFAULT_GEMINI_MODELS]
+
+    groq_total = len(groq_keys) * len(groq_models)
+    groq_ready = sum(1 for k in groq_keys for m in groq_models if not is_key_model_cooling_down(k, m))
+    gem_total = len(gem_keys) * len(gem_models)
+    gem_ready = sum(1 for k in gem_keys for m in gem_models if not is_key_model_cooling_down(k, m))
+
+    min_req_rem: Optional[float] = None
+    for (k, _m), q in list(_key_model_quota.items()):
+        if (now_t - q.get("ts", 0.0)) > 600.0:
+            continue
+        rr = q.get("req_rem")
+        if rr is not None and k in groq_keys:
+            min_req_rem = rr if min_req_rem is None else min(min_req_rem, rr)
+
+    return {
+        "groq_ready_slots": groq_ready,
+        "groq_total_slots": groq_total,
+        "gemini_ready_slots": gem_ready,
+        "gemini_total_slots": gem_total,
+        "groq_min_req_rem": min_req_rem,
+    }
+
+
+def has_abundant_api_capacity() -> bool:
+    """Return True only when >= 2 live (key, model) slots are free so background tasks don't starve replies."""
+    h = get_key_model_health_summary()
+    return (h["groq_ready_slots"] + h["gemini_ready_slots"]) >= 2
 
 
 def record_key_rate_limit(key: str, base_seconds: float = 90.0) -> float:
@@ -193,6 +324,13 @@ def export_runtime_state_snapshot(now: Optional[float] = None) -> Dict[str, Any]
         elif exp <= now_t:
             _key_cooldowns.pop(k, None)
 
+    model_cooldowns: Dict[str, float] = {}
+    for (k, mdl), exp in list(_key_model_cooldowns.items()):
+        if exp > now_t and k and mdl:
+            model_cooldowns[f"{_key_fingerprint(k)}||{mdl}"] = round(float(exp), 2)
+        elif exp <= now_t:
+            _key_model_cooldowns.pop((k, mdl), None)
+
     strikes: Dict[str, List[float]] = {}
     for k, (cnt, ts) in list(_key_strike_counts.items()):
         if (now_t - ts) <= 21600.0 and cnt > 0 and k:
@@ -214,6 +352,7 @@ def export_runtime_state_snapshot(now: Optional[float] = None) -> Dict[str, Any]
     }
     return {
         "cooldowns": cooldowns,
+        "model_cooldowns": model_cooldowns,
         "strikes": strikes,
         "dead_models": dead,
         "model_perf": perf,
@@ -242,6 +381,19 @@ def apply_runtime_state_snapshot(
             continue
         if live_k and exp_f > now_t:
             _key_cooldowns[live_k] = max(_key_cooldowns.get(live_k, 0.0), exp_f)
+            restored += 1
+
+    for composite, exp in (state.get("model_cooldowns") or {}).items():
+        if "||" not in str(composite):
+            continue
+        fp, mdl = str(composite).split("||", 1)
+        live_k = fp_to_key.get(fp)
+        try:
+            exp_f = float(exp)
+        except (TypeError, ValueError):
+            continue
+        if live_k and mdl and exp_f > now_t:
+            _key_model_cooldowns[(live_k, mdl)] = max(_key_model_cooldowns.get((live_k, mdl), 0.0), exp_f)
             restored += 1
 
     for fp, pair in (state.get("strikes") or {}).items():
@@ -1777,7 +1929,7 @@ async def query_groq_api(
     if not keys:
         return None
 
-    models = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+    models = list(DEFAULT_GROQ_MODELS)
     system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
@@ -1803,7 +1955,7 @@ async def query_groq_api(
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
         for model in rank_models("groq", models):
-            if is_model_dead("groq", model):
+            if is_model_dead("groq", model) or is_key_model_cooling_down(api_key, model):
                 continue
             payload = {
                 "model": model,
@@ -1829,6 +1981,7 @@ async def query_groq_api(
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
                     record_model_latency("groq", model, time.monotonic() - t0)
+                    _record_rate_limit_headers(api_key, model, resp)
                     data = resp.json()
                     choices = data.get("choices", [])
                     if choices:
@@ -1848,23 +2001,20 @@ async def query_groq_api(
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
-                    retry_after = 90.0
-                    try:
-                        ra = resp.headers.get("retry-after")
-                        if ra:
-                            retry_after = max(float(ra), 60.0)
-                    except Exception:
-                        pass
-                    applied_cd = record_key_rate_limit(api_key, base_seconds=retry_after)
-                    logger.warning(f"Groq API key #{idx + 1} quota reached (429), exponential cooldown {int(applied_cd)}s...")
-                    next_target = "Next Groq Key" if len(keys) > 1 else "Google Gemini AI"
-                    track_task(notify_owner_api_switch(
-                        f"Groq Key #{idx + 1}",
-                        next_target,
-                        reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
-                        client=client
-                    ), name="groq_switch_alert")
-                    break
+                    applied_cd, is_daily = _parse_rate_limit_cooldown(resp, default_s=40.0)
+                    set_key_model_cooldown(api_key, model, applied_cd)
+                    kind_lbl = "daily quota" if is_daily else "TPM/RPM limit"
+                    logger.warning(f"Groq key #{idx + 1} [{model}] hit 429 ({kind_lbl}), cooling slot {int(applied_cd)}s and switching model...")
+                    if all(is_key_model_cooling_down(api_key, m) for m in models):
+                        next_target = "Next Groq Key" if len(keys) > 1 else "Google Gemini AI"
+                        track_task(notify_owner_api_switch(
+                            f"Groq Key #{idx + 1}",
+                            next_target,
+                            reason=f"All models cooling down on 429 ({int(applied_cd)}s)",
+                            client=client
+                        ), name="groq_switch_alert")
+                        break
+                    continue
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Groq API key #{idx + 1} unauthorized (HTTP {resp.status_code}), cooling down for 24h...")
@@ -1905,15 +2055,7 @@ async def query_gemini_api(
     if not keys:
         return None
 
-    # Verified live models & exact thinkingConfig support from live API checks:
-    # (model_id, allow_thinking_budget_zero)
-    gemini_models = [
-        ("gemini-3.1-flash-lite", True),
-        ("gemini-3.5-flash-lite", False),
-        ("gemini-flash-lite-latest", False),
-        ("gemini-3-flash-preview", True),
-        ("gemini-3.8-flash", True),
-    ]
+    gemini_models = list(DEFAULT_GEMINI_MODELS)
     system_instruction_text = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_instruction_text += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
@@ -1954,7 +2096,7 @@ async def query_gemini_api(
             "x-goog-api-key": api_key,
         }
         for model, use_think_zero in rank_models("gemini", gemini_models):
-            if is_model_dead("gemini", model):
+            if is_model_dead("gemini", model) or is_key_model_cooling_down(api_key, model):
                 continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             gen_cfg = dict(base_gen_cfg)
@@ -2012,16 +2154,19 @@ async def query_gemini_api(
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
-                    applied_cd = record_key_rate_limit(api_key, base_seconds=90.0)
-                    logger.warning(f"Gemini API key #{idx + 1} quota reached (429), exponential cooldown {int(applied_cd)}s...")
-                    next_target = "Next Gemini Key" if len(keys) > 1 else "Offline Learned Database"
-                    track_task(notify_owner_api_switch(
-                        f"Gemini Key #{idx + 1}",
-                        next_target,
-                        reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
-                        client=client
-                    ), name="gemini_switch_alert")
-                    break
+                    applied_cd, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                    set_key_model_cooldown(api_key, model, applied_cd)
+                    logger.warning(f"Gemini key #{idx + 1} [{model}] hit 429, cooling slot {int(applied_cd)}s and switching model...")
+                    if all(is_key_model_cooling_down(api_key, m) for m, _ in gemini_models):
+                        next_target = "Next Gemini Key" if len(keys) > 1 else "Offline Learned Database"
+                        track_task(notify_owner_api_switch(
+                            f"Gemini Key #{idx + 1}",
+                            next_target,
+                            reason=f"All models cooling down on 429 ({int(applied_cd)}s)",
+                            client=client
+                        ), name="gemini_switch_alert")
+                        break
+                    continue
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
                     logger.warning(f"Gemini API key #{idx + 1} unauthorized (HTTP {resp.status_code}), skipping for 24h...")
@@ -2173,7 +2318,7 @@ async def transcribe_voice_via_groq(
 
     loop = asyncio.get_running_loop()
     for _, api_key in _iter_rotated_keys("groq", keys):
-        if is_key_cooling_down(api_key):
+        if is_key_model_cooling_down(api_key, "whisper-large-v3-turbo"):
             continue
         headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -2193,7 +2338,8 @@ async def transcribe_voice_via_groq(
                 if len(txt) >= 2:
                     return txt[:300]
             elif resp.status_code == 429:
-                set_key_cooldown(api_key, 90.0)
+                cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=60.0)
+                set_key_model_cooldown(api_key, "whisper-large-v3-turbo", cd_s)
             elif resp.status_code in (401, 403):
                 set_key_cooldown(api_key, 86400.0)
         except Exception as e:
@@ -2231,7 +2377,7 @@ async def react_to_image_via_gemini(
             continue
         headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
         for model in rank_models("gemini", ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"]):
-            if is_model_dead("gemini", model):
+            if is_model_dead("gemini", model) or is_key_model_cooling_down(api_key, model):
                 continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             payload = {
@@ -2270,8 +2416,9 @@ async def react_to_image_via_gemini(
                             if cleaned:
                                 return cleaned
                 elif resp.status_code == 429:
-                    record_key_rate_limit(api_key, base_seconds=90.0)
-                    break
+                    cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                    set_key_model_cooldown(api_key, model, cd_s)
+                    continue
                 elif resp.status_code in (401, 403):
                     set_key_cooldown(api_key, 86400.0)
                     break
@@ -2493,7 +2640,7 @@ async def maybe_ai_distill_user_memory(
     # Try fastest Groq key first, then Gemini
     groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
     for _, g_key in _iter_rotated_keys("groq", groq_keys):
-        if is_key_cooling_down(g_key):
+        if is_key_model_cooling_down(g_key, "openai/gpt-oss-20b"):
             continue
         try:
             resp = await loop.run_in_executor(
@@ -2519,7 +2666,8 @@ async def maybe_ai_distill_user_memory(
                     return clean_note
                 return None
             if resp.status_code == 429:
-                set_key_cooldown(g_key, 90.0)
+                cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                set_key_model_cooldown(g_key, "openai/gpt-oss-20b", cd_s)
         except Exception:
             break
 
@@ -2850,6 +2998,7 @@ async def generate_conversational_response(
     rel_stage = "new"
     user_context: List[Dict[str, Any]] = []
     banned_openers: Set[str] = set()
+    is_group_turn = bool(chat_id and (not user_id or chat_id != user_id))
 
     async def _finalize(reply_str: str) -> str:
         reply_str = clean_modern_girl_reply(
@@ -2860,7 +3009,7 @@ async def generate_conversational_response(
             allow_casual_tum=(rel_stage == "close_bestie"),
             banned_openers=banned_openers,
         ) or "hii aur sunao kya chal raha hai"
-        if user_id:
+        if user_id and not is_group_turn:
             try:
                 await save_dm_message(
                     user_id, "user", user_text, user_name=user_name, bot_id=bot_id,
@@ -2887,8 +3036,9 @@ async def generate_conversational_response(
                     updated_mem
                     and not ("unittest" in sys.modules)
                     and not is_question_mode
-                    and (int(updated_mem.get("interactions", 0)) - int(updated_mem.get("last_distilled_turns", 0))) >= 12
+                    and (int(updated_mem.get("interactions", 0)) - int(updated_mem.get("last_distilled_turns", 0))) >= 18
                     and await get_chatbot_mode() != "database"
+                    and has_abundant_api_capacity()
                 ):
                     track_task(
                         maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
@@ -2962,10 +3112,18 @@ async def generate_conversational_response(
     )
 
     # Load persistent DM dialogue history (RAM -> MongoDB -> Telegram Bucket / DB Channel) & cross-chat analysis
+    # In public group chats (is_group_turn=True), strictly isolate private DM logs & secrets!
     vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client) if user_id else {}
     rel_stage = get_relationship_stage(vivid_mem)
-    vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id) if user_id else ""
-    if chat_id and (not user_id or chat_id != user_id):
+    vivid_context = (
+        await format_vivid_user_context(
+            user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id,
+            include_dm_secrets=not is_group_turn,
+        )
+        if user_id
+        else ""
+    )
+    if is_group_turn:
         grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=8)
         if grp_recent:
             vivid_context = f"{vivid_context}\n{grp_recent}".strip()
@@ -2981,7 +3139,7 @@ async def generate_conversational_response(
                 ).strip()
             else:
                 vivid_context = f"{vivid_context}\n[Replying specifically to quoted message: {q_clean}]".strip()
-    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
+    user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
         str(t.get("text") or "").strip()
@@ -3055,17 +3213,23 @@ async def generate_conversational_response(
                 "hello sab badhiya na",
                 "hii kya chal raha hai",
             ]))
-        # Zero-Burn API Shield: serve verified high-priority DB replies on trivial daily pings cleanly
-        if (
-            mode == "auto"
-            and len(cleaned.split()) <= 4
-            and re.match(r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|chai\s+pe(?:e|li)|kkrh|kya\s+kar\s+rhi\s+ho|good\s+(?:morning|night)|gn|gm|bye+)$", cleaned)
-        ):
+        # Zero-Burn API Shield: serve verified high-priority DB replies on routine greetings & confirmed phrases cleanly
+        _is_ctx_sensitive = bool(re.search(r"\b(kyu|kyun|kaise|kahan|kab|kaun|kya\s+bol|ai\s+ho|bot\s+ho|owner|what|why|who|iska|uska)\b", cleaned))
+        _is_routine_ping = bool(re.match(
+            r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|chai\s+pe(?:e|li|ya)|"
+            r"kkrh|kya\s+kar\s+rah[ei]\s+ho|kya\s+kar\s+rhi(?:\s+ho)?|so\s+rah[ei]\s+ho|jag\s+rah[ei]\s+ho|"
+            r"aur\s+batao|sab\s+theek(?:\s+hai)?|bore\s+ho\s+rah[aei]|neend\s+aa\s+rah[ei]|kahan\s+se\s+ho|"
+            r"good\s+(?:morning|afternoon|evening|night)|subh\s+ratri|gn|gm|ga|ge|bye+|byee+|tata)$",
+            cleaned,
+        ))
+        if mode == "auto" and not quoted_context and (_is_routine_ping or (len(cleaned.split()) <= 5 and not _is_ctx_sensitive)):
             try:
                 fast_db = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
+                min_score = 0 if _is_routine_ping else 2
                 if (
                     fast_db
                     and int(fast_db.get("priority", 1)) >= 2
+                    and int(fast_db.get("score", 0)) >= min_score
                     and fast_db.get("content")
                     and not is_abusive(fast_db["content"])
                     and not is_toxic_or_canned_reply(fast_db["content"])
@@ -3115,8 +3279,16 @@ async def generate_conversational_response(
         has_groq = any(bool(k) for k in groq_keys)
         has_gemini = any(bool(k) for k in gemini_keys)
 
-        groq_avail = has_groq and any(k and not is_key_cooling_down(k) for k in groq_keys)
-        gemini_avail = has_gemini and any(k and not is_key_cooling_down(k) for k in gemini_keys)
+        groq_avail = has_groq and any(
+            k and not is_key_model_cooling_down(k, m)
+            for k in groq_keys
+            for m in DEFAULT_GROQ_MODELS
+        )
+        gemini_avail = has_gemini and any(
+            k and not is_key_model_cooling_down(k, m)
+            for k in gemini_keys
+            for m, _ in DEFAULT_GEMINI_MODELS
+        )
 
         if gemini_avail and (not groq_avail or gemini_left >= groq_left):
             smart_order = ["gemini", "groq"]

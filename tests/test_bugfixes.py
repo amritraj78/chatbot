@@ -3242,6 +3242,128 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._MASTER_INDEX_LOC = (None, 0)
             cf._last_sent_sticker_by_chat.clear()
             ai._key_cooldowns.clear()
+            ai._key_model_cooldowns.clear()
+            ai._key_model_quota.clear()
+            ai._key_strike_counts.clear()
+            ai._dead_models.clear()
+            ai._model_perf.clear()
+
+        self.loop.run_until_complete(run())
+
+    def test_tier9_key_model_slot_shield_zero_burn_group_privacy_and_usage_slots(self):
+        import json
+        from nexichat.database import chatbot as cb
+        from nexichat.modules.helpers import ai
+
+        async def run():
+            ai._key_cooldowns.clear()
+            ai._key_model_cooldowns.clear()
+            ai._key_model_quota.clear()
+            ai._key_strike_counts.clear()
+            ai._dead_models.clear()
+            ai._model_perf.clear()
+
+            # 1. Item 1: Per-(key, model) cooldown keeps sibling models on SAME key alive + parses TPM vs RPD cleanly
+            k1 = "test_groq_key_slot_001"
+            called_models = []
+
+            def fake_post_groq(url, json_payload, headers, timeout):
+                m = json_payload["model"]
+                called_models.append(m)
+                if m == "openai/gpt-oss-20b":
+                    r = MagicMock(status_code=429, text='{"error":{"message":"tokens per minute (TPM): Limit 8000"}}')
+                    r.headers = {"retry-after": "8"}
+                    return r
+                r2 = MagicMock(status_code=200, text="ok")
+                r2.headers = {"x-ratelimit-remaining-requests": "99", "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-tokens": "7200"}
+                r2.json.return_value = {"choices": [{"message": {"content": "haan bolo sab sahi h"}}]}
+                return r2
+
+            with patch.object(ai.config, "GROQ_API_KEYS", [k1]), \
+                 patch.object(ai, "_exec_post_guarded", side_effect=fake_post_groq):
+                out = await ai.query_groq_api("kya haal hai")
+            self.assertEqual(out, "haan bolo sab sahi h")
+            self.assertEqual(called_models[:2], ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"])
+            self.assertFalse(ai.is_key_cooling_down(k1))
+            self.assertTrue(ai.is_key_model_cooling_down(k1, "openai/gpt-oss-20b"))
+            self.assertFalse(ai.is_key_model_cooling_down(k1, "qwen/qwen3.8-27b"))
+
+            # Assert hashed runtime persistence includes model_cooldowns without exposing raw secret
+            self.assertTrue(await ai.persist_runtime_state_now())
+            doc = await cb.api_usage_db.find_one({"date": cb.AI_RUNTIME_STATE_DATE_KEY})
+            self.assertNotIn(k1, json.dumps(doc))
+            self.assertTrue(doc.get("model_cooldowns"))
+
+            # Preemptive header cooldown triggers if remaining tokens < 1100
+            low_resp = MagicMock(status_code=200)
+            low_resp.headers = {"x-ratelimit-remaining-requests": "80", "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-tokens": "500"}
+            ai._record_rate_limit_headers(k1, "qwen/qwen3.8-27b", low_resp)
+            self.assertTrue(ai.is_key_model_cooling_down(k1, "qwen/qwen3.8-27b"))
+
+            # 2. Confirm Item 2 was strictly skipped (rich ANSHIKA_CHARACTER_PROMPT intact)
+            self.assertGreater(len(ai.ANSHIKA_CHARACTER_PROMPT), 2000)
+
+            # 3. Item 3: Expanded Zero-Burn Verified DB Shield & Safe Distill Guard
+            await cb.save_chat_reply("bore ho rahi hu", "text", "arey gaana suno thoda mood fresh hoga", source="manual")
+            for r in cb._replies_cache:
+                if r.get("word") == "bore ho rahi hu":
+                    r["priority"] = 2
+                    r["score"] = 2
+            mock_groq = AsyncMock(return_value="api fallback")
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                 patch.object(ai, "query_groq_api", mock_groq), \
+                 patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)):
+                zero_burn = await ai.generate_conversational_response("bore ho rahi hu", "Meera", user_id=778899)
+            self.assertIn("mood fresh", zero_burn.lower())
+            mock_groq.assert_not_awaited()
+
+            # 4. Item 4: Group vs DM Context Privacy Isolation
+            priv_uid = 66554433
+            grp_cid = -10066554433
+            await cb.clear_dm_history(priv_uid)
+            await cb.clear_vivid_user_memory(priv_uid)
+            await cb.save_dm_message(priv_uid, "user", "mere secret bank pin 9988 hai", user_name="Rohan", upload_to_channel=False)
+            await cb.update_vivid_user_memory(priv_uid, "user", "mere secret diary note", user_name="Rohan")
+            cb.save_ai_life_note(priv_uid, "private inside joke") if not callable(getattr(cb, "save_ai_life_note", None)) else await cb.save_ai_life_note(priv_uid, "private inside joke")
+            cb.record_recent_group_message(grp_cid, "Aman", "aaj cricket match dekha kya", bot_id=0)
+
+            captured_grp = {}
+            async def spy_grp_groq(prompt, user_name="Friend", context_history=None, vivid_context=None, **kw):
+                captured_grp["history"] = list(context_history or [])
+                captured_grp["vivid"] = vivid_context or ""
+                return "haan mast match tha aaj ka"
+
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="api")), \
+                 patch.object(ai.config, "GROQ_API_KEYS", [k1]), \
+                 patch.object(ai.config, "GEMINI_API_KEYS", []), \
+                 patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_groq_api", side_effect=spy_grp_groq):
+                grp_out = await ai.generate_conversational_response(
+                    "match mast tha na",
+                    "Rohan",
+                    user_id=priv_uid,
+                    chat_id=grp_cid,
+                )
+            self.assertEqual(grp_out, "haan mast match tha aaj ka")
+            self.assertEqual(captured_grp["history"], [])
+            self.assertNotIn("secret bank pin", captured_grp["vivid"])
+            self.assertNotIn("private inside joke", captured_grp["vivid"])
+            self.assertIn("Group Context Analysis", captured_grp["vivid"])
+            # Group reply must NOT pollute DM transcript
+            dm_after = await cb.get_dm_history(priv_uid, limit=10)
+            self.assertFalse(any("match mast tha na" in str(t.get("text", "")) for t in dm_after))
+
+            # 5. Item 5: /usage Dashboard Displays Model Slots Ready
+            with patch.object(ai.config, "GROQ_API_KEYS", [k1]), \
+                 patch.object(ai.config, "GEMINI_API_KEYS", ["gem_slot_1"]):
+                dash = await cb.format_api_usage_dashboard(live_check=False)
+            self.assertIn("Model Slots Ready:", dash)
+
+            await cb.clear_dm_history(priv_uid)
+            await cb.clear_vivid_user_memory(priv_uid)
+            ai._key_cooldowns.clear()
+            ai._key_model_cooldowns.clear()
+            ai._key_model_quota.clear()
             ai._key_strike_counts.clear()
             ai._dead_models.clear()
             ai._model_perf.clear()
