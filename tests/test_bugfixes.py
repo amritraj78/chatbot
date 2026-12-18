@@ -1644,16 +1644,13 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertEqual(sent_records[0][1].get("reply_to_message_id"), 301)
                     self.assertIsNone(sent_records[1][1].get("reply_to_message_id"))
 
-                    # Explicit voice note request creates temp mp3, sends voice, and removes temp file!
-                    temp_mp3 = os.path.join(tmpdir, "anshika_voice_test.mp3")
-                    with open(temp_mp3, "wb") as vf:
-                        vf.write(b"ID3_FAKE_MP3")
-                    with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=temp_mp3), \
-                         patch.dict(os.environ, {"TESTING_FAST": "1"}):
-                        sent_v = await ai.maybe_send_explicit_voice_reply(dm_cli, q2_msg, "apni awaaz sunao", "haan bolo kya hua", is_private=True)
-                    self.assertTrue(sent_v)
-                    dm_cli.send_voice.assert_awaited_with(uid, temp_mp3)
-                    self.assertFalse(os.path.exists(temp_mp3))
+                    # AI chat outgoing voice notes are disabled: maybe_send_explicit_voice_reply returns False & sends no voice
+                    sent_v = await ai.maybe_send_explicit_voice_reply(dm_cli, q2_msg, "apni awaaz sunao", "haan bolo kya hua", is_private=True)
+                    self.assertFalse(sent_v)
+                    dm_cli.send_voice.assert_not_awaited()
+                    off_v_deflect = ai._generate_smart_offline_reply("apni awaaz sunao", "Arjun")
+                    self.assertIsNotNone(off_v_deflect)
+                    self.assertIn("text", off_v_deflect.lower())
 
                 cs.clear_cold_store()
                 cs.set_cold_db_path(None)
@@ -2551,11 +2548,12 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertEqual(mock_gen_conv.call_args[0][0], "aaj chai pi kya")
                 self.assertEqual(mock_gen_conv.call_args[1]["quoted_context"], "User sent a voice note")
 
-            with patch.object(ai, "maybe_send_explicit_voice_reply", AsyncMock(return_value=True)) as mock_voice_back:
+            with patch.object(ai, "maybe_send_explicit_voice_reply", AsyncMock(return_value=True)) as mock_voice_back, \
+                 patch.object(chat_flow, "send_natural_chat_reply", AsyncMock(return_value=MagicMock())) as mock_text_reply:
                 delivered = await chat_flow.deliver_voice_turn_reply(MagicMock(), voice_msg, "haan abhi pi", user_id=uid, prob_override=1.0)
                 self.assertEqual(delivered, "haan abhi pi")
-                mock_voice_back.assert_awaited_once()
-                self.assertTrue(mock_voice_back.call_args[1]["force"])
+                mock_voice_back.assert_not_awaited()
+                mock_text_reply.assert_awaited_once()
 
             # 3. Item #3: Photo Visual Memory persistence
             pic_msg = MagicMock(id=602, chat=dm_chat, caption="")

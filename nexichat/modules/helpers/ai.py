@@ -1352,6 +1352,12 @@ def _generate_smart_offline_reply(
 
     # 2B. Real-time IST Daily Life sync for location / current activity offline queries
     life = get_daily_life_state()
+    if wants_explicit_voice_reply(cleaned_text):
+        return _pick_unseen_candidate([
+            "arey abhi ghar pe sab paas hain voice note nhi bhej sakti text pe bolo na",
+            "abhi bolne ka mood nhi hai text pe hi baat karlo",
+            "mic thoda ajeeb chal raha hai abhi text me hi chat karte hain",
+        ], exclude_replies)
     if re.search(r"\b(kya\s+kar\s+rah[ei]+|kya\s+chal\s+raha|abhi\s+kya\s+kar|wyd|what\s+are\s+you\s+doing)\b", norm_text):
         return _pick_unseen_candidate([
             f"bas abhi {life['activity']}",
@@ -2617,6 +2623,7 @@ _VOICE_REQ_RE = re.compile(
     re.IGNORECASE,
 )
 _AI_DISTILL_COOLDOWN: Dict[Any, float] = {}
+AI_VOICE_REPLY_ENABLED: bool = False
 
 
 def wants_explicit_voice_reply(user_text: str) -> bool:
@@ -2634,9 +2641,11 @@ async def maybe_send_explicit_voice_reply(
     force: bool = False,
 ) -> bool:
     """
-    Generate & deliver a real sweet female voice note (zero leaked .mp3 files on Koyeb disk)
-    when user asks for Anshika's voice or when replying naturally to a voice note.
+    AI chat outgoing voice notes are disabled (AI_VOICE_REPLY_ENABLED=False); always returns False
+    so chat conversations stay strictly in natural text even on voice requests or incoming voice notes.
     """
+    if not AI_VOICE_REPLY_ENABLED:
+        return False
     if not client or not message or not reply_text:
         return False
     if not force and not wants_explicit_voice_reply(user_text):
@@ -3212,8 +3221,18 @@ async def generate_conversational_response(
                     f"{vivid_context}\n[{q_clean} — React naturally like a friend seeing a shared meme/post, "
                     f"do not treat it as written personally by the user.]"
                 ).strip()
+            elif q_clean == "User sent a voice note":
+                vivid_context = (
+                    f"{vivid_context}\n[User sent a voice note — reply naturally in short TEXT only, "
+                    f"NEVER promise or send a voice note back.]"
+                ).strip()
             else:
                 vivid_context = f"{vivid_context}\n[Replying specifically to quoted message: {q_clean}]".strip()
+    if not is_question_mode and wants_explicit_voice_reply(user_text):
+        vivid_context = (
+            f"{vivid_context}\n[Voice Note Disabled Rule: NEVER promise or send an audio/voice note; "
+            f"casually say in short Hinglish text that you can't send voice notes right now and prefer texting.]"
+        ).strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [

@@ -61,6 +61,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "sticker_only_media_prob": 0.15,
     "sticker_min_gap_s": 45.0,
     "ask_cooldown_s": 5.0,
+    "enable_ai_voice_reply": 0.0,
     "enable_schedule_rhythm": 1.0,
     "selective_dm_quote": 1.0,
 }
@@ -978,32 +979,12 @@ async def deliver_voice_turn_reply(
 ) -> Optional[str]:
     """
     Shared voice-note turn delivery for main bot & clones:
-    occasionally (~25% for Friendly/Bestie in Private DM) replies with a sweet short voice note,
-    otherwise delivers a natural text reply.
+    Listened incoming voice note replies strictly in TEXT (outgoing AI chat voice notes disabled).
     """
     if not v_reply:
         return None
-    if is_private_chat(message):
-        is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
-        should_try_voice = False
-        if prob_override is not None:
-            should_try_voice = random.random() <= float(prob_override)
-        elif not is_fast_test and random.random() <= 0.25:
-            try:
-                if user_id:
-                    from nexichat.database.chatbot import get_relationship_stage, get_vivid_user_memory
-                    mem = await get_vivid_user_memory(user_id, bot_id=bot_id or None, client=client)
-                    should_try_voice = get_relationship_stage(mem) in ("friendly", "close_bestie")
-            except Exception:
-                should_try_voice = False
-        if should_try_voice:
-            try:
-                from nexichat.modules.helpers.ai import maybe_send_explicit_voice_reply
-                if await maybe_send_explicit_voice_reply(client, message, "voice note", v_reply, is_private=True, force=True):
-                    return v_reply
-            except Exception:
-                pass
-    return await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+    await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+    return v_reply
 
 
 async def deliver_edited_message_update(
@@ -1202,18 +1183,9 @@ class ChatTurnCoordinator:
             if not reply_text:
                 return None
 
-            # 5. Send real girl voice note if user explicitly asked for voice (with zero temp-file leak)
-            try:
-                from nexichat.modules.helpers.ai import maybe_send_explicit_voice_reply
-                if await maybe_send_explicit_voice_reply(client, latest_msg, merged_text, reply_text, is_private=private_dm):
-                    _last_chat_activity[key] = time.monotonic()
-                    if private_dm:
-                        mark_dm_active(bscope)
-                    return reply_text
-            except Exception:
-                pass
+            # Outgoing AI chat voice notes stay disabled so replies always arrive in natural text.
 
-            # 6. Global Cross-Chat Pacing Gap per bot_id + realistic typing + spontaneous mood sticker
+            # 5. Global Cross-Chat Pacing Gap per bot_id + realistic typing + spontaneous mood sticker
             glock = _global_send_locks.get(bscope)
             if glock is None:
                 glock = asyncio.Lock()
