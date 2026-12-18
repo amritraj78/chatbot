@@ -22,7 +22,6 @@ Isme kaun-kaun se commands hain?
 
 import logging
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus
 from pyrogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -31,7 +30,15 @@ from pyrogram.types import (
 import config
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.core.tg_compat import clean_handle, escape_md, is_group_chat, is_userbot_me, safe_get_me, safe_reply_text
+from nexichat.core.tg_compat import (
+    clean_handle,
+    escape_md,
+    is_chat_admin_cached,
+    is_group_chat,
+    is_userbot_me,
+    safe_get_me,
+    safe_reply_text,
+)
 from nexichat.core.chat_flow import build_natural_group_welcome
 from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.database.reactions import is_welcome_enabled, set_welcome_enabled
@@ -42,25 +49,8 @@ logger = logging.getLogger(__name__)
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Check if the sender is an admin or sudo."""
-    if not message.from_user:
-        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Check if the sender is an admin, owner, or sudo (cached per chat/client)."""
+    return await is_chat_admin_cached(client, message, sudoers=SUDOERS, owner_id=OWNER_ID)
 
 
 @nexichat.on_message(filters.command(["welcome"]))

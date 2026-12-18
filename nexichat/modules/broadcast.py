@@ -17,6 +17,7 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import io
 import os
 import time
 import json
@@ -119,13 +120,15 @@ async def broadcast_message(client: Client, message: Message):
 @app.on_message(filters.command(["exportdb", "backupdb"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def export_database(client, message):
     status_msg = await safe_reply_text(message, "⏳ **Exporting database, please wait...**")
-    filename = f"db_backup_{int(time.time())}.json"
+    buf_name = f"db_backup_{int(time.time())}.json"
     try:
         from nexichat.database import chatbot as cb_mod
+        from nexichat.database.cold_store import count_cold_entries
         if not cb_mod._cache_loaded:
             await cb_mod.load_replies_cache()
         served_users = await get_served_users()
         served_chats = await get_served_chats()
+        cold_replies_cnt, cold_qa_cnt = count_cold_entries()
 
         backup_data = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -135,7 +138,9 @@ async def export_database(client, message):
                 "qa_memory_count": len(cb_mod._qa_cache),
                 "nicknames_count": len(cb_mod._nicknames_cache),
                 "stickers_count": len(cb_mod._stickers_cache),
-                "learned_replies_count": len(cb_mod._replies_cache)
+                "learned_replies_count": len(cb_mod._replies_cache),
+                "cold_replies_count": cold_replies_cnt,
+                "cold_qa_count": cold_qa_cnt,
             },
             "qa_memory": dict(cb_mod._qa_cache),
             "nicknames": {str(k): v for k, v in cb_mod._nicknames_cache.items()},
@@ -143,21 +148,20 @@ async def export_database(client, message):
             "served_chats": [c.get("chat_id") for c in served_chats if isinstance(c, dict)],
         }
 
-        def _dump_json():
-            with open(filename, "w", encoding="utf-8") as f:
-                json.dump(backup_data, f, indent=2, ensure_ascii=False)
-
-        await asyncio.to_thread(_dump_json)
+        raw_bytes = json.dumps(backup_data, indent=2, ensure_ascii=False).encode("utf-8")
+        buf = io.BytesIO(raw_bytes)
+        buf.name = buf_name
 
         await message.reply_document(
-            document=filename,
+            document=buf,
+            file_name=buf_name,
             caption=(
                 f"📁 **VIP Database Backup**\n\n"
                 f"👥 Users: {len(served_users)}\n"
                 f"💬 Chats: {len(served_chats)}\n"
-                f"🧠 Q&A Learned: {len(cb_mod._qa_cache)}\n"
+                f"🧠 Q&A Learned: {len(cb_mod._qa_cache)} (Cold: {cold_qa_cnt})\n"
                 f"💖 Nicknames: {len(cb_mod._nicknames_cache)}\n\n"
-                f"👑 **Owner Backup Complete!**"
+                f"👑 **Owner Backup Complete (Zero-Disk Stream)!**"
             )
         )
         if status_msg:
@@ -167,9 +171,3 @@ async def export_database(client, message):
                 pass
     except Exception as e:
         await safe_edit_text(status_msg, f"❌ **Export failed:** `{escape_code(e)}`", fallback_message=message)
-    finally:
-        if os.path.exists(filename):
-            try:
-                os.remove(filename)
-            except Exception:
-                pass

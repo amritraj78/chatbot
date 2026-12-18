@@ -3470,6 +3470,113 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier13_cached_admin_security_parity_zero_disk_export_and_ig_offline_fallback(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from pyrogram.enums import ChatMemberStatus, ChatType
+        import pyrogram
+        from nexichat.core import tg_compat as tc
+        from nexichat.modules import welcome as mod_wel
+        from nexichat.modules import security as mod_sec
+        from nexichat.modules import reaction as mod_react
+        from nexichat.modules import broadcast as mod_bcast
+        from nexichat.mplugin import welcome as clone_wel
+        from nexichat.core import instagram_bot as ig_mod
+
+        async def run():
+            # 1. Shared Cached Admin Check across welcome, security, reaction
+            tc.clear_admin_cache()
+            grp_chat = MagicMock(id=-100887766, type=ChatType.SUPERGROUP)
+            usr = MagicMock(id=55443322, mention="@User")
+            adm_msg = MagicMock(chat=grp_chat, from_user=usr, sender_chat=None)
+            adm_cli = MagicMock(get_chat_member=AsyncMock(return_value=SimpleNamespace(status=ChatMemberStatus.ADMINISTRATOR)))
+
+            self.assertTrue(await mod_wel.is_admin_or_sudo(adm_cli, adm_msg))
+            self.assertTrue(await mod_sec.is_admin_or_sudo(adm_cli, adm_msg))
+            self.assertTrue(await mod_react.is_admin_or_sudo(adm_cli, adm_msg))
+            # Shared 5-min cache prevents 2nd & 3rd RPC call
+            self.assertEqual(adm_cli.get_chat_member.await_count, 1)
+            tc.clear_admin_cache()
+
+            # 2. Main Security Guard Detects Hidden ent.url & Safe Warning on Write Error
+            hidden_ent = SimpleNamespace(type="text_link", url="https://evil.example/join")
+            sec_msg = MagicMock(
+                chat=grp_chat,
+                from_user=MagicMock(id=998877, mention="@Spam"),
+                sender_chat=None,
+                text="click here free",
+                caption=None,
+                entities=[hidden_ent],
+                caption_entities=[],
+                delete=AsyncMock(),
+                stop_propagation=MagicMock(side_effect=pyrogram.StopPropagation),
+            )
+            sec_cli = MagicMock(send_message=AsyncMock(side_effect=RuntimeError("ChatWriteForbidden")))
+            with patch.object(mod_sec, "is_antilink_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_sec, "is_antispam_enabled", AsyncMock(return_value=False)), \
+                 patch.object(mod_sec, "is_admin_or_sudo", AsyncMock(return_value=False)):
+                with self.assertRaises(pyrogram.StopPropagation):
+                    await mod_sec.auto_security_guard(sec_cli, sec_msg)
+            sec_msg.delete.assert_awaited_once()
+
+            # 3. Clone Welcome Uses Valid Social Handle Defaults & silent_errors=True
+            c_chat = MagicMock(id=-100112233, type=ChatType.SUPERGROUP, title="TestGrp")
+            new_u = MagicMock(id=334455, is_bot=False, mention="@Riya")
+            w_msg = MagicMock(chat=c_chat, new_chat_members=[new_u], reply_photo=AsyncMock())
+            with patch.object(clone_wel, "safe_get_me", AsyncMock(return_value=MagicMock(id=876543, is_bot=True, first_name="CloneBot"))), \
+                 patch.object(clone_wel, "is_welcome_enabled", AsyncMock(return_value=True)), \
+                 patch.object(clone_wel, "is_chatbot_enabled", AsyncMock(return_value=False)), \
+                 patch.object(clone_wel, "add_served_cuser", AsyncMock()), \
+                 patch.object(clone_wel.config, "INSTAGRAM", ""), \
+                 patch.object(clone_wel.config, "SNAPCHAT", ""), \
+                 patch.object(clone_wel, "InlineKeyboardButton", side_effect=lambda txt, **kw: (txt, kw)), \
+                 patch.object(clone_wel, "InlineKeyboardMarkup", side_effect=lambda rows: rows), \
+                 patch.object(clone_wel, "safe_reply_text", AsyncMock()) as mock_wrep:
+                w_cli = MagicMock()
+                async def empty_photos(*a, **kw):
+                    if False:
+                        yield None
+                w_cli.get_chat_photos = empty_photos
+                await clone_wel.new_member_welcome(w_cli, w_msg)
+            markup_str = str(mock_wrep.call_args.kwargs.get("reply_markup"))
+            self.assertIn("ex_amrit", markup_str)
+            self.assertNotIn("instagram.com/Instagram", markup_str)
+            self.assertTrue(mock_wrep.call_args.kwargs.get("silent_errors"))
+
+            # 4. Zero-Disk BytesIO /exportdb Backup
+            exp_status = MagicMock(delete=AsyncMock())
+            exp_msg = MagicMock(reply_document=AsyncMock())
+            with patch.object(mod_bcast, "safe_reply_text", AsyncMock(return_value=exp_status)), \
+                 patch.object(mod_bcast, "get_served_users", AsyncMock(return_value=[{"user_id": 1}])), \
+                 patch.object(mod_bcast, "get_served_chats", AsyncMock(return_value=[{"chat_id": -100}])):
+                await mod_bcast.export_database(MagicMock(), exp_msg)
+            sent_doc = exp_msg.reply_document.call_args.kwargs["document"]
+            self.assertIsInstance(sent_doc, io.BytesIO)
+            parsed_json = json.loads(sent_doc.getvalue().decode("utf-8"))
+            self.assertIn("cold_replies_count", parsed_json["stats"])
+
+            # 5. Instagram Smart Offline Fallback (no fixed 'hii kaise ho ap' on None AI)
+            ig_bot = ig_mod.InstagramUserbot(username="u", password="p", poll_interval=0.02, session_file="cache/t_t13.json")
+            ig_cli = MagicMock(authenticated_user_id="999")
+            ig_cli.get_inbox_threads.side_effect = [
+                {"inbox": {"threads": []}},
+                {"inbox": {"threads": [{"thread_id": "t1", "users": [{"pk": 222, "full_name": "Karan"}], "items": [{"item_id": "m1", "user_id": 222, "item_type": "text", "text": "chamoli me kahan ho"}]}]}},
+                {"inbox": {"threads": []}},
+            ]
+            ig_cli.send_direct_text = MagicMock(return_value={"status": "ok"})
+            ig_bot.client = ig_cli
+            with patch.object(ig_mod, "generate_conversational_response", AsyncMock(return_value=None)):
+                ig_bot.is_running = True
+                task = asyncio.create_task(ig_bot.worker_loop())
+                await asyncio.sleep(0.08)
+                ig_bot.is_running = False
+                await task
+            sent_txt = " ".join(c.kwargs["text"].lower() for c in ig_cli.send_direct_text.call_args_list)
+            self.assertTrue("chamoli" in sent_txt or "room" in sent_txt)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

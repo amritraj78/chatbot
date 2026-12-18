@@ -11,8 +11,9 @@ import asyncio
 import inspect
 import logging
 import re
-from typing import Any, Coroutine, Dict, Optional, Set
-from pyrogram.enums import ChatType
+import time
+from typing import Any, Coroutine, Dict, Optional, Set, Tuple
+from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import FloodWait
 
 try:
@@ -112,6 +113,80 @@ async def safe_is_userbot(client: Any) -> bool:
     """Check asynchronously whether client is a personal userbot account."""
     me = await safe_get_me(client)
     return is_userbot_me(me)
+
+
+_ADMIN_STATUS_CACHE: Dict[Tuple[int, int, int], Tuple[bool, float]] = {}
+_MAX_ADMIN_CACHE_ENTRIES = 3000
+
+
+def clear_admin_cache() -> None:
+    """Clear cached group admin verification results."""
+    _ADMIN_STATUS_CACHE.clear()
+
+
+async def is_chat_admin_cached(
+    client: Any,
+    message: Any,
+    *,
+    sudoers: Any = (),
+    owner_id: Any = 0,
+    ttl_s: float = 300.0,
+) -> bool:
+    """
+    Shared cached group-admin/owner/sudo check across welcome, security, and reaction modules.
+    Caches Telegram get_chat_member lookups per (client_id, chat_id, user_id) for 5 minutes.
+    """
+    chat = getattr(message, "chat", None)
+    from_user = getattr(message, "from_user", None)
+    if not from_user:
+        sender_chat = getattr(message, "sender_chat", None)
+        return bool(sender_chat and chat and getattr(sender_chat, "id", None) == getattr(chat, "id", None))
+
+    user_id = getattr(from_user, "id", None)
+    if user_id is None:
+        return False
+    try:
+        uid_int = int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+    try:
+        if uid_int in sudoers or (owner_id and uid_int == int(owner_id)):
+            return True
+    except Exception:
+        pass
+
+    if not is_group_chat(chat):
+        return False
+
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None or not client or not hasattr(client, "get_chat_member"):
+        return False
+
+    ckey = (id(client), int(chat_id), uid_int)
+    now_m = time.monotonic()
+    cached = _ADMIN_STATUS_CACHE.get(ckey)
+    if cached is not None:
+        is_adm, exp = cached
+        if now_m < exp:
+            return is_adm
+        _ADMIN_STATUS_CACHE.pop(ckey, None)
+
+    try:
+        member = await client.get_chat_member(chat_id, uid_int)
+        status = getattr(member, "status", None)
+        is_adm = status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
+        if ttl_s > 0:
+            if len(_ADMIN_STATUS_CACHE) >= _MAX_ADMIN_CACHE_ENTRIES:
+                for k_old, (_, t_old) in list(_ADMIN_STATUS_CACHE.items()):
+                    if t_old <= now_m:
+                        _ADMIN_STATUS_CACHE.pop(k_old, None)
+                if len(_ADMIN_STATUS_CACHE) >= _MAX_ADMIN_CACHE_ENTRIES:
+                    _ADMIN_STATUS_CACHE.pop(next(iter(_ADMIN_STATUS_CACHE)), None)
+            _ADMIN_STATUS_CACHE[ckey] = (is_adm, now_m + ttl_s)
+        return is_adm
+    except Exception:
+        return False
 
 
 def clean_handle(value: Any, default: str = "") -> str:

@@ -39,9 +39,13 @@ from collections import deque
 from typing import Optional, Dict, Any, Set, Deque
 
 try:
-    from nexichat.modules.helpers.ai import generate_conversational_response
+    from nexichat.modules.helpers.ai import (
+        generate_conversational_response,
+        _generate_smart_offline_reply,
+    )
 except ImportError:
     generate_conversational_response = None
+    _generate_smart_offline_reply = None
 
 try:
     from nexichat.core.chat_flow import split_human_bubbles
@@ -405,7 +409,17 @@ class InstagramUserbot:
                                 LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
 
                         if not reply_text:
-                            reply_text = "hii kaise ho ap"
+                            if _generate_smart_offline_reply is not None:
+                                try:
+                                    reply_text = _generate_smart_offline_reply(user_text, sender_name)
+                                except Exception:
+                                    reply_text = None
+                            if not reply_text:
+                                reply_text = random.choice([
+                                    "hii kaise ho ap",
+                                    "heyy bolo kya chal raha",
+                                    "haan bolo sab badhiya na",
+                                ])
 
                         bubbles = split_human_bubbles(reply_text) or [reply_text]
                         for b_idx, bubble in enumerate(bubbles):

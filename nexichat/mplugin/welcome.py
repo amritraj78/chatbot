@@ -124,8 +124,8 @@ async def new_member_welcome(client: Client, message: Message):
     support_grp = clean_handle(config.SUPPORT_GRP, "amrit_feel")
     update_chnl = clean_handle(config.UPDATE_CHNL, "privatethink")
     owner_uname = clean_handle(config.OWNER_USERNAME, "Villanns")
-    ig_handle = clean_handle(config.INSTAGRAM, "Instagram")
-    snap_handle = clean_handle(config.SNAPCHAT, "Snapchat")
+    ig_handle = clean_handle(config.INSTAGRAM, "ex_amrit")
+    snap_handle = clean_handle(config.SNAPCHAT, "ex_amrit")
     chat_title = escape_md(message.chat.title or "this group")
     bulk_join = len(members) > 3
 
@@ -149,7 +149,13 @@ async def new_member_welcome(client: Client, message: Message):
                     f"• **ᴄᴏᴍᴍᴀɴᴅs:** `/help`, `/chatbot on`, `/reactions on`"
                 )
             )
-            await safe_reply_text(message, text, reply_markup=None if chatbot_on else btn, disable_web_page_preview=True)
+            await safe_reply_text(
+                message,
+                text,
+                reply_markup=None if chatbot_on else btn,
+                disable_web_page_preview=True,
+                silent_errors=True,
+            )
             continue
 
         if getattr(member, "is_bot", False):

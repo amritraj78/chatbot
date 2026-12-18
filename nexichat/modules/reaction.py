@@ -35,7 +35,7 @@ import asyncio
 import requests
 import config
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus, ChatType
+from pyrogram.enums import ChatType
 from pyrogram.errors import FloodWait, ReactionInvalid, ChatAdminRequired
 from pyrogram.types import Message
 
@@ -45,6 +45,7 @@ from nexichat.core.tg_compat import (
     escape_md,
     get_msg_arg,
     get_msg_text,
+    is_chat_admin_cached,
     is_group_chat,
     is_group_or_channel,
     is_userbot_me,
@@ -94,26 +95,8 @@ async def send_bot_reaction(bot_token: str, chat_id: int, message_id: int, emoji
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Check if the sender is an admin in the group or a bot sudoer/owner."""
-    if not message.from_user:
-        # In channels or anonymous admin posts
-        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Check if the sender is an admin in the group or a bot sudoer/owner (cached)."""
+    return await is_chat_admin_cached(client, message, sudoers=SUDOERS, owner_id=OWNER_ID)
 
 
 @nexichat.on_message(filters.command(["reactions", "reaction"]))

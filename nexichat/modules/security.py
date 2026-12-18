@@ -36,7 +36,15 @@ from pyrogram.types import (
 )
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text, safe_reply_text, track_task
+from nexichat.core.tg_compat import (
+    escape_md,
+    is_chat_admin_cached,
+    is_group_chat,
+    safe_edit_text,
+    safe_reply_text,
+    safe_send_message,
+    track_task,
+)
 from nexichat.database.reactions import (
     is_antilink_enabled,
     set_antilink_enabled,
@@ -50,25 +58,8 @@ LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", r
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
-    """Verify if user is chat admin, owner, or bot sudoer."""
-    if not message.from_user:
-        if message.sender_chat and message.chat and message.sender_chat.id == message.chat.id:
-            return True
-        return False
-
-    user_id = message.from_user.id
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
-        return True
-
-    if is_group_chat(message.chat):
-        try:
-            member = await client.get_chat_member(message.chat.id, user_id)
-            if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return True
-        except Exception:
-            return False
-
-    return False
+    """Verify if user is chat admin, owner, or bot sudoer (cached per chat/client)."""
+    return await is_chat_admin_cached(client, message, sudoers=SUDOERS, owner_id=OWNER_ID)
 
 
 def get_security_markup(antilink: bool, antispam: bool) -> InlineKeyboardMarkup:
@@ -219,12 +210,11 @@ def _count_mentions(message: Message, raw_text: str) -> int:
 def _contains_link(message: Message, raw_text: str) -> bool:
     if raw_text and LINK_REGEX.search(raw_text):
         return True
+    url_type = getattr(MessageEntityType, "URL", "url")
+    text_link_type = getattr(MessageEntityType, "TEXT_LINK", "text_link")
     for ent in (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or []):
         etype = getattr(ent, "type", None)
-        if etype in (
-            getattr(MessageEntityType, "URL", "url"),
-            getattr(MessageEntityType, "TEXT_LINK", "text_link"),
-        ):
+        if etype in (url_type, text_link_type) or getattr(ent, "url", None):
             return True
     return False
 
@@ -265,11 +255,14 @@ async def auto_security_guard(client: Client, message: Message):
             await message.delete()
             deleted = True
             mention_str = message.from_user.mention if message.from_user else "User"
-            warn = await client.send_message(
+            warn = await safe_send_message(
+                client,
                 chat_id,
-                f"⚠️ {mention_str}! is group me unauthorized links allowed nhi hain"
+                f"⚠️ {mention_str}! is group me unauthorized links allowed nhi hain",
+                silent_errors=True,
             )
-            track_task(_delete_later(warn, 5), name="sec_del_antilink")
+            if warn:
+                track_task(_delete_later(warn, 5), name="sec_del_antilink")
         except Exception as e:
             logger.debug(f"Anti-link action notice: {e}")
         if deleted:
@@ -290,11 +283,14 @@ async def auto_security_guard(client: Client, message: Message):
             await message.delete()
             deleted = True
             mention_str = message.from_user.mention if message.from_user else "User"
-            warn = await client.send_message(
+            warn = await safe_send_message(
+                client,
                 chat_id,
-                f"⚠️ {mention_str}! mass spamming allowed nhi hai"
+                f"⚠️ {mention_str}! mass spamming allowed nhi hai",
+                silent_errors=True,
             )
-            track_task(_delete_later(warn, 5), name="sec_del_antispam")
+            if warn:
+                track_task(_delete_later(warn, 5), name="sec_del_antispam")
         except Exception as e:
             logger.debug(f"Anti-spam action notice: {e}")
         if deleted:
