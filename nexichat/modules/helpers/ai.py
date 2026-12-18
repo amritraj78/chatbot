@@ -1350,6 +1350,14 @@ def _generate_smart_offline_reply(
             exclude_replies,
         )
 
+    # 2B. Real-time IST Daily Life sync for location / current activity offline queries
+    life = get_daily_life_state()
+    if re.search(r"\b(kya\s+kar\s+rah[ei]+|kya\s+chal\s+raha|abhi\s+kya\s+kar|wyd|what\s+are\s+you\s+doing)\b", norm_text):
+        return _pick_unseen_candidate([
+            f"bas abhi {life['activity']}",
+            f"yahi Chamoli me {life['weather']} ke beech {life['activity']}",
+        ], exclude_replies)
+
     # 3. Match normalized Hinglish against Offline Natural Bank & Core Knowledge Base
     for pattern, responses in OFFLINE_NATURAL_BANK:
         if re.search(pattern, norm_text, re.IGNORECASE) or re.search(pattern, cleaned_text, re.IGNORECASE):
@@ -1368,8 +1376,8 @@ def _generate_smart_offline_reply(
     if len(words) >= 2:
         if re.search(r"\b(kahan\s+ho|kahan\s+gayi|kidhar\s+ho|where\s+are\s+you)\b", norm_text):
             return _pick_unseen_candidate([
-                "ghar pe hi hu apna room me baithi hu",
-                "bas yahi Chamoli me ghar pe chill kar rahi",
+                f"ghar pe apne room me hu || abhi {life['activity']}",
+                f"yahi Chamoli me ghar pe hu || {life['activity']}",
             ], exclude_replies)
         if re.search(r"\b(kab\s+aaogi|kab\s+free|kab\s+mil|kis\s+time)\b", norm_text):
             return _pick_unseen_candidate([
@@ -1383,6 +1391,46 @@ def _generate_smart_offline_reply(
             ], exclude_replies)
 
     return None
+
+
+_INDIC_OFFLINE_TOPICS: Dict[str, Dict[str, List[str]]] = {
+    "hindi": {
+        "mood_feelings": [
+            "अरे ज्यादा तनाव मत लो मैं यहीं बात करने के लिए हूँ",
+            "मन हल्का रखो सब ठीक हो जाएगा बताओ क्या हुआ",
+        ],
+        "food_hangout": [
+            "चाय और कुछ गरम खाने का मौसम हो रहा है आज",
+            "अभी खाना पीना हुआ आपका या कुछ बनाना है",
+        ],
+        "studies_work": [
+            "पढ़ाई और काम का थोड़ा ब्रेक भी ले लिया करो बीच में",
+            "लगे रहो मेहनत का फल अच्छा ही मिलता है",
+        ],
+        "general": [
+            "सब बढ़िया चल रहा है आप बताओ आज दिन कैसा रहा",
+            "अभी आराम से फोन चला रही थी अच्छा लगा आपसे बात करके",
+        ],
+    },
+    "telugu": {
+        "mood_feelings": [
+            "ఎక్కువ ఆలోచించకండి అంతా సెట్ అవుతుంది చెప్పండి ఏమైంది",
+            "నేను ఉన్నాను కదా ఫ్రీగా మాట్లాడండి",
+        ],
+        "food_hangout": [
+            "టీ తాగారా ఇంకా లేదా భోజనం అయిందా",
+            "మంచి ఫుడ్ తిని కొంచెం రిలాక్స్ అవ్వండి",
+        ],
+        "studies_work": [
+            "చదువు వర్క్ మధ్యలో చిన్న బ్రేక్ తీసుకోండి",
+            "బాగా కష్టపడుతున్నారు మంచి రిజల్ట్ వస్తుంది",
+        ],
+        "general": [
+            "అంతా బాగుంది మీరు చెప్పండి ఈరోజు ఎలా గడిచింది",
+            "సరదాగా ఫోన్ చూస్తున్నాను మీతో మాట్లాడటం బాగుంది",
+        ],
+    },
+}
 
 
 def _compose_modular_offline_reply(
@@ -1399,8 +1447,15 @@ def _compose_modular_offline_reply(
     Synthesizes non-repetitive human responses by combining:
     [3-Step Learned Chain] OR [Micro-Reaction] + [Learned Topic Fragment / Intent Cluster / Diary Memory] + [Circadian Hook].
     """
-    if lang in ("hindi", "telugu"):
-        return None
+    from nexichat.database.telegram_db import classify_reply_topic
+
+    norm_text = normalize_hinglish(cleaned_text)
+    topic = classify_reply_topic(norm_text or cleaned_text)
+
+    if lang in _INDIC_OFFLINE_TOPICS:
+        pool_map = _INDIC_OFFLINE_TOPICS[lang]
+        indic_pool = pool_map.get(topic) or pool_map["general"]
+        return _pick_unseen_candidate(indic_pool, exclude_replies) or indic_pool[0]
 
     last_bot = ""
     if user_context:
@@ -1411,11 +1466,6 @@ def _compose_modular_offline_reply(
     chain_hit = get_chain_followup(last_bot, cleaned_text, exclude_replies=exclude_replies)
     if chain_hit:
         return chain_hit
-
-    from nexichat.database.telegram_db import classify_reply_topic
-
-    norm_text = normalize_hinglish(cleaned_text)
-    topic = classify_reply_topic(norm_text or cleaned_text)
     rel_stage = get_relationship_stage(vivid_mem)
     mem_name = (vivid_mem.get("name") if vivid_mem else None) or user_name or "Friend"
     name_tag = mem_name if (mem_name and mem_name.lower() != "friend") else ""
@@ -1627,6 +1677,19 @@ async def fetch_wiki_summary(query: str, user_name: str = "Friend") -> Optional[
         return None
 
 
+_pollinations_cooldown_until: float = 0.0
+
+
+def is_pollinations_cooling_down() -> bool:
+    """Return True while Pollinations fallback is cooling down after 429/errors."""
+    return time.monotonic() < _pollinations_cooldown_until
+
+
+def set_pollinations_cooldown(seconds: float = 90.0) -> None:
+    global _pollinations_cooldown_until
+    _pollinations_cooldown_until = time.monotonic() + max(10.0, float(seconds))
+
+
 async def query_pollinations_free_ai(
     prompt: str,
     user_name: str = "Friend",
@@ -1638,8 +1701,12 @@ async def query_pollinations_free_ai(
     rel_stage: str = "new",
 ) -> Optional[str]:
     """
-    Live 2026 Open-Access Pollinations Text AI (text.pollinations.ai primary + gen.pollinations.ai fallback).
+    Live 2026 Open-Access Pollinations Text AI (text.pollinations.ai primary + gen.pollinations.ai fallback)
+    with automatic cooldown shield when endpoints return 429/banners/errors.
     """
+    if is_pollinations_cooling_down():
+        return None
+
     system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
@@ -1670,6 +1737,7 @@ async def query_pollinations_free_ai(
         )
 
     def _fetch():
+        saw_failure = False
         # Primary: verified live POST https://text.pollinations.ai/
         try:
             payload = {
@@ -1687,9 +1755,12 @@ async def query_pollinations_free_ai(
             if resp.status_code == 200:
                 txt = (resp.text or "").strip()
                 if txt and not _is_banner(txt):
-                    return txt
+                    return txt, False
+                saw_failure = True
+            else:
+                saw_failure = True
         except Exception:
-            pass
+            saw_failure = True
 
         # Secondary: OpenAI-compatible gen.pollinations.ai endpoint
         try:
@@ -1710,13 +1781,16 @@ async def query_pollinations_free_ai(
                 if choices:
                     txt2 = (choices[0].get("message", {}).get("content") or "").strip()
                     if txt2 and not _is_banner(txt2):
-                        return txt2
+                        return txt2, False
+            saw_failure = True
         except Exception:
-            pass
-        return None
+            saw_failure = True
+        return None, saw_failure
 
     try:
-        result = await loop.run_in_executor(None, _fetch)
+        result, failed = await loop.run_in_executor(None, _fetch)
+        if failed and not result:
+            set_pollinations_cooldown(90.0)
         if result and len(result) > 2 and not is_abusive(result):
             cleaned = clean_modern_girl_reply(
                 result,
@@ -1729,6 +1803,7 @@ async def query_pollinations_free_ai(
             if cleaned:
                 return cleaned
     except Exception as e:
+        set_pollinations_cooldown(90.0)
         logger.debug(f"Pollinations AI request notice: {e}")
 
     return None

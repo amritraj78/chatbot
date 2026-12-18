@@ -3370,6 +3370,106 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier10_late_merge_pollinations_shield_ask_cooldown_offline_indic_and_reaction_floodwait(self):
+        from pyrogram.enums import ChatType
+        from nexichat.core import chat_flow as cf
+        from nexichat.modules.helpers import ai
+        from nexichat.modules.helpers import reaction_utils as ru
+        from nexichat.modules import reaction as mod_react
+        from nexichat.mplugin import reaction as clone_react
+
+        async def run():
+            # 1. Late Read-Window Merge inside ChatTurnCoordinator
+            coord = cf.ChatTurnCoordinator()
+            dm_uid = 44332211
+            dm_chat = MagicMock(id=dm_uid, type=ChatType.PRIVATE)
+            msg1 = MagicMock(id=101, chat=dm_chat, from_user=MagicMock(id=dm_uid, is_bot=False), text="hey kaisi ho")
+            msg2 = MagicMock(id=102, chat=dm_chat, from_user=MagicMock(id=dm_uid, is_bot=False), text="ek baat batao")
+
+            bot_cli = MagicMock(send_chat_action=AsyncMock(), send_message=AsyncMock(), read_chat_history=AsyncMock())
+            seen_merged = {}
+
+            async def inject_late_on_mark(client, message, max_id=0):
+                if max_id == 101:
+                    coord._batches[(0, dm_uid)] = {"items": [(102, "ek baat batao", msg2)], "seq": 2, "started_at": 0.0}
+
+            async def capture_factory(merged_text, latest_msg):
+                seen_merged["text"] = merged_text
+                seen_merged["mid"] = latest_msg.id
+                return "haan badhiya bolo kya baat h"
+
+            with patch.dict(cf.TIMING_CONFIG, {"debounce_quiet_s": 0.0, "read_delay_min": 0.01, "read_delay_max": 0.01, "post_read_min": 0.01, "post_read_max": 0.01, "typing_min": 0.02}), \
+                 patch.object(cf, "mark_as_read", AsyncMock(side_effect=inject_late_on_mark)) as mock_mark, \
+                 patch.object(cf, "maybe_react_dm", AsyncMock(return_value=None)), \
+                 patch.object(cf, "send_natural_chat_reply", AsyncMock(return_value=MagicMock(id=200))), \
+                 patch.object(cf, "maybe_send_spontaneous_sticker", AsyncMock(return_value=False)):
+                await coord.process_text_turn(bot_cli, msg1, "hey kaisi ho", capture_factory, bot_id=0)
+
+            self.assertEqual(seen_merged["text"], "hey kaisi ho\nek baat batao")
+            self.assertEqual(seen_merged["mid"], 102)
+            self.assertEqual(mock_mark.await_count, 2)
+
+            # 2. Pollinations Cooldown Shield
+            ai._pollinations_cooldown_until = 0.0
+            banner_resp = MagicMock(status_code=429, text="rate limit exceeded")
+            with patch.object(ai._ai_session, "post", return_value=banner_resp) as spy_poll:
+                self.assertIsNone(await ai.query_pollinations_free_ai("hello"))
+                self.assertTrue(ai.is_pollinations_cooling_down())
+                self.assertEqual(spy_poll.call_count, 2)
+                spy_poll.reset_mock()
+                self.assertIsNone(await ai.query_pollinations_free_ai("hello again"))
+                spy_poll.assert_not_called()
+            ai._pollinations_cooldown_until = 0.0
+
+            # 3. /ask Cooldown, Query Clamp (800 chars), & Single Clean Edit
+            cf._ask_cooldowns.clear()
+            ask_msg = MagicMock(chat=dm_chat, from_user=MagicMock(id=dm_uid, first_name="Avi"))
+            ask_status = MagicMock()
+            ask_ai = AsyncMock(return_value="ye raha jawab")
+            long_q = "x" * 1000
+            with patch.dict(cf.TIMING_CONFIG, {"ask_cooldown_s": 5.0}), \
+                 patch.object(cf, "safe_reply_text", AsyncMock(return_value=ask_status)) as mock_rep, \
+                 patch.object(cf, "safe_edit_text", AsyncMock()) as mock_edit:
+                await cf.deliver_ask_response(bot_cli, ask_msg, long_q, ai_fn=ask_ai, bot_id=0)
+                self.assertEqual(len(ask_ai.call_args.args[0]), 800)
+                self.assertEqual(mock_edit.await_count, 1)  # Single clean edit (no intermediate 'soch rahi hoon' edit!)
+
+                ask_ai.reset_mock()
+                await cf.deliver_ask_response(bot_cli, ask_msg, "another q", ai_fn=ask_ai, bot_id=0)
+                ask_ai.assert_not_awaited()
+                self.assertIn("Thoda ruk ke", mock_rep.call_args_list[-1].args[1])
+            cf._ask_cooldowns.clear()
+
+            # 4. Daily-life IST Offline Sync & Hindi/Telugu Topic-Aware Modular Brain
+            life_now = ai.get_daily_life_state()
+            act_ans = ai._generate_smart_offline_reply("kya kar rahi ho abhi", "Avi")
+            self.assertIsNotNone(act_ans)
+            self.assertIn(life_now["activity"][:10].lower(), act_ans.lower())
+
+            hi_ans = ai._compose_modular_offline_reply("aaj chai pini hai", "Avi", lang="hindi")
+            te_ans = ai._compose_modular_offline_reply("exam stress feel avthundi", "Avi", lang="telugu")
+            self.assertIsNotNone(hi_ans)
+            self.assertIsNotNone(te_ans)
+            self.assertTrue(any("\u0900" <= ch <= "\u097F" for ch in hi_ans))
+            self.assertTrue(any("\u0C00" <= ch <= "\u0C7F" for ch in te_ans))
+
+            # 5. Reaction FloodWait Cooldown Shield Shared Across Main & Clone Bots
+            ru._reaction_chat_cooldowns.clear()
+            flood_resp = MagicMock(status_code=429)
+            flood_resp.json.return_value = {"ok": False, "error_code": 429, "parameters": {"retry_after": 20}, "description": "Too Many Requests"}
+            with patch.object(mod_react._http_session, "post", return_value=flood_resp) as spy_react, \
+                 patch.object(clone_react, "_http_session", mod_react._http_session):
+                ok1 = await mod_react.send_bot_reaction("fake_tok_1", -100555, 11, "❤️")
+                self.assertFalse(ok1)
+                self.assertEqual(spy_react.call_count, 1)
+                # Immediate retry on same token+chat is blocked without HTTP call (both main & clone!)
+                ok2 = await clone_react.send_bot_reaction("fake_tok_1", -100555, 12, "🔥")
+                self.assertFalse(ok2)
+                self.assertEqual(spy_react.call_count, 1)
+            ru._reaction_chat_cooldowns.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

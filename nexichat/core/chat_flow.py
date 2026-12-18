@@ -60,6 +60,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "spontaneous_sticker_prob": 0.12,
     "sticker_only_media_prob": 0.15,
     "sticker_min_gap_s": 45.0,
+    "ask_cooldown_s": 5.0,
     "enable_schedule_rhythm": 1.0,
     "selective_dm_quote": 1.0,
 }
@@ -79,6 +80,7 @@ _RE_FIGHT_CUES = re.compile(
 _global_send_locks: Dict[Any, asyncio.Lock] = {}
 _last_global_send_ts: Dict[Any, float] = {}
 _last_sent_sticker_by_chat: Dict[Tuple[Any, Any], Tuple[str, float]] = {}
+_ask_cooldowns: Dict[Tuple[Any, Any], float] = {}
 
 
 def mark_dm_active(bot_id: Any = 0, window_s: Optional[float] = None) -> None:
@@ -1162,6 +1164,23 @@ class ChatTurnCoordinator:
             if private_dm:
                 mark_dm_active(bscope)
 
+            def _absorb_late_dm_batch() -> bool:
+                nonlocal items, latest_msg, merged_text, selective_qid, allow_single_q
+                if not private_dm:
+                    return False
+                extra_batch = self._batches.pop(key, None)
+                if not extra_batch or not extra_batch.get("items"):
+                    return False
+                items.extend(extra_batch["items"])
+                latest_msg = items[-1][2]
+                all_texts = [t.strip() for _, t, _ in items if t and t.strip()]
+                if all_texts:
+                    merged_text = "\n".join(all_texts)
+                selective_qid, allow_single_q = _pick_situational_dm_quote(items, prev_activity_ts=prev_act)
+                return True
+
+            _absorb_late_dm_batch()
+
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
             await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
@@ -1172,6 +1191,11 @@ class ChatTurnCoordinator:
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
             await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
+
+            if _absorb_late_dm_batch():
+                latest_id = getattr(latest_msg, "id", None)
+                await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
+                await maybe_react_dm(client, latest_msg, merged_text)
 
             # 4. Generate context-aware reply
             reply_text = await response_factory(merged_text, latest_msg)
@@ -1282,11 +1306,28 @@ async def deliver_ask_response(
     ai_fn: Any,
     bot_id: Any = None,
 ) -> None:
-    """Shared /ask handler logic: typing cadence, chat_id context, and safe >4000-char splitting."""
+    """Shared /ask handler logic: per-user anti-spam cooldown, typing cadence, single clean edit, and >4000-char splitting."""
     user_name = message.from_user.first_name if getattr(message, "from_user", None) else "Friend"
     user_id = message.from_user.id if getattr(message, "from_user", None) else None
     raw_cid = getattr(getattr(message, "chat", None), "id", None)
     ctx_chat_id = None if is_private_chat(message) else raw_cid
+
+    cooldown_s = float(TIMING_CONFIG.get("ask_cooldown_s", 5.0))
+    ask_key = (bot_id or 0, user_id or raw_cid)
+    now_m = time.monotonic()
+    if cooldown_s > 0 and ask_key[1] is not None:
+        exp = _ask_cooldowns.get(ask_key, 0.0)
+        if now_m < exp:
+            rem = max(1, int(exp - now_m + 0.9))
+            await safe_reply_text(message, f"⏳ **Thoda ruk ke poocho na!** ({rem}s) 🌸", quote=True)
+            return
+        if len(_ask_cooldowns) >= 2000:
+            for k_old, t_old in list(_ask_cooldowns.items()):
+                if t_old <= now_m:
+                    _ask_cooldowns.pop(k_old, None)
+        _ask_cooldowns[ask_key] = now_m + cooldown_s
+
+    clean_query = str(query_text or "").strip()[:800]
 
     try:
         if raw_cid is not None:
@@ -1303,17 +1344,7 @@ async def deliver_ask_response(
     }
     if bot_id is not None:
         kw["bot_id"] = bot_id
-    response = str(await ai_fn(query_text, user_name, **kw) or "mujhe abhi samajh nhi aaya ap firse pucho")
-
-    try:
-        if raw_cid is not None:
-            await client.send_chat_action(raw_cid, ChatAction.TYPING)
-        if status_msg:
-            await safe_edit_text(status_msg, "💭 **sᴏᴄʜ ʀᴀʜɪ ʜᴏᴏɴ...** ✨")
-        is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
-        await asyncio.sleep(0.02 if is_fast_test else 0.5)
-    except Exception:
-        pass
+    response = str(await ai_fn(clean_query, user_name, **kw) or "mujhe abhi samajh nhi aaya ap firse pucho")
 
     chunks = [response[i : i + 3950] for i in range(0, len(response), 3950)] or [response]
     if status_msg:

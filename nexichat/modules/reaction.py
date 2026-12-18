@@ -63,7 +63,11 @@ from nexichat.database.reactions import (
 )
 from nexichat.database.chats import add_served_chat
 from nexichat.database.users import add_served_user
-from nexichat.modules.helpers.reaction_utils import parse_reaction_emojis, detect_contextual_reaction
+from nexichat.modules.helpers.reaction_utils import (
+    parse_reaction_emojis,
+    detect_contextual_reaction,
+    deliver_bot_reaction,
+)
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -78,49 +82,15 @@ _SEEN_MEDIA_GROUPS: dict = {}
 
 
 async def send_bot_reaction(bot_token: str, chat_id: int, message_id: int, emoji: str) -> bool:
-    """Send an emoji reaction using Telegram Bot API setMessageReaction with fallback and 429 retry."""
-    url = f"https://api.telegram.org/bot{bot_token}/setMessageReaction"
-    payload = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "reaction": [{"type": "emoji", "emoji": emoji}],
-        "is_big": False
-    }
-    loop = asyncio.get_running_loop()
-    try:
-        resp = await loop.run_in_executor(
-            None,
-            lambda: _http_session.post(url, json=payload, timeout=4)
-        )
-        data = resp.json()
-        if not data.get("ok"):
-            desc = data.get("description", "")
-            retry_after = (data.get("parameters") or {}).get("retry_after")
-            if retry_after and int(retry_after) <= 5:
-                await asyncio.sleep(int(retry_after) + 0.5)
-                resp2 = await loop.run_in_executor(
-                    None,
-                    lambda: _http_session.post(url, json=payload, timeout=4)
-                )
-                if resp2.json().get("ok"):
-                    return True
-            if "REACTION_INVALID" in desc and emoji != "❤️":
-                # Fallback to universal heart reaction if group restricts this specific emoji
-                fb_payload = dict(payload, reaction=[{"type": "emoji", "emoji": "❤️"}])
-                fb_resp = await loop.run_in_executor(
-                    None,
-                    lambda: _http_session.post(url, json=fb_payload, timeout=3)
-                )
-                if fb_resp.json().get("ok"):
-                    logger.info(f"Fallback reacted with ❤️ to msg {message_id} in chat {chat_id}")
-                    return True
-            logger.debug(f"Telegram Bot API reaction notice: {desc}")
-            return False
-        logger.info(f"Successfully reacted with {emoji} to msg {message_id} in chat {chat_id}")
-        return True
-    except Exception as e:
-        logger.debug(f"Failed to send reaction via HTTP API: {e}")
-        return False
+    """Send an emoji reaction using Telegram Bot API setMessageReaction with 429 cooldown shield."""
+    return await deliver_bot_reaction(
+        _http_session,
+        bot_token,
+        chat_id,
+        message_id,
+        emoji,
+        label="Telegram Bot API",
+    )
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:

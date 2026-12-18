@@ -47,7 +47,11 @@ from nexichat.database.clonestats import add_served_cchat, add_served_cuser
 from nexichat.core.chat_flow import process_message_reaction_feedback
 from nexichat.database.chatbot import is_chatbot_enabled
 from nexichat.mplugin.helpers.cowner import is_owner
-from nexichat.modules.helpers.reaction_utils import parse_reaction_emojis, detect_contextual_reaction
+from nexichat.modules.helpers.reaction_utils import (
+    parse_reaction_emojis,
+    detect_contextual_reaction,
+    deliver_bot_reaction,
+)
 
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -62,37 +66,15 @@ _seen_media_groups: OrderedDict = OrderedDict()
 
 
 async def send_bot_reaction(bot_token: str, chat_id: int, message_id: int, emoji: str) -> bool:
-    """Send an emoji reaction using Telegram Bot API setMessageReaction with 429 & invalid-emoji fallback."""
-    url = f"https://api.telegram.org/bot{bot_token}/setMessageReaction"
-    payload = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "reaction": [{"type": "emoji", "emoji": emoji}],
-        "is_big": False,
-    }
-    try:
-        resp = await asyncio.to_thread(_http_session.post, url, json=payload, timeout=4)
-        data = resp.json()
-        if not data.get("ok"):
-            if resp.status_code == 429 or data.get("error_code") == 429:
-                retry_after = int(data.get("parameters", {}).get("retry_after", 2))
-                await asyncio.sleep(min(retry_after, 5) + 0.5)
-                resp = await asyncio.to_thread(_http_session.post, url, json=payload, timeout=4)
-                data = resp.json()
-                if data.get("ok"):
-                    return True
-            desc = data.get("description", "")
-            if "REACTION_INVALID" in desc and emoji != "❤️":
-                fb_payload = dict(payload, reaction=[{"type": "emoji", "emoji": "❤️"}])
-                fb_resp = await asyncio.to_thread(_http_session.post, url, json=fb_payload, timeout=3)
-                if fb_resp.json().get("ok"):
-                    return True
-            logger.debug(f"Cloned Bot API reaction notice: {desc}")
-            return False
-        return True
-    except Exception as e:
-        logger.debug(f"Failed to send cloned bot reaction: {e}")
-        return False
+    """Send an emoji reaction using Telegram Bot API setMessageReaction with 429 cooldown shield."""
+    return await deliver_bot_reaction(
+        _http_session,
+        bot_token,
+        chat_id,
+        message_id,
+        emoji,
+        label="Cloned Bot API",
+    )
 
 
 async def is_clone_admin_or_owner(client: Client, message: Message) -> bool:
