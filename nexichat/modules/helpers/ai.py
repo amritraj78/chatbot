@@ -34,7 +34,7 @@ import logging
 import urllib.parse
 import urllib.request
 from html import unescape
-from typing import Optional, Any, Dict, List, Union
+from typing import Optional, Any, Dict, List, Union, Tuple
 from nexichat.database.chatbot import (
     save_qa_pair,
     save_chat_reply,
