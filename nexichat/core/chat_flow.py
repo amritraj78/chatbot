@@ -97,6 +97,12 @@ def is_group_heated(bot_id: Any, chat_id: int) -> bool:
     return time.monotonic() < _group_heated_until.get((bscope, chat_id), 0.0)
 
 
+def get_heated_groups_count() -> int:
+    """Count currently active heated groups across bots."""
+    now = time.monotonic()
+    return sum(1 for exp in _group_heated_until.values() if exp > now)
+
+
 def extract_quoted_context(message: Any) -> Optional[str]:
     """Extract compact author + text snippet when the user replies to an older message."""
     q = getattr(message, "reply_to_message", None)
@@ -109,6 +115,36 @@ def extract_quoted_context(message: Any) -> Optional[str]:
     q_user = getattr(q, "from_user", None)
     q_author = (getattr(q_user, "first_name", None) or "Earlier").strip()[:24]
     return f"{q_author}: {q_txt}"
+
+
+def extract_forward_context(message: Any) -> Optional[str]:
+    """Detect forwarded posts/memes so Anshika reacts like a friend seeing a shared message."""
+    if not message:
+        return None
+    f_orig = getattr(message, "forward_origin", None)
+    f_chat = getattr(message, "forward_from_chat", None)
+    f_user = getattr(message, "forward_from", None)
+    f_name = getattr(message, "forward_sender_name", None)
+    f_date = getattr(message, "forward_date", None)
+    if not any((f_orig, f_chat, f_user, f_name, f_date)):
+        return None
+    src = (
+        getattr(f_chat, "title", None)
+        or getattr(getattr(f_orig, "chat", None), "title", None)
+        or getattr(f_user, "first_name", None)
+        or getattr(getattr(f_orig, "sender_user", None), "first_name", None)
+        or f_name
+        or getattr(f_orig, "sender_user_name", None)
+        or "someone"
+    )
+    src_clean = re.sub(r"\s+", " ", str(src)).strip()[:32] or "someone"
+    return f"Forwarded post/message from {src_clean}"
+
+
+def extract_ephemeral_message_context(message: Any) -> Optional[str]:
+    """Combine quoted-reply context and forwarded-post context cleanly for one turn."""
+    parts = [p for p in (extract_quoted_context(message), extract_forward_context(message)) if p]
+    return " | ".join(parts) if parts else None
 
 
 def record_group_fight_signal(
@@ -809,6 +845,61 @@ async def send_natural_chat_reply(
         return None
 
 
+async def deliver_voice_turn_reply(
+    client: Any,
+    message: Any,
+    v_reply: str,
+    *,
+    user_id: Optional[int] = None,
+    bot_id: Any = 0,
+    prob_override: Optional[float] = None,
+) -> Optional[str]:
+    """
+    Shared voice-note turn delivery for main bot & clones:
+    occasionally (~25% for Friendly/Bestie in Private DM) replies with a sweet short voice note,
+    otherwise delivers a natural text reply.
+    """
+    if not v_reply:
+        return None
+    if is_private_chat(message):
+        is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+        should_try_voice = False
+        if prob_override is not None:
+            should_try_voice = random.random() <= float(prob_override)
+        elif not is_fast_test and random.random() <= 0.25:
+            try:
+                if user_id:
+                    from nexichat.database.chatbot import get_relationship_stage, get_vivid_user_memory
+                    mem = await get_vivid_user_memory(user_id, bot_id=bot_id or None, client=client)
+                    should_try_voice = get_relationship_stage(mem) in ("friendly", "close_bestie")
+            except Exception:
+                should_try_voice = False
+        if should_try_voice:
+            try:
+                from nexichat.modules.helpers.ai import maybe_send_explicit_voice_reply
+                if await maybe_send_explicit_voice_reply(client, message, "voice note", v_reply, is_private=True, force=True):
+                    return v_reply
+            except Exception:
+                pass
+    return await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+
+
+async def deliver_edited_message_update(
+    client: Any,
+    message: Any,
+    new_text: str,
+    *,
+    bot_id: Any = 0,
+) -> bool:
+    """Update a queued DM message in-place when the user edits a typo during the debounce/wait window."""
+    if not message or not is_private_chat(message):
+        return False
+    clean_t = (new_text or "").strip()
+    if not clean_t or clean_t.startswith(("/", "!", ".")):
+        return False
+    return chat_turn_coordinator.update_pending_dm_edit(client, message, clean_t, bot_id=bot_id)
+
+
 class ChatTurnCoordinator:
     """
     Coordinates per-chat incoming turns so:
@@ -831,6 +922,30 @@ class ChatTurnCoordinator:
             lock = asyncio.Lock()
             self._locks[key] = lock
         return lock
+
+    def update_pending_dm_edit(
+        self,
+        client: Any,
+        message: Any,
+        new_text: str,
+        *,
+        bot_id: Any = 0,
+    ) -> bool:
+        """Replace an already-queued message text in-place when edited before debounce flush."""
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        msg_id = getattr(message, "id", None)
+        if chat_id is None or msg_id is None:
+            return False
+        batch = self._batches.get((bot_id or 0, chat_id))
+        if not batch or not batch.get("items"):
+            return False
+        items: List[Tuple[int, str, Any]] = batch["items"]
+        updated = False
+        for idx, (mid, _old_txt, _old_msg) in enumerate(items):
+            if mid == msg_id:
+                items[idx] = (msg_id, new_text.strip(), message)
+                updated = True
+        return updated
 
     async def process_text_turn(
         self,

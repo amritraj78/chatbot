@@ -349,7 +349,7 @@ def is_quality_db_reply(
     return True
 
 
-_SOURCE_PRIORITY = {"manual": 3, "ai": 2, "group": 1}
+_SOURCE_PRIORITY = {"manual": 3, "owner": 2, "ai": 2, "group": 1}
 
 _HINGLISH_CANON_MAP = {
     "kase": "kaise",
@@ -671,7 +671,7 @@ async def save_chat_reply(
         word,
         content,
         reply_type=reply_type,
-        require_girl_persona=(src_key == "group"),
+        require_girl_persona=(src_key in ("group", "owner")),
     ):
         return
 
@@ -993,6 +993,64 @@ async def get_chat_reply(
     except Exception:
         pass
 
+    return None
+
+
+_OFFLINE_STOPWORDS = frozenset({
+    "hai", "h", "ho", "hu", "hoon", "kya", "ko", "ka", "ki", "ke",
+    "me", "mein", "se", "na", "toh", "aur", "bhi", "yeh", "ye",
+    "wo", "woh", "ap", "aap", "apko", "aapko", "mai", "main", "tum",
+    "kar", "kr", "karo", "kro", "raha", "rha", "rahi", "rhi", "tha", "thi",
+    "is", "the", "a", "an", "to", "for", "of", "in", "on", "and", "you", "me",
+})
+
+
+async def get_semantic_chat_reply(
+    query_text: str,
+    *,
+    exclude_replies: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Offline semantic keyword-overlap fallback across learned RAM replies when exact/alias
+    DB lookups miss (matches meaningful topics like 'lunch/khana', 'padhai/exam', etc.).
+    """
+    if not _cache_loaded:
+        await load_replies_cache()
+    q_norm = normalize_hinglish((query_text or "").strip().lower())
+    if not q_norm:
+        return None
+    q_kw = {w for w in q_norm.split() if len(w) >= 3 and w not in _OFFLINE_STOPWORDS}
+    if not q_kw:
+        return None
+    exclude_set = {
+        re.sub(r"[^\w\s]", "", str(x).strip().lower())
+        for x in (exclude_replies or []) if x
+    }
+    best_score = 0.0
+    best_candidates: List[Dict[str, Any]] = []
+    for r in _replies_cache:
+        if not _is_valid_cached_reply(r):
+            continue
+        cand_norm = r.get("word_norm") or normalize_hinglish(r.get("word", ""))
+        cand_kw = {w for w in cand_norm.split() if len(w) >= 3 and w not in _OFFLINE_STOPWORDS}
+        if not cand_kw:
+            continue
+        shared = q_kw & cand_kw
+        if not shared:
+            continue
+        union_len = len(q_kw | cand_kw)
+        ratio = len(shared) / float(max(1, union_len))
+        strong_single = len(shared) == 1 and max(len(w) for w in shared) >= 4 and len(q_kw) <= 2 and ratio >= 0.45
+        if len(shared) < 2 and not strong_single:
+            continue
+        score = ratio + int(r.get("priority", 1)) * 0.12
+        if score > best_score + 0.01:
+            best_score = score
+            best_candidates = [r]
+        elif abs(score - best_score) <= 0.01:
+            best_candidates.append(r)
+    if best_candidates:
+        return _pick_highest_priority_unseen(best_candidates, exclude_set)
     return None
 
 
@@ -2584,6 +2642,7 @@ async def record_group_observation(
     client: Optional[Any] = None,
     allow_learn: bool = True,
     abusive_check: Optional[Any] = None,
+    is_owner_sender: bool = False,
 ) -> None:
     """
     Learn from ALL group chats cleanly:
@@ -2690,14 +2749,16 @@ async def record_group_observation(
                 and is_quality_db_reply(prompt_t, clean_t, "text", require_girl_persona=True)
             ):
                 # 2-Step Quarantine for short/borderline (<4 words) passive group chatter
+                # Human Owner replies skip quarantine and learn at higher priority ('owner')
                 should_promote = True
-                if len(clean_t.split()) < 4:
+                if not is_owner_sender and len(clean_t.split()) < 4:
                     p_norm = normalize_hinglish(prompt_t.lower()) or prompt_t.lower()
                     hits = record_quarantine_reply(prompt_t, p_norm, clean_t, source="group", promote_hits=2)
                     should_promote = hits >= 2
                 if should_promote:
                     try:
-                        await save_chat_reply(prompt_t, "text", clean_t, client=client, source="group")
+                        learn_src = "owner" if is_owner_sender else "group"
+                        await save_chat_reply(prompt_t, "text", clean_t, client=client, source=learn_src)
                     except Exception:
                         pass
                     prev_prev = str(prev_turn.get("prev_text") or "").strip() if prev_turn else ""

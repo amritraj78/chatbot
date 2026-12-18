@@ -42,6 +42,7 @@ from nexichat.database.chatbot import (
     save_chat_reply,
     get_qa_answer,
     get_chat_reply,
+    get_semantic_chat_reply,
     append_user_context,
     get_user_context,
     clear_user_context,
@@ -2002,7 +2003,7 @@ async def react_to_image_via_gemini(
     ask_txt = (
         f"Look at this photo sent by {user_name}. "
         + (f"Caption: '{caption}'. " if caption else "No caption was included. ")
-        + "React like a real 17-year-old Indian girl friend in 3-10 casual lowercase Hinglish words without '!' or ending '.'."
+        + "React like a real 17-year-old Indian girl friend in 3-10 casual lowercase Hinglish words without '!' or ending '.', naturally mentioning what is visibly in the photo."
     )
     sys_prompt = get_base_system_prompt()
     loop = asyncio.get_running_loop()
@@ -2096,15 +2097,18 @@ async def generate_voice_note_reply(
             audio_bytes = await _download_media_bytes_in_memory(client, message, max_bytes=3_500_000)
             if audio_bytes:
                 transcript = await transcribe_voice_via_groq(audio_bytes)
-                if transcript and not is_abusive(transcript):
+                if transcript:
+                    if is_abusive(transcript):
+                        return get_abuse_refusal()
                     return await generate_conversational_response(
-                        f"[User sent a voice note saying]: {transcript}",
+                        transcript,
                         user_name,
                         is_question_mode=False,
                         client=client,
                         user_id=user_id,
                         bot_id=bot_id,
                         chat_id=chat_id,
+                        quoted_context="User sent a voice note",
                     )
     except Exception as e:
         logger.debug(f"Voice note smart listen notice: {redact_secrets(e)}")
@@ -2138,9 +2142,10 @@ async def generate_photo_vision_reply(
                 )
                 if vision_reply:
                     if user_id:
-                        tag = f"[Photo sent{(': ' + caption) if caption else ''}]"
+                        tag = f"[Photo sent{(': ' + caption) if caption else ''} | visual note: {vision_reply[:70]}]"
                         await save_dm_message(user_id, "user", tag, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
                         await save_dm_message(user_id, "anshika", vision_reply, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                        await update_vivid_user_memory(user_id, "user", f"photo: {caption or vision_reply[:60]}", user_name=user_name, bot_id=bot_id)
                         await update_vivid_user_memory(user_id, "anshika", vision_reply, bot_id=bot_id)
                     return vision_reply
     except Exception as e:
@@ -2178,12 +2183,15 @@ async def maybe_send_explicit_voice_reply(
     reply_text: str,
     *,
     is_private: bool = True,
+    force: bool = False,
 ) -> bool:
     """
     Generate & deliver a real sweet female voice note (zero leaked .mp3 files on Koyeb disk)
-    when user asks for Anshika's voice. Returns True on successful delivery.
+    when user asks for Anshika's voice or when replying naturally to a voice note.
     """
-    if not client or not message or not reply_text or not wants_explicit_voice_reply(user_text):
+    if not client or not message or not reply_text:
+        return False
+    if not force and not wants_explicit_voice_reply(user_text):
         return False
     if not (hasattr(client, "send_voice") or hasattr(message, "reply_voice")):
         return False
@@ -2387,6 +2395,18 @@ def get_video_reply() -> str:
 def get_animation_reply() -> str:
     """Get reply when an animation/GIF is received."""
     return random.choice(ANIMATION_REPLIES)
+
+
+VIDEO_NOTE_REPLIES = [
+    "hehe cute video note bheja hai",
+    "mast lag rahe ho is video note me",
+    "oye kya dikha rahe ho circle me",
+]
+
+
+def get_video_note_reply() -> str:
+    """Get reply when a Telegram round video note is received."""
+    return random.choice(VIDEO_NOTE_REPLIES)
 
 
 def detect_language(text: str) -> str:
@@ -2703,7 +2723,13 @@ async def generate_conversational_response(
     if quoted_context:
         q_clean = re.sub(r"\s+", " ", str(quoted_context)).strip()[:160]
         if q_clean:
-            vivid_context = f"{vivid_context}\n[Replying specifically to quoted message: {q_clean}]".strip()
+            if "Forwarded post/message" in q_clean:
+                vivid_context = (
+                    f"{vivid_context}\n[{q_clean} — React naturally like a friend seeing a shared meme/post, "
+                    f"do not treat it as written personally by the user.]"
+                ).strip()
+            else:
+                vivid_context = f"{vivid_context}\n[Replying specifically to quoted message: {q_clean}]".strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
     has_active_chat = bool(user_context)
     recent_bot_replies = [
@@ -2800,6 +2826,8 @@ async def generate_conversational_response(
 
         try:
             learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
+            if not learned:
+                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):
@@ -2910,6 +2938,8 @@ async def generate_conversational_response(
 
         try:
             learned = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
+            if not learned:
+                learned = await get_semantic_chat_reply(cleaned, exclude_replies=recent_bot_replies)
             if learned and learned.get("content"):
                 c = learned.get("content", "").strip()
                 if c and not is_abusive(c) and not is_toxic_or_canned_reply(c):

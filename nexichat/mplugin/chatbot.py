@@ -50,8 +50,11 @@ from nexichat.core.tg_compat import (
 from nexichat.core.chat_flow import (
     TIMING_CONFIG,
     chat_turn_coordinator,
+    deliver_edited_message_update,
     deliver_sticker_reply,
     deliver_video_or_gif_turn,
+    deliver_voice_turn_reply,
+    extract_ephemeral_message_context,
     extract_quoted_context,
     mark_as_read,
     maybe_react_group_silent,
@@ -96,7 +99,8 @@ from nexichat.mplugin.helpers.ai import (
     get_photo_reply,
     generate_photo_vision_reply,
     get_video_reply,
-    get_animation_reply
+    get_animation_reply,
+    get_video_note_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -770,6 +774,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     client=client,
                     allow_learn=True,
                     abusive_check=is_abusive,
+                    is_owner_sender=await is_owner(bot_id, user_id),
                 ),
                 name="clone_passive_obs",
             )
@@ -876,7 +881,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 bot_id=bot_id,
                 chat_id=None if is_private else chat_id,
             )
-            await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+            await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
         return
@@ -908,7 +913,16 @@ async def auto_chatbot_listener(client: Client, message: Message):
         )
         return
 
-    # 5. Animations / GIFs (15% mood sticker-only or natural text)
+    # 5. Animations / GIFs & Video Notes
+    if getattr(message, "video_note", None):
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: deliver_video_or_gif_turn(client, message, get_video_note_reply(), bot_id=bot_id, caption_hint="video note"),
+            bot_id=bot_id,
+        )
+        return
+
     if message.animation:
         await chat_turn_coordinator.process_media_turn(
             client,
@@ -944,7 +958,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             return get_abuse_refusal()
 
         try:
-            quoted_ctx = extract_quoted_context(latest_msg)
+            quoted_ctx = extract_ephemeral_message_context(latest_msg)
             response_text = await generate_conversational_response(
                 merged_text,
                 cur_name,
@@ -969,3 +983,21 @@ async def auto_chatbot_listener(client: Client, message: Message):
         _build_reply,
         bot_id=bot_id,
     )
+
+
+async def auto_edited_clone_chatbot_listener(client: Client, message: Message):
+    """Update pending clone DM draft when user edits a typo before reply generation starts."""
+    if not message.from_user or getattr(message.from_user, "is_bot", False):
+        return
+    bot_me = await safe_get_me(client)
+    bot_id = getattr(bot_me, "id", 0) or 0
+    if bot_me and message.from_user.id == bot_id:
+        return
+    await deliver_edited_message_update(client, message, get_msg_text(message), bot_id=bot_id)
+
+
+if hasattr(Client, "on_edited_message"):
+    auto_edited_clone_chatbot_listener = Client.on_edited_message(
+        (filters.private | filters.group),
+        group=3,
+    )(auto_edited_clone_chatbot_listener)

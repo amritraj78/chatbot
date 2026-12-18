@@ -681,3 +681,127 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
 
     text = await format_storage_text(client, action_text)
     await safe_edit_text(query.message, text, reply_markup=get_sentinel_keyboard(), fallback_message=query.message)
+
+
+def get_panel_keyboard() -> InlineKeyboardMarkup:
+    """Inline keyboard for the /panel Master Live Control dashboard."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 ʀᴇғʀᴇsʜ ᴘᴀɴᴇʟ", callback_data="panel_refresh"),
+                InlineKeyboardButton("☁️ ᴏғғʟᴏᴀᴅ & sɴᴀᴘsʜᴏᴛ", callback_data="panel_snapshot"),
+            ],
+            [
+                InlineKeyboardButton("🧹 ᴄʟᴇᴀɴ ᴄᴀᴄʜᴇ", callback_data="panel_clean"),
+                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
+            ],
+        ]
+    )
+
+
+async def format_master_panel_text(client: Optional[Client] = None, notice: str = "") -> str:
+    """Build compact live owner control card with AI model speeds, key health, clones & heated groups."""
+    from nexichat.core.chat_flow import get_heated_groups_count, is_dm_busy
+    from nexichat.database.chatbot import (
+        _dm_history_cache,
+        _replies_cache,
+        _user_vivid_memory,
+        get_chatbot_mode,
+    )
+    from nexichat.database.cold_store import count_cold_entries
+    from nexichat.database.telegram_db import get_master_index_summary
+    from nexichat.modules.helpers.ai import _dead_models, _model_perf, is_key_cooling_down
+
+    ram = get_ram_stats()
+    mode = await get_chatbot_mode()
+    cold_r, cold_q = count_cold_entries()
+    idx_info = get_master_index_summary()
+
+    groq_keys = list(getattr(config, "GROQ_API_KEYS", []) or [])
+    gem_keys = list(getattr(config, "GEMINI_API_KEYS", []) or [])
+    groq_live = sum(1 for k in groq_keys if not is_key_cooling_down(k))
+    gem_live = sum(1 for k in gem_keys if not is_key_cooling_down(k))
+    now_t = time.time()
+    dead_cnt = sum(1 for exp in _dead_models.values() if exp > now_t)
+
+    clones_cnt = 0
+    u_clones_cnt = 0
+    try:
+        from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+        clones_cnt = len(CLONE_CLIENTS)
+        u_clones_cnt = len(USER_CLONES)
+    except Exception:
+        pass
+
+    sorted_perf = sorted(_model_perf.items(), key=lambda kv: kv[1])[:4]
+    speed_lines = (
+        "\n".join(f"• `{prov}/{mdl}`: `{lat:.2f}s`" for (prov, mdl), lat in sorted_perf)
+        if sorted_perf
+        else "• `No live API latency samples yet`"
+    )
+
+    heated_cnt = get_heated_groups_count()
+    dm_focus = "🟢 Active DM Focus" if is_dm_busy(0) else "⚪ Idle"
+    notice_blk = f"✅ {notice}\n\n" if notice else ""
+
+    return (
+        f"{notice_blk}🎛️ **ᴀɴsʜɪᴋᴀ ᴡᴏʀʟᴅ ɴᴏ.1 — ᴍᴀsᴛᴇʀ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🖥️ **ᴇɴɢɪɴᴇ & ᴄʟᴏɴᴇs:**\n"
+        f"• **ʀᴀᴍ:** `{ram['used_mb']} / {ram['total_mb']} MB` ({ram['percent']}%)\n"
+        f"• **ᴄʟᴏɴᴇs:** `{clones_cnt}` Bots | `{u_clones_cnt}` ID Clones\n"
+        f"• **sʜɪᴇʟᴅ & ғᴏᴄᴜs:** `{dm_focus}` | Heated Groups: `{heated_cnt}`\n\n"
+        f"⚡ **ᴛᴏᴘ ᴍᴏᴅᴇʟ sᴘᴇᴇᴅs (ᴇᴡᴍᴀ):**\n"
+        f"{speed_lines}\n\n"
+        f"🔑 **ᴀᴘɪ & ᴅʙ sᴛᴀᴛᴜs (Mode: `{mode.upper()}`):**\n"
+        f"• Gemini Keys: `{gem_live}/{len(gem_keys)}` | Groq Keys: `{groq_live}/{len(groq_keys)}`\n"
+        f"• Dead Models Skipped: `{dead_cnt}` | Hot Replies: `{len(_replies_cache)}`\n"
+        f"• DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
+        f"• Cold SQLite: `{cold_r}R / {cold_q}Q` | TG Snapshot: `#{idx_info.get('snap_msg_id', 0)}`"
+    )
+
+
+@nexichat.on_message(filters.command(["panel", "control", "dashboard"]) & (SUDOERS | filters.user(int(OWNER_ID))))
+async def master_panel_command(client: Client, message: Message):
+    """Owner/Sudo live master control dashboard."""
+    text = await format_master_panel_text(client)
+    await safe_reply_text(message, text, reply_markup=get_panel_keyboard(), quote=True)
+
+
+@nexichat.on_callback_query(filters.regex(r"^panel_"))
+async def panel_callback_handler(client: Client, query: CallbackQuery):
+    """Handle /panel interactive refresh, cloud offload snapshot, and cache clean buttons."""
+    if not query.message:
+        return await query.answer("Message expired.", show_alert=True)
+    user_id = query.from_user.id if query.from_user else 0
+    if user_id != int(OWNER_ID) and user_id not in SUDOERS:
+        return await query.answer("Only the bot owner or sudoers can use /panel!", show_alert=True)
+
+    notice = ""
+    if query.data == "panel_snapshot":
+        off_res = {}
+        try:
+            from nexichat.database.chatbot import offload_ram_to_telegram
+            off_res = await offload_ram_to_telegram(
+                client,
+                idle_seconds=120,
+                shrink_caches=True,
+                upload_snapshot=True,
+                save_shards=True,
+                save_buckets=True,
+                prune_mongo=True,
+            )
+        except Exception:
+            pass
+        ev_n = int(off_res.get("evicted_users", 0))
+        notice = f"Snapshot & RAM Offload Done! ({ev_n} idle sessions offloaded to Telegram Cloud)"
+        await query.answer("Cloud Snapshot Complete! ☁️", show_alert=False)
+    elif query.data == "panel_clean":
+        deleted, freed = await asyncio.to_thread(clean_cache, 0)
+        notice = f"Cache Cleaned: {deleted} files ({freed} MB freed)"
+        await query.answer(f"Cleaned {deleted} temp files! 🧹", show_alert=False)
+    elif query.data == "panel_refresh":
+        await query.answer("Panel refreshed live! 🔄", show_alert=False)
+
+    text = await format_master_panel_text(client, notice=notice)
+    await safe_edit_text(query.message, text, reply_markup=get_panel_keyboard(), fallback_message=query.message)

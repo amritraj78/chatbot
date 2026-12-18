@@ -2472,6 +2472,139 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier9_edited_forwarded_voice_visual_semantic_and_master_panel(self):
+        from pyrogram.enums import ChatType
+        import nexichat.core.chat_flow as chat_flow
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.modules.sentinel as sentinel
+
+        uid = 9753186420
+        gid = -100999888777
+
+        async def run():
+            cb._replies_cache.clear()
+            cb._cache_loaded = True
+            cb._last_group_turn.clear()
+            cb.chatai_db._data.clear()
+            ai._model_perf.clear()
+            chat_flow.chat_turn_coordinator._batches.clear()
+            chat_flow._group_fight_events.clear()
+            chat_flow._group_heated_until.clear()
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+
+            # 1. Item #1: Edited DM in-flight update + Forwarded post context + Video Note reply
+            dm_chat = MagicMock(id=uid, type=ChatType.PRIVATE)
+            orig_msg = MagicMock(id=501, chat=dm_chat, text="kal milt")
+            edit_msg = MagicMock(id=501, chat=dm_chat, text="kal shaam ko milte h")
+            chat_flow.chat_turn_coordinator._batches[(0, uid)] = {
+                "items": [(501, "kal milt", orig_msg)],
+                "seq": 1,
+                "started_at": 1.0,
+            }
+            updated = await chat_flow.deliver_edited_message_update(MagicMock(), edit_msg, "kal shaam ko milte h", bot_id=0)
+            self.assertTrue(updated)
+            self.assertEqual(chat_flow.chat_turn_coordinator._batches[(0, uid)]["items"][0][1], "kal shaam ko milte h")
+            chat_flow.chat_turn_coordinator._batches.clear()
+
+            fwd_msg = MagicMock(
+                reply_to_message=None,
+                forward_origin=None,
+                forward_from=None,
+                forward_from_chat=MagicMock(title="DankMemes"),
+                forward_sender_name=None,
+                forward_date=1700000000,
+            )
+            eph_ctx = chat_flow.extract_ephemeral_message_context(fwd_msg)
+            self.assertEqual(eph_ctx, "Forwarded post/message from DankMemes")
+            captured_fwd_prompt = {}
+            async def fake_fwd_groq(prompt, user_name="Friend", context_history=None, vivid_context=None, **kwargs):
+                captured_fwd_prompt["v"] = vivid_context or ""
+                return "haha ye meme mast tha"
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
+                 patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy"]), \
+                 patch.object(ai.config, "GEMINI_API_KEYS", []), \
+                 patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
+                 patch.object(ai, "query_groq_api", side_effect=fake_fwd_groq):
+                fwd_res = await ai.generate_conversational_response("haha sahi hai", "Rahul", user_id=uid, quoted_context=eph_ctx)
+                self.assertEqual(fwd_res, "haha ye meme mast tha")
+                self.assertIn("Forwarded post/message from DankMemes", captured_fwd_prompt["v"])
+                self.assertIn("shared meme/post", captured_fwd_prompt["v"])
+
+            self.assertIn(ai.get_video_note_reply(), ai.VIDEO_NOTE_REPLIES)
+
+            # 2. Item #2: Abusive Voice Note scold + Clean transcript + Voice-note-back delivery
+            voice_msg = MagicMock(id=601, chat=dm_chat, caption=None)
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                 patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"OggS1234")), \
+                 patch.object(ai, "transcribe_voice_via_groq", AsyncMock(return_value="bsdk pagal hai kya")):
+                abuse_out = await ai.generate_voice_note_reply(MagicMock(), voice_msg, "Rahul", user_id=uid)
+                self.assertIn(abuse_out, ai.ABUSE_REFUSALS)
+
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
+                 patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"OggS1234")), \
+                 patch.object(ai, "transcribe_voice_via_groq", AsyncMock(return_value="aaj chai pi kya")), \
+                 patch.object(ai, "generate_conversational_response", AsyncMock(return_value="haan abhi pi")) as mock_gen_conv:
+                ok_v = await ai.generate_voice_note_reply(MagicMock(), voice_msg, "Rahul", user_id=uid)
+                self.assertEqual(ok_v, "haan abhi pi")
+                self.assertEqual(mock_gen_conv.call_args[0][0], "aaj chai pi kya")
+                self.assertEqual(mock_gen_conv.call_args[1]["quoted_context"], "User sent a voice note")
+
+            with patch.object(ai, "maybe_send_explicit_voice_reply", AsyncMock(return_value=True)) as mock_voice_back:
+                delivered = await chat_flow.deliver_voice_turn_reply(MagicMock(), voice_msg, "haan abhi pi", user_id=uid, prob_override=1.0)
+                self.assertEqual(delivered, "haan abhi pi")
+                mock_voice_back.assert_awaited_once()
+                self.assertTrue(mock_voice_back.call_args[1]["force"])
+
+            # 3. Item #3: Photo Visual Memory persistence
+            pic_msg = MagicMock(id=602, chat=dm_chat, caption="")
+            with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                 patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"\xff\xd8\xff\xe0jpg")), \
+                 patch.object(ai, "react_to_image_via_gemini", AsyncMock(return_value="black hoodie me mast lag rahe ho")):
+                p_out = await ai.generate_photo_vision_reply(MagicMock(), pic_msg, "Rahul", user_id=uid)
+                self.assertEqual(p_out, "black hoodie me mast lag rahe ho")
+            dm_hist = await cb.get_dm_history(uid, limit=10)
+            self.assertTrue(any("black hoodie me mast lag rahe ho" in str(t.get("text", "")) for t in dm_hist))
+            v_mem = await cb.get_vivid_user_memory(uid)
+            self.assertTrue(v_mem and "black hoodie" in str(v_mem.get("last_summary", "")).lower())
+
+            # 4. Item #4: Owner Style Priority Learn + Offline Semantic Fallback
+            await cb.record_group_observation(gid, 111, "aaj mausam kaisa hai", user_name="UserA", abusive_check=ai.is_abusive)
+            await cb.record_group_observation(
+                gid, 5423666218, "bilkul mast hai", user_name="Amrit",
+                reply_to_user_id=111, reply_to_text="aaj mausam kaisa hai",
+                abusive_check=ai.is_abusive, is_owner_sender=True,
+            )
+            owner_hit = await cb.get_chat_reply("aaj mausam kaisa hai")
+            self.assertIsNotNone(owner_hit)
+            self.assertEqual(owner_hit.get("content"), "bilkul mast hai")
+
+            await cb.save_chat_reply("subah breakfast me kya khaya", "text", "poha khaya maine", source="ai")
+            sem_hit = await cb.get_semantic_chat_reply("aaj breakfast khaya kya")
+            self.assertIsNotNone(sem_hit)
+            self.assertEqual(sem_hit.get("content"), "poha khaya maine")
+
+            # 5. Item #5: /panel Master Control Dashboard
+            ai.record_model_latency("groq", "openai/gpt-oss-20b", 0.42)
+            chat_flow.record_group_fight_signal(0, gid, "shut up bakwas")
+            chat_flow.record_group_fight_signal(0, gid, "nikal pagal")
+            panel_txt = await sentinel.format_master_panel_text(MagicMock(), notice="All Systems Go")
+            self.assertIn("ᴍᴀsᴛᴇʀ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ", panel_txt)
+            self.assertIn("openai/gpt-oss-20b", panel_txt)
+            self.assertIn("0.42s", panel_txt)
+            self.assertIn("Heated Groups: `1`", panel_txt)
+            self.assertIn("TG Snapshot:", panel_txt)
+
+            await cb.clear_dm_history(uid)
+            await cb.clear_vivid_user_memory(uid)
+            ai._model_perf.clear()
+            chat_flow.chat_turn_coordinator._batches.clear()
+            chat_flow._group_fight_events.clear()
+            chat_flow._group_heated_until.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

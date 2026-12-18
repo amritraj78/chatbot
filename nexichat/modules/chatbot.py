@@ -60,8 +60,11 @@ from nexichat.core.tg_compat import (
 from nexichat.core.chat_flow import (
     TIMING_CONFIG,
     chat_turn_coordinator,
+    deliver_edited_message_update,
     deliver_sticker_reply,
     deliver_video_or_gif_turn,
+    deliver_voice_turn_reply,
+    extract_ephemeral_message_context,
     extract_quoted_context,
     mark_as_read,
     maybe_react_group_silent,
@@ -106,7 +109,8 @@ from nexichat.modules.helpers.ai import (
     get_photo_reply,
     generate_photo_vision_reply,
     get_video_reply,
-    get_animation_reply
+    get_animation_reply,
+    get_video_note_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -778,6 +782,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     client=client,
                     allow_learn=True,
                     abusive_check=is_abusive,
+                    is_owner_sender=(user_id == int(OWNER_ID)),
                 ),
                 name="passive_group_obs",
             )
@@ -848,7 +853,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 user_id=user_id,
                 chat_id=None if is_private else chat_id,
             )
-            await send_natural_chat_reply(client, message, v_reply, skip_read_wait=True)
+            await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
         return
@@ -884,8 +889,17 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # ========================================================
-    # 5. HANDLE ANIMATIONS / GIFS (15% mood sticker-only or natural text)
+    # 5. HANDLE ANIMATIONS / GIFS & VIDEO NOTES
     # ========================================================
+    if getattr(message, "video_note", None):
+        await chat_turn_coordinator.process_media_turn(
+            client,
+            message,
+            lambda: deliver_video_or_gif_turn(client, message, get_video_note_reply(), bot_id=bot_id, caption_hint="video note"),
+            bot_id=bot_id,
+        )
+        return
+
     if getattr(message, "animation", None):
         await chat_turn_coordinator.process_media_turn(
             client,
@@ -923,7 +937,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             return get_abuse_refusal()
 
         try:
-            quoted_ctx = extract_quoted_context(latest_msg)
+            quoted_ctx = extract_ephemeral_message_context(latest_msg)
             response_text = await generate_conversational_response(
                 merged_text,
                 cur_name,
@@ -947,3 +961,21 @@ async def auto_chatbot_listener(client: Client, message: Message):
         _build_reply,
         bot_id=bot_id,
     )
+
+
+async def auto_edited_chatbot_listener(client: Client, message: Message):
+    """Update pending DM draft when user edits a typo before reply generation starts."""
+    if not message.from_user or getattr(message.from_user, "is_bot", False):
+        return
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", 0) or 0
+    if me and message.from_user.id == bot_id:
+        return
+    await deliver_edited_message_update(client, message, get_msg_text(message), bot_id=bot_id)
+
+
+if hasattr(nexichat, "on_edited_message"):
+    auto_edited_chatbot_listener = nexichat.on_edited_message(
+        (filters.private | filters.group),
+        group=3,
+    )(auto_edited_chatbot_listener)
