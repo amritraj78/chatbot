@@ -2131,6 +2131,90 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_bucket_merge_clone_mids_and_noop_skip(self):
+        import json
+        from nexichat.database import chatbot as cb
+        from nexichat.database import telegram_db as tg_db
+
+        clone_bid = 8715984463
+        uid1 = 9019360711  # bucket 1
+        uid2 = 7527419911  # bucket 1 (same bucket!)
+        store = {}
+        edits = []
+
+        async def fake_send(cid, txt, **kw):
+            mid = 500 + len(store) + 1
+            msg = MagicMock(id=mid, text=txt, caption=None, document=None, empty=False)
+            store[mid] = msg
+            return msg
+
+        async def fake_edit(cid, mid, txt, **kw):
+            edits.append((mid, txt))
+            store[mid].text = txt
+            return store[mid]
+
+        async def fake_get(cid, message_ids=None, pinned=None, **kw):
+            if pinned:
+                return None
+            if isinstance(message_ids, list):
+                return [store[i] for i in message_ids if i in store]
+            return store.get(message_ids)
+
+        cli = MagicMock(is_connected=True)
+        cli.me = MagicMock(id=clone_bid, is_bot=False)
+        cli.send_message = AsyncMock(side_effect=fake_send)
+        cli.edit_message_text = AsyncMock(side_effect=fake_edit)
+        cli.pin_chat_message = AsyncMock()
+        cli.get_messages = AsyncMock(side_effect=fake_get)
+
+        async def run():
+            cb._user_vivid_memory.clear()
+            cb._dm_tg_refs.clear()
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = ("-100999", 0)
+            tg_db._LAST_BUCKET_STATE.clear()
+
+            # 1. User1 belongs to clone bot with (clone_bid, uid1) ref AND empty fields omitted cleanly
+            cb.seed_dm_telegram_ref(uid1, "-100999", [901, 902], bot_id=clone_bid)
+            prof1 = [{"user_id": uid1, "bot_id": clone_bid, "name": "Law", "topics": ["studies"], "interactions": 4}]
+            with patch("nexichat.nexichat", cli):
+                res1 = await tg_db.save_user_buckets_to_telegram(cli, prof1, cb._dm_tg_refs)
+                self.assertIn("1", res1)
+                b_mid = res1["1"]
+                raw_json = store[b_mid].text.split("```json\n")[1].split("\n```")[0]
+                parsed1 = json.loads(raw_json)
+                self.assertEqual(parsed1[str(uid1)]["mids"], [901, 902])
+                self.assertNotIn("gn", parsed1[str(uid1)])  # Clean! Empty lists omitted
+
+                # 2. Saving exact same bucket again skips no-op Telegram edit!
+                edits_before = len(edits)
+                await tg_db.save_user_buckets_to_telegram(cli, prof1, cb._dm_tg_refs)
+                self.assertEqual(len(edits), edits_before)
+
+                # 3. Saving User2 (also bucket 1) merges with User1 instead of erasing User1!
+                prof2 = [{"user_id": uid2, "name": "John", "topics": [], "interactions": 2}]
+                await tg_db.save_user_buckets_to_telegram(cli, prof2, {})
+                parsed2 = json.loads(store[b_mid].text.split("```json\n")[1].split("\n```")[0])
+                self.assertIn(str(uid1), parsed2)
+                self.assertIn(str(uid2), parsed2)
+                self.assertNotIn("mids", parsed2[str(uid2)])  # No empty "mids": [] clutter!
+
+                # 4. Clone bot recalls User1 + #DM_CHAT refs from Bucket even after RAM wipe
+                cb._user_vivid_memory.clear()
+                cb._dm_tg_refs.clear()
+                cb._BUCKET_FETCH_COOLDOWN.clear()
+                mem = await cb.get_vivid_user_memory(uid1, bot_id=clone_bid, client=cli)
+                self.assertEqual(mem.get("name"), "Law")
+                self.assertEqual(cb._dm_tg_refs[(clone_bid, uid1)]["msg_ids"], [901, 902])
+
+            cb._user_vivid_memory.clear()
+            cb._dm_tg_refs.clear()
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = (None, 0)
+            tg_db._LAST_BUCKET_STATE.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

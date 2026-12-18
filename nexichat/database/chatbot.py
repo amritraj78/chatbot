@@ -88,7 +88,7 @@ _group_culture_memory: Dict[Any, Dict[str, Any]] = {}
 _group_recent_msgs: Dict[Any, List[str]] = {}
 _conv_chains_cache: Dict[str, List[str]] = {}
 _HOT_RAM_CAP = 120
-_BUCKET_FETCH_COOLDOWN: Dict[int, float] = {}
+_BUCKET_FETCH_COOLDOWN: Dict[Any, float] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
@@ -2317,20 +2317,20 @@ async def get_vivid_user_memory(
             return doc
     except Exception:
         pass
-    if bot_id is None:
-        now = time.time()
-        uid_int = int(user_id)
-        if (now - _BUCKET_FETCH_COOLDOWN.get(uid_int, 0.0)) >= 60.0:
-            _BUCKET_FETCH_COOLDOWN[uid_int] = now
-            if len(_BUCKET_FETCH_COOLDOWN) > 1000:
-                _BUCKET_FETCH_COOLDOWN.clear()
-            try:
-                from nexichat.database.telegram_db import fetch_user_from_bucket_telegram
-                recalled_mem = await fetch_user_from_bucket_telegram(uid_int, client=client)
-                if recalled_mem:
-                    return recalled_mem
-            except Exception:
-                pass
+    now = time.time()
+    uid_int = int(user_id)
+    cd_key = _scoped_key(uid_int, bot_id)
+    if (now - _BUCKET_FETCH_COOLDOWN.get(cd_key, 0.0)) >= 60.0:
+        _BUCKET_FETCH_COOLDOWN[cd_key] = now
+        if len(_BUCKET_FETCH_COOLDOWN) > 1000:
+            _BUCKET_FETCH_COOLDOWN.clear()
+        try:
+            from nexichat.database.telegram_db import fetch_user_from_bucket_telegram
+            recalled_mem = await fetch_user_from_bucket_telegram(uid_int, client=client, bot_id=bot_id)
+            if recalled_mem:
+                return recalled_mem
+        except Exception:
+            pass
     return {}
 
 
@@ -2772,6 +2772,7 @@ async def offload_ram_to_telegram(
     captured_profiles: List[Dict[str, Any]] = [
         {
             "user_id": v.get("user_id"),
+            "bot_id": ckey[0] if isinstance(ckey, tuple) else None,
             "name": v.get("name"),
             "topics": v.get("topics", []),
             "facts": v.get("facts", []),
@@ -2782,7 +2783,7 @@ async def offload_ram_to_telegram(
             "interactions": v.get("interactions", 1),
             "last_seen": v.get("last_seen", 0),
         }
-        for v in list(_user_vivid_memory.values())[:600]
+        for ckey, v in list(_user_vivid_memory.items())[:600]
         if v.get("user_id")
     ]
 

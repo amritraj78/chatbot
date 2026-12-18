@@ -771,6 +771,81 @@ async def save_topic_shards_to_telegram(
     return {k: v["msg_id"] for k, v in updated_refs.items()}
 
 
+_LAST_BUCKET_STATE: Dict[str, Tuple[int, str]] = {}
+
+
+def _resolve_user_dm_ref(
+    uid_int: int,
+    bot_id: Optional[Any],
+    user_refs_map: Dict[Any, Dict[str, Any]],
+    idx_users: Dict[str, Any],
+) -> Tuple[List[int], str]:
+    """Collect #DM_CHAT msg_ids & peer across main bot and cloned/ID bot tuple keys."""
+    mids: List[int] = []
+    peer_out = ""
+
+    def _collect(entry: Any) -> None:
+        nonlocal peer_out
+        if not isinstance(entry, dict):
+            return
+        for mid in (entry.get("msg_ids") or []):
+            if isinstance(mid, int) and mid > 0 and mid not in mids:
+                mids.append(mid)
+        p = str(entry.get("chat_target") or entry.get("peer") or "").strip()
+        if p and not peer_out:
+            peer_out = p
+
+    if bot_id is not None:
+        _collect(user_refs_map.get((bot_id, uid_int)))
+    _collect(user_refs_map.get(uid_int))
+    _collect(user_refs_map.get(str(uid_int)))
+    for k, v in user_refs_map.items():
+        if isinstance(k, tuple) and len(k) == 2 and k[1] == uid_int:
+            _collect(v)
+    _collect(idx_users.get(str(uid_int)))
+    return (mids[-4:], peer_out if mids else "")
+
+
+async def _read_bucket_map_from_msg(
+    msg: Any,
+    *,
+    client: Optional[Client] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decode inline JSON or gzipped .json.gz document payload from one #USER_BUCKET message."""
+    if not msg:
+        return None
+    raw_txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    match = re.search(r"\{[\s\S]*\}", raw_txt)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    if getattr(msg, "document", None):
+        from nexichat import nexichat as main_app
+        for cli in (client, main_app):
+            if cli and hasattr(cli, "download_media"):
+                try:
+                    dl = cli.download_media(msg, in_memory=True)
+                    if inspect.isawaitable(dl):
+                        dl = await dl
+                    raw_b = dl.getvalue() if isinstance(dl, io.BytesIO) else (bytes(dl) if isinstance(dl, (bytes, bytearray)) else None)
+                    if raw_b:
+                        try:
+                            txt_js = gzip.decompress(raw_b).decode("utf-8")
+                        except Exception:
+                            txt_js = raw_b.decode("utf-8")
+                        parsed = json.loads(txt_js)
+                        if isinstance(parsed, dict):
+                            return parsed
+                except Exception:
+                    continue
+    return None
+
+
 async def save_user_buckets_to_telegram(
     client: Optional[Client],
     profiles_list: List[Dict[str, Any]],
@@ -778,8 +853,7 @@ async def save_user_buckets_to_telegram(
 ) -> Dict[str, int]:
     """
     Persist cold user profiles & #DM_CHAT pointers across 10 hash buckets (user_id % 10)
-    in Telegram DB so bots can scale to 10,000+ returning users without hitting #MASTER_INDEX 4KB limits
-    or exhausting Koyeb 512MB RAM / MongoDB storage.
+    safely merging with existing Telegram bucket contents so offloaded users & clone IDs never vanish.
     """
     if not profiles_list and not user_refs_map:
         return {}
@@ -789,6 +863,7 @@ async def save_user_buckets_to_telegram(
         except Exception:
             pass
 
+    idx_users = dict(_MASTER_INDEX_CACHE.get("users") or {})
     buckets_payload: Dict[str, Dict[str, Any]] = {}
     for prof in profiles_list:
         uid = prof.get("user_id")
@@ -800,33 +875,54 @@ async def save_user_buckets_to_telegram(
             continue
         b_key = str(uid_int % 10)
         b_map = buckets_payload.setdefault(b_key, {})
-        ref_info = user_refs_map.get(uid_int) or user_refs_map.get(str(uid_int)) or {}
-        mids = [int(x) for x in (ref_info.get("msg_ids") or []) if isinstance(x, int) and x > 0][-4:]
-        b_map[str(uid_int)] = {
+        mids, peer_str = _resolve_user_dm_ref(uid_int, prof.get("bot_id"), user_refs_map, idx_users)
+        rec: Dict[str, Any] = {
             "n": str(prof.get("name") or "Friend")[:24],
-            "t": list(prof.get("topics") or [])[:5],
-            "f": list(prof.get("facts") or [])[:4],
-            "gn": list(prof.get("group_notes") or [])[:3],
-            "d": str(prof.get("diary_card") or "")[:140],
-            "st": prof.get("relationship_stage") or "new",
-            "e": int(prof.get("engagement_score", 0)),
             "i": int(prof.get("interactions", 1)),
-            "mids": mids,
-            "peer": str(ref_info.get("chat_target") or "") if mids else "",
         }
+        if prof.get("topics"):
+            rec["t"] = list(prof["topics"])[:5]
+        if prof.get("facts"):
+            rec["f"] = list(prof["facts"])[:4]
+        if prof.get("group_notes"):
+            rec["gn"] = list(prof["group_notes"])[:3]
+        if prof.get("diary_card"):
+            rec["d"] = str(prof["diary_card"])[:140]
+        if prof.get("relationship_stage") and prof["relationship_stage"] != "new":
+            rec["st"] = prof["relationship_stage"]
+        if int(prof.get("engagement_score", 0)) != 0:
+            rec["e"] = int(prof["engagement_score"])
+        if mids:
+            rec["mids"] = mids
+            if peer_str:
+                rec["peer"] = peer_str
+        b_map[str(uid_int)] = rec
 
     for k, ref_info in list(user_refs_map.items()):
-        if isinstance(k, tuple) or not isinstance(k, int):
+        if isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], int):
+            uid_int = k[1]
+        elif isinstance(k, int):
+            uid_int = k
+        else:
             continue
-        b_key = str(k % 10)
+        b_key = str(uid_int % 10)
         b_map = buckets_payload.setdefault(b_key, {})
-        uid_s = str(k)
-        if uid_s not in b_map and (ref_info or {}).get("msg_ids"):
-            mids = [int(x) for x in (ref_info.get("msg_ids") or []) if isinstance(x, int) and x > 0][-4:]
-            b_map[uid_s] = {"n": "Friend", "mids": mids, "peer": str(ref_info.get("chat_target") or "")}
+        uid_s = str(uid_int)
+        mids, peer_str = _resolve_user_dm_ref(uid_int, k[0] if isinstance(k, tuple) else None, user_refs_map, idx_users)
+        if uid_s in b_map:
+            if mids and not b_map[uid_s].get("mids"):
+                b_map[uid_s]["mids"] = mids
+                if peer_str:
+                    b_map[uid_s]["peer"] = peer_str
+        elif mids:
+            entry: Dict[str, Any] = {"n": "Friend", "mids": mids}
+            if peer_str:
+                entry["peer"] = peer_str
+            b_map[uid_s] = entry
 
     existing_buckets = dict(_MASTER_INDEX_CACHE.get("buckets") or {})
-    updated_refs: Dict[str, Dict[str, Any]] = {}
+    changed_refs: Dict[str, Dict[str, Any]] = {}
+    returned_mids: Dict[str, int] = {}
     targets = get_db_chats()
     default_peer = normalize_peer(targets[0]) if targets else None
     from nexichat import nexichat as main_app
@@ -840,12 +936,38 @@ async def save_user_buckets_to_telegram(
         if not target_peer:
             continue
 
-        body_json = json.dumps(users_dict, ensure_ascii=False, separators=(",", ":"))
+        # Safely merge with any existing entries already stored in Telegram #USER_BUCKET_{b_key}
+        merged_users: Dict[str, Any] = {}
+        if existing_mid > 0:
+            try:
+                old_msgs = await fetch_telegram_messages_by_ids(target_peer, [existing_mid], client=client)
+                if old_msgs:
+                    old_map = await _read_bucket_map_from_msg(old_msgs[0], client=client)
+                    if isinstance(old_map, dict):
+                        merged_users.update(old_map)
+            except Exception:
+                pass
+        for uid_s, new_rec in users_dict.items():
+            old_rec = merged_users.get(uid_s)
+            if isinstance(old_rec, dict):
+                merged_rec = dict(old_rec)
+                for fk, fv in new_rec.items():
+                    if fv:
+                        merged_rec[fk] = fv
+                merged_users[uid_s] = merged_rec
+            else:
+                merged_users[uid_s] = new_rec
+
+        body_json = json.dumps(merged_users, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        if existing_mid > 0 and _LAST_BUCKET_STATE.get(b_key) == (existing_mid, body_json):
+            returned_mids[b_key] = existing_mid
+            continue
+
         ref = None
         if len(body_json) <= 3200:
             bucket_text = (
                 f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
-                f"👥 `users={len(users_dict)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+                f"👥 `users={len(merged_users)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
                 f"```json\n{body_json}\n```"
             )
             ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
@@ -853,7 +975,7 @@ async def save_user_buckets_to_telegram(
             gz_bytes = gzip.compress(body_json.encode("utf-8"))
             caption = (
                 f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
-                f"📦 Compressed User Index (`users={len(users_dict)}`)"
+                f"📦 Compressed User Index (`users={len(merged_users)}`)"
             )
             for cli in (main_app, client):
                 if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
@@ -869,19 +991,23 @@ async def save_user_buckets_to_telegram(
                         continue
 
         if ref and ref[1] > 0:
-            updated_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(users_dict)}
+            _LAST_BUCKET_STATE[b_key] = (ref[1], body_json)
+            changed_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(merged_users)}
+            returned_mids[b_key] = ref[1]
 
-    if updated_refs:
+    if changed_refs:
         try:
-            await upsert_master_index(client, bucket_refs=updated_refs)
+            await upsert_master_index(client, bucket_refs=changed_refs)
         except Exception:
             pass
-    return {k: v["msg_id"] for k, v in updated_refs.items()}
+    return returned_mids
 
 
 async def fetch_user_from_bucket_telegram(
     user_id: int,
     client: Optional[Client] = None,
+    *,
+    bot_id: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Cold recall by hash bucket (`user_id % 10`): retrieves a forgotten user's profile & #DM_CHAT msg_ids
@@ -907,38 +1033,7 @@ async def fetch_user_from_bucket_telegram(
     msgs = await fetch_telegram_messages_by_ids(peer, [int(b_ref["msg_id"])], client=client)
     if not msgs:
         return None
-    msg = msgs[0]
-    raw_txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
-
-    bucket_map: Optional[Dict[str, Any]] = None
-    match = re.search(r"\{[\s\S]*\}", raw_txt)
-    if match:
-        try:
-            bucket_map = json.loads(match.group(0))
-        except Exception:
-            bucket_map = None
-
-    if bucket_map is None and getattr(msg, "document", None):
-        from nexichat import nexichat as main_app
-        for cli in (client, main_app):
-            if cli and hasattr(cli, "download_media"):
-                try:
-                    dl = cli.download_media(msg, in_memory=True)
-                    if inspect.isawaitable(dl):
-                        dl = await dl
-                    raw_b = dl.getvalue() if isinstance(dl, io.BytesIO) else (bytes(dl) if isinstance(dl, (bytes, bytearray)) else None)
-                    if raw_b:
-                        try:
-                            txt_js = gzip.decompress(raw_b).decode("utf-8")
-                        except Exception:
-                            txt_js = raw_b.decode("utf-8")
-                        parsed = json.loads(txt_js)
-                        if isinstance(parsed, dict):
-                            bucket_map = parsed
-                            break
-                except Exception:
-                    continue
-
+    bucket_map = await _read_bucket_map_from_msg(msgs[0], client=client)
     if not isinstance(bucket_map, dict):
         return None
 
@@ -946,11 +1041,11 @@ async def fetch_user_from_bucket_telegram(
     if not isinstance(u_rec, dict):
         return None
 
-    from nexichat.database.chatbot import seed_dm_telegram_ref, _user_vivid_memory
+    from nexichat.database.chatbot import seed_dm_telegram_ref, _user_vivid_memory, _scoped_key
     u_peer = u_rec.get("peer") or str(peer)
     mids = [int(x) for x in (u_rec.get("mids") or []) if isinstance(x, int) and x > 0]
     if mids and u_peer:
-        seed_dm_telegram_ref(int(user_id), u_peer, mids)
+        seed_dm_telegram_ref(int(user_id), u_peer, mids, bot_id=bot_id)
 
     mem_obj = {
         "user_id": int(user_id),
@@ -971,7 +1066,7 @@ async def fetch_user_from_bucket_telegram(
         "last_summary": "",
         "dialogue": [],
     }
-    _user_vivid_memory[int(user_id)] = mem_obj
+    _user_vivid_memory[_scoped_key(int(user_id), bot_id)] = mem_obj
     return mem_obj
 
 
