@@ -30,25 +30,92 @@ logger = logging.getLogger(__name__)
 
 # Tunable natural human timing profile (seconds). Tests may adjust values locally.
 TIMING_CONFIG: Dict[str, float] = {
-    "debounce_quiet_s": 1.8,
-    "debounce_max_wait_s": 3.4,
-    "read_delay_min": 1.5,
-    "read_delay_max": 2.8,
-    "post_read_min": 0.9,
-    "post_read_max": 1.6,
-    "typing_min": 4.2,
-    "typing_max": 10.5,
-    "typing_char_rate": 0.17,
-    "typing_pause_s": 1.1,
-    "bubble_gap_min": 1.1,
-    "bubble_gap_max": 1.9,
+    "debounce_quiet_s": 2.4,
+    "debounce_max_wait_s": 5.0,
+    "read_delay_min": 2.5,
+    "read_delay_max": 4.5,
+    "idle_read_delay_min": 4.5,
+    "idle_read_delay_max": 8.5,
+    "post_read_min": 2.0,
+    "post_read_max": 4.0,
+    "typing_min": 5.5,
+    "typing_max": 15.0,
+    "typing_char_rate": 0.22,
+    "typing_pause_s": 1.3,
+    "bubble_gap_min": 1.3,
+    "bubble_gap_max": 2.4,
+    "group_extra_delay_s": 3.0,
+    "dm_focus_window_s": 75.0,
+    "global_cross_chat_gap_s": 4.5,
+    "group_spontaneous_prob": 0.18,
+    "group_cooldown_s": 60.0,
     "dead_ack_react_prob": 0.45,
     "typo_edit_prob": 0.05,
     "typo_edit_delay_s": 1.2,
     "spontaneous_sticker_prob": 0.12,
+    "sticker_only_media_prob": 0.15,
     "enable_schedule_rhythm": 1.0,
     "selective_dm_quote": 1.0,
 }
+
+_active_dm_until: Dict[Any, float] = {}
+_last_chat_activity: Dict[Tuple[Any, Any], float] = {}
+_last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
+_global_send_locks: Dict[Any, asyncio.Lock] = {}
+_last_global_send_ts: Dict[Any, float] = {}
+
+
+def mark_dm_active(bot_id: Any = 0, window_s: Optional[float] = None) -> None:
+    """Record active Private DM focus so the bot pauses jumping into group chats."""
+    win = float(window_s if window_s is not None else TIMING_CONFIG.get("dm_focus_window_s", 75.0))
+    if win <= 0:
+        return
+    bscope = bot_id or 0
+    _active_dm_until[bscope] = time.monotonic() + win
+
+
+def is_dm_busy(bot_id: Any = 0) -> bool:
+    """Return True while this bot is actively engaged in a Private DM conversation."""
+    if float(TIMING_CONFIG.get("dm_focus_window_s", 75.0)) <= 0:
+        return False
+    bscope = bot_id or 0
+    return time.monotonic() < _active_dm_until.get(bscope, 0.0)
+
+
+def should_reply_in_group(
+    bot_id: Any,
+    chat_id: int,
+    text: str = "",
+    *,
+    is_reply_to_bot: bool = False,
+    is_mentioned: bool = False,
+    bot_name: str = "anshika",
+) -> bool:
+    """
+    Decide if Anshika should reply to a group message:
+    - If busy talking in a Private DM (Single-Human Focus), NEVER jump into groups.
+    - If DM is idle and message quotes Anshika, @mentions her, or calls her name, reply.
+    - Otherwise only chime in occasionally (~18%) respecting per-group 60s cooldown.
+    """
+    bscope = bot_id or 0
+    if is_dm_busy(bscope):
+        return False
+    low = (text or "").strip().lower()
+    name_token = (bot_name or "anshika").strip().lower().split()[0] if (bot_name or "").strip() else "anshika"
+    called_by_name = bool(len(name_token) >= 3 and re.search(rf"\b{re.escape(name_token)}\b", low))
+    now = time.monotonic()
+    gkey = (bscope, chat_id)
+    if is_reply_to_bot or is_mentioned or called_by_name:
+        _last_group_reply_ts[gkey] = now
+        return True
+    cooldown = float(TIMING_CONFIG.get("group_cooldown_s", 60.0))
+    if (now - _last_group_reply_ts.get(gkey, 0.0)) < cooldown:
+        return False
+    prob = float(TIMING_CONFIG.get("group_spontaneous_prob", 0.18))
+    if prob > 0.0 and random.random() <= prob:
+        _last_group_reply_ts[gkey] = now
+        return True
+    return False
 
 
 def get_human_timing_multiplier() -> float:
@@ -56,7 +123,7 @@ def get_human_timing_multiplier() -> float:
     if not TIMING_CONFIG.get("enable_schedule_rhythm", 1.0):
         return 1.0
     # Preserve fast deterministic execution whenever tests override typing_min below 0.5s
-    if float(TIMING_CONFIG.get("typing_min", 4.2)) < 0.5:
+    if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5:
         return 1.0
     ist_hour = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
     if 2 <= ist_hour < 5:
@@ -353,6 +420,62 @@ async def maybe_send_spontaneous_sticker(
         return False
 
 
+async def maybe_send_sticker_only(
+    client: Any,
+    message: Any,
+    text_hint: str = "",
+    *,
+    bot_id: Any = 0,
+) -> bool:
+    """
+    On incoming stickers/GIFs/videos (~15% chance), reply purely with a learned mood sticker
+    instead of forced text, just like a real girl texting back quickly with an expression.
+    """
+    if not client or not message:
+        return False
+    prob = float(TIMING_CONFIG.get("sticker_only_media_prob", 0.15))
+    if prob <= 0.0 or random.random() > prob:
+        return False
+    try:
+        from nexichat.database.chatbot import (
+            detect_sticker_mood,
+            _stickers_cache,
+            _bot_stickers_cache,
+            _sticker_mood_map,
+        )
+        mood = detect_sticker_mood(text_hint) if text_hint else "laugh"
+        scope_bid = bot_id if bot_id else None
+        pool = _bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache
+        if not pool:
+            return False
+        mood_hits = [s for s in pool if _sticker_mood_map.get(s) == mood]
+        picked = random.choice(mood_hits or pool)
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if chat_id and hasattr(client, "send_chat_action"):
+            try:
+                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
+            except Exception:
+                pass
+        await asyncio.sleep(0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(1.5, 3.0))
+        return await deliver_sticker_reply(client, message, picked)
+    except Exception:
+        return False
+
+
+async def deliver_video_or_gif_turn(
+    client: Any,
+    message: Any,
+    fallback_text: str,
+    *,
+    bot_id: Any = 0,
+    caption_hint: str = "",
+) -> None:
+    """Reply to an incoming video/GIF with a 15% mood sticker-only reaction, else natural text."""
+    if await maybe_send_sticker_only(client, message, caption_hint, bot_id=bot_id):
+        return
+    await send_natural_chat_reply(client, message, fallback_text)
+
+
 async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str) -> bool:
     """Send sticker without quoting in Private DM, and quoted in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
@@ -498,14 +621,33 @@ class ChatTurnCoordinator:
                 latest_msg = message
                 merged_text = clean_text
 
-            # 1. Human reading notice pause before opening the chat (scaled gently by school/night rhythm)
+            # 1. Active vs Idle reading notice pause + chill group delay
             mult = get_human_timing_multiplier()
-            await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]) * mult)
+            now_mono = time.monotonic()
+            last_act = _last_chat_activity.get(key, 0.0)
+            is_idle_chat = last_act <= 0.0 or (now_mono - last_act) > 60.0
+            is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+            if is_idle_chat and not is_fast_test:
+                r_min = TIMING_CONFIG.get("idle_read_delay_min", 4.5)
+                r_max = TIMING_CONFIG.get("idle_read_delay_max", 8.5)
+            else:
+                r_min = TIMING_CONFIG["read_delay_min"]
+                r_max = TIMING_CONFIG["read_delay_max"]
+            notice_delay = random.uniform(r_min, r_max) * mult
+            if not private_dm and not is_fast_test:
+                notice_delay += float(TIMING_CONFIG.get("group_extra_delay_s", 3.0))
+            await asyncio.sleep(notice_delay)
+
+            # Record active DM focus immediately once Anshika starts handling a Private DM
+            bscope = bot_id or 0
+            if private_dm:
+                mark_dm_active(bscope)
 
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
             await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
             if private_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
+                _last_chat_activity[key] = time.monotonic()
                 return None
             await maybe_react_dm(client, latest_msg, merged_text)
 
@@ -521,18 +663,35 @@ class ChatTurnCoordinator:
             try:
                 from nexichat.modules.helpers.ai import maybe_send_explicit_voice_reply
                 if await maybe_send_explicit_voice_reply(client, latest_msg, merged_text, reply_text, is_private=private_dm):
+                    _last_chat_activity[key] = time.monotonic()
+                    if private_dm:
+                        mark_dm_active(bscope)
                     return reply_text
             except Exception:
                 pass
 
-            # 6. Realistic typing duration + delivery + rare spontaneous mood sticker
-            await send_natural_chat_reply(
-                client,
-                latest_msg,
-                reply_text,
-                skip_read_wait=True,
-                selective_quote_id=selective_qid,
-            )
+            # 6. Global Cross-Chat Pacing Gap per bot_id + realistic typing + spontaneous mood sticker
+            glock = _global_send_locks.get(bscope)
+            if glock is None:
+                glock = asyncio.Lock()
+                _global_send_locks[bscope] = glock
+            async with glock:
+                gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
+                if gap_s > 0.0:
+                    elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
+                    if elapsed < gap_s:
+                        await asyncio.sleep(gap_s - elapsed)
+                await send_natural_chat_reply(
+                    client,
+                    latest_msg,
+                    reply_text,
+                    skip_read_wait=True,
+                    selective_quote_id=selective_qid,
+                )
+                _last_global_send_ts[bscope] = time.monotonic()
+                _last_chat_activity[key] = _last_global_send_ts[bscope]
+                if private_dm:
+                    mark_dm_active(bscope)
             await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
             return reply_text
 

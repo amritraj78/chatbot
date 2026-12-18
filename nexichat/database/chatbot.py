@@ -26,6 +26,7 @@ import re
 import gc
 import time
 import json
+import difflib
 import urllib.request
 import random
 import asyncio
@@ -33,6 +34,12 @@ import logging
 from typing import Optional, Dict, Any, List, Union
 from nexichat import db
 from nexichat.core.tg_compat import track_task, safe_send_message
+from nexichat.database.cold_store import (
+    consonant_skeleton,
+    record_quarantine_reply,
+    upsert_cold_reply,
+    upsert_cold_qa,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +85,9 @@ _dm_tg_refs: Dict[Any, Dict[str, Any]] = {}
 _group_user_last_write: Dict[Any, float] = {}
 _last_group_turn: Dict[Any, Dict[str, Any]] = {}
 _group_culture_memory: Dict[Any, Dict[str, Any]] = {}
+_group_recent_msgs: Dict[Any, List[str]] = {}
 _conv_chains_cache: Dict[str, List[str]] = {}
+_HOT_RAM_CAP = 120
 _BUCKET_FETCH_COOLDOWN: Dict[int, float] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
@@ -651,6 +660,7 @@ async def save_chat_reply(
         return
 
     prio = _SOURCE_PRIORITY[src_key]
+    word_skel = consonant_skeleton(word_norm)
 
     same_word_variants = [r for r in _replies_cache if r.get("word") == word_clean]
     if len(same_word_variants) >= 3 and all(r.get("content") != content_clean for r in same_word_variants):
@@ -665,6 +675,7 @@ async def save_chat_reply(
     doc = {
         "word": word_clean,
         "word_norm": word_norm,
+        "word_skel": word_skel,
         "type": reply_type,
         "content": content_clean,
         "source": src_key,
@@ -677,8 +688,22 @@ async def save_chat_reply(
         if not existing:
             await chatai_db.insert_one(doc)
             _replies_cache.append(doc)
-            if len(_replies_cache) > 2500:
-                _replies_cache.pop(0)
+            # Reactive Micro-RAM LRU: keep ~120 hot entries in RAM and spill older entries straight to SQLite cold store
+            while len(_replies_cache) > _HOT_RAM_CAP:
+                evicted = _replies_cache.pop(0)
+                if evicted and evicted.get("word") and evicted.get("content"):
+                    try:
+                        upsert_cold_reply(
+                            evicted["word"],
+                            evicted.get("word_norm") or evicted["word"],
+                            evicted["content"],
+                            source=evicted.get("source", "group"),
+                            priority=int(evicted.get("priority", 1)),
+                            score=int(evicted.get("score", 0)),
+                            word_skel=evicted.get("word_skel"),
+                        )
+                    except Exception:
+                        pass
         elif prio > int(existing.get("priority", 1)):
             await chatai_db.update_one(
                 {"word": word_clean, "content": content_clean},
@@ -689,6 +714,7 @@ async def save_chat_reply(
                     item["priority"] = prio
                     item["source"] = src_key
                     item["word_norm"] = word_norm
+                    item["word_skel"] = word_skel
     except Exception:
         pass
 
@@ -811,6 +837,7 @@ async def get_chat_reply(
     word_clean = target_text.strip().lower()
     word_punct = re.sub(r"[^\w\s]", "", word_clean).strip()
     word_norm = normalize_hinglish(word_clean)
+    word_skel = consonant_skeleton(word_norm or word_clean)
     exclude_set = {
         re.sub(r"[^\w\s]", "", str(x).strip().lower())
         for x in (exclude_replies or []) if x
@@ -863,7 +890,28 @@ async def get_chat_reply(
         if best_candidates:
             return _pick_highest_priority_unseen(best_candidates, exclude_set)
 
-    # Direct MongoDB chatai collection fallback (covers records outside 2500 RAM cap)
+    # Consonant-skeleton + difflib typo fallback in RAM (catches extreme typos like 'kkrhh aj', 'khaana khya')
+    if len(word_skel.replace(" ", "")) >= 4:
+        skel_exact: List[Dict[str, Any]] = []
+        skel_fuzzy: List[Dict[str, Any]] = []
+        q_wcount = len(word_skel.split())
+        for r in _replies_cache:
+            if not _is_valid_cached_reply(r):
+                continue
+            cand_skel = r.get("word_skel") or consonant_skeleton(r.get("word_norm") or r.get("word", ""))
+            if not cand_skel or len(cand_skel.replace(" ", "")) < 4:
+                continue
+            if cand_skel == word_skel:
+                skel_exact.append(r)
+            elif len(word_skel.replace(" ", "")) >= 5 and abs(q_wcount - len(cand_skel.split())) <= 1:
+                if difflib.SequenceMatcher(None, word_skel, cand_skel).ratio() >= 0.84:
+                    skel_fuzzy.append(r)
+        if skel_exact:
+            return _pick_highest_priority_unseen(skel_exact, exclude_set)
+        if skel_fuzzy:
+            return _pick_highest_priority_unseen(skel_fuzzy, exclude_set)
+
+    # Direct MongoDB chatai collection fallback (covers records outside hot RAM cap)
     try:
         for query_filt in (
             {"word": word_clean},
@@ -887,6 +935,7 @@ async def get_chat_reply(
             word_norm,
             exclude_set=exclude_set,
             candidates_list=alias_variants,
+            word_skel=word_skel,
         )
         if cold_hit and _is_valid_cached_reply(cold_hit):
             return cold_hit
@@ -936,16 +985,20 @@ async def save_qa_pair(
     ans_clean = answer.strip()
     old_prio = _qa_priority.get(q_key, 0)
     if prio >= old_prio or q_key not in _qa_cache:
+        _qa_cache.pop(q_key, None)
         _qa_cache[q_key] = ans_clean
         _qa_priority[q_key] = max(prio, old_prio)
 
-    if len(_qa_cache) > 2500:
+    # Reactive Micro-RAM LRU: spill oldest Q&A out to disk SQLite cold store cleanly
+    while len(_qa_cache) > _HOT_RAM_CAP:
         try:
             oldest_k = next(iter(_qa_cache))
-            _qa_cache.pop(oldest_k, None)
-            _qa_priority.pop(oldest_k, None)
+            oldest_a = _qa_cache.pop(oldest_k, "")
+            oldest_p = int(_qa_priority.pop(oldest_k, 1))
+            if oldest_k and oldest_a:
+                upsert_cold_qa(re.sub(r"[^\w\s]", "", oldest_k.lower()) or oldest_k, oldest_k, oldest_a, priority=oldest_p)
         except Exception:
-            pass
+            break
 
     try:
         await qa_cache_db.update_one(
@@ -2371,8 +2424,42 @@ def get_chain_followup(
     return None
 
 
+def record_recent_group_message(
+    chat_id: int,
+    sender_name: str,
+    text: str,
+    *,
+    bot_id: Any = 0,
+) -> None:
+    """Keep rolling window of last 8 messages in a group chat for multi-speaker awareness."""
+    if not chat_id or not text:
+        return
+    clean_t = re.sub(r"\s+", " ", text).strip()[:110]
+    if not clean_t:
+        return
+    who = (sender_name or "User").strip()[:18]
+    gkey = (bot_id or 0, chat_id)
+    if len(_group_recent_msgs) > 150 and gkey not in _group_recent_msgs:
+        try:
+            _group_recent_msgs.pop(next(iter(_group_recent_msgs)), None)
+        except Exception:
+            pass
+    buf = _group_recent_msgs.setdefault(gkey, [])
+    buf.append(f"{who}: {clean_t}")
+    if len(buf) > 8:
+        del buf[:-8]
+
+
+def get_recent_group_context(chat_id: int, *, bot_id: Any = 0, limit: int = 8) -> str:
+    """Format rolling last 8 group messages for prompt context."""
+    buf = _group_recent_msgs.get((bot_id or 0, chat_id)) or []
+    if not buf:
+        return ""
+    return "[Recent Group Chat:\n" + "\n".join(buf[-limit:]) + "]"
+
+
 def format_group_culture_context(chat_id: int, *, bot_id: Any = 0) -> str:
-    """Return compact Group Social Graph / Culture context string for group conversations."""
+    """Return compact Group Social Graph / Culture context string (including close friend pairs)."""
     gc_entry = _group_culture_memory.get((bot_id or 0, chat_id))
     if not gc_entry:
         return ""
@@ -2386,6 +2473,18 @@ def format_group_culture_context(chat_id: int, *, bot_id: Any = 0) -> str:
     phrases = [p for p in (gc_entry.get("phrases") or []) if p]
     if phrases:
         parts.append(f"Inside vibes: {' / '.join(phrases[-2:])}")
+    pairs_map = gc_entry.get("pairs") or {}
+    close_pairs = [
+        pk.replace("<->", " <-> ")
+        for pk, pv in sorted(
+            pairs_map.items(),
+            key=lambda kv: int((kv[1] or {}).get("c", 0)) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )
+        if isinstance(pv, dict) and int(pv.get("c", 0)) >= 2
+    ][:2]
+    if close_pairs:
+        parts.append(f"Group Friends: {', '.join(close_pairs)}")
     if not parts:
         return ""
     return f"[Group Culture Card: {'; '.join(parts)}]"
@@ -2435,6 +2534,7 @@ async def record_group_observation(
     username: str = "",
     bot_id: Any = 0,
     reply_to_user_id: Optional[int] = None,
+    reply_to_user_name: str = "",
     reply_to_is_bot: bool = False,
     reply_to_text: str = "",
     client: Optional[Any] = None,
@@ -2443,9 +2543,9 @@ async def record_group_observation(
 ) -> None:
     """
     Learn from ALL group chats cleanly:
-    1. Builds Group Social Graph / Culture Cards (active speakers, topics, inside phrases).
+    1. Builds Group Social Graph / Culture Cards (active speakers, topics, inside phrases, friend pairs).
     2. Builds cross-chat vivid user profile + group_notes for every speaker.
-    3. Learns girl-appropriate chat pairs AND 3-step conversation chains cleanly.
+    3. Learns girl-appropriate chat pairs with 2-Step Quarantine for short/borderline replies (<4 words).
     """
     if not chat_id or not user_id or not text:
         return
@@ -2456,7 +2556,11 @@ async def record_group_observation(
     gkey = (bot_id or 0, chat_id)
     now = time.time()
 
-    # Track Group Culture Card
+    # Track rolling last 8 group messages for multi-speaker awareness
+    if user_name:
+        record_recent_group_message(chat_id, user_name, clean_t, bot_id=bot_id)
+
+    # Track Group Culture Card + Social Friend Graph
     if allow_learn and not (abusive_check and abusive_check(clean_t)):
         if len(_group_culture_memory) > 150 and gkey not in _group_culture_memory:
             try:
@@ -2465,14 +2569,31 @@ async def record_group_observation(
                 pass
         gc_doc = _group_culture_memory.setdefault(
             gkey,
-            {"speakers": [], "topics": [], "phrases": [], "ts": now},
+            {"speakers": [], "topics": [], "phrases": [], "pairs": {}, "uid_names": {}, "obs_count": 0, "ts": now},
         )
         gc_doc["ts"] = now
+        gc_doc["obs_count"] = int(gc_doc.get("obs_count", 0)) + 1
+        uid_names = gc_doc.setdefault("uid_names", {})
         if user_name and user_name.lower() != "friend":
             sp = gc_doc["speakers"]
             if user_name[:22] not in sp:
                 sp.append(user_name[:22])
             gc_doc["speakers"] = sp[-8:]
+            uid_names[str(user_id)] = user_name[:22]
+            if len(uid_names) > 25:
+                uid_names.pop(next(iter(uid_names)), None)
+        if reply_to_user_id and not reply_to_is_bot and reply_to_user_id not in (bot_id, user_id):
+            target_name = (reply_to_user_name or uid_names.get(str(reply_to_user_id)) or "").strip()[:16]
+            src_name = (user_name or uid_names.get(str(user_id)) or "").strip()[:16]
+            if src_name and target_name and src_name.lower() != "friend" and target_name.lower() != "friend" and src_name != target_name:
+                a, b = sorted([src_name, target_name])
+                pk = f"{a}<->{b}"
+                pairs = gc_doc.setdefault("pairs", {})
+                cur_p = pairs.get(pk) or {}
+                pairs[pk] = {"c": int(cur_p.get("c", 0)) + 1}
+                if len(pairs) > 12:
+                    pairs = dict(sorted(pairs.items(), key=lambda kv: int((kv[1] or {}).get("c", 0)), reverse=True)[:10])
+                    gc_doc["pairs"] = pairs
         low_t = clean_t.lower()
         for tname, kws in TOPIC_KEYWORDS.items():
             if any(re.search(rf"\b{re.escape(kw)}\b", low_t) for kw in kws):
@@ -2524,13 +2645,20 @@ async def record_group_observation(
                 and not r_bad
                 and is_quality_db_reply(prompt_t, clean_t, "text", require_girl_persona=True)
             ):
-                try:
-                    await save_chat_reply(prompt_t, "text", clean_t, client=client, source="group")
-                except Exception:
-                    pass
-                prev_prev = str(prev_turn.get("prev_text") or "").strip() if prev_turn else ""
-                if prev_prev:
-                    save_conv_chain(prev_prev, prompt_t, clean_t)
+                # 2-Step Quarantine for short/borderline (<4 words) passive group chatter
+                should_promote = True
+                if len(clean_t.split()) < 4:
+                    p_norm = normalize_hinglish(prompt_t.lower()) or prompt_t.lower()
+                    hits = record_quarantine_reply(prompt_t, p_norm, clean_t, source="group", promote_hits=2)
+                    should_promote = hits >= 2
+                if should_promote:
+                    try:
+                        await save_chat_reply(prompt_t, "text", clean_t, client=client, source="group")
+                    except Exception:
+                        pass
+                    prev_prev = str(prev_turn.get("prev_text") or "").strip() if prev_turn else ""
+                    if prev_prev:
+                        save_conv_chain(prev_prev, prompt_t, clean_t)
 
     if len(_last_group_turn) > 300 and gkey not in _last_group_turn:
         try:
@@ -2571,6 +2699,7 @@ async def offload_ram_to_telegram(
         save_topic_shards_to_telegram,
         save_user_buckets_to_telegram,
         save_sticker_vault_to_telegram,
+        save_group_vault_to_telegram,
     )
     from nexichat.database.cold_store import flush_to_cold_store
 
@@ -2585,6 +2714,15 @@ async def offload_ram_to_telegram(
     shards_saved = 0
     buckets_saved = 0
     snapshot_uploaded = False
+    group_vault_saved = False
+
+    # Capture Group Culture Vault before evicting idle entries
+    if (save_shards or save_buckets or (shrink_caches and upload_snapshot)) and _group_culture_memory:
+        try:
+            gref = await save_group_vault_to_telegram(client, _group_culture_memory)
+            group_vault_saved = gref is not None
+        except Exception:
+            pass
 
     # Capture compact profiles snapshot BEFORE evicting idle entries from RAM
     captured_profiles: List[Dict[str, Any]] = [
@@ -2733,6 +2871,7 @@ async def offload_ram_to_telegram(
         "mongo_pruned": mongo_pruned,
         "shards_saved": shards_saved,
         "buckets_saved": buckets_saved,
+        "group_vault_saved": group_vault_saved,
         "replies_before": replies_before,
         "replies_after": len(_replies_cache),
         "qa_before": qa_before,

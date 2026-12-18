@@ -373,6 +373,7 @@ def format_master_index_block(index_data: Dict[str, Any]) -> str:
         "shards": index_data.get("shards") or {},
         "buckets": index_data.get("buckets") or {},
         "stk": index_data.get("stk") or {},
+        "grp": index_data.get("grp") or {},
         "users": dict(sorted(
             (index_data.get("users") or {}).items(),
             key=lambda kv: float((kv[1] or {}).get("ts", 0)),
@@ -539,11 +540,12 @@ async def upsert_master_index(
     shard_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
     sticker_vault_ref: Optional[Dict[str, Any]] = None,
+    group_vault_ref: Optional[Dict[str, Any]] = None,
     user_ref: Optional[Tuple[int, Any, int]] = None,
 ) -> Optional[Tuple[Any, int]]:
     """
     Create or edit-in-place the single Pinned #MASTER_INDEX catalog message in Telegram DB
-    so bots can locate snapshots (auto-pruning older than 2), topic shards, 10 user buckets, sticker vault, and user transcripts directly.
+    so bots can locate snapshots (auto-pruning older than 2), topic shards, 10 user buckets, sticker/group vaults, and user transcripts directly.
     """
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
     if not _MASTER_INDEX_CACHE:
@@ -559,6 +561,7 @@ async def upsert_master_index(
         "shards": dict(_MASTER_INDEX_CACHE.get("shards") or {}),
         "buckets": dict(_MASTER_INDEX_CACHE.get("buckets") or {}),
         "stk": dict(_MASTER_INDEX_CACHE.get("stk") or {}),
+        "grp": dict(_MASTER_INDEX_CACHE.get("grp") or {}),
         "users": dict(_MASTER_INDEX_CACHE.get("users") or {}),
     }
     obsolete_msgs: Dict[str, List[int]] = {}
@@ -591,6 +594,8 @@ async def upsert_master_index(
         idx["buckets"].update(bucket_refs)
     if sticker_vault_ref:
         idx["stk"] = sticker_vault_ref
+    if group_vault_ref:
+        idx["grp"] = group_vault_ref
     if user_ref:
         uid, u_peer, u_mid = user_ref
         if uid and u_peer and isinstance(u_mid, int) and u_mid > 0:
@@ -668,14 +673,14 @@ async def save_topic_shards_to_telegram(
             pass
 
     buckets: Dict[str, Dict[str, Any]] = {}
-    for r in replies_list[:1200]:
+    for r in replies_list[:1600]:
         w = str(r.get("word") or "").strip()
         c = str(r.get("content") or "").strip()
         if not w or not c:
             continue
         topic = classify_reply_topic(f"{w} {c}")
         b = buckets.setdefault(topic, {"r": [], "qa": {}})
-        if len(b["r"]) < 28:
+        if len(b["r"]) < 56:
             b["r"].append({
                 "w": w[:90],
                 "c": c[:160],
@@ -701,22 +706,48 @@ async def save_topic_shards_to_telegram(
         existing = shards_index.get(topic) or {}
         target_peer = existing.get("peer") or default_peer
         existing_mid = int(existing.get("msg_id") or 0)
+        existing_next_mid = int(existing.get("next_msg_id") or 0)
         if not target_peer:
             continue
 
-        body_json = json.dumps(bdata, ensure_ascii=False, separators=(",", ":"))
-        while len(body_json) > 3200 and len(bdata["r"]) > 4:
-            bdata["r"].pop()
-            body_json = json.dumps(bdata, ensure_ascii=False, separators=(",", ":"))
+        all_r = list(bdata["r"])
+        page1_data = {"r": all_r[:28], "qa": dict(bdata["qa"])}
+        overflow_r = all_r[28:]
+
+        page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
+        while len(page1_json) > 3100 and len(page1_data["r"]) > 4:
+            overflow_r.insert(0, page1_data["r"].pop())
+            page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
+
+        next_mid_saved = 0
+        if overflow_r:
+            page2_data = {"r": overflow_r[:28], "qa": {}}
+            p2_json = json.dumps(page2_data, ensure_ascii=False, separators=(",", ":"))
+            while len(p2_json) > 3100 and len(page2_data["r"]) > 2:
+                page2_data["r"].pop()
+                p2_json = json.dumps(page2_data, ensure_ascii=False, separators=(",", ":"))
+            p2_text = (
+                f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()} (PAGE 2)** ✦\n"
+                f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+                f"```json\n{p2_json}\n```"
+            )
+            p2_ref = await _edit_or_send_db_message(client, target_peer, existing_next_mid, p2_text)
+            if p2_ref and p2_ref[1] > 0:
+                next_mid_saved = p2_ref[1]
+                page1_data["next"] = next_mid_saved
+                page1_json = json.dumps(page1_data, ensure_ascii=False, separators=(",", ":"))
 
         shard_text = (
             f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()}** ✦\n"
             f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
-            f"```json\n{body_json}\n```"
+            f"```json\n{page1_json}\n```"
         )
         ref = await _edit_or_send_db_message(client, target_peer, existing_mid, shard_text)
         if ref and ref[1] > 0:
-            updated_refs[topic] = {"peer": str(ref[0]), "msg_id": ref[1], "ts": int(time.time())}
+            s_ref = {"peer": str(ref[0]), "msg_id": ref[1], "ts": int(time.time())}
+            if next_mid_saved > 0:
+                s_ref["next_msg_id"] = next_mid_saved
+            updated_refs[topic] = s_ref
 
     if updated_refs:
         try:
@@ -951,28 +982,41 @@ async def fetch_topic_shard_from_telegram(topic: str, client: Optional[Client] =
     if not peer:
         return 0
 
-    msgs = await fetch_telegram_messages_by_ids(peer, [int(shard_ref["msg_id"])], client=client)
     hydrated = 0
+    visited: set = set()
+    cur_mid: Optional[int] = int(shard_ref["msg_id"])
+    fallback_next = int(shard_ref.get("next_msg_id") or 0)
     from nexichat.database.chatbot import save_chat_reply, save_qa_pair
-    for m in msgs:
-        txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
-        match = re.search(r"\{[\s\S]*\}", txt)
-        if not match:
-            continue
-        try:
-            data = json.loads(match.group(0))
-        except Exception:
-            continue
-        for item in data.get("r") or []:
-            w = item.get("w")
-            c = item.get("c")
-            if w and c:
-                await save_chat_reply(w, "text", c, client=None, source=item.get("s", "group"))
-                hydrated += 1
-        for q, a in (data.get("qa") or {}).items():
-            if q and a:
-                await save_qa_pair(q, a, client=None, source="ai")
-                hydrated += 1
+    for _page in range(4):
+        if not cur_mid or cur_mid in visited:
+            break
+        visited.add(cur_mid)
+        msgs = await fetch_telegram_messages_by_ids(peer, [cur_mid], client=client)
+        next_mid = 0
+        for m in msgs:
+            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+            match = re.search(r"\{[\s\S]*\}", txt)
+            if not match:
+                continue
+            try:
+                data = json.loads(match.group(0))
+            except Exception:
+                continue
+            for item in data.get("r") or []:
+                w = item.get("w")
+                c = item.get("c")
+                if w and c:
+                    await save_chat_reply(w, "text", c, client=None, source=item.get("s", "group"))
+                    hydrated += 1
+            for q, a in (data.get("qa") or {}).items():
+                if q and a:
+                    await save_qa_pair(q, a, client=None, source="ai")
+                    hydrated += 1
+            if isinstance(data.get("next"), int) and data["next"] > 0:
+                next_mid = int(data["next"])
+        if next_mid <= 0 and _page == 0 and fallback_next > 0:
+            next_mid = fallback_next
+        cur_mid = next_mid or None
     return hydrated
 
 
@@ -1136,8 +1180,119 @@ async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -
     return added
 
 
+async def save_group_vault_to_telegram(
+    client: Optional[Client],
+    group_culture_map: Dict[Any, Dict[str, Any]],
+) -> Optional[Tuple[Any, int]]:
+    """Persist Group Culture & Social Friends Graph in #GROUP_VAULT edited-in-place via #MASTER_INDEX."""
+    if not group_culture_map:
+        return None
+    if not _MASTER_INDEX_CACHE:
+        try:
+            await load_master_index_from_telegram(client)
+        except Exception:
+            pass
+
+    compact: Dict[str, Any] = {}
+    sorted_items = sorted(
+        group_culture_map.items(),
+        key=lambda kv: int((kv[1] or {}).get("obs_count", 0)),
+        reverse=True,
+    )[:12]
+    for gkey, gdata in sorted_items:
+        if not isinstance(gdata, dict):
+            continue
+        pairs = dict(sorted(
+            (gdata.get("pairs") or {}).items(),
+            key=lambda kv: int((kv[1] or {}).get("c", 0)) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )[:6])
+        compact[str(gkey)] = {
+            "slogans": list(gdata.get("slogans") or [])[-6:],
+            "vibe": str(gdata.get("vibe") or "chill")[:30],
+            "mood": str(gdata.get("mood") or "fun")[:24],
+            "obs_count": int(gdata.get("obs_count", 0)),
+            "pairs": pairs,
+        }
+
+    if not compact:
+        return None
+    body_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    while len(body_json) > 3100 and len(compact) > 1:
+        oldest_key = list(compact.keys())[-1]
+        compact.pop(oldest_key, None)
+        body_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+
+    cur = _MASTER_INDEX_CACHE.get("grp") or {}
+    targets = get_db_chats()
+    target_peer = cur.get("peer") or (normalize_peer(targets[0]) if targets else None)
+    existing_mid = int(cur.get("msg_id") or 0)
+    if not target_peer:
+        return None
+
+    text = (
+        f"✦ **#DATABASE #GROUP_VAULT** ✦\n"
+        f"👥 `groups={len(compact)}`\n"
+        f"```json\n{body_json}\n```"
+    )
+    ref = await _edit_or_send_db_message(client, target_peer, existing_mid, text)
+    if ref and ref[1] > 0:
+        try:
+            await upsert_master_index(client, group_vault_ref={"peer": str(ref[0]), "msg_id": ref[1]})
+        except Exception:
+            pass
+    return ref
+
+
+async def restore_group_vault_from_telegram(client: Optional[Client] = None) -> int:
+    """Hydrate _group_culture_memory & friend-pair social graph directly from #GROUP_VAULT."""
+    idx = await load_master_index_from_telegram(client)
+    grp_ref = (idx or {}).get("grp") or {}
+    mid = int(grp_ref.get("msg_id") or 0)
+    peer = grp_ref.get("peer") or _MASTER_INDEX_LOC[0]
+    if not mid or not peer:
+        return 0
+    msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
+    restored = 0
+    from nexichat.database.chatbot import _group_culture_memory
+    for m in msgs:
+        txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+        match = re.search(r"\{[\s\S]*\}", txt)
+        if not match:
+            continue
+        try:
+            data = json.loads(match.group(0))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for gk, gv in data.items():
+                if not isinstance(gv, dict):
+                    continue
+                target_key: Any = gk
+                if not isinstance(gk, tuple) and "," in str(gk):
+                    parts = [p.strip() for p in str(gk).strip("()").split(",")]
+                    if len(parts) == 2:
+                        try:
+                            target_key = (int(parts[0]), int(parts[1]))
+                        except Exception:
+                            target_key = gk
+                elif str(gk).lstrip("-").isdigit():
+                    target_key = int(gk)
+                existing = _group_culture_memory.get(target_key)
+                if not existing or int(gv.get("obs_count", 0)) >= int(existing.get("obs_count", 0)):
+                    _group_culture_memory[target_key] = {
+                        "slogans": list(gv.get("slogans") or []),
+                        "vibe": gv.get("vibe") or "chill",
+                        "mood": gv.get("mood") or "fun",
+                        "obs_count": int(gv.get("obs_count", 0)),
+                        "pairs": dict(gv.get("pairs") or {}),
+                    }
+                    restored += 1
+    return restored
+
+
 async def restore_from_telegram_master_index(client: Optional[Client] = None) -> Dict[str, Any]:
-    """Startup & /syncdb entrypoint: reads Pinned Master Index (works on Bot accounts!) and restores snapshot + stickers."""
+    """Startup & /syncdb entrypoint: reads Pinned Master Index (works on Bot accounts!) and restores snapshot + stickers + group vault."""
     idx = await load_master_index_from_telegram(client, force=True)
     if not idx:
         return {"index_found": False, "restored": False, "replies": 0, "qa": 0, "profiles": 0}
@@ -1149,6 +1304,10 @@ async def restore_from_telegram_master_index(client: Optional[Client] = None) ->
         snap_res["replies"] = r_count
     try:
         await restore_sticker_vault_from_telegram(client)
+    except Exception:
+        pass
+    try:
+        await restore_group_vault_from_telegram(client)
     except Exception:
         pass
     snap_res["index_found"] = True

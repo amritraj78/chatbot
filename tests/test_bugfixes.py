@@ -1662,6 +1662,206 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier4_group_focus_slow_timing_quarantine_skeleton_friends_and_opener_guard(self):
+        import time
+        import tempfile
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai
+        import nexichat.core.chat_flow as cf
+
+        uid = 9798990011
+        grp_id = -100998877
+        bot_id = 7777
+        channel_store = {}
+        pinned_mid = [0]
+
+        async def fake_send_msg(chat_id, text, **kwargs):
+            mid = 7000 + len(channel_store) + 1
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            channel_store[mid] = msg
+            return msg
+
+        async def fake_edit_msg(chat_id, message_id, text, **kwargs):
+            if message_id in channel_store:
+                channel_store[message_id].text = text
+                return channel_store[message_id]
+            raise ValueError("MESSAGE_ID_INVALID")
+
+        async def fake_pin(chat_id, message_id, **kwargs):
+            pinned_mid[0] = int(message_id)
+            return MagicMock()
+
+        async def fake_get_msgs(chat_id, message_ids=None, pinned=None, **kwargs):
+            if pinned:
+                return channel_store.get(pinned_mid[0])
+            if isinstance(message_ids, list):
+                return [channel_store[i] for i in message_ids if i in channel_store]
+            return channel_store.get(message_ids)
+
+        bot_cli = MagicMock(is_connected=True)
+        bot_cli.me = MagicMock(id=bot_id, first_name="Anshika", is_bot=True, username="anshika_bot")
+        bot_cli.send_message = AsyncMock(side_effect=fake_send_msg)
+        bot_cli.edit_message_text = AsyncMock(side_effect=fake_edit_msg)
+        bot_cli.pin_chat_message = AsyncMock(side_effect=fake_pin)
+        bot_cli.get_messages = AsyncMock(side_effect=fake_get_msgs)
+        bot_cli.delete_messages = AsyncMock(return_value=True)
+        bot_cli.send_chat_action = AsyncMock()
+        bot_cli.send_sticker = AsyncMock(return_value=MagicMock())
+        bot_cli.read_chat_history = AsyncMock()
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cs.set_cold_db_path(os.path.join(tmpdir, "cold_tier4.sqlite"))
+                cs.clear_cold_store()
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                cb._cache_loaded = True
+                cb.chatai_db._data.clear()
+                cb.qa_cache_db._data.clear()
+                cb._group_culture_memory.clear()
+                cb._group_recent_msgs.clear()
+                cb._last_group_turn.clear()
+                cb._group_user_last_write.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                cf._active_dm_until.clear()
+                cf._last_group_reply_ts.clear()
+                cf._last_chat_activity.clear()
+                cf._last_global_send_ts.clear()
+
+                with patch("nexichat.nexichat", bot_cli):
+                    # 1. Slow Human Timing defaults check
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["read_delay_min"], 2.5)
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["idle_read_delay_min"], 4.5)
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["typing_min"], 5.5)
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["typing_max"], 15.0)
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["dm_focus_window_s"], 70.0)
+                    self.assertGreaterEqual(cf.TIMING_CONFIG["global_cross_chat_gap_s"], 4.0)
+
+                    # 2. Single-Human Focus Mode: active DM blocks Group replies even when @mentioned
+                    self.assertTrue(
+                        cf.should_reply_in_group(bot_id, grp_id, "anshika kahan ho", bot_name="Anshika")
+                    )
+                    cf.mark_dm_active(bot_id, window_s=75.0)
+                    self.assertTrue(cf.is_dm_busy(bot_id))
+                    self.assertFalse(
+                        cf.should_reply_in_group(
+                            bot_id, grp_id, "@anshika_bot hello", is_reply_to_bot=True, is_mentioned=True, bot_name="Anshika"
+                        )
+                    )
+                    cf._active_dm_until.clear()
+
+                    # Rolling Last 8 Group Messages buffer (caps cleanly at 8)
+                    for k in range(12):
+                        cb.record_recent_group_message(grp_id, f"User{k}", f"message line {k}", bot_id=bot_id)
+                    grp_ctx = cb.get_recent_group_context(grp_id, bot_id=bot_id, limit=8)
+                    self.assertIn("User11: message line 11", grp_ctx)
+                    self.assertNotIn("User0: message line 0", grp_ctx)
+
+                    # 3. Idle notice + group +3s + global pacing gap check (with mocked sleep)
+                    sleep_calls = []
+
+                    async def fake_sleep(sec):
+                        sleep_calls.append(sec)
+
+                    grp_msg = MagicMock(
+                        id=501,
+                        text="hello anshika kaise ho",
+                        chat=MagicMock(id=grp_id, type=ChatType.GROUP),
+                        from_user=MagicMock(id=uid, first_name="Rohan"),
+                    )
+                    coord = cf.ChatTurnCoordinator()
+                    with patch("nexichat.core.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
+                         patch.object(cf, "get_human_timing_multiplier", return_value=1.0), \
+                         patch.dict(cf.TIMING_CONFIG, {"spontaneous_sticker_prob": 0.0, "typo_edit_prob": 0.0}):
+                        async def grp_factory(merged, latest):
+                            return "haan sab badhiya ap batao"
+                        await coord.process_text_turn(bot_cli, grp_msg, grp_msg.text, grp_factory, bot_id=bot_id)
+                    # Notice delay on idle group should include idle_read_delay (>=4.5) + group_extra_delay_s (3.0) = >=7.5s
+                    self.assertGreaterEqual(sleep_calls[0], 7.4)
+
+                    # 4. Reactive Micro-RAM LRU (cap=120) + Consonant-Skeleton Extreme Typo Brain
+                    await cb.save_chat_reply("khaana khaya kya", "text", "haan abhi maggi banayi thi maine", source="group")
+                    for idx in range(135):
+                        await cb.save_chat_reply(f"dummy key phrase {idx}", "text", f"unique girl reply sentence number {idx}", source="group")
+                    self.assertLessEqual(len(cb._replies_cache), cb._HOT_RAM_CAP)
+                    # Wipe MongoDB to prove lookup comes purely from cold SQLite consonant skeleton!
+                    cb.chatai_db._data.clear()
+                    typo_hit = await cb.get_chat_reply("khana khya kyaa")
+                    self.assertIsNotNone(typo_hit)
+                    self.assertIn("maggi", typo_hit["content"])
+
+                    # 5. 2-Step Quarantine Filter for short (<4 word) passive group replies
+                    cb._last_group_turn.clear()
+                    await cb.record_group_observation(grp_id, 301, "aaj mausammast lag raha", user_name="Rohan", bot_id=bot_id)
+                    await cb.record_group_observation(
+                        grp_id, 302, "sahi hai yrr", user_name="Neha", bot_id=bot_id,
+                        reply_to_user_id=301, reply_to_user_name="Rohan", reply_to_text="aaj weather mast hai",
+                    )
+                    # First time (< 4 words) stays quarantined -> NOT yet in live replies
+                    self.assertIsNone(await cb.get_chat_reply("aaj weather mast hai"))
+                    # Reinforce 2nd time -> promotes cleanly!
+                    await cb.record_group_observation(
+                        grp_id, 302, "sahi hai yrr", user_name="Neha", bot_id=bot_id,
+                        reply_to_user_id=301, reply_to_user_name="Rohan", reply_to_text="aaj weather mast hai",
+                    )
+                    promoted = await cb.get_chat_reply("aaj weather mast hai")
+                    self.assertIsNotNone(promoted)
+                    self.assertEqual(promoted["content"], "sahi hai yrr")
+
+                    # 6. Group Friends Social Graph + #GROUP_VAULT + Paginated Topic Shards (next_msg_id)
+                    fc_ctx = cb.format_group_culture_context(grp_id, bot_id=bot_id)
+                    self.assertIn("Group Friends: Neha <-> Rohan", fc_ctx)
+
+                    # Save 35 items in general topic -> paginates into Page 1 + linked Page 2 (next_msg_id)
+                    many_replies = [
+                        {"word": f"pagetest_word_{i}", "type": "text", "content": f"paginated reply value {i} ji", "source": "group", "priority": 1, "score": 0}
+                        for i in range(36)
+                    ]
+                    s_map = await tg_db.save_topic_shards_to_telegram(bot_cli, many_replies, {})
+                    self.assertIn("general", s_map)
+                    self.assertGreater(tg_db._MASTER_INDEX_CACHE["shards"]["general"].get("next_msg_id", 0), 0)
+
+                    # Save #GROUP_VAULT, wipe RAM, restore via Master Index!
+                    await tg_db.save_group_vault_to_telegram(bot_cli, cb._group_culture_memory)
+                    cb._group_culture_memory.clear()
+                    cb._replies_cache.clear()
+                    tg_db._MASTER_INDEX_CACHE.clear()
+                    tg_db._MASTER_INDEX_LOC = (None, 0)
+                    await tg_db.restore_from_telegram_master_index(bot_cli)
+                    restored_fc = cb.format_group_culture_context(grp_id, bot_id=bot_id)
+                    self.assertIn("Neha <-> Rohan", restored_fc)
+                    hydrated_cnt = await tg_db.fetch_topic_shard_from_telegram("general", client=bot_cli)
+                    self.assertGreaterEqual(hydrated_cnt, 30)
+
+                    # 7. Anti-Opener Repeat Guard + Late Comeback Excuse + 15% Sticker-Only Media Reply
+                    banned = ai._extract_banned_openers(["arey kahan ja rahe ho", "haha sahi baat hai"])
+                    self.assertEqual(banned, {"arey", "haha"})
+                    unguarded = ai.clean_modern_girl_reply("arey sach me aisa hai kya", banned_openers=banned)
+                    self.assertFalse(unguarded.lower().startswith("arey"))
+
+                    late_mem = {"name": "Rohan", "topics": ["studies"], "facts": [], "last_seen": time.time() - 9000}
+                    late_reply = ai._generate_smart_offline_reply("hii", "Rohan", vivid_mem=late_mem)
+                    self.assertTrue(any(k in late_reply.lower() for k in ("silent", "busy", "class")))
+
+                    await cb.save_sticker("STK_MEDIA_GIFT", bot_id=bot_id, mood="laugh")
+                    vid_msg = MagicMock(id=502, chat=MagicMock(id=uid, type=ChatType.PRIVATE))
+                    with patch.dict(cf.TIMING_CONFIG, {"sticker_only_media_prob": 1.0, "typing_min": 0.02}):
+                        stk_sent = await cf.maybe_send_sticker_only(bot_cli, vid_msg, "haha funny video", bot_id=bot_id)
+                    self.assertTrue(stk_sent)
+                    bot_cli.send_sticker.assert_awaited_with(uid, "STK_MEDIA_GIFT")
+
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+                await cb.clear_dm_history(uid)
+                await cb.clear_vivid_user_memory(uid)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

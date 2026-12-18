@@ -10,6 +10,8 @@
 import os
 import re
 import sys
+import time
+import difflib
 import random
 import sqlite3
 import threading
@@ -67,12 +69,28 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+def consonant_skeleton(text: str) -> str:
+    """Reduce Hinglish text to collapsed consonant skeleton for extreme typo fallback."""
+    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    out: List[str] = []
+    for w in clean.split():
+        collapsed = re.sub(r"(.)\1+", r"\1", w)
+        if len(collapsed) <= 2:
+            skel = collapsed
+        else:
+            c_only = re.sub(r"[aeiou]", "", collapsed)
+            skel = c_only if len(c_only) >= 2 else collapsed
+        out.append(skel)
+    return " ".join(out).strip()[:180]
+
+
 def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS cold_replies (
             word TEXT NOT NULL,
             word_norm TEXT NOT NULL,
+            word_skel TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL,
             source TEXT NOT NULL DEFAULT 'group',
             priority INTEGER NOT NULL DEFAULT 1,
@@ -81,7 +99,12 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    try:
+        conn.execute("ALTER TABLE cold_replies ADD COLUMN word_skel TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_replies_norm ON cold_replies(word_norm)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_replies_skel ON cold_replies(word_skel)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS cold_qa (
@@ -93,6 +116,19 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_qa_raw ON cold_qa(q_raw)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS quarantine_replies (
+            word_norm TEXT NOT NULL,
+            content TEXT NOT NULL,
+            word TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'group',
+            hits INTEGER NOT NULL DEFAULT 1,
+            updated_at REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (word_norm, content)
+        )
+        """
+    )
     conn.commit()
 
 
@@ -111,28 +147,78 @@ def upsert_cold_reply(
     source: str = "group",
     priority: int = 1,
     score: int = 0,
+    word_skel: Optional[str] = None,
 ) -> None:
     """Persist one validated reply into disk SQLite cold index."""
     if not word or not content:
         return
+    wn = (word_norm or word).strip().lower()[:180]
+    wskel = (word_skel if word_skel is not None else consonant_skeleton(wn or word))[:180]
     with _lock:
         conn = _connect()
         try:
             conn.execute(
                 """
-                INSERT INTO cold_replies (word, word_norm, content, source, priority, score)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO cold_replies (word, word_norm, word_skel, content, source, priority, score)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(word, content) DO UPDATE SET
                     word_norm=excluded.word_norm,
+                    word_skel=CASE WHEN excluded.word_skel != '' THEN excluded.word_skel ELSE cold_replies.word_skel END,
                     source=CASE WHEN excluded.priority > cold_replies.priority THEN excluded.source ELSE cold_replies.source END,
                     priority=MAX(cold_replies.priority, excluded.priority),
                     score=excluded.score
                 """,
-                (word.strip().lower()[:180], (word_norm or word).strip().lower()[:180], content.strip()[:400], source, int(priority), int(score)),
+                (word.strip().lower()[:180], wn, wskel, content.strip()[:400], source, int(priority), int(score)),
             )
             conn.commit()
         except Exception as e:
             logger.debug(f"Cold store reply upsert notice: {e}")
+        finally:
+            _maybe_close(conn)
+
+
+def record_quarantine_reply(
+    word: str,
+    word_norm: str,
+    content: str,
+    source: str = "group",
+    promote_hits: int = 2,
+) -> int:
+    """Track borderline group replies in quarantine SQLite until hits >= promote_hits."""
+    wn = (word_norm or word or "").strip().lower()[:180]
+    w = (word or wn).strip().lower()[:180]
+    c = (content or "").strip()[:400]
+    if not wn or not c:
+        return 0
+    now = time.time()
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO quarantine_replies (word_norm, content, word, source, hits, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(word_norm, content) DO UPDATE SET
+                    hits=quarantine_replies.hits + 1,
+                    updated_at=excluded.updated_at
+                """,
+                (wn, c, w, source, now),
+            )
+            row = conn.execute(
+                "SELECT hits FROM quarantine_replies WHERE word_norm = ? AND content = ?",
+                (wn, c),
+            ).fetchone()
+            hits = int(row[0]) if row else 1
+            if hits >= promote_hits:
+                conn.execute(
+                    "DELETE FROM quarantine_replies WHERE word_norm = ? AND content = ?",
+                    (wn, c),
+                )
+            conn.commit()
+            return hits
+        except Exception as e:
+            logger.debug(f"Cold store quarantine notice: {e}")
+            return 0
         finally:
             _maybe_close(conn)
 
@@ -176,14 +262,16 @@ def flush_to_cold_store(
                 w = str(r.get("word") or "").strip().lower()
                 wn = str(r.get("word_norm") or w).strip().lower()
                 c = str(r.get("content") or "").strip()
+                wskel = str(r.get("word_skel") or consonant_skeleton(wn or w)).strip().lower()[:180]
                 if w and c:
-                    r_rows.append((w[:180], wn[:180], c[:400], r.get("source", "group"), int(r.get("priority", 1)), int(r.get("score", 0))))
+                    r_rows.append((w[:180], wn[:180], wskel, c[:400], r.get("source", "group"), int(r.get("priority", 1)), int(r.get("score", 0))))
             if r_rows:
                 conn.executemany(
                     """
-                    INSERT INTO cold_replies (word, word_norm, content, source, priority, score)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO cold_replies (word, word_norm, word_skel, content, source, priority, score)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(word, content) DO UPDATE SET
+                        word_skel=CASE WHEN excluded.word_skel != '' THEN excluded.word_skel ELSE cold_replies.word_skel END,
                         priority=MAX(cold_replies.priority, excluded.priority),
                         score=excluded.score
                     """,
@@ -222,28 +310,64 @@ def lookup_cold_reply(
     *,
     exclude_set: Optional[Set[str]] = None,
     candidates_list: Optional[List[str]] = None,
+    word_skel: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Fast indexed disk lookup (<1ms) when item was shrunk out of Koyeb RAM."""
-    if not word_clean and not word_norm and not candidates_list:
+    """Fast indexed disk lookup (<1ms) with consonant-skeleton typo fallback."""
+    if not word_clean and not word_norm and not candidates_list and not word_skel:
         return None
     excl = exclude_set or set()
     probes = [p for p in [word_clean, word_norm, *(candidates_list or [])] if p]
+    skel = (word_skel if word_skel is not None else consonant_skeleton(word_norm or word_clean)).strip()
     with _lock:
         conn = _connect()
         try:
-            placeholders = ",".join("?" for _ in probes)
-            cur = conn.execute(
-                f"""
-                SELECT word, word_norm, content, source, priority, score
-                FROM cold_replies
-                WHERE (word IN ({placeholders}) OR word_norm IN ({placeholders}))
-                  AND (source = 'manual' OR score > -3)
-                ORDER BY priority DESC, score DESC
-                LIMIT 12
-                """,
-                (*probes, *probes),
-            )
-            rows = cur.fetchall()
+            rows = []
+            if probes:
+                placeholders = ",".join("?" for _ in probes)
+                cur = conn.execute(
+                    f"""
+                    SELECT word, word_norm, content, source, priority, score
+                    FROM cold_replies
+                    WHERE (word IN ({placeholders}) OR word_norm IN ({placeholders}))
+                      AND (source = 'manual' OR score > -3)
+                    ORDER BY priority DESC, score DESC
+                    LIMIT 12
+                    """,
+                    (*probes, *probes),
+                )
+                rows = cur.fetchall()
+            if not rows and len(skel.replace(" ", "")) >= 4:
+                cur = conn.execute(
+                    """
+                    SELECT word, word_norm, content, source, priority, score
+                    FROM cold_replies
+                    WHERE word_skel = ?
+                      AND (source = 'manual' OR score > -3)
+                    ORDER BY priority DESC, score DESC
+                    LIMIT 10
+                    """,
+                    (skel,),
+                )
+                rows = cur.fetchall()
+            if not rows and len(skel.replace(" ", "")) >= 5:
+                min_len = max(4, len(skel) - 3)
+                max_len = len(skel) + 3
+                cur = conn.execute(
+                    """
+                    SELECT word, word_norm, content, source, priority, score, word_skel
+                    FROM cold_replies
+                    WHERE word_skel != '' AND LENGTH(word_skel) BETWEEN ? AND ?
+                      AND (source = 'manual' OR score > -3)
+                    ORDER BY priority DESC, score DESC
+                    LIMIT 50
+                    """,
+                    (min_len, max_len),
+                )
+                fuzzy_rows = []
+                for r in cur.fetchall():
+                    if difflib.SequenceMatcher(None, skel, r[6]).ratio() >= 0.84:
+                        fuzzy_rows.append(r[:6])
+                rows = fuzzy_rows[:8]
             if not rows:
                 return None
             objs = [
@@ -333,6 +457,7 @@ def clear_cold_store() -> None:
         try:
             conn.execute("DELETE FROM cold_replies")
             conn.execute("DELETE FROM cold_qa")
+            conn.execute("DELETE FROM quarantine_replies")
             conn.commit()
         except Exception:
             pass

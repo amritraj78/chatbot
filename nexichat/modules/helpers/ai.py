@@ -36,7 +36,7 @@ import logging
 import urllib.parse
 import urllib.request
 from html import unescape
-from typing import Optional, Any, Dict, List, Union, Tuple
+from typing import Optional, Any, Dict, List, Union, Tuple, Set
 from nexichat.database.chatbot import (
     save_qa_pair,
     save_chat_reply,
@@ -68,6 +68,7 @@ from nexichat.database.chatbot import (
     save_conv_chain,
     get_chain_followup,
     save_ai_life_note,
+    get_recent_group_context,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -733,6 +734,17 @@ def _pick_unseen_candidate(candidates: List[str], exclude_replies: Optional[List
     return random.choice(fresh or candidates)
 
 
+def _extract_banned_openers(recent_bot_replies: Optional[List[str]]) -> Set[str]:
+    """Collect repeated casual opener words ('arey', 'haha', 'acha', 'hmm', 'oye') from recent bot replies."""
+    opener_vocab = {"arey", "haha", "acha", "achha", "hmm", "oye", "sachi"}
+    banned: Set[str] = set()
+    for rep in (recent_bot_replies or [])[-2:]:
+        words = re.sub(r"[^\w\s]", "", str(rep or "").strip().lower()).split()
+        if words and words[0] in opener_vocab:
+            banned.add(words[0])
+    return banned
+
+
 def _generate_smart_offline_reply(
     cleaned_text: str,
     user_name: str,
@@ -766,17 +778,22 @@ def _generate_smart_offline_reply(
                 return f"nhi bhooli hu {mem_name} || apka wo {mem_facts[-1]} yaad hai mujhe"
             if mem_topics:
                 return f"yaad ho yrr {mem_topics[0]} ki baat karte the na pehle"
-        # Returning friend greeting after > 4 hours gap
-        if (
-            last_seen > 0
-            and (_time.time() - last_seen) > 14400
-            and re.match(r"^(hello|hi|hey|heyy|hii+|namaste|good\s+morning|good\s+evening)$", norm_text)
-        ):
-            topic_hint = mem_topics[0] if mem_topics else ""
-            if topic_hint == "studies":
-                return f"hii {mem_name if mem_name != 'Friend' else ''} kaise ho padhai kaisi chal rahi ab".strip()
-            if topic_hint:
-                return f"hii wapas aa gaye kaise ho ap aur {topic_hint} kaisa chal raha"
+        # Returning friend greeting / late comeback excuse after >= 2 hours gap
+        if last_seen > 0:
+            gap_hrs = (_time.time() - last_seen) / 3600.0
+            if gap_hrs >= 2.0 and re.match(r"^(hello|hi|hey|heyy|helo|hii+|namaste|good\s+morning|good\s+evening)$", norm_text):
+                topic_hint = mem_topics[0] if mem_topics else ""
+                excuse = random.choice([
+                    "arey phone silent tha abhi dekha",
+                    "sorry thodi busy thi abhi free huyi",
+                    "arey class ka kaam kar rahi thi",
+                ])
+                if topic_hint == "studies":
+                    return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} padhai kaisi chal rahi ab".strip()
+                if topic_hint:
+                    return f"{excuse} || hii wapas aa gaye {topic_hint} kaisa chal raha"
+                if gap_hrs >= 4.0:
+                    return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} kaise ho ap".strip()
 
     # 1. Context continuation for ultra-short follow-ups ('haan', 'hmm', 'acha', 'kyu', 'what', 'kuch nhi')
     last_bot = ""
@@ -960,7 +977,9 @@ def _compose_modular_offline_reply(
     else:
         cores = list(learned_frags) if learned_frags else intent_cores["story_chat"]
 
-    openers = ["arey", "acha", "haha", "sachi", "hmm"] if len(norm_text.split()) >= 2 else ["haha", "arey", "acha"]
+    banned_openers = _extract_banned_openers(exclude_replies)
+    all_openers = ["arey", "acha", "haha", "sachi", "hmm"] if len(norm_text.split()) >= 2 else ["haha", "arey", "acha"]
+    openers = [o for o in all_openers if o not in banned_openers] or all_openers
     if ist_hour < 5:
         followups = [
             "abhi tak soye nhi kya",
@@ -987,16 +1006,23 @@ def _compose_modular_offline_reply(
     for c in cores[:3]:
         op = random.choice(openers)
         fu = random.choice(followups)
-        if not c.lower().startswith(("arey", "acha", "haha", "hmm", "oye")):
+        c_first = re.sub(r"[^\w]", "", c.lower().split()[0]) if c.split() else ""
+        if c_first not in banned_openers and not c.lower().startswith(("arey", "acha", "haha", "hmm", "oye")):
             candidates.append(f"{op} {c}")
         candidates.append(f"{c} || {fu}")
     if mem_facts and len(candidates) < 6:
-        candidates.append(f"acha sahi hai || waise {mem_facts[-1]} ka kya hua")
+        candidates.append(f"sahi hai || waise {mem_facts[-1]} ka kya hua")
 
     fresh = [
         c for c in candidates
         if re.sub(r"[^\w\s]", "", c.replace("||", " ").strip().lower()) not in excl
+        and (re.sub(r"[^\w]", "", c.lower().split()[0]) if c.split() else "") not in banned_openers
     ]
+    if not fresh:
+        fresh = [
+            c for c in candidates
+            if re.sub(r"[^\w\s]", "", c.replace("||", " ").strip().lower()) not in excl
+        ]
     return random.choice(fresh or candidates) if candidates else None
 
 
@@ -1215,6 +1241,7 @@ def clean_modern_girl_reply(
     apply_emoji_moderation: bool = True,
     return_none_on_invalid: bool = False,
     allow_casual_tum: bool = False,
+    banned_openers: Optional[Set[str]] = None,
 ) -> Optional[str]:
     """Sanitize AI output to guarantee sweet modern Indian girl tone, no Priya, no bot disclaimers."""
     if not text:
@@ -1328,6 +1355,10 @@ def clean_modern_girl_reply(
         return None if return_none_on_invalid else random.choice(GIRL_FALLBACK_REPLIES)
 
     cleaned = t.strip()
+    if single_line and banned_openers:
+        m_op = re.match(r"^(arey|haha|acha|achha|hmm|oye|sachi)[,\s]+(.+)$", cleaned, flags=re.IGNORECASE)
+        if m_op and m_op.group(1).lower() in banned_openers and len(m_op.group(2).split()) >= 2:
+            cleaned = m_op.group(2).strip()
     if apply_emoji_moderation and single_line:
         if "||" in cleaned:
             p1, p2 = [p.strip() for p in cleaned.split("||", 1)]
@@ -2369,6 +2400,7 @@ async def generate_conversational_response(
 
     rel_stage = "new"
     user_context: List[Dict[str, Any]] = []
+    banned_openers: Set[str] = set()
 
     async def _finalize(reply_str: str) -> str:
         reply_str = clean_modern_girl_reply(
@@ -2377,6 +2409,7 @@ async def generate_conversational_response(
             single_line=not is_question_mode,
             apply_emoji_moderation=True,
             allow_casual_tum=(rel_stage == "close_bestie"),
+            banned_openers=banned_openers,
         ) or "hii aur sunao kya chal raha hai"
         if user_id:
             try:
@@ -2480,6 +2513,10 @@ async def generate_conversational_response(
     vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client) if user_id else {}
     rel_stage = get_relationship_stage(vivid_mem)
     vivid_context = await format_vivid_user_context(user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id) if user_id else ""
+    if chat_id and (not user_id or chat_id != user_id):
+        grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=8)
+        if grp_recent:
+            vivid_context = f"{vivid_context}\n{grp_recent}".strip()
     if lang == "english":
         vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
     user_context = await get_dm_history(user_id, limit=20, bot_id=bot_id, client=client) if user_id else []
@@ -2489,14 +2526,21 @@ async def generate_conversational_response(
         for t in (user_context or [])[-8:]
         if t.get("role") != "user" and t.get("text")
     ]
+    banned_openers = _extract_banned_openers(recent_bot_replies)
     if vivid_mem and vivid_mem.get("last_seen"):
         import time as _t
         gap_hrs = (_t.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) / 3600.0
+        if gap_hrs >= 2.0:
+            excuse_note = (
+                f"[Late Comeback Note: Been away ~{int(gap_hrs)} hours — naturally give a short girl excuse "
+                f"like 'phone silent tha abhi dekha' or 'busy thi thoda' if starting fresh.]"
+            )
+            vivid_context = f"{vivid_context}\n{excuse_note}".strip()
         if gap_hrs >= 4.0 and vivid_mem.get("last_summary"):
             vivid_context = (
                 f"{vivid_context}\n[Returning after {int(gap_hrs)} hours — greet them warmly while connecting naturally "
                 f"to their previous chat: '{vivid_mem['last_summary'][:90]}'.]"
-            )
+            ).strip()
 
     if is_userbot:
         if re.search(r"\b(owner|creator|boss|admin|kisne banaya|who made you|developer)\b", cleaned):

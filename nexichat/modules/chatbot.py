@@ -60,8 +60,10 @@ from nexichat.core.tg_compat import (
 from nexichat.core.chat_flow import (
     chat_turn_coordinator,
     deliver_sticker_reply,
+    deliver_video_or_gif_turn,
     mark_as_read,
     send_natural_chat_reply,
+    should_reply_in_group,
 )
 from nexichat.database.chatbot import (
     is_chatbot_enabled,
@@ -74,6 +76,7 @@ from nexichat.database.chatbot import (
     is_quality_db_reply,
     purge_low_quality_db_entries,
     record_group_observation,
+    record_recent_group_message,
     save_chat_reply,
     save_sticker,
     detect_sticker_mood,
@@ -748,11 +751,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
     bot_username = (getattr(me, "username", None) or "").lower()
 
     is_mentioned = bool(bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE))
+    replied_msg = getattr(message, "reply_to_message", None)
+    replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
+    is_reply_to_bot = bool(replied_u and bot_id and getattr(replied_u, "id", None) == bot_id)
 
-    # Passive self-learning across ALL group chats (quote-replies + consecutive turns + per-user profiles)
+    # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:
-        replied_msg = getattr(message, "reply_to_message", None)
-        replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
         if raw_text.strip():
             track_task(
                 record_group_observation(
@@ -763,6 +767,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     username=getattr(message.from_user, "username", "") or "",
                     bot_id=bot_id,
                     reply_to_user_id=getattr(replied_u, "id", None),
+                    reply_to_user_name=getattr(replied_u, "first_name", "") or "",
                     reply_to_is_bot=bool(getattr(replied_u, "is_bot", False)),
                     reply_to_text=get_msg_text(replied_msg) if replied_msg else "",
                     client=client,
@@ -774,6 +779,16 @@ async def auto_chatbot_listener(client: Client, message: Message):
         if replied_u and not getattr(replied_u, "is_bot", False) and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
                 return
+        bot_first_name = getattr(me, "first_name", None) or "anshika"
+        if not should_reply_in_group(
+            bot_id,
+            chat_id,
+            raw_text,
+            is_reply_to_bot=is_reply_to_bot,
+            is_mentioned=is_mentioned,
+            bot_name=bot_first_name,
+        ):
+            return
 
     # ========================================================
     # 1. HANDLE STICKERS (Serialized turn + mood-matched sticker reply)
@@ -851,25 +866,25 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     # ========================================================
-    # 4. HANDLE VIDEOS
+    # 4. HANDLE VIDEOS (15% mood sticker-only or natural text)
     # ========================================================
     if getattr(message, "video", None):
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: send_natural_chat_reply(client, message, get_video_reply()),
+            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
         return
 
     # ========================================================
-    # 5. HANDLE ANIMATIONS / GIFS
+    # 5. HANDLE ANIMATIONS / GIFS (15% mood sticker-only or natural text)
     # ========================================================
     if getattr(message, "animation", None):
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: send_natural_chat_reply(client, message, get_animation_reply()),
+            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
         return
@@ -909,7 +924,10 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 user_id=user_id,
                 chat_id=None if is_private else chat_id,
             )
-            return response_text or "hii kya chal raha hai aaj"
+            final_resp = response_text or "hii kya chal raha hai aaj"
+            if not is_private:
+                record_recent_group_message(chat_id, getattr(me, "first_name", None) or "Anshika", final_resp, bot_id=bot_id)
+            return final_resp
         except Exception as e:
             logger.error(f"Error generating conversational reply: {e}", exc_info=True)
             return "hii kaise ho ap"
