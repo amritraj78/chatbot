@@ -24,10 +24,12 @@ from nexichat.core.tg_compat import (
     get_business_connection_id,
     get_msg_arg,
     is_userbot_me,
+    safe_edit_message_by_id,
     safe_edit_text,
     safe_get_me,
     safe_reply_sticker,
     safe_reply_text,
+    safe_send_chat_action,
     safe_send_message,
 )
 
@@ -450,24 +452,14 @@ async def run_typing_indicator(
     pause_done = False
     pause_len = float(TIMING_CONFIG.get("typing_pause_s", 1.1))
     initial_total = remaining
-    has_bc = isinstance(business_connection_id, str) and bool(business_connection_id.strip())
 
     while remaining > 0.0:
-        if client and hasattr(client, "send_chat_action"):
-            try:
-                if has_bc:
-                    try:
-                        await client.send_chat_action(
-                            chat_id,
-                            ChatAction.TYPING,
-                            business_connection_id=business_connection_id.strip(),
-                        )
-                    except TypeError:
-                        await client.send_chat_action(chat_id, ChatAction.TYPING)
-                else:
-                    await client.send_chat_action(chat_id, ChatAction.TYPING)
-            except Exception:
-                pass
+        await safe_send_chat_action(
+            client,
+            chat_id,
+            ChatAction.TYPING,
+            business_connection_id=business_connection_id,
+        )
         chunk = min(2.4, remaining)
         await asyncio.sleep(chunk)
         remaining -= chunk
@@ -949,17 +941,20 @@ async def deliver_chat_reply(
             sent_mid = getattr(last_sent, "id", None)
             if isinstance(sent_mid, int) and sent_mid > 0:
                 await asyncio.sleep(float(TIMING_CONFIG.get("typo_edit_delay_s", 1.2)))
-                try:
-                    if hasattr(client, "edit_message_text"):
-                        res = client.edit_message_text(chat_id, sent_mid, bubbles[0])
-                        if inspect.isawaitable(res):
-                            await res
-                    elif hasattr(last_sent, "edit_text"):
+                edited_ok = await safe_edit_message_by_id(
+                    client,
+                    chat_id,
+                    sent_mid,
+                    bubbles[0],
+                    business_connection_id=bc_id,
+                )
+                if not edited_ok and hasattr(last_sent, "edit_text"):
+                    try:
                         res = last_sent.edit_text(bubbles[0])
                         if inspect.isawaitable(res):
                             await res
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
         return last_sent
 
     combined = response_text.replace("||", " ").strip()
@@ -1015,11 +1010,13 @@ async def _deliver_mood_sticker(
         fresh = [s for s in candidates if s != prev_fid] if (prev_fid and len(candidates) > 1) else candidates
         picked = random.choice(fresh or candidates)
 
-        if chat_id and hasattr(client, "send_chat_action"):
-            try:
-                await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-            except Exception:
-                pass
+        if chat_id is not None:
+            await safe_send_chat_action(
+                client,
+                chat_id,
+                ChatAction.CHOOSE_STICKER,
+                business_connection_id=get_business_connection_id(message),
+            )
 
         delay_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(*sleep_range)
         await asyncio.sleep(delay_s)
@@ -1046,7 +1043,7 @@ async def maybe_send_spontaneous_sticker(
     Occasionally (~12%) follow a mood-rich reply with a learned mood-matched sticker
     (never sends generic random stickers unless mood explicitly matches laugh/sad/love/bye).
     """
-    if not client or not message or not reply_text:
+    if not client or not message or not reply_text or get_business_connection_id(message):
         return False
     prob = float(TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12))
     if prob <= 0.0 or random.random() > prob:
@@ -1073,7 +1070,7 @@ async def maybe_send_sticker_only(
     On incoming stickers/GIFs/videos (~15% chance), reply purely with a learned mood sticker
     instead of forced text, just like a real girl texting back quickly with an expression.
     """
-    if not client or not message:
+    if not client or not message or get_business_connection_id(message):
         return False
     prob = float(TIMING_CONFIG.get("sticker_only_media_prob", 0.15))
     if prob <= 0.0 or random.random() > prob:
@@ -1208,8 +1205,8 @@ async def deliver_edited_message_update(
     *,
     bot_id: Any = 0,
 ) -> bool:
-    """Update a queued DM message in-place when the user edits a typo during the debounce/wait window."""
-    if not message or not is_private_chat(message):
+    """Update a queued DM or Business message in-place when edited before debounce flush."""
+    if not message or not (is_private_chat(message) or get_business_connection_id(message)):
         return False
     clean_t = (new_text or "").strip()
     if not clean_t or clean_t.startswith(("/", "!", ".")):
@@ -1276,6 +1273,29 @@ class ChatTurnCoordinator:
                 updated = True
         return updated
 
+    def cancel_pending_dm_messages(
+        self,
+        chat_id: Any,
+        message_ids: List[int],
+        *,
+        bot_id: Any = 0,
+    ) -> int:
+        """Remove deleted customer message IDs from a queued debounce buffer; cancel turn if emptied."""
+        if chat_id is None or not message_ids:
+            return 0
+        key = (bot_id or 0, chat_id)
+        batch = self._batches.get(key)
+        if not batch or not batch.get("items"):
+            return 0
+        del_set = {int(m) for m in message_ids if isinstance(m, int)}
+        before = len(batch["items"])
+        batch["items"] = [(mid, txt, msg) for (mid, txt, msg) in batch["items"] if mid not in del_set]
+        removed = before - len(batch["items"])
+        if removed and not batch["items"]:
+            batch["seq"] = int(batch.get("seq", 0)) + 1
+            self._batches.pop(key, None)
+        return removed
+
     async def process_text_turn(
         self,
         client: Any,
@@ -1290,7 +1310,7 @@ class ChatTurnCoordinator:
         if chat_id is None:
             return None
 
-        private_dm = is_private_chat(message)
+        private_dm = is_private_chat(message) or bool(get_business_connection_id(message))
         key = (bot_id or 0, chat_id)
         lock = self._get_lock(key)
 
@@ -1995,23 +2015,27 @@ async def handle_incoming_media_message(
                     )
             except Exception:
                 pass
+            bc_id = get_business_connection_id(message)
             if reply_stk:
-                try:
-                    await client.send_chat_action(chat_id, ChatAction.CHOOSE_STICKER)
-                    choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
-                    await asyncio.sleep(choose_s)
-                except Exception:
-                    pass
+                await safe_send_chat_action(
+                    client,
+                    chat_id,
+                    ChatAction.CHOOSE_STICKER,
+                    business_connection_id=bc_id,
+                )
+                choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
+                await asyncio.sleep(choose_s)
                 if await deliver_sticker_reply(client, message, reply_stk):
                     return
-                try:
-                    if is_private:
-                        await message.copy(chat_id)
-                    else:
-                        await message.copy(chat_id, reply_to_message_id=message.id)
-                    return
-                except Exception:
-                    pass
+                if not bc_id:
+                    try:
+                        if is_private:
+                            await message.copy(chat_id)
+                        else:
+                            await message.copy(chat_id, reply_to_message_id=message.id)
+                        return
+                    except Exception:
+                        pass
             await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
@@ -2194,3 +2218,76 @@ async def should_process_business_message(client: Any, message: Any) -> bool:
         if owner_uid and sender_id == owner_uid:
             return False
     return True
+
+
+async def handle_deleted_business_messages(client: Any, deleted: Any) -> int:
+    """Cancel pending DM debounce drafts when a Telegram Business customer deletes messages."""
+    if not deleted or not get_business_connection_id(deleted):
+        return 0
+    chat_id = getattr(getattr(deleted, "chat", None), "id", None)
+    mids = [int(m) for m in (getattr(deleted, "message_ids", None) or []) if isinstance(m, int)]
+    if chat_id is None or not mids:
+        return 0
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", 0) or 0
+    return chat_turn_coordinator.cancel_pending_dm_messages(chat_id, mids, bot_id=bot_id)
+
+
+async def resolve_business_secretary_prompt(message: Any, *, bot_id: Optional[Any] = None) -> str:
+    """Return Secretary Mode system prompt override if message came via active Telegram Business connection."""
+    bc_id = get_business_connection_id(message)
+    if not bc_id:
+        return ""
+    from nexichat.database.chatbot import (
+        build_secretary_instruction,
+        get_business_connection,
+        get_secretary_mode,
+    )
+    conn = await get_business_connection(bc_id)
+    owner_uid = int((conn or {}).get("user_id") or 0)
+    if owner_uid <= 0:
+        return ""
+    cfg = await get_secretary_mode(owner_uid, bot_id=bot_id)
+    return build_secretary_instruction(cfg)
+
+
+async def handle_secretary_command(client: Any, message: Any, *, bot_id: Optional[Any] = None) -> None:
+    """Shared /secretary handler letting owner choose Anshika Friend vs Assistant vs Custom Secretary Mode."""
+    from_user = getattr(message, "from_user", None)
+    uid = getattr(from_user, "id", None) or 0
+    if not uid:
+        return
+    from nexichat.database.chatbot import get_secretary_mode, set_secretary_mode
+    arg = get_msg_arg(message)
+    if not arg:
+        cfg = await get_secretary_mode(uid, bot_id=bot_id)
+        cur_mode = cfg.get("mode") or "anshika"
+        custom_txt = cfg.get("custom_prompt") or "-"
+        await safe_reply_text(
+            message,
+            f"🤖 **Telegram Business Secretary Mode**\n\n"
+            f"• **Active Mode:** `{cur_mode}`\n"
+            f"• **Custom Instruction:** `{escape_code(custom_txt)}`\n\n"
+            f"**Change Karne Ke Commands:**\n"
+            f"• `/secretary anshika` — Anshika sweet girl friend tone 🌸\n"
+            f"• `/secretary assistant` — Polite & crisp busy assistant tone 💼\n"
+            f"• `/secretary <custom rule>` — Apna khud ka instruction set karein",
+            quote=True,
+        )
+        return
+
+    low = arg.strip().lower()
+    if low in ("anshika", "friend", "girl", "default", "reset"):
+        rec = await set_secretary_mode(uid, "anshika", "", bot_id=bot_id)
+        await safe_reply_text(message, f"✅ **Secretary Mode set to:** `{rec['mode']}` (Sweet Anshika tone 🌸)", quote=True)
+        return
+    if low in ("assistant", "pa", "busy", "pro", "professional"):
+        rec = await set_secretary_mode(uid, "assistant", "", bot_id=bot_id)
+        await safe_reply_text(message, f"💼 **Secretary Mode set to:** `{rec['mode']}` (Crisp polite personal assistant)", quote=True)
+        return
+    rec = await set_secretary_mode(uid, "custom", arg.strip(), bot_id=bot_id)
+    await safe_reply_text(
+        message,
+        f"✨ **Custom Secretary Mode Saved!**\n\n• **Rule:** `{escape_code(rec['custom_prompt'])}`",
+        quote=True,
+    )

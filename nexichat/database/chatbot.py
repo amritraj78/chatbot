@@ -107,6 +107,7 @@ _HOT_RAM_CAP = 350
 _BUCKET_FETCH_COOLDOWN: Dict[Any, float] = {}
 _TG_VIVID_RECALL_ATTEMPTED: Dict[Any, float] = {}
 _business_connections: Dict[str, Dict[str, Any]] = {}
+_secretary_modes: Dict[Any, Dict[str, Any]] = {}
 _daily_api_usage: Dict[str, Any] = {}
 _last_usage_load_fail: float = 0.0
 _chatbot_mode: str = "auto"
@@ -2094,6 +2095,20 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
             if fid:
                 await save_sticker(str(fid), client=None, mood=str(m_tag or "general"))
 
+    biz_in = payload.get("biz_connections") or {}
+    if isinstance(biz_in, dict):
+        for cid, rec in list(biz_in.items())[:100]:
+            if cid and isinstance(rec, dict) and str(cid) not in _business_connections:
+                _business_connections[str(cid)] = dict(rec)
+
+    sec_in = payload.get("sec_modes") or {}
+    if isinstance(sec_in, dict):
+        for sk_raw, rec in list(sec_in.items())[:100]:
+            if isinstance(rec, dict) and rec.get("owner_user_id"):
+                skey = _scoped_key(int(rec["owner_user_id"]), rec.get("bot_id"))
+                if skey not in _secretary_modes:
+                    _secretary_modes[skey] = dict(rec)
+
     _cache_loaded = True
     return {"replies": r_added, "qa": qa_added, "profiles": p_added}
 
@@ -3120,6 +3135,113 @@ async def get_business_connection(connection_id: str) -> Optional[Dict[str, Any]
     return None
 
 
+async def set_secretary_mode(
+    owner_user_id: int,
+    mode: str = "anshika",
+    custom_prompt: str = "",
+    *,
+    bot_id: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Configure Telegram Business Secretary Mode persona ('anshika', 'assistant', or 'custom')."""
+    norm_mode = str(mode or "anshika").strip().lower()
+    if norm_mode not in ("anshika", "assistant", "custom"):
+        norm_mode = "anshika"
+    clean_custom = " ".join(str(custom_prompt or "").split())[:280]
+    if clean_custom and norm_mode == "anshika":
+        norm_mode = "custom"
+    rec = {
+        "setting": "secretary_mode",
+        "owner_user_id": int(owner_user_id or 0),
+        "bot_id": bot_id,
+        "mode": norm_mode,
+        "custom_prompt": clean_custom,
+        "updated_at": time.time(),
+    }
+    skey = _scoped_key(int(owner_user_id or 0), bot_id)
+    _secretary_modes[skey] = rec
+    try:
+        await chatbot_status_db.update_one(
+            {"setting": "secretary_mode", **_scoped_filter("owner_user_id", int(owner_user_id or 0), bot_id)},
+            {"$set": rec},
+            upsert=True,
+        )
+    except Exception:
+        pass
+    return rec
+
+
+async def get_secretary_mode(owner_user_id: int, *, bot_id: Optional[Any] = None) -> Dict[str, Any]:
+    """Fetch Secretary Mode configuration (RAM -> MongoDB -> default 'anshika')."""
+    if not owner_user_id:
+        return {"mode": "anshika", "custom_prompt": ""}
+    skey = _scoped_key(int(owner_user_id), bot_id)
+    cached = _secretary_modes.get(skey)
+    if cached is not None:
+        return cached
+    try:
+        doc = await chatbot_status_db.find_one(
+            {"setting": "secretary_mode", **_scoped_filter("owner_user_id", int(owner_user_id), bot_id)}
+        )
+        if isinstance(doc, dict):
+            _secretary_modes[skey] = doc
+            return doc
+    except Exception:
+        pass
+    return {"mode": "anshika", "custom_prompt": ""}
+
+
+def build_secretary_instruction(sec_cfg: Optional[Dict[str, Any]], owner_name: str = "") -> str:
+    """Return compact system prompt override when replying inside Telegram Business Secretary Mode."""
+    cfg = sec_cfg or {}
+    mode = str(cfg.get("mode") or "anshika").strip().lower()
+    custom = str(cfg.get("custom_prompt") or "").strip()
+    owner_lbl = owner_name.strip() if owner_name and owner_name.strip().lower() != "friend" else "account owner"
+    if mode == "custom" and custom:
+        return (
+            f"[Telegram Business Secretary Mode (CUSTOM): Replying in {owner_lbl}'s DMs. "
+            f"Follow this instruction strictly while keeping replies short & natural: {custom}]"
+        )
+    if mode == "assistant":
+        return (
+            f"[Telegram Business Secretary Mode (ASSISTANT): Replying on behalf of {owner_lbl} who may be busy right now. "
+            f"Be warm, polite, crisp (1-2 short Hinglish/English lines), take short messages/notes for {owner_lbl}, and don't flirt or overshare.]"
+        )
+    return ""
+
+
+def get_due_event_followup_hint(
+    mem: Optional[Dict[str, Any]],
+    *,
+    now_ts: Optional[float] = None,
+    mark_asked: bool = False,
+) -> Optional[str]:
+    """Check if user had an exam/interview/birthday/trip today or yesterday and build one natural follow-up cue."""
+    if not isinstance(mem, dict):
+        return None
+    now_val = float(now_ts if now_ts is not None else time.time())
+    ref_dt = datetime.fromtimestamp(now_val, _IST_TIMEZONE)
+    today_s = ref_dt.strftime("%Y-%m-%d")
+    yesterday_s = (ref_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    for evt in (mem.get("scheduled_events") or []):
+        if not isinstance(evt, dict) or evt.get("asked_followup"):
+            continue
+        tdate = str(evt.get("target_date") or "")
+        if tdate not in (today_s, yesterday_s):
+            continue
+        etype = str(evt.get("type") or "plan")
+        when_lbl = "aaj" if tdate == today_s else "kal"
+        if mark_asked:
+            evt["asked_followup"] = True
+        if etype == "birthday":
+            return f"arey {when_lbl} birthday tha na apka || kaisa celebrate kiya"
+        if etype == "interview":
+            return f"arey {when_lbl} apka interview tha na || kaisa gaya"
+        if etype == "trip":
+            return f"arey {when_lbl} trip ka plan tha na apka || kahan tak pahuche"
+        return f"arey {when_lbl} apka {etype} tha na || kaisa raha"
+    return None
+
+
 async def build_14d_memory_analysis(
     user_id: int = 0,
     current_query: str = "",
@@ -3307,6 +3429,9 @@ async def format_vivid_user_context(
             ]
             if evts:
                 facts_str += f" Upcoming dates: {', '.join(evts[-3:])}."
+            followup_hint = get_due_event_followup_hint(mem, mark_asked=False)
+            if followup_hint:
+                facts_str += f" Natural Event Check-in: casually ask '{followup_hint}'."
         sp = mem.get("style_pref") or {}
         if sp.get("lang") and sp["lang"] != "hinglish":
             mood_str += f" Preferred Style: user prefers {sp['lang']} ({sp.get('len', 'short')} replies)."
@@ -4025,6 +4150,8 @@ async def offload_ram_to_telegram(
             "profiles": captured_profiles[:300],
             "chains": dict(list(_conv_chains_cache.items())[:250]),
             "stickers": {fid: _sticker_mood_map.get(fid, "general") for fid in _stickers_cache[-80:]},
+            "biz_connections": dict(list(_business_connections.items())[:100]),
+            "sec_modes": {str(k): v for k, v in list(_secretary_modes.items())[:100]},
         }
         ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
         snapshot_uploaded = ref is not None

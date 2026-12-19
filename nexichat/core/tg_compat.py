@@ -586,6 +586,70 @@ async def safe_send_message(
 _COUPLE_DAILY_CACHE: Dict[Tuple[Any, str], str] = {}
 
 
+async def safe_send_chat_action(
+    client: Any,
+    chat_id: Any,
+    action: Any,
+    *,
+    business_connection_id: Optional[str] = None,
+) -> bool:
+    """Send ChatAction cleanly across Kurigram/Pyrogram/mocks, forwarding business_connection_id when active."""
+    if not client or chat_id is None or not hasattr(client, "send_chat_action"):
+        return False
+    kwargs: Dict[str, Any] = {}
+    if isinstance(business_connection_id, str) and business_connection_id.strip():
+        if _supports_param(client.send_chat_action, "business_connection_id"):
+            kwargs["business_connection_id"] = business_connection_id.strip()
+    try:
+        res = client.send_chat_action(chat_id, action, **kwargs)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except TypeError:
+        kwargs.pop("business_connection_id", None)
+        try:
+            res = client.send_chat_action(chat_id, action)
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+async def safe_edit_message_by_id(
+    client: Any,
+    chat_id: Any,
+    message_id: Any,
+    text: str,
+    *,
+    business_connection_id: Optional[str] = None,
+) -> bool:
+    """Edit a sent bot message by ID cleanly, forwarding business_connection_id when supported."""
+    if not client or chat_id is None or not message_id or not hasattr(client, "edit_message_text"):
+        return False
+    kwargs: Dict[str, Any] = {}
+    if isinstance(business_connection_id, str) and business_connection_id.strip():
+        if _supports_param(client.edit_message_text, "business_connection_id"):
+            kwargs["business_connection_id"] = business_connection_id.strip()
+    try:
+        res = client.edit_message_text(chat_id, message_id, text, **kwargs)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except TypeError:
+        try:
+            res = client.edit_message_text(chat_id, message_id, text)
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
 async def get_or_build_daily_couple_text(client: Any, chat_id: Any, today_str: str) -> Optional[str]:
     """
     Cached 24-hour 'Couple of the Day' selector per (chat_id, IST date).

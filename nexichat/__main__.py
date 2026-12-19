@@ -221,6 +221,7 @@ async def anony_boot():
                 BotCommand("cleandb", "Clean low-quality DB replies (Owner)"),
                 BotCommand("inspect", "Inspect user's 14d memory (Owner)"),
                 BotCommand("teach", "Teach reply pair to Anshika (Owner)"),
+                BotCommand("secretary", "Set Business Secretary Mode tone"),
                 BotCommand("clonestats", "Cloned fleet live stats (Owner)"),
                 BotCommand("speedtest", "Run network speedtest (Owner)"),
                 BotCommand("clone", "Make your own reaction bot"),

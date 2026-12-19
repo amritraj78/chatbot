@@ -742,13 +742,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
     let liveCallActive = false;
     let speechRec = null;
     let micListening = false;
+    let activeTtsAudio = null;
 
-    function speakAnshikaReply(rawText) {
+    function _fallbackBrowserSpeak(spoken) {
       if (!liveCallActive || !('speechSynthesis' in window)) return;
       try {
         window.speechSynthesis.cancel();
-        const spoken = String(rawText || '').split('||').join(', ').replace(/\\p{Extended_Pictographic}/gu, '').trim();
-        if (!spoken) return;
         const utt = new SpeechSynthesisUtterance(spoken);
         utt.lang = 'en-IN';
         utt.pitch = 1.15;
@@ -764,6 +763,44 @@ WEBAPP_HTML = """<!DOCTYPE html>
       } catch (_) {}
     }
 
+    async function speakAnshikaReply(rawText) {
+      if (!liveCallActive) return;
+      const spoken = String(rawText || '').split('||').join(', ').replace(/\\p{Extended_Pictographic}/gu, '').trim();
+      if (!spoken) return;
+      try {
+        if (activeTtsAudio) {
+          activeTtsAudio.pause();
+          activeTtsAudio = null;
+        }
+        window.speechSynthesis?.cancel();
+      } catch (_) {}
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: spoken.slice(0, 220), init_data: tg?.initData || '' })
+        });
+        if (res.ok && liveCallActive) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          activeTtsAudio = audio;
+          audio.onended = () => {
+            URL.revokeObjectURL(url);
+            if (activeTtsAudio === audio) activeTtsAudio = null;
+            if (liveCallActive && !micListening && !isSending) startMicOnce(true);
+          };
+          audio.onerror = () => {
+            URL.revokeObjectURL(url);
+            _fallbackBrowserSpeak(spoken);
+          };
+          await audio.play();
+          return;
+        }
+      } catch (_) {}
+      _fallbackBrowserSpeak(spoken);
+    }
+
     function toggleVoiceCall() {
       liveCallActive = !liveCallActive;
       const btn = document.getElementById('voiceCallBtn');
@@ -773,10 +810,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (btn) btn.textContent = liveCallActive ? '🔊 Live' : '📞 Call';
       if (bar) bar.classList.toggle('active', liveCallActive);
       if (liveCallActive) {
-        if (statusText) statusText.textContent = '📞 Live Audio Mode active — Anshika speaks replies aloud!';
+        if (statusText) statusText.textContent = '📞 Live Girl Voice Call active — Anshika (Aditi voice) speaks aloud!';
         startMicOnce(true);
       } else {
         stopMicInput();
+        try { if (activeTtsAudio) { activeTtsAudio.pause(); activeTtsAudio = null; } } catch (_) {}
         try { window.speechSynthesis?.cancel(); } catch (_) {}
       }
     }

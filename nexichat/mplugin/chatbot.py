@@ -61,12 +61,15 @@ from nexichat.core.chat_flow import (
     extract_quoted_context,
     handle_forget_command,
     handle_business_connection_update,
+    handle_deleted_business_messages,
     handle_incoming_media_message,
     handle_inspect_command,
+    handle_secretary_command,
     handle_teach_command,
     mark_as_read,
     maybe_react_group_silent,
     record_group_fight_signal,
+    resolve_business_secretary_prompt,
     run_media_cadence,
     send_natural_chat_reply,
     should_process_business_message,
@@ -619,6 +622,14 @@ async def teach_reply_command(client: Client, message: Message):
     await handle_teach_command(client, message, bot_id=bot_id)
 
 
+@Client.on_message(filters.command(["secretary", "bizmode"]))
+async def clone_secretary_mode_command(client: Client, message: Message):
+    """Configure Telegram Business Secretary Mode tone on cloned bots."""
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    await handle_secretary_command(client, message, bot_id=bot_id)
+
+
 @Client.on_message(
     (filters.incoming & (filters.group | filters.private)),
     group=3
@@ -827,6 +838,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         try:
             quoted_ctx = extract_ephemeral_message_context(latest_msg)
             c_title = getattr(getattr(latest_msg, "chat", None), "title", None) if not is_private else None
+            sec_prompt = await resolve_business_secretary_prompt(latest_msg, bot_id=bot_id)
             response_text = await generate_conversational_response(
                 merged_text,
                 cur_name,
@@ -836,6 +848,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 chat_id=None if is_private else chat_id,
                 quoted_context=quoted_ctx,
                 chat_title=c_title,
+                secretary_prompt=sec_prompt,
             )
             if response_text == "":
                 return ""
@@ -898,6 +911,11 @@ async def auto_edited_clone_business_chatbot_listener(client: Client, message: M
     await auto_edited_clone_chatbot_listener(client, message)
 
 
+async def auto_clone_deleted_business_chatbot_handler(client: Client, deleted):
+    """Cancel queued clone DM drafts when a Business DM customer deletes messages."""
+    await handle_deleted_business_messages(client, deleted)
+
+
 if hasattr(Client, "on_business_connection"):
     auto_clone_business_connection_handler = Client.on_business_connection()(
         auto_clone_business_connection_handler
@@ -909,4 +927,8 @@ if hasattr(Client, "on_business_message"):
 if hasattr(Client, "on_edited_business_message"):
     auto_edited_clone_business_chatbot_listener = Client.on_edited_business_message(group=3)(
         auto_edited_clone_business_chatbot_listener
+    )
+if hasattr(Client, "on_deleted_business_messages"):
+    auto_clone_deleted_business_chatbot_handler = Client.on_deleted_business_messages(group=3)(
+        auto_clone_deleted_business_chatbot_handler
     )

@@ -1586,6 +1586,11 @@ def _generate_smart_offline_reply(
             if 0.0 <= g_age_h <= 12.0 and not is_trusted_stage:
                 g_title = str(last_group.get("title") or "group").strip()
                 return f"hii {mem_name if mem_name != 'Friend' else ''} group '{g_title}' me abhi baat hui thi na || bolo kya kaam tha".strip()
+        if vivid_mem and is_casual_hi:
+            from nexichat.database.chatbot import get_due_event_followup_hint
+            due_evt_msg = get_due_event_followup_hint(vivid_mem, mark_asked=True)
+            if due_evt_msg:
+                return due_evt_msg
         if last_seen > 0:
             gap_hrs = (_time.time() - last_seen) / 3600.0
             if gap_hrs >= 2.0 and is_casual_hi:
@@ -3869,6 +3874,126 @@ def _is_cacheable_chat(prompt_clean: str, reply_str: str, *, user_name: str = ""
     return is_quality_db_reply(prompt_clean, reply_str, "text")
 
 
+def _resolve_math_expression(cleaned_text: str) -> Optional[str]:
+    """Solve simple 2-operand arithmetic deterministically."""
+    math_match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([\+\-\*\/])\s*(-?\d+(?:\.\d+)?)\s*", cleaned_text or "")
+    if not math_match:
+        return None
+    try:
+        n1 = float(math_match.group(1))
+        op = math_match.group(2)
+        n2 = float(math_match.group(3))
+        n1_disp = int(n1) if n1.is_integer() else n1
+        n2_disp = int(n2) if n2.is_integer() else n2
+        if op == "/" and n2 == 0:
+            return "zero se divide nhi hota na"
+        ans = n1 + n2 if op == "+" else (n1 - n2 if op == "-" else (n1 * n2 if op == "*" else round(n1 / n2, 2)))
+        if isinstance(ans, float) and ans.is_integer():
+            ans = int(ans)
+        return f"{n1_disp} {op} {n2_disp} = {ans} hota hai"
+    except Exception:
+        return None
+
+
+def _build_secretary_offline_reply(
+    secretary_prompt: Optional[str],
+    user_name: str,
+    recent_bot_replies: List[str],
+) -> Optional[str]:
+    """Provide polite crisp offline/fallback reply when Telegram Business ASSISTANT mode is active."""
+    if not secretary_prompt or "(ASSISTANT)" not in secretary_prompt:
+        return None
+    name_bit = user_name.strip() if user_name and user_name.strip().lower() != "friend" else "ji"
+    opts = [
+        f"namaste {name_bit} abhi woh thode busy hain || apna message chhod dijiye free hote hi reply karenge",
+        f"hii {name_bit} abhi available nahi hain || maine apka msg note kar liya hai",
+        f"abhi offline/busy hain {name_bit} || koi zaroori baat hai toh bata dijiye",
+    ]
+    return _pick_unseen_candidate(opts, recent_bot_replies) or opts[0]
+
+
+async def _resolve_live_ai_provider_reply(
+    *,
+    user_text: str,
+    cleaned: str,
+    user_name: str,
+    user_context: List[Dict[str, Any]],
+    vivid_context: str,
+    client: Any,
+    is_question_mode: bool,
+    rate_limit_tracker: Dict[str, Any],
+    lang: str,
+    rel_stage: str,
+    reply_word_cap: int,
+    allow_multiline: bool,
+    is_userbot: bool,
+    quoted_context: Optional[str],
+) -> Optional[str]:
+    """Query Groq/Gemini -> NVIDIA -> Pollinations in quota order and persist verified learned replies."""
+    try:
+        stats = await get_api_usage_stats()
+        groq_left = stats.get("groq_left_pct", 0.0)
+        gemini_left = stats.get("gemini_left_pct", 0.0)
+    except Exception:
+        groq_left, gemini_left = 50.0, 50.0
+
+    groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
+    gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+    has_groq = any(bool(k) for k in groq_keys)
+    has_gemini = any(bool(k) for k in gemini_keys)
+    groq_avail = has_groq and any(k and not is_key_model_cooling_down(k, m) for k in groq_keys for m in DEFAULT_GROQ_MODELS)
+    gemini_avail = has_gemini and any(k and not is_key_model_cooling_down(k, m) for k in gemini_keys for m, _ in DEFAULT_GEMINI_MODELS)
+
+    smart_order = ["gemini", "groq"] if (gemini_avail and (not groq_avail or gemini_left >= groq_left)) else (["groq", "gemini"] if groq_avail else ["gemini", "groq"])
+
+    async def _accept(prov_name: str, ai_raw: Optional[str], *, track_key: Any = None) -> Optional[str]:
+        if not ai_raw:
+            return None
+        reset_auto_api_circuit()
+        await track_api_call(prov_name, success=True, client=client, api_key=track_key)
+        if not quoted_context:
+            if is_question_mode and _is_cacheable_qa(cleaned):
+                await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
+            elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw, user_name=user_name):
+                await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client, source="ai")
+        return ai_raw
+
+    common_kw = dict(
+        user_name=user_name,
+        context_history=user_context,
+        vivid_context=vivid_context,
+        client=client,
+        is_question_mode=is_question_mode,
+        rate_limit_tracker=rate_limit_tracker,
+        lang=lang,
+        rel_stage=rel_stage,
+        max_words=reply_word_cap,
+        single_line=not allow_multiline,
+    )
+    for prov in smart_order:
+        if prov == "gemini" and has_gemini:
+            ans = await _accept("gemini", await query_gemini_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+            if ans:
+                return ans
+        elif prov == "groq" and has_groq:
+            ans = await _accept("groq", await query_groq_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+            if ans:
+                return ans
+
+    if getattr(config, "NVIDIA_API_KEY", None):
+        ans = await _accept("nvidia", await query_nvidia_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+        if ans:
+            return ans
+
+    fast_resp = await query_multi_provider_ai(
+        user_text, user_name, is_question=is_question_mode,
+        context_history=user_context, vivid_context=vivid_context,
+        lang=lang, rel_stage=rel_stage,
+        max_words=reply_word_cap, single_line=not allow_multiline,
+    )
+    return await _accept("waterfall_free", fast_resp)
+
+
 async def generate_conversational_response(
     user_text: Optional[str],
     user_name: str = "Friend",
@@ -3879,6 +4004,7 @@ async def generate_conversational_response(
     chat_id: Optional[int] = None,
     quoted_context: Optional[str] = None,
     chat_title: Optional[str] = None,
+    secretary_prompt: Optional[str] = None,
 ) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
@@ -4047,30 +4173,9 @@ async def generate_conversational_response(
             pass
 
     # 2. Math calculation (supports ints, decimals, negative numbers)
-    math_match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([\+\-\*\/])\s*(-?\d+(?:\.\d+)?)\s*", cleaned)
-    if math_match:
-        try:
-            n1 = float(math_match.group(1))
-            op = math_match.group(2)
-            n2 = float(math_match.group(3))
-            n1_disp = int(n1) if n1.is_integer() else n1
-            n2_disp = int(n2) if n2.is_integer() else n2
-            if op == "/" and n2 == 0:
-                return await _finalize("zero se divide nhi hota na")
-            if op == '+':
-                ans = n1 + n2
-            elif op == '-':
-                ans = n1 - n2
-            elif op == '*':
-                ans = n1 * n2
-            elif op == '/':
-                ans = round(n1 / n2, 2)
-            if isinstance(ans, float) and ans.is_integer():
-                ans = int(ans)
-            res = f"{n1_disp} {op} {n2_disp} = {ans} hota hai"
-            return await _finalize(res)
-        except Exception:
-            pass
+    math_res = _resolve_math_expression(cleaned)
+    if math_res:
+        return await _finalize(math_res)
 
     # 3. Dynamic IST date / today's festival check
     if re.search(r"\b(aaj\s+kya\s+hai|aaj\s+konsa\s+din|aaj\s+konsa\s+festival|aaj\s+konsa\s+tyohar|aaj\s+kya\s+h|today\s+which\s+festival|kya\s+hai\s+aaj)\b", cleaned):
@@ -4126,6 +4231,8 @@ async def generate_conversational_response(
         vivid_context = f"{vivid_context}\n[Mirror Vibe: User texted in casual English — reply naturally in relaxed short lowercase English.]".strip()
     if energy_hint:
         vivid_context = f"{vivid_context}\n{energy_hint}".strip()
+    if secretary_prompt:
+        vivid_context = f"{vivid_context}\n{secretary_prompt}".strip()
     if quoted_context:
         q_clean = re.sub(r"\s+", " ", str(quoted_context)).strip()[:160]
         if q_clean:
@@ -4245,7 +4352,9 @@ async def generate_conversational_response(
                     or bool(vivid_mem.get("last_summary"))
                 )
             )
-            if not recent_sad_active and not has_returning_topic and (not has_active_chat or not vivid_mem or (time.time() - float((vivid_mem or {}).get("last_seen", 0.0) or 0.0)) > 1800.0):
+            from nexichat.database.chatbot import get_due_event_followup_hint
+            has_due_evt = bool(vivid_mem and get_due_event_followup_hint(vivid_mem, mark_asked=False))
+            if not secretary_prompt and not recent_sad_active and not has_returning_topic and not has_due_evt and (not has_active_chat or not vivid_mem or (time.time() - float((vivid_mem or {}).get("last_seen", 0.0) or 0.0)) > 1800.0):
                 return await _finalize(random.choice([
                     "hii bolo kya haal hai",
                     "heyy sab badhiya na",
@@ -4374,6 +4483,9 @@ async def generate_conversational_response(
 
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + 14-Day Telegram Cloud immediately!
     if mode == "database":
+        sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
+        if sec_offline:
+            return await _finalize(sec_offline, max_words=max(reply_word_cap, 24))
         db_hit = await _resolve_db_and_14d_recall()
         if db_hit:
             is_recall_hit = ("bole the" in db_hit or "bola tha" in db_hit or "baat hui thi" in db_hit or "yaad hai mujhe" in db_hit)
@@ -4385,106 +4497,31 @@ async def generate_conversational_response(
             allow_location_reveal=is_trusted_user,
         )
         if smart_offline:
-            _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts")) and (time.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) >= 14400.0) else None
+            _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events")) and (time.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) >= 0.0) else None
             return await _finalize(smart_offline, max_words=_ret_cap)
 
     # If mode is 'auto' or 'api', query live external APIs with SMART DYNAMIC QUOTA ROUTING
     rate_limit_tracker: Dict[str, Any] = {"hit": False, "used_key": None}
     skip_for_circuit = (mode == "auto" and is_auto_api_circuit_open())
     if mode != "database" and not skip_for_circuit:
-        try:
-            stats = await get_api_usage_stats()
-            groq_left = stats.get("groq_left_pct", 0.0)
-            gemini_left = stats.get("gemini_left_pct", 0.0)
-        except Exception:
-            groq_left, gemini_left = 50.0, 50.0
-
-        groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
-        gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
-        has_groq = any(bool(k) for k in groq_keys)
-        has_gemini = any(bool(k) for k in gemini_keys)
-
-        groq_avail = has_groq and any(
-            k and not is_key_model_cooling_down(k, m)
-            for k in groq_keys
-            for m in DEFAULT_GROQ_MODELS
+        live_ans = await _resolve_live_ai_provider_reply(
+            user_text=user_text,
+            cleaned=cleaned,
+            user_name=user_name,
+            user_context=user_context,
+            vivid_context=vivid_context,
+            client=client,
+            is_question_mode=is_question_mode,
+            rate_limit_tracker=rate_limit_tracker,
+            lang=lang,
+            rel_stage=rel_stage,
+            reply_word_cap=reply_word_cap,
+            allow_multiline=allow_multiline,
+            is_userbot=is_userbot,
+            quoted_context=quoted_context,
         )
-        gemini_avail = has_gemini and any(
-            k and not is_key_model_cooling_down(k, m)
-            for k in gemini_keys
-            for m, _ in DEFAULT_GEMINI_MODELS
-        )
-
-        if gemini_avail and (not groq_avail or gemini_left >= groq_left):
-            smart_order = ["gemini", "groq"]
-        elif groq_avail:
-            smart_order = ["groq", "gemini"]
-        else:
-            smart_order = ["gemini", "groq"]
-
-        async def _save_verified_ai_reply(ai_raw: str) -> None:
-            if quoted_context:
-                return
-            if is_question_mode and _is_cacheable_qa(cleaned):
-                await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
-            elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw, user_name=user_name):
-                await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client, source="ai")
-
-        for prov in smart_order:
-            if prov == "gemini" and has_gemini:
-                gemini_resp = await query_gemini_api(
-                    user_text, user_name=user_name, context_history=user_context,
-                    vivid_context=vivid_context, client=client,
-                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
-                    lang=lang, rel_stage=rel_stage,
-                    max_words=reply_word_cap, single_line=not allow_multiline,
-                )
-                if gemini_resp:
-                    reset_auto_api_circuit()
-                    await track_api_call("gemini", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
-                    await _save_verified_ai_reply(gemini_resp)
-                    return await _finalize(gemini_resp)
-            elif prov == "groq" and has_groq:
-                groq_resp = await query_groq_api(
-                    user_text, user_name=user_name, context_history=user_context,
-                    vivid_context=vivid_context, client=client,
-                    is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
-                    lang=lang, rel_stage=rel_stage,
-                    max_words=reply_word_cap, single_line=not allow_multiline,
-                )
-                if groq_resp:
-                    reset_auto_api_circuit()
-                    await track_api_call("groq", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
-                    await _save_verified_ai_reply(groq_resp)
-                    return await _finalize(groq_resp)
-
-        # NVIDIA NIM AI
-        if getattr(config, "NVIDIA_API_KEY", None):
-            nvidia_resp = await query_nvidia_api(
-                user_text, user_name=user_name, context_history=user_context,
-                vivid_context=vivid_context, client=client,
-                is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
-                lang=lang, rel_stage=rel_stage,
-                max_words=reply_word_cap, single_line=not allow_multiline,
-            )
-            if nvidia_resp:
-                reset_auto_api_circuit()
-                await track_api_call("nvidia", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
-                await _save_verified_ai_reply(nvidia_resp)
-                return await _finalize(nvidia_resp)
-
-        # High-Speed Free AI Waterfall (Pollinations)
-        fast_ai_resp = await query_multi_provider_ai(
-            user_text, user_name, is_question=is_question_mode,
-            context_history=user_context, vivid_context=vivid_context,
-            lang=lang, rel_stage=rel_stage,
-            max_words=reply_word_cap, single_line=not allow_multiline,
-        )
-        if fast_ai_resp:
-            reset_auto_api_circuit()
-            await track_api_call("waterfall_free", success=True, client=client)
-            await _save_verified_ai_reply(fast_ai_resp)
-            return await _finalize(fast_ai_resp)
+        if live_ans:
+            return await _finalize(live_ans)
 
         if mode == "auto" and rate_limit_tracker["hit"]:
             set_auto_api_circuit_open(45.0)
@@ -4528,6 +4565,9 @@ async def generate_conversational_response(
             pass
 
     # 8. Ensure 14-day timeline analysis is loaded for offline composer, then run Offline Natural Hinglish Brain
+    sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
+    if sec_offline:
+        return await _finalize(sec_offline, max_words=max(reply_word_cap, 24))
     if _req_tl_holder[0] is None and (user_id or chat_id):
         await _get_req_timeline(hydrate=False)
     smart_offline = _generate_smart_offline_reply(
@@ -4536,7 +4576,7 @@ async def generate_conversational_response(
         allow_location_reveal=is_trusted_user,
     )
     if smart_offline:
-        _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts")) and (time.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) >= 14400.0) else None
+        _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events"))) else None
         return await _finalize(smart_offline, max_words=_ret_cap)
 
     # 9. Rich Human Girl Sentiment & Emotion Engine (non-repeating)

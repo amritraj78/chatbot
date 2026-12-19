@@ -27,7 +27,7 @@ import threading
 import json
 import urllib.parse
 import urllib.request
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response
 from nexichat.core.webapp_html import WEBAPP_HTML
@@ -416,6 +416,75 @@ def api_forget():
     return resp, status_code
 
 
+def _synthesize_webapp_tts_bytes(raw_text: str) -> Any:
+    """Generate short natural Indian girl MP3 audio bytes via Aditi/Raveena TTS and clean disk immediately."""
+    clean_t = " ".join(str(raw_text or "").replace("||", ", ").split())[:220].strip()
+    if not clean_t:
+        return None
+    from nexichat.modules.helpers.media_gen import generate_voice_file
+    voice_path = generate_voice_file(clean_t)
+    if not voice_path or not os.path.exists(voice_path):
+        return None
+    try:
+        with open(voice_path, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(voice_path)
+        except OSError:
+            pass
+
+
+def _build_webapp_tts_payload(
+    raw_text: str,
+    init_data: str,
+    bot_token: str,
+    req_obj: Any = None,
+) -> Tuple[Optional[bytes], Optional[dict], int]:
+    """Rate-limit, synthesize WebApp girl TTS bytes, clean temp MP3, and return (bytes, err_json, status_code)."""
+    verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
+    limited, _ = _check_chat_rate_limit(req_obj, verified_uid, limit=25, window_s=60.0)
+    if limited:
+        return None, {"error": "rate_limited"}, 429
+
+    audio_bytes = None
+    try:
+        audio_bytes = _synthesize_webapp_tts_bytes(raw_text)
+    except Exception as e:
+        logger.debug(f"WebApp /api/tts notice: {e}")
+    if not audio_bytes:
+        return None, {"error": "tts_unavailable"}, 503
+    return audio_bytes, None, 200
+
+
+@app.route("/api/tts", methods=["POST", "OPTIONS"])
+def api_tts():
+    """Synthesize natural Indian girl speech for Mini App Live Call mode."""
+    if request.method == "OPTIONS":
+        return _cors_preflight_response()
+
+    import config
+    data = request.get_json(silent=True) or {}
+    init_data = str(data.get("init_data") or "")
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    audio_bytes, err_payload, status_code = _build_webapp_tts_payload(
+        str(data.get("text") or ""), init_data, bot_token, req_obj=request
+    )
+    if err_payload is not None or not audio_bytes:
+        resp = jsonify(err_payload or {"error": "tts_unavailable"})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp, status_code
+
+    return Response(
+        audio_bytes,
+        mimetype="audio/mpeg",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.route("/health")
 @app.route("/ping")
 def health():
@@ -513,7 +582,7 @@ async def run_koyeb_keepalive(port: int, public_url: str = None):
     for raw_u in [public_url, *extra_raw.split(",")]:
         clean_u = str(raw_u or "").strip().rstrip("/")
         if clean_u:
-            target = clean_u if clean_u.endswith(("/health", "/ping")) else f"{clean_u}/health"
+            target = clean_u if clean_u.endswith(("/health", "/ping")) else f"{clean_u}/ping"
             if target not in ping_targets:
                 ping_targets.append(target)
 

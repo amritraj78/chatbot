@@ -5441,6 +5441,167 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier24_secretary_modes_deleted_event_followup_and_webapp_tts(self):
+        """
+        Verify Tier 24 Upgrades:
+        1) /secretary (anshika/assistant/custom), on_deleted_business_messages, Business sticker/edit forwarding
+        2) Telegram snapshot backup/restore for biz_connections & sec_modes
+        3) Next-day / same-day scheduled event follow-up & refactored ai.py helpers
+        4) WebApp /api/tts girl voice endpoint & cleaned temp audio file
+        """
+        from datetime import datetime, timezone, timedelta
+        from pyrogram.enums import ChatAction, ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.modules.helpers.ai as ai_mod
+        import nexichat.core.tg_compat as tgc
+        import nexichat.core.chat_flow as cf
+        import nexichat.core.keepalive as ka
+        import nexichat.core.webapp_html as wh
+        import nexichat.modules.chatbot as bot_mod
+        import nexichat.mplugin.chatbot as clone_bot_mod
+
+        async def run():
+            try:
+                cb._business_connections.clear()
+                cb._secretary_modes.clear()
+                cb._user_vivid_memory.clear()
+
+                # 1. safe_send_chat_action & safe_edit_message_by_id forward business_connection_id cleanly
+                biz_cli = MagicMock(
+                    me=MagicMock(id=777002),
+                    send_chat_action=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                )
+                self.assertTrue(await tgc.safe_send_chat_action(biz_cli, 9001, ChatAction.TYPING, business_connection_id="bc_24"))
+                self.assertEqual(biz_cli.send_chat_action.await_args.kwargs.get("business_connection_id"), "bc_24")
+                self.assertTrue(await tgc.safe_edit_message_by_id(biz_cli, 9001, 55, "fixed typo", business_connection_id="bc_24"))
+                self.assertEqual(biz_cli.edit_message_text.await_args.kwargs.get("business_connection_id"), "bc_24")
+
+                # Business DMs never spam random sticker-only or spontaneous stickers
+                cust_biz_msg = MagicMock(
+                    id=77,
+                    text="hii",
+                    business_connection_id="bc_24",
+                    chat=MagicMock(id=9001, type=ChatType.PRIVATE),
+                    from_user=MagicMock(id=9001, first_name="Rahul", is_bot=False),
+                )
+                with patch.dict(cf.TIMING_CONFIG, {"sticker_only_media_prob": 1.0, "spontaneous_sticker_prob": 1.0}):
+                    self.assertFalse(await cf.maybe_send_sticker_only(biz_cli, cust_biz_msg, "haha"))
+                    self.assertFalse(await cf.maybe_send_spontaneous_sticker(biz_cli, cust_biz_msg, "haha 😂"))
+
+                # Deleted Business messages cancel pending debounce items cleanly
+                coord = cf.ChatTurnCoordinator()
+                coord._batches[(777002, 9001)] = {"items": [(77, "wait", cust_biz_msg)], "seq": 1, "started_at": 100.0}
+                with patch.object(cf, "chat_turn_coordinator", coord):
+                    del_evt = MagicMock(
+                        business_connection_id="bc_24",
+                        chat=MagicMock(id=9001),
+                        message_ids=[77],
+                    )
+                    removed = await cf.handle_deleted_business_messages(biz_cli, del_evt)
+                    self.assertEqual(removed, 1)
+                    self.assertNotIn((777002, 9001), coord._batches)
+                    await bot_mod.auto_deleted_business_chatbot_handler(biz_cli, del_evt)
+                    await clone_bot_mod.auto_clone_deleted_business_chatbot_handler(biz_cli, del_evt)
+
+                # Edited Business message works even without ChatType.PRIVATE mock
+                biz_edit_msg = MagicMock(
+                    id=88,
+                    text="updated hello",
+                    business_connection_id="bc_24",
+                    chat=MagicMock(id=9001, type=None),
+                    from_user=MagicMock(id=9001, first_name="Rahul", is_bot=False),
+                )
+                with patch.object(cf.chat_turn_coordinator, "update_pending_dm_edit", return_value=True) as mock_upd:
+                    self.assertTrue(await cf.deliver_edited_message_update(biz_cli, biz_edit_msg, "updated hello"))
+                    mock_upd.assert_called_once()
+
+                # 2. /secretary mode command & Assistant persona isolation
+                await cb.set_business_connection("bc_24", user_id=5001, is_enabled=True, can_reply=True)
+                sec_cmd_msg = MagicMock(
+                    command=["secretary", "assistant"],
+                    text="/secretary assistant",
+                    from_user=MagicMock(id=5001, first_name="Amrit"),
+                    reply_text=AsyncMock(),
+                )
+                await cf.handle_secretary_command(biz_cli, sec_cmd_msg)
+                sec_cfg = await cb.get_secretary_mode(5001)
+                self.assertEqual(sec_cfg["mode"], "assistant")
+
+                sec_prompt = await cf.resolve_business_secretary_prompt(cust_biz_msg)
+                self.assertIn("(ASSISTANT)", sec_prompt)
+
+                ai_mod.set_auto_api_circuit_open(30.0)
+                try:
+                    with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="auto")):
+                        sec_reply = await ai_mod.generate_conversational_response(
+                            "hi", "Rahul", user_id=9001, secretary_prompt=sec_prompt
+                        )
+                        self.assertTrue(any(w in sec_reply.lower() for w in ("busy", "note", "offline", "reply")))
+                finally:
+                    ai_mod.reset_auto_api_circuit()
+                    await cb.clear_dm_history(9001)
+                    await cb.clear_vivid_user_memory(9001)
+
+                # Snapshot hydration restores business connections & secretary modes
+                cb._business_connections.clear()
+                cb._secretary_modes.clear()
+                await cb.hydrate_from_telegram_snapshot({
+                    "biz_connections": {"bc_snap": {"connection_id": "bc_snap", "user_id": 6001, "is_enabled": True, "can_reply": True}},
+                    "sec_modes": {"6001": {"owner_user_id": 6001, "mode": "custom", "custom_prompt": "say busy till 8pm"}},
+                })
+                rest_conn = await cb.get_business_connection("bc_snap")
+                rest_sec = await cb.get_secretary_mode(6001)
+                self.assertEqual(rest_conn["user_id"], 6001)
+                self.assertEqual(rest_sec["mode"], "custom")
+
+                # 3. Refactored math solver & Smart Next-Day Scheduled Event follow-up
+                self.assertEqual(ai_mod._resolve_math_expression("12 * 4"), "12 * 4 = 48 hota hai")
+                ist_today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+                cb._user_vivid_memory[89099] = {
+                    "user_id": 89099,
+                    "name": "Kiran",
+                    "interactions": 12,
+                    "topics": ["studies"],
+                    "facts": [],
+                    "last_seen": 1000.0,
+                    "mood": "normal",
+                    "engagement_score": 5,
+                    "scheduled_events": [{"type": "exam", "target_date": ist_today, "snippet": "kal exam hai"}],
+                }
+                with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    evt_reply = await ai_mod.generate_conversational_response("hi", "Kiran", user_id=89099)
+                self.assertIn("exam", evt_reply.lower())
+
+                # 4. Mini App /api/tts girl voice endpoint & cleanup
+                self.assertIn("/api/tts", wh.WEBAPP_HTML)
+                fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3")
+                os.close(fd)
+                with open(tmp_mp3, "wb") as f:
+                    f.write(b"ID3_FAKE_MP3_BYTES")
+                fake_req = MagicMock(headers={}, remote_addr="127.0.0.9")
+                with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=tmp_mp3):
+                    aud, err, code = ka._build_webapp_tts_payload("hii kya haal", "", "tok", req_obj=fake_req)
+                self.assertEqual(code, 200)
+                self.assertIsNone(err)
+                self.assertEqual(aud, b"ID3_FAKE_MP3_BYTES")
+                self.assertFalse(os.path.exists(tmp_mp3))
+
+                with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=None):
+                    aud2, err2, code2 = ka._build_webapp_tts_payload("hii", "", "tok", req_obj=fake_req)
+                self.assertEqual(code2, 503)
+                self.assertIsNone(aud2)
+                self.assertEqual(err2["error"], "tts_unavailable")
+            finally:
+                cb._business_connections.clear()
+                cb._secretary_modes.clear()
+                cb._user_vivid_memory.clear()
+                cb._dm_history_cache.clear()
+                await cb.clear_dm_history(89099)
+                await cb.clear_vivid_user_memory(89099)
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()
