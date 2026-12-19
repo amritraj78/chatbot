@@ -33,29 +33,34 @@ async def is_served_user(user_id: int) -> bool:
         return False
 
 
-async def get_served_users() -> list:
+async def get_served_users(*, dm_only: bool = False) -> list:
     try:
         users_list = []
-        async for user in usersdb.find({"user_id": {"$gt": 0}}):
+        filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
+        async for user in usersdb.find(filt):
             users_list.append(user)
         return users_list
     except Exception:
         return []
 
 
-async def add_served_user(user_id: int, client=None, user=None):
+async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool = True):
     if not user_id:
         return None
     try:
         is_served = await is_served_user(user_id)
-        if is_served:
+        if is_served and not is_dm:
             return None
+        update_doc = {"$set": {"user_id": user_id, "dm_started": True}} if is_dm else {
+            "$set": {"user_id": user_id},
+            "$setOnInsert": {"dm_started": False},
+        }
         res = await usersdb.update_one(
             {"user_id": user_id},
-            {"$set": {"user_id": user_id}},
+            update_doc,
             upsert=True,
         )
-        if client and user:
+        if not is_served and client and user:
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
                 await log_user_to_telegram(client, user)

@@ -165,7 +165,7 @@ async def clone_txt(client, message):
                 pass
             return await safe_reply_text(
                 message,
-                "🔒 **Security Alert:** Please send `/clone &lt;bot_token&gt;` ONLY in my Private DM (Inbox) so your token stays secret!"
+                "🔒 **Security Alert:** Please send `/clone <bot_token>` ONLY in my Private DM (Inbox) so your token stays secret!"
             )
 
         mi = await safe_reply_text(message, "Please wait while I check the bot token.")
@@ -269,7 +269,7 @@ async def clone_txt(client, message):
                 fallback_message=message,
             )
     else:
-        await safe_reply_text(message, "**Provide Bot Token after /clone Command from @Botfather in DM.**\n\n**Example:** `/clone &lt;bot_token&gt;`")
+        await safe_reply_text(message, "**Provide Bot Token after /clone Command from @Botfather in DM.**\n\n**Example:** `/clone <bot_token>`")
 
 
 @app.on_message(filters.command("cloned"))
@@ -400,7 +400,7 @@ async def delete_cloned_bot(client, message):
         else:
             await safe_edit_text(
                 ok,
-                "**Provide Bot Token or @username after /delclone Command.**\n\n**Example:** `/delclone &lt;bot_token&gt;`",
+                "**Provide Bot Token or @username after /delclone Command.**\n\n**Example:** `/delclone <bot_token>`",
                 fallback_message=message,
             )
     except Exception as e:
@@ -438,7 +438,7 @@ async def id_clone_txt(client, message):
             "2. Bot: @SessionGeneratorBot\n"
             "3. Termux Script: Run `python3 generate_session.py`\n\n"
             "🚀 **ᴄᴏᴍᴍᴀɴᴅ ᴜsᴀɢᴇ:**\n"
-            "`/idclone &lt;your_pyrogram_v2_string_session&gt;`\n\n"
+            "`/idclone <your_pyrogram_v2_string_session>`\n\n"
             "🔒 __Your session message is immediately deleted from chat history & stored in private database for security!__"
         )
 
@@ -451,7 +451,7 @@ async def id_clone_txt(client, message):
     if getattr(message.chat, "type", None) != ChatType.PRIVATE:
         return await safe_reply_text(
             message,
-            "🔒 **Security Alert:** Please send `/idclone &lt;session&gt;` ONLY in my Private DM (Inbox), never in a public group!"
+            "🔒 **Security Alert:** Please send `/idclone <session>` ONLY in my Private DM (Inbox), never in a public group!"
         )
 
     mi = await safe_reply_text(message, "⏳ **Validating string session and starting ID Clone...**")
@@ -475,7 +475,7 @@ async def id_clone_txt(client, message):
             return await safe_edit_text(
                 mi,
                 f"❌ **This string session belongs to a Bot (@{me.username})!**\n"
-                "For bots, please use `/clone &lt;bot_token&gt;` instead.",
+                "For bots, please use `/clone <bot_token>` instead.",
                 fallback_message=message,
             )
 
@@ -603,6 +603,10 @@ async def del_id_clone_txt(client, message):
             USER_CLONES.pop(uid, None)
 
         await cloneuserdb.delete_one({"user_id": uid})
+        try:
+            await cloneownerdb.delete_one({"clone_id": uid})
+        except Exception:
+            pass
 
         await safe_reply_text(
             message,
@@ -632,7 +636,7 @@ async def list_id_clones(client, message):
             return await safe_reply_text(
                 message,
                 "ℹ️ **No ID clones are currently registered.**\n\n"
-                "Use `/idclone &lt;session&gt;` to create your own Userbot ID clone!"
+                "Use `/idclone <session>` to create your own Userbot ID clone!"
             )
 
         lines = []
@@ -671,6 +675,10 @@ async def delete_all_user_clones_cmd(client, message):
                 pass
         USER_CLONES.clear()
         await cloneuserdb.delete_many({})
+        try:
+            await cloneownerdb.delete_many({"clone_id": {"$exists": True}})
+        except Exception:
+            pass
         await msg.edit_text("✅ **All ID clones have been stopped and deleted successfully!**")
     except Exception as e:
         logging.exception(e)
@@ -719,46 +727,50 @@ async def restart_user_clones():
             logging.info("No ID clones found to restart.")
             return
 
+        sem = asyncio.Semaphore(5)
+
         async def restart_user(user_doc):
-            session_str = user_doc.get("session")
-            uid = user_doc.get("user_id")
-            if not session_str:
-                return
-            uc = Client(
-                name=f"user_{uid}",
-                api_id=API_ID,
-                api_hash=API_HASH,
-                session_string=session_str,
-                plugins=dict(root="nexichat/mplugin"),
-                workers=4,
-                in_memory=True
-            )
-            try:
-                await uc.start()
-                USER_CLONES[uid] = uc
-                mark_clone_online("id", uid)
-                logging.info(f"ID Clone user {uid} successfully restarted.")
-            except Exception as e:
+            async with sem:
+                session_str = user_doc.get("session")
+                uid = user_doc.get("user_id")
+                if not session_str:
+                    return
+                uc = Client(
+                    name=f"user_{uid}",
+                    api_id=API_ID,
+                    api_hash=API_HASH,
+                    session_string=session_str,
+                    plugins=dict(root="nexichat/mplugin"),
+                    workers=4,
+                    in_memory=True
+                )
                 try:
-                    if getattr(uc, "is_connected", False):
-                        await uc.stop()
-                except Exception:
-                    pass
-                if _is_fatal_clone_error(e):
-                    USER_CLONES.pop(uid, None)
+                    await uc.start()
+                    USER_CLONES[uid] = uc
+                    mark_clone_online("id", uid)
+                    logging.info(f"ID Clone user {uid} successfully restarted.")
+                except Exception as e:
                     try:
-                        await cloneuserdb.delete_one({"user_id": uid})
+                        if getattr(uc, "is_connected", False):
+                            await uc.stop()
                     except Exception:
                         pass
-                    logging.warning(f"Auto-removed dead ID Clone user {uid} session ({type(e).__name__}: {e})")
-                    await _notify_owner_dead_clone(
-                        "Dead ID Clone Cleaned",
-                        "User ID",
-                        uid,
-                        f"Session invalidated/duplicated (`{type(e).__name__}`). Re-clone with `/idclone` if needed.",
-                    )
-                else:
-                    logging.warning(f"Could not restart ID Clone user {uid}: {e}")
+                    if _is_fatal_clone_error(e):
+                        USER_CLONES.pop(uid, None)
+                        try:
+                            await cloneuserdb.delete_one({"user_id": uid})
+                            await cloneownerdb.delete_one({"clone_id": uid})
+                        except Exception:
+                            pass
+                        logging.warning(f"Auto-removed dead ID Clone user {uid} session ({type(e).__name__}: {e})")
+                        await _notify_owner_dead_clone(
+                            "Dead ID Clone Cleaned",
+                            "User ID",
+                            uid,
+                            f"Session invalidated/duplicated (`{type(e).__name__}`). Re-clone with `/idclone` if needed.",
+                        )
+                    else:
+                        logging.warning(f"Could not restart ID Clone user {uid}: {e}")
 
         await asyncio.gather(*(restart_user(u) for u in users))
         logging.info(f"Restarted {len(USER_CLONES)} ID clones.")
@@ -771,60 +783,66 @@ async def restart_bots():
     try:
         logging.info("Restarting all cloned bots...")
         bots = [bot async for bot in clonebotdb.find()]
-        
+        sem = asyncio.Semaphore(5)
+
         async def restart_bot(bot):
-            bot_token = bot["token"]
-            bid = bot.get("bot_id", abs(hash(bot_token)))
-            ai = Client(
-                name=f"clone_{bid}",
-                api_id=API_ID,
-                api_hash=API_HASH,
-                bot_token=bot_token,
-                plugins=dict(root="nexichat/mplugin"),
-                workers=4,
-                in_memory=True,
-            )
-            try:
-                await ai.start()
-                bot_info = await ai.get_me()
-                try:
-                    await ai.set_bot_commands(_clone_commands())
-                except Exception as cmd_err:
-                    logger.debug(f"Restart clone set_bot_commands notice for {bid}: {cmd_err}")
-
-                CLONES.add(bot_info.id)
-                CLONE_CLIENTS[bot_info.id] = ai
-                mark_clone_online("bot", bot_info.id)
-
-            except (AccessTokenExpired, AccessTokenInvalid) as tok_err:
-                try:
-                    await ai.stop()
-                except Exception:
-                    pass
-                await clonebotdb.delete_one({"token": bot_token})
-                logging.info(f"Removed expired or invalid token for bot ID: {bot.get('bot_id')}")
-                await _notify_owner_dead_clone(
-                    "Dead Cloned Bot Cleaned",
-                    "Bot ID",
-                    bid,
-                    f"Bot token expired/revoked (`{type(tok_err).__name__}`). Re-clone with `/clone` if needed.",
+            async with sem:
+                bot_token = bot["token"]
+                bid = bot.get("bot_id", abs(hash(bot_token)))
+                ai = Client(
+                    name=f"clone_{bid}",
+                    api_id=API_ID,
+                    api_hash=API_HASH,
+                    bot_token=bot_token,
+                    plugins=dict(root="nexichat/mplugin"),
+                    workers=4,
+                    in_memory=True,
                 )
-            except Exception as e:
                 try:
-                    await ai.stop()
-                except Exception:
-                    pass
-                if _is_fatal_clone_error(e):
+                    await ai.start()
+                    bot_info = await ai.get_me()
+                    try:
+                        await ai.set_bot_commands(_clone_commands())
+                    except Exception as cmd_err:
+                        logger.debug(f"Restart clone set_bot_commands notice for {bid}: {cmd_err}")
+
+                    CLONES.add(bot_info.id)
+                    CLONE_CLIENTS[bot_info.id] = ai
+                    mark_clone_online("bot", bot_info.id)
+
+                except (AccessTokenExpired, AccessTokenInvalid) as tok_err:
+                    try:
+                        await ai.stop()
+                    except Exception:
+                        pass
                     await clonebotdb.delete_one({"token": bot_token})
-                    logging.warning(f"Auto-removed dead cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                    if bot.get("bot_id"):
+                        await delete_clone_owner(bot.get("bot_id"))
+                    logging.info(f"Removed expired or invalid token for bot ID: {bot.get('bot_id')}")
                     await _notify_owner_dead_clone(
                         "Dead Cloned Bot Cleaned",
                         "Bot ID",
                         bid,
-                        f"Fatal clone error (`{type(e).__name__}`). Re-clone with `/clone` if needed.",
+                        f"Bot token expired/revoked (`{type(tok_err).__name__}`). Re-clone with `/clone` if needed.",
                     )
-                else:
-                    logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                except Exception as e:
+                    try:
+                        await ai.stop()
+                    except Exception:
+                        pass
+                    if _is_fatal_clone_error(e):
+                        await clonebotdb.delete_one({"token": bot_token})
+                        if bot.get("bot_id"):
+                            await delete_clone_owner(bot.get("bot_id"))
+                        logging.warning(f"Auto-removed dead cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
+                        await _notify_owner_dead_clone(
+                            "Dead Cloned Bot Cleaned",
+                            "Bot ID",
+                            bid,
+                            f"Fatal clone error (`{type(e).__name__}`). Re-clone with `/clone` if needed.",
+                        )
+                    else:
+                        logging.warning(f"Error while restarting cloned bot ID {bot.get('bot_id')}: {type(e).__name__}: {e}")
             
         await asyncio.gather(*(restart_bot(bot) for bot in bots))
         
@@ -834,8 +852,9 @@ async def restart_bots():
 
 @app.on_message(filters.command("delallclone") & filters.user(int(OWNER_ID)))
 async def delete_all_cloned_bots(client, message):
+    a = None
     try:
-        a = await message.reply_text("**Stopping and deleting all cloned bots...**")
+        a = await safe_reply_text(message, "**Stopping and deleting all cloned bots...**")
         for bid, running_cli in list(CLONE_CLIENTS.items()):
             try:
                 await running_cli.stop()
@@ -843,11 +862,15 @@ async def delete_all_cloned_bots(client, message):
                 pass
         CLONE_CLIENTS.clear()
         await clonebotdb.delete_many({})
-        await cloneownerdb.delete_many({})
+        await cloneownerdb.delete_many({"bot_id": {"$exists": True}})
         CLONES.clear()
-        await a.edit_text("**All cloned bots have been stopped and deleted successfully ✅**")
+        await safe_edit_text(a, "**All cloned bots have been stopped and deleted successfully ✅**", fallback_message=message)
     except Exception as e:
-        await a.edit_text(f"**An error occurred while deleting all cloned bots.** {e}")
+        err_msg = f"**An error occurred while deleting all cloned bots.** `{escape_code(e)}`"
+        if a:
+            await safe_edit_text(a, err_msg, fallback_message=message)
+        else:
+            await safe_reply_text(message, err_msg)
         logging.exception(e)
 
 
@@ -916,6 +939,7 @@ async def heal_disconnected_clones(
             except Exception:
                 pass
             await clonebotdb.delete_one({"token": token})
+            await delete_clone_owner(bid)
             CLONES.discard(bid)
             CLONE_CLIENTS.pop(bid, None)
             summary["cleaned"] += 1
@@ -932,6 +956,7 @@ async def heal_disconnected_clones(
                 pass
             if _is_fatal_clone_error(e):
                 await clonebotdb.delete_one({"token": token})
+                await delete_clone_owner(bid)
                 CLONES.discard(bid)
                 CLONE_CLIENTS.pop(bid, None)
                 summary["cleaned"] += 1
@@ -994,6 +1019,7 @@ async def heal_disconnected_clones(
                 USER_CLONES.pop(uid, None)
                 try:
                     await cloneuserdb.delete_one({"user_id": uid})
+                    await cloneownerdb.delete_one({"clone_id": uid})
                 except Exception:
                     pass
                 summary["cleaned"] += 1

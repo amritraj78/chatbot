@@ -115,7 +115,10 @@ async def broadcast_message(client, message):
             )
 
         if flags.get("-user", False):
-            users = await get_served_cusers(bot_id)
+            try:
+                users = await get_served_cusers(bot_id, dm_only=True)
+            except TypeError:
+                users = await get_served_cusers(bot_id)
             user_ids = [int(u["user_id"]) for u in users]
             susr, _, pruned_u = await execute_broadcast_pass(
                 user_ids,

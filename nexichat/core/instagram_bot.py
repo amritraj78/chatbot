@@ -36,7 +36,7 @@ import random
 import asyncio
 import logging
 from collections import deque
-from typing import Optional, Dict, Any, Set, Deque
+from typing import Optional, Dict, Any, Set, Deque, List
 
 try:
     from nexichat.modules.helpers.ai import (
@@ -466,9 +466,9 @@ class InstagramUserbot:
                             continue
 
                         if reply_text is None:
+                            ig_uid = int(sender_id) if sender_id.isdigit() else 0
                             if _generate_smart_offline_reply is not None:
                                 try:
-                                    ig_uid = int(sender_id) if sender_id.isdigit() else 0
                                     ig_vmem = None
                                     ig_ctx = None
                                     ig_tl = None
@@ -477,6 +477,7 @@ class InstagramUserbot:
                                             get_vivid_user_memory,
                                             get_dm_history,
                                             build_14d_memory_analysis,
+                                            get_relationship_stage,
                                         )
                                         ig_vmem = await get_vivid_user_memory(ig_uid, bot_id="instagram")
                                         ig_ctx = await get_dm_history(ig_uid, limit=20, bot_id="instagram")
@@ -486,12 +487,14 @@ class InstagramUserbot:
                                             include_dm_secrets=True,
                                             bot_id="instagram",
                                         )
+                                    ig_stage = get_relationship_stage(ig_vmem) if ig_vmem else "new"
                                     reply_text = _generate_smart_offline_reply(
                                         user_text,
                                         sender_name,
                                         user_context=ig_ctx,
                                         vivid_mem=ig_vmem,
                                         timeline_analysis=ig_tl,
+                                        allow_location_reveal=ig_stage in ("friendly", "close_bestie"),
                                     )
                                 except Exception:
                                     reply_text = None
@@ -501,6 +504,14 @@ class InstagramUserbot:
                                     "heyy bolo kya chal raha",
                                     "haan bolo sab badhiya na",
                                 ])
+                            if ig_uid and reply_text:
+                                try:
+                                    from nexichat.database.chatbot import save_dm_message, update_vivid_user_exchange
+                                    await save_dm_message(ig_uid, "user", user_text, user_name=sender_name, bot_id="instagram", upload_to_channel=False)
+                                    await save_dm_message(ig_uid, "anshika", reply_text, user_name=sender_name, bot_id="instagram", upload_to_channel=False)
+                                    await update_vivid_user_exchange(ig_uid, user_text, reply_text, user_name=sender_name, bot_id="instagram")
+                                except Exception:
+                                    pass
 
                         bubbles = split_human_bubbles(reply_text) or [reply_text]
                         for b_idx, bubble in enumerate(bubbles):

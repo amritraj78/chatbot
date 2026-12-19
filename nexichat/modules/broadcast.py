@@ -103,7 +103,10 @@ async def broadcast_message(client: Client, message: Message):
                 )
 
             if flags.get("-user", False):
-                users = await get_served_users()
+                try:
+                    users = await get_served_users(dm_only=True)
+                except TypeError:
+                    users = await get_served_users()
                 user_ids = [int(u["user_id"]) for u in users]
                 susr, _, pruned_u = await execute_broadcast_pass(
                     user_ids,
@@ -129,6 +132,19 @@ async def export_database(client, message):
         served_users = await get_served_users()
         served_chats = await get_served_chats()
         cold_replies_cnt, cold_qa_cnt = count_cold_entries()
+        vivid_profiles = {
+            str(k): {
+                pk: pv for pk, pv in v.items()
+                if pk in ("user_id", "name", "username", "interactions", "relationship_stage", "topics", "facts", "diary_card", "created_at", "last_seen")
+            }
+            for k, v in getattr(cb_mod, "_user_vivid_memory", {}).items()
+            if isinstance(v, dict)
+        }
+        try:
+            from nexichat.database.sudoers import get_sudoers
+            sudoers_list = await get_sudoers()
+        except Exception:
+            sudoers_list = []
 
         backup_data = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -139,11 +155,20 @@ async def export_database(client, message):
                 "nicknames_count": len(cb_mod._nicknames_cache),
                 "stickers_count": len(cb_mod._stickers_cache),
                 "learned_replies_count": len(cb_mod._replies_cache),
+                "vivid_profiles_count": len(vivid_profiles),
                 "cold_replies_count": cold_replies_cnt,
                 "cold_qa_count": cold_qa_cnt,
+                "sudoers_count": len(sudoers_list),
             },
             "qa_memory": dict(cb_mod._qa_cache),
+            "learned_replies": [
+                {rk: rv for rk, rv in r.items() if rk != "_id"}
+                for r in cb_mod._replies_cache if isinstance(r, dict)
+            ],
             "nicknames": {str(k): v for k, v in cb_mod._nicknames_cache.items()},
+            "stickers": list(cb_mod._stickers_cache),
+            "vivid_profiles": vivid_profiles,
+            "sudoers": sudoers_list,
             "served_users": [u.get("user_id") for u in served_users if isinstance(u, dict)],
             "served_chats": [c.get("chat_id") for c in served_chats if isinstance(c, dict)],
         }

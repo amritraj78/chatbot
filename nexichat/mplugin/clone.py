@@ -50,7 +50,7 @@ async def clone_txt(client, message):
         return await safe_reply_text(
             message,
             "**Provide Bot Token after /clone Command from @BotFather.**\n\n"
-            "**Example:** `/clone &lt;bot_token&gt;`\n\n"
+            "**Example:** `/clone <bot_token>`\n\n"
             "🔒 __Please send your bot token only in Private DM!__",
         )
 
@@ -61,7 +61,7 @@ async def clone_txt(client, message):
             pass
         return await safe_reply_text(
             message,
-            "🔒 **Security Alert:** Please send `/clone &lt;bot_token&gt;` ONLY in Private DM (Inbox), never in a public group!",
+            "🔒 **Security Alert:** Please send `/clone <bot_token>` ONLY in Private DM (Inbox), never in a public group!",
         )
 
     user_id = message.from_user.id
@@ -143,6 +143,21 @@ async def clone_txt(client, message):
             f"**#New_Clone**\n\n**Bot:- @{bot_uname}**\n\n**Owner ID:-** `{user_id}`\n\n**Total Cloned:-** {total_clones}",
             silent_errors=True,
         )
+        try:
+            from nexichat.database.telegram_db import send_to_telegram_db
+            await send_to_telegram_db(
+                app if getattr(app, "is_connected", False) else client,
+                f"✦ **#DATABASE #NEW_CLONE** ✦\n"
+                f"━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🤖 **Bot:** @{bot_uname}\n"
+                f"🆔 **Bot ID:** `{bot.id}`\n"
+                f"👤 **Cloned By User:** `{user_id}`\n"
+                f"📊 **Total Clones:** {total_clones}\n"
+                f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━",
+            )
+        except Exception:
+            pass
 
         await safe_edit_text(
             mi,
@@ -207,7 +222,7 @@ async def delete_cloned_bot(client, message):
         if not bot_token:
             return await safe_reply_text(
                 message,
-                "**Provide Bot Token after /delclone Command from @BotFather.**\n\n**Example:** `/delclone &lt;bot_token&gt;`",
+                "**Provide Bot Token, Bot ID, or @username after /delclone Command.**\n\n**Example:** `/delclone <bot_token>`",
             )
 
         if getattr(message.chat, "type", None) != ChatType.PRIVATE:
@@ -216,9 +231,18 @@ async def delete_cloned_bot(client, message):
             except Exception:
                 pass
 
-        ok = await safe_reply_text(message, "**Checking the bot token...**")
+        ok = await safe_reply_text(message, "**Checking the cloned bot...**")
 
         cloned_bot = await clonebotdb.find_one({"token": bot_token})
+        if not cloned_bot and bot_token.lstrip("-").isdigit():
+            cloned_bot = await clonebotdb.find_one({"bot_id": int(bot_token)})
+        if not cloned_bot:
+            uname = bot_token.lstrip("@").lower()
+            all_bots = await clonebotdb.find().to_list(length=None)
+            for b in all_bots:
+                if str(b.get("username", "")).lower() == uname:
+                    cloned_bot = b
+                    break
         if cloned_bot:
             requester_id = message.from_user.id
             if requester_id != int(OWNER_ID) and requester_id != cloned_bot.get("user_id"):
@@ -231,7 +255,7 @@ async def delete_cloned_bot(client, message):
                     await running_cli.stop()
                 except Exception:
                     pass
-            await clonebotdb.delete_one({"token": bot_token})
+            await clonebotdb.delete_one({"token": cloned_bot["token"]}) if cloned_bot.get("token") else None
             if bid:
                 await clonebotdb.delete_many({"bot_id": bid})
                 CLONES.discard(bid)
@@ -302,7 +326,7 @@ async def id_clone_txt(client, message):
             "2. Bot: @SessionGeneratorBot\n"
             "3. Termux Script: Run `python3 generate_session.py`\n\n"
             "🚀 **ᴄᴏᴍᴍᴀɴᴅ ᴜsᴀɢᴇ:**\n"
-            "`/idclone &lt;your_pyrogram_v2_string_session&gt;`\n\n"
+            "`/idclone <your_pyrogram_v2_string_session>`\n\n"
             "🔒 __Your session is encrypted in database & immediately deleted from chat history for your security!__",
         )
 
@@ -315,7 +339,7 @@ async def id_clone_txt(client, message):
     if getattr(message.chat, "type", None) != ChatType.PRIVATE:
         return await safe_reply_text(
             message,
-            "🔒 **Security Alert:** Please send `/idclone &lt;session&gt;` ONLY in my Private DM (Inbox), never in a public group!",
+            "🔒 **Security Alert:** Please send `/idclone <session>` ONLY in my Private DM (Inbox), never in a public group!",
         )
 
     mi = await safe_reply_text(message, "⏳ **Validating string session and starting ID Clone...**")
@@ -357,7 +381,7 @@ async def id_clone_txt(client, message):
             return await safe_edit_text(
                 mi,
                 f"❌ **This string session belongs to a Bot (@{bot_uname})!**\n"
-                "For bots, please use `/clone &lt;bot_token&gt;` instead.",
+                "For bots, please use `/clone <bot_token>` instead.",
                 fallback_message=message,
             )
 
@@ -389,7 +413,7 @@ async def id_clone_txt(client, message):
         try:
             from nexichat.database.telegram_db import send_to_telegram_db
             await send_to_telegram_db(
-                client,
+                app if getattr(app, "is_connected", False) else client,
                 f"✦ **#DATABASE #NEW_ID_CLONE** ✦\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"👤 **Account:** {escape_md(me.first_name)} (@{clean_handle(me.username, 'None')})\n"
@@ -508,7 +532,7 @@ async def list_id_clones(client, message):
             return await safe_reply_text(
                 message,
                 "ℹ️ **No ID clones are currently registered.**\n\n"
-                "Use `/idclone &lt;session&gt;` to create your own Userbot ID clone!",
+                "Use `/idclone <session>` to create your own Userbot ID clone!",
             )
 
         lines = []

@@ -142,7 +142,7 @@ async def new_member_welcome(client: Client, message: Message):
         if getattr(member, "is_bot", False):
             continue
 
-        await add_served_cuser(bot_id, member.id, client=log_client, user=member)
+        await add_served_cuser(bot_id, member.id, client=log_client, user=member, is_dm=False)
         text, btn = await build_smart_member_welcome(
             member.id,
             member.mention,

@@ -580,7 +580,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
     async function loadWebAppCloudHistory() {
       try {
         const existingSaved = JSON.parse(sessionStorage.getItem(CHAT_STORE_KEY) || '[]');
-        if (Array.isArray(existingSaved) && existingSaved.length > 0) return;
+        const hasInitData = Boolean(tg?.initData);
+        if (!hasInitData && Array.isArray(existingSaved) && existingSaved.length > 0) return;
         const res = await fetch('/api/history', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -588,18 +589,27 @@ WEBAPP_HTML = """<!DOCTYPE html>
         });
         if (!res.ok) return;
         const hist = await res.json();
-        if (hist && hist.authenticated && Array.isArray(hist.messages) && hist.messages.length) {
-          hist.messages.slice(-20).forEach(m => {
-            if (m && m.text && m.role) {
-              if (m.role === 'anshika' && String(m.text).includes('||')) {
-                String(m.text).split('||').map(s => s.trim()).filter(Boolean).forEach(p => {
-                  appendMessage(p, 'anshika', true);
-                });
-              } else {
-                appendMessage(m.text, m.role, true);
-              }
+        if (hist && hist.authenticated && Array.isArray(hist.messages)) {
+          if (hist.messages.length === 0) {
+            if (Array.isArray(existingSaved) && existingSaved.length > 0) {
+              sessionStorage.removeItem(CHAT_STORE_KEY);
+              resetChatRowsToGreeting('Hii! Main Anshika hoon! Nayi shuruat karte hain. Aap batao kaise ho? 😊🌸');
             }
-          });
+            return;
+          }
+          if (!Array.isArray(existingSaved) || existingSaved.length === 0) {
+            hist.messages.slice(-20).forEach(m => {
+              if (m && m.text && m.role) {
+                if (m.role === 'anshika' && String(m.text).includes('||')) {
+                  String(m.text).split('||').map(s => s.trim()).filter(Boolean).forEach(p => {
+                    appendMessage(p, 'anshika', true);
+                  });
+                } else {
+                  appendMessage(m.text, m.role, true);
+                }
+              }
+            });
+          }
         }
       } catch (_) {}
     }
@@ -721,7 +731,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
     function appendRetryBubble(errMsg, failedText) {
       lastFailedText = failedText || '';
       const row = document.createElement('div');
-      row.className = 'msg-row anshika';
+      row.className = 'msg-row anshika retry-error-row';
       row.innerHTML = `
         <div class="msg-avatar">
           <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
@@ -739,10 +749,9 @@ WEBAPP_HTML = """<!DOCTYPE html>
     function retryLastMessage(btnEl) {
       if (isSending || !lastFailedText) return;
       if (btnEl) btnEl.disabled = true;
-      const txt = lastFailedText;
-      lastFailedText = '';
-      chatInput.value = txt;
-      sendMessage();
+      const errRow = btnEl ? btnEl.closest('.retry-error-row') : null;
+      if (errRow) errRow.remove();
+      sendMessage(true);
     }
 
     function sendSuggestion(text) {
@@ -752,9 +761,9 @@ WEBAPP_HTML = """<!DOCTYPE html>
       sendMessage();
     }
 
-    async function sendMessage() {
+    async function sendMessage(isRetry = false) {
       if (isSending) return;
-      const text = chatInput.value.trim();
+      const text = (isRetry ? lastFailedText : chatInput.value).trim();
       if (!text) return;
 
       isSending = true;
@@ -763,8 +772,10 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
       if (tg?.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
 
-      appendMessage(text, 'user');
-      chatInput.value = '';
+      if (!isRetry) {
+        appendMessage(text, 'user');
+        chatInput.value = '';
+      }
       chatInput.focus();
 
       typingIndicator.classList.add('active');

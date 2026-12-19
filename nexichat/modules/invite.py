@@ -49,7 +49,7 @@ async def give_link_command(client, message):
 @nexichat.on_message(filters.command(["link", "invitelink"], prefixes=["/", "!", "%", ",", ".", "@", "#"]) & SUDOERS)
 async def link_command_handler(client: Client, message: Message):
     if len(message.command) != 2:
-        await safe_reply_text(message, "**Invalid usage. Correct format:** `/link &lt;group_id&gt;`")
+        await safe_reply_text(message, "**Invalid usage. Correct format:** `/link <group_id>`")
         return
 
     group_id = message.command[1].strip()

@@ -4555,6 +4555,530 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier20_audit_and_db_fixes(self):
+        import json
+        import re
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.clonestats as clonestats
+        import nexichat.database.reactions as reactions_db
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai_mod
+        import nexichat.core.webapp_html as webapp_html
+        import nexichat.core.instagram_bot as ig_mod
+        from nexichat.database import users as users_db
+
+        async def run():
+            # 1. InMemoryCollection: dotted $inc, $setOnInsert, projection, None-last DESC sort
+            col = InMemoryCollection()
+            await col.insert_one({"k": 1, "ts": None, "meta": {"hits": 2}, "secret": "x"})
+            await col.insert_one({"k": 2, "ts": 100.0, "meta": {"hits": 1}, "secret": "y"})
+            await col.insert_one({"k": 3, "ts": 50.0, "meta": {"hits": 5}, "secret": "z"})
+            await col.update_one({"k": 1}, {"$inc": {"meta.hits": 3}})
+            await col.update_one({"k": 9}, {"$setOnInsert": {"created": 11}, "$set": {"ts": 10.0}}, upsert=True)
+            doc1 = await col.find_one({"k": 1}, projection={"secret": 0})
+            self.assertEqual(doc1["meta"]["hits"], 5)
+            self.assertNotIn("secret", doc1)
+            doc9 = await col.find_one({"k": 9})
+            self.assertEqual(doc9["created"], 11)
+            desc_docs = await col.find().sort([("ts", -1)]).to_list(length=10)
+            self.assertEqual([d["k"] for d in desc_docs], [2, 3, 9, 1])  # None last in DESC
+            asc_docs = await col.find().sort([("ts", 1)]).to_list(length=10)
+            self.assertEqual([d["k"] for d in asc_docs], [1, 9, 3, 2])  # None first in ASC
+
+            # 2. clonestats.cloneownerdb & reactions.py error safety
+            self.assertIs(clonestats.cloneownerdb, mongodb.clone_owners)
+            with patch.object(reactions_db, "reactionsdb") as bad_rdb:
+                bad_rdb.find_one = AsyncMock(side_effect=RuntimeError("db down"))
+                bad_rdb.update_one = AsyncMock(side_effect=RuntimeError("db down"))
+                self.assertTrue(await reactions_db.is_reactions_enabled(-100111))
+                self.assertEqual(
+                    await reactions_db.get_chat_emojis(-100111),
+                    reactions_db.DEFAULT_EMOJIS,
+                )
+                await reactions_db.set_reactions_enabled(-100111, False)
+
+            # 3. chats / users / clonestats DM vs group separation & migration
+            uid_grp = 9091001
+            uid_dm = 9091002
+            await users_db.add_served_user(uid_grp, is_dm=False)
+            await users_db.add_served_user(uid_dm, is_dm=True)
+            dm_only_ids = {d["user_id"] for d in await users_db.get_served_users(dm_only=True)}
+            self.assertIn(uid_dm, dm_only_ids)
+            self.assertNotIn(uid_grp, dm_only_ids)
+            await users_db.usersdb.delete_many({"user_id": {"$in": [uid_grp, uid_dm]}})
+
+            # 4. Priority-aware _replies_cache eviction + manual Q&A protection + Mongo exclude_set
+            prev_replies = list(cb._replies_cache)
+            prev_qa = dict(cb._qa_cache)
+            prev_qa_prio = dict(cb._qa_priority)
+            try:
+                cs.set_cold_db_path(":memory:")
+                cs.clear_cold_store()
+                cb._replies_cache.clear()
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+
+                # Fill RAM to _HOT_RAM_CAP with 1 high-priority manual item at index 0 + group items
+                with patch.object(cb, "_HOT_RAM_CAP", 4), \
+                     patch.object(cb.chatai_db, "find_one", AsyncMock(return_value=None)), \
+                     patch.object(cb.chatai_db, "insert_one", AsyncMock()):
+                    await cb.save_chat_reply("important greet", "text", "namaste ji kaise ho aap?", source="manual")
+                    await cb.save_chat_reply("low one", "text", "haan bilkul sahi baat hai", source="group", score=-1)
+                    await cb.save_chat_reply("low two", "text", "achha theek hai samajh gayi", source="group", score=1)
+                    await cb.save_chat_reply("low three", "text", "hmmm batao na kya hua", source="group", score=2)
+                    await cb.save_chat_reply("low four", "text", "arre waah bohot badhiya ji", source="group", score=3)
+                    words_in_ram = {r["word"] for r in cb._replies_cache}
+                    self.assertIn("important greet", words_in_ram)
+                    self.assertNotIn("low one", words_in_ram)  # lowest (priority=1, score=-1) evicted first!
+
+                # save_qa_pair: AI source must not overwrite manual MongoDB answer
+                await cb.qa_cache_db.delete_many({"q_norm": "best chai in town"})
+                await cb.save_qa_pair("best chai in town?", "Adrak wali cutting chai best hai!", source="manual")
+                cb._qa_cache.clear()
+                cb._qa_priority.clear()
+                await cb.save_qa_pair("best chai in town?", "Masala tea is good.", source="ai")
+                stored_doc = await cb.qa_cache_db.find_one({"q_norm": "best chai in town"})
+                self.assertEqual(stored_doc["source"], "manual")
+                self.assertIn("Adrak", stored_doc["a"])
+                cb._qa_cache.clear()
+                self.assertIsNone(
+                    await cb.get_qa_answer("best chai in town?", exclude_replies=[stored_doc["a"]])
+                )
+                await cb.qa_cache_db.delete_many({"q_norm": "best chai in town"})
+            finally:
+                cb._replies_cache[:] = prev_replies
+                cb._qa_cache.clear()
+                cb._qa_cache.update(prev_qa)
+                cb._qa_priority.clear()
+                cb._qa_priority.update(prev_qa_prio)
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+
+            # 5. cold_store: preserve score on excluded.score==0, cold_qa updates answer, LIKE _ escape, feedback sync
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            try:
+                cs.upsert_cold_reply("tea_time", "tea_time", "garam chai pilo ji", source="group", priority=1, score=5)
+                cs.upsert_cold_reply("tea_time", "tea_time", "garam chai pilo ji", source="group", priority=1, score=0)
+                cs.update_cold_reply_score("tea_time", "garam chai pilo ji", 2)
+                hit_cs = cs.lookup_cold_reply("tea_time", "tea_time")
+                self.assertIsNotNone(hit_cs)
+                self.assertEqual(hit_cs["score"], 7)
+
+                # Escaped LIKE: probe 'moon_sky' must NOT match 'moonxsky' in word_norm
+                cs.upsert_cold_reply("moonxsky", "moonxsky", "galat wildcard match", source="group", priority=1, score=1)
+                self.assertIsNone(cs.lookup_cold_semantic({"moon_sky"}))
+
+                cs.upsert_cold_qa("fav snack", "fav snack?", "samosa aur chai!", priority=2)
+                cs.upsert_cold_qa("fav snack", "fav snack?", "paneer pakoda best!", priority=3)
+                qa_hit = cs.lookup_cold_qa("fav snack", "fav snack")
+                self.assertEqual(qa_hit, "paneer pakoda best!")
+            finally:
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+
+            # 6. /forget tombstone prevents Telegram #DM_CHAT & #TIMELINE resurrection while allowing new post-forget msgs
+            uid_f = 9091003
+            try:
+                await cb.save_dm_message(uid_f, "user", "old secret before forget", upload_to_channel=False)
+                await cb.clear_dm_history(uid_f)
+                self.assertGreater(cb._DM_FORGET_TIMESTAMPS.get(cb._scoped_key(uid_f, None), 0.0), 0.0)
+                old_ts = cb._DM_FORGET_TIMESTAMPS[cb._scoped_key(uid_f, None)] - 120.0
+                await cb.restore_dm_chat_from_telegram(
+                    uid_f,
+                    "Tester",
+                    [{"role": "user", "text": "zombie turn", "ts": old_ts}],
+                    base_ts=old_ts,
+                )
+                self.assertEqual(await cb.get_dm_history(uid_f), [])
+                await cb.restore_dm_chat_from_telegram(
+                    uid_f,
+                    "Tester",
+                    [{"role": "user", "text": "fresh turn", "ts": old_ts + 300.0}],
+                    base_ts=old_ts + 300.0,
+                )
+                fresh_hist = await cb.get_dm_history(uid_f)
+                self.assertEqual([t["text"] for t in fresh_hist], ["fresh turn"])
+            finally:
+                await cb.clear_dm_history(uid_f)
+                cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid_f, None), None)
+
+            # 7. vivid memory created_at + topics sliding window + #GROUP_VAULT schema parity
+            uid_v = 9091004
+            try:
+                topic_pairs = list(cb.TOPIC_KEYWORDS.items())[:10]
+                for _tname, kws in topic_pairs:
+                    await cb.update_vivid_user_exchange(
+                        uid_v,
+                        f"i really love {kws[0]} today",
+                        "haan bilkul!",
+                        user_name="VividTester",
+                    )
+                cb._user_vivid_memory.clear()  # Force reload from MongoDB so created_at persistence is tested!
+                vmem = await cb.get_vivid_user_memory(uid_v)
+                self.assertGreater(float(vmem.get("created_at") or 0.0), 0.0)
+                self.assertEqual(len(vmem.get("topics") or []), min(8, len(topic_pairs)))
+            finally:
+                await cb.clear_vivid_user_memory(uid_v)
+
+            # Main + clone collision isolation in #USER_BUCKET
+            prev_buckets_idx = dict(tg_db._MASTER_INDEX_CACHE)
+            prev_buckets_loc = tg_db._MASTER_INDEX_LOC
+            prev_buckets_state = dict(tg_db._LAST_BUCKET_STATE)
+            try:
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = ("-100908", 0)
+                tg_db._LAST_BUCKET_STATE.clear()
+                b_store = {}
+                b_mid = 600
+                async def _bsend(cid, txt, **kw):
+                    nonlocal b_mid
+                    b_mid += 1
+                    msg = MagicMock(id=b_mid, text=txt, caption=None)
+                    b_store[b_mid] = msg
+                    return msg
+                async def _bedit(cid, mid, txt, **kw):
+                    b_store[mid].text = txt
+                    return b_store[mid]
+                async def _bget(cid, message_ids=None, pinned=None, **kw):
+                    if isinstance(message_ids, list):
+                        return [b_store[i] for i in message_ids if i in b_store]
+                    return b_store.get(message_ids)
+                b_cli = MagicMock(is_connected=True)
+                b_cli.send_message = AsyncMock(side_effect=_bsend)
+                b_cli.edit_message_text = AsyncMock(side_effect=_bedit)
+                b_cli.get_messages = AsyncMock(side_effect=_bget)
+                b_cli.pin_chat_message = AsyncMock()
+                shared_uid = 808007
+                with patch("nexichat.nexichat", b_cli):
+                    await tg_db.save_user_buckets_to_telegram(
+                        b_cli,
+                        [
+                            {"user_id": shared_uid, "bot_id": 444001, "name": "CloneName", "interactions": 3},
+                            {"user_id": shared_uid, "bot_id": None, "name": "MainName", "interactions": 5},
+                        ],
+                        {},
+                    )
+                    main_fetched = await tg_db.fetch_user_from_bucket_telegram(shared_uid, b_cli, bot_id=None)
+                    clone_fetched = await tg_db.fetch_user_from_bucket_telegram(shared_uid, b_cli, bot_id=444001)
+                    other_fetched = await tg_db.fetch_user_from_bucket_telegram(shared_uid, b_cli, bot_id=555002)
+                self.assertEqual((main_fetched or {}).get("name"), "MainName")
+                self.assertEqual((clone_fetched or {}).get("name"), "CloneName")
+                self.assertIsNone(other_fetched)
+            finally:
+                cb._user_vivid_memory.clear()
+                cb._dm_tg_refs.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_CACHE.update(prev_buckets_idx)
+                tg_db._MASTER_INDEX_LOC = prev_buckets_loc
+                tg_db._LAST_BUCKET_STATE.clear()
+                tg_db._LAST_BUCKET_STATE.update(prev_buckets_state)
+
+            g_id = -1009091004
+            prev_gc = dict(cb._group_culture_memory)
+            prev_idx = dict(tg_db._MASTER_INDEX_CACHE)
+            prev_loc = tg_db._MASTER_INDEX_LOC
+            try:
+                cb._group_culture_memory.clear()
+                cb._group_culture_memory[g_id] = {
+                    "speakers": ["Aarav", "Riya"],
+                    "topics": ["coding", "music"],
+                    "phrases": ["bhai op", "arre waah"],
+                    "uid_names": {"111": "Aarav", "222": "Riya"},
+                    "obs_count": 7,
+                    "ts": 1700000123.0,
+                    "pairs": {"Aarav:Riya": {"c": 3}},
+                    "vibe": "chill",
+                }
+                g_store = {}
+                g_mid = 500
+                async def _gsend(cid, txt, **kw):
+                    nonlocal g_mid
+                    g_mid += 1
+                    msg = MagicMock(id=g_mid, text=txt, caption=None)
+                    g_store[g_mid] = msg
+                    return msg
+                async def _gedit(cid, mid, txt, **kw):
+                    g_store[mid].text = txt
+                    return g_store[mid]
+                async def _gget(cid, message_ids=None, pinned=None, **kw):
+                    if isinstance(message_ids, list):
+                        return [g_store[i] for i in message_ids if i in g_store]
+                    return g_store.get(message_ids)
+                g_cli = MagicMock(is_connected=True)
+                g_cli.send_message = AsyncMock(side_effect=_gsend)
+                g_cli.edit_message_text = AsyncMock(side_effect=_gedit)
+                g_cli.get_messages = AsyncMock(side_effect=_gget)
+                g_cli.pin_chat_message = AsyncMock()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = ("-100909", 0)
+                with patch("nexichat.nexichat", g_cli):
+                    await tg_db.save_group_vault_to_telegram(g_cli, cb._group_culture_memory)
+                    cb._group_culture_memory.clear()
+                    restored_cnt = await tg_db.restore_group_vault_from_telegram(g_cli)
+                self.assertEqual(restored_cnt, 1)
+                self.assertEqual(cb._group_culture_memory[g_id]["speakers"], ["Aarav", "Riya"])
+                self.assertEqual(cb._group_culture_memory[g_id]["topics"], ["coding", "music"])
+                self.assertEqual(cb._group_culture_memory[g_id]["phrases"], ["bhai op", "arre waah"])
+                self.assertEqual(cb._group_culture_memory[g_id]["uid_names"], {"111": "Aarav", "222": "Riya"})
+                self.assertEqual(cb._group_culture_memory[g_id]["obs_count"], 7)
+            finally:
+                cb._group_culture_memory.clear()
+                cb._group_culture_memory.update(prev_gc)
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_CACHE.update(prev_idx)
+                tg_db._MASTER_INDEX_LOC = prev_loc
+
+            # 8. AI safety: _is_cacheable_chat name check, location boundary when untrusted, DDG markdown prefix
+            self.assertFalse(
+                ai_mod._is_cacheable_chat("kya kar rahi ho", "hii Aarav kuch khaas nahi!", user_name="Aarav")
+            )
+            self.assertTrue(
+                ai_mod._is_cacheable_chat("kya kar rahi ho", "kuch khaas nahi bass chill kar rahi hoon!", user_name="Aarav")
+            )
+            untrusted_loc = ai_mod._generate_smart_offline_reply(
+                "where do you live?",
+                "Stranger",
+                allow_location_reveal=False,
+            ) or ""
+            self.assertNotIn("chamoli", untrusted_loc.lower())
+            self.assertNotIn("uttarakhand", untrusted_loc.lower())
+            trusted_loc = ai_mod._generate_smart_offline_reply(
+                "where do you live?",
+                "Bestie",
+                vivid_mem={"name": "Bestie", "interactions": 12, "relationship_stage": "friendly"},
+                allow_location_reveal=True,
+            ) or ""
+            self.assertTrue("chamoli" in trusted_loc.lower() or "uttarakhand" in trusted_loc.lower())
+
+            ddg_payload = json.dumps({"AbstractText": "Python is a high-level general-purpose programming language."}).encode()
+            fake_resp = MagicMock()
+            fake_resp.read.return_value = ddg_payload
+            fake_cm = MagicMock()
+            fake_cm.__enter__.return_value = fake_resp
+            fake_cm.__exit__.return_value = False
+            with patch("urllib.request.urlopen", return_value=fake_cm):
+                ddg_ans = await ai_mod.fetch_ddg_instant("what is python")
+            self.assertIsNotNone(ddg_ans)
+            self.assertIn("Quick Answer", ddg_ans)
+            cleaned_ddg = clean_modern_girl_reply(ddg_ans, single_line=False, max_words=180)
+            self.assertIn("Quick Answer", cleaned_ddg)
+            self.assertIn("programming language", cleaned_ddg)
+
+            # 9. Main-bot sticker scoping (bot_id=None stays None), HTML/WebApp/IG List typing
+            import nexichat.core.chat_flow as chat_flow
+            import nexichat.modules.clone as mod_clone
+            import nexichat.mplugin.clone as mplug_clone
+            self.assertTrue(hasattr(ig_mod, "List"))
+            prev_stk = list(cb._stickers_cache)
+            try:
+                fake_stk_msg = MagicMock()
+                fake_stk_msg.chat.id = 9091005
+                fake_stk_msg.sticker.file_id = "STK_MAIN_SCOPE_909"
+                fake_stk_msg.sticker.emoji = "❤️"
+                fake_stk_msg.reply_to_message = None
+                fake_stk_msg.reply_sticker = AsyncMock()
+                fake_stk_cli = MagicMock(is_connected=True)
+                fake_stk_cli.send_chat_action = AsyncMock()
+                with patch.object(chat_flow, "run_media_cadence", AsyncMock()), \
+                     patch.object(cb, "save_sticker", wraps=cb.save_sticker) as spy_stk, \
+                     patch.object(cb.stickers_db, "find_one", AsyncMock(return_value=None)), \
+                     patch.object(cb.stickers_db, "insert_one", AsyncMock()):
+                    handled = await chat_flow.handle_incoming_media_message(
+                        fake_stk_cli,
+                        fake_stk_msg,
+                        user_id=9091005,
+                        user_name="StkTester",
+                        bot_id=999999,
+                        is_private=True,
+                        db_bot_id=None,
+                    )
+                    await asyncio.sleep(0.05)
+                    self.assertTrue(handled)
+                    spy_stk.assert_called_once()
+                    self.assertIsNone(spy_stk.call_args.kwargs.get("bot_id"))
+            finally:
+                cb._stickers_cache[:] = prev_stk
+
+            self.assertNotIn("&lt;", mplug_clone.__doc__ or "")
+            self.assertIn("resetChatRowsToGreeting", webapp_html.WEBAPP_HTML)
+            self.assertIn("isRetry", webapp_html.WEBAPP_HTML)
+            self.assertIn("lastFailedText = ''", webapp_html.WEBAPP_HTML)
+            # Check no stray &lt; or &gt; inside command modules
+            import inspect
+            self.assertNotIn("&lt;", inspect.getsource(mod_clone))
+            self.assertNotIn("&lt;", inspect.getsource(mplug_clone))
+            self.assertFalse(bool(re.search(r"&lt;|&gt;", inspect.getsource(chat_flow))))
+
+        self.loop.run_until_complete(run())
+
+    def test_tier21_emotions_trust_14d_and_proof_guard(self):
+        import gzip
+        import json
+        import time
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.helpers.ai as ai_mod
+        import nexichat.core.keepalive as keepalive
+
+        async def run():
+            # 1. 2-Week (14d) Timeline Fairness across noisy group + DM user & /forget stale bucket guard
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+            tg_db._MASTER_INDEX_CACHE.clear()
+            tg_db._MASTER_INDEX_LOC = ("-100991", 0)
+            tg_db._TL_RECALL_COOLDOWN.clear()
+            tg_db._DIRTY_TL_BUCKETS.clear()
+            tg_db._LAST_TL_BUCKET_STATE.clear()
+            cb._HYDRATED_TL_BUCKETS.clear()
+            try:
+                now_t = time.time()
+                dm_uid = 700003   # bucket 3
+                grp_cid = -1007003  # abs(-1007003) % 10 == 3 (same bucket!)
+                cb.record_timeline_event("dm", user_id=dm_uid, role="user", sender_name="Dev", text="mera birthday next week manali me hai", ts=now_t - 5000)
+                for idx in range(40):
+                    cb.record_timeline_event(
+                        "group",
+                        user_id=9900 + idx,
+                        chat_id=grp_cid,
+                        role="user",
+                        sender_name=f"GUser{idx}",
+                        chat_title="FloodGrp",
+                        text=f"spam message number {idx} today",
+                        ts=now_t - 100 + idx,
+                    )
+                exported = cs.export_14d_timeline_bucket_rows(3, max_rows=35)
+                dm_exported = [r for r in exported if r.get("s") == "d" and r.get("u") == dm_uid]
+                self.assertTrue(dm_exported)
+                self.assertIn("manali", dm_exported[0]["tx"])
+
+                # Simulate /forget happened AFTER old bucket snapshot gen_ts -> stale bucket MUST NOT resurrect!
+                forget_uid = 700013
+                cb._DM_FORGET_TIMESTAMPS[cb._scoped_key(forget_uid, None)] = now_t - 50.0
+                stale_snap = {
+                    "v": 1,
+                    "b": 3,
+                    "gen_ts": now_t - 100.0,
+                    "rows": [
+                        {"s": "d", "u": forget_uid, "r": "u", "tx": "secret pre forget msg", "ts": int(now_t - 120.0)},
+                        {"s": "d", "u": forget_uid, "r": "u", "tx": "post forget msg", "ts": int(now_t - 10.0)},
+                    ],
+                }
+                stale_gz = gzip.compress(json.dumps(stale_snap).encode("utf-8"))
+                fake_msg = MagicMock(id=812, text="", caption="")
+                fake_cli = MagicMock(is_connected=True)
+                fake_cli.get_messages = AsyncMock(return_value=[fake_msg])
+                fake_cli.download_media = AsyncMock(return_value=stale_gz)
+                tg_db._MASTER_INDEX_CACHE["tl"] = {"3": {"peer": "-100991", "msg_id": 812}}
+                cs.clear_cold_store()
+                with patch.object(tg_db, "load_master_index_from_telegram", AsyncMock(return_value=tg_db._MASTER_INDEX_CACHE)), \
+                     patch.object(tg_db, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[fake_msg])), \
+                     patch.object(tg_db, "_read_bucket_map_from_msg", AsyncMock(return_value=stale_snap)):
+                    imp_cnt = await tg_db.restore_timeline_bucket_from_telegram(3, fake_cli, force=True)
+                self.assertEqual(imp_cnt, 1)
+                restored_dm = cs.query_cold_timeline("dm", user_id=forget_uid)
+                self.assertEqual([r["text"] for r in restored_dm], ["post forget msg"])
+
+                # Hydrate even when SQLite already has 1 local row if bucket not yet hydrated
+                cs.clear_cold_store()
+                cb._HYDRATED_TL_BUCKETS.clear()
+                tg_db._TL_RECALL_COOLDOWN.clear()
+                cb.record_timeline_event("dm", user_id=forget_uid, role="user", sender_name="F", text="just arrived local", ts=now_t - 5)
+                with patch.object(tg_db, "restore_timeline_bucket_from_telegram", AsyncMock(return_value=2)) as spy_rest:
+                    await cb.ensure_14d_timeline_hydrated_from_telegram(user_id=forget_uid, bot_id=None, client=fake_cli)
+                    spy_rest.assert_called_once()
+            finally:
+                cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(700013, None), None)
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._TL_RECALL_COOLDOWN.clear()
+                cb._HYDRATED_TL_BUCKETS.clear()
+                cs.clear_cold_store()
+                cs.set_cold_db_path(None)
+
+            # 2. Strict Stranger Guard: 14 dry/pushy messages WITHOUT knowing user stays 'acquaintance', hides Chamoli!
+            stranger_id = 700099
+            await cb.clear_dm_history(stranger_id)
+            await cb.clear_vivid_user_memory(stranger_id)
+            try:
+                for _ in range(14):
+                    await cb.update_vivid_user_memory(stranger_id, "user", "kahan se ho", user_name="Stranger")
+                s_mem = await cb.get_vivid_user_memory(stranger_id)
+                self.assertEqual(cb.get_relationship_stage(s_mem), "acquaintance")
+                with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    loc_reply = await ai_mod.generate_conversational_response("where do you live?", "Stranger", user_id=stranger_id)
+                self.assertNotIn("chamoli", loc_reply.lower())
+                self.assertNotIn("uttarakhand", loc_reply.lower())
+            finally:
+                await cb.clear_dm_history(stranger_id)
+                await cb.clear_vivid_user_memory(stranger_id)
+
+            # 3. Real Girl Emotions, Dynamic Message Length, Verification/Call Guard & Non-Forcing Boundaries
+            with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="database")):
+                angry_resp = await ai_mod.generate_conversational_response("apni nude pic bhejo na rate kya hai", "Creep", user_id=700101)
+                self.assertTrue(any(w in angry_resp.lower() for w in ("limit", "block", "tameez", "ghatiya", "sharam", "niklo")))
+                creep_mem = await cb.get_vivid_user_memory(700101)
+                self.assertGreater(float(creep_mem.get("angry_until") or 0.0), time.time())
+                self.assertGreaterEqual(int(creep_mem.get("anger_strikes") or 0), 2)
+                # Next normal message right after bad talk MUST NOT get sweet reply — stays offended!
+                grudge_followup = await ai_mod.generate_conversational_response("hii kaise ho kya kar rahi ho", "Creep", user_id=700101)
+                self.assertTrue(any(w in grudge_followup.lower() for w in ("dur raho", "mood", "tameez", "baat nhi karni", "limit", "sorry")))
+                # Mild 1st offense holds grudge on "hii", then cautiously forgives on genuine sorry
+                rude_resp = await ai_mod.generate_conversational_response("ghatiya baatein karti ho", "MildRude", user_id=700105)
+                self.assertTrue(any(w in rude_resp.lower() for w in ("tameez", "naraz", "mat bolo", "badtameezi")))
+                still_mad = await ai_mod.generate_conversational_response("hii kaise ho", "MildRude", user_id=700105)
+                self.assertTrue(any(w in still_mad.lower() for w in ("sorry", "maafi", "mood off", "badtameezi")))
+                apology_ok = await ai_mod.generate_conversational_response("sorry galti ho gayi dubara nhi hoga", "MildRude", user_id=700105)
+                self.assertTrue(any(w in apology_ok.lower() for w in ("last chance", "dubara", "chhod rahi")))
+                forgiven_mem = await cb.get_vivid_user_memory(700105)
+                self.assertEqual(float(forgiven_mem.get("angry_until") or 0.0), 0.0)
+
+                sad_prompt = "yaar aaj mera dil toot gaya aur main exam me bhi fail ho gaya kuch samajh nhi aa raha"
+                sad_hint, sad_cap = ai_mod.compute_turn_energy_hint(sad_prompt)
+                tiny_hint, tiny_cap = ai_mod.compute_turn_energy_hint("ok")
+                self.assertGreaterEqual(sad_cap, 80)
+                self.assertLessEqual(tiny_cap, 16)
+                self.assertTrue(ai_mod.should_allow_multiline(sad_prompt))
+                sad_resp = await ai_mod.generate_conversational_response(sad_prompt, "Kabir", user_id=700102)
+                self.assertGreaterEqual(len(sad_resp.split()), 14)
+
+                call_resp = await ai_mod.generate_conversational_response("ladki ho toh voice call karo abhi", "Boy", user_id=700103)
+                pic_resp = await ai_mod.generate_conversational_response("real ladki ho toh apni selfie bhejo", "Boy", user_id=700103)
+                self.assertTrue(any(w in call_resp.lower() for w in ("call", "vc", "unknown", "ghar", "text", "msg")))
+                self.assertTrue(any(w in pic_resp.lower() for w in ("photo", "pics", "selfie", "certificate", "private", "strangers")))
+
+                # Disinterest / stop talking cleanly without forcing & sets paused_until for proactive pings
+                bye_resp = await ai_mod.generate_conversational_response("baat karne ka man nahi hai", "Aarav", user_id=700104)
+                self.assertNotIn("?", bye_resp)
+                self.assertTrue(any(w in bye_resp.lower() for w in ("theek hai", "jabardasti", "jab man", "jab mood", "bye", "take care")))
+                paused_mem = await cb.get_vivid_user_memory(700104)
+                self.assertGreater(float(paused_mem.get("paused_until") or 0.0), time.time())
+
+                # Cleanup synthetic user memories created above
+                for uid_clr in (700101, 700102, 700103, 700104, 700105):
+                    await cb.clear_dm_history(uid_clr)
+                    await cb.clear_vivid_user_memory(uid_clr)
+
+            # 4. Anti-chai/padhai/chill checks & safe human texting quirks
+            self.assertGreater(len(ai_mod.ANSHIKA_CHARACTER_PROMPT), 2000)
+            self.assertNotIn("chai", keepalive._build_webapp_history_payload("", "x").get("error", ""))
+            self.assertTrue(all("chai" not in m for m in ai_mod._DAILY_MEALS_MORNING))
+            self.assertEqual(
+                ai_mod.apply_human_texting_quirks("5 * 8 = 40 hota hai", is_question_mode=True, force_quirk=True),
+                "5 * 8 = 40 hota hai",
+            )
+            self.assertEqual(
+                ai_mod.apply_human_texting_quirks("visit https://example.com right now", force_quirk=True),
+                "visit https://example.com right now",
+            )
+            quirked = ai_mod.apply_human_texting_quirks("haan kya kar rahe", mood_hint="happy", force_quirk=True)
+            self.assertTrue("haann" in quirked or "kyaa" in quirked)
+            self.assertTrue(bool(ai_mod.EMOJI_PATTERN.search(quirked)))
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

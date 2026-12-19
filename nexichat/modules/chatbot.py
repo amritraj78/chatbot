@@ -59,6 +59,8 @@ from nexichat.core.tg_compat import (
 )
 from nexichat.core.chat_flow import (
     TIMING_CONFIG,
+    build_api_usage_markup,
+    build_chatbot_settings_payload,
     chat_turn_coordinator,
     deliver_ask_response,
     deliver_edited_message_update,
@@ -174,32 +176,12 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
             return await safe_reply_text(message, "ℹ️ **Usage:** `/chatbot on` or `/chatbot off`")
 
     enabled = await is_chatbot_enabled(chat_id)
-    status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if enabled else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
-
-    btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🟢 ᴇɴᴀʙʟᴇ", callback_data="cb_enable_chatbot"),
-            InlineKeyboardButton("🔴 ᴅɪsᴀʙʟᴇ", callback_data="cb_disable_chatbot"),
-        ],
-        [
-            InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-        ]
-    ])
-
     chat_label = escape_md(message.chat.title or getattr(message.chat, "first_name", None) or "This Chat")
-    text = (
-        f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-        f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
-        f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
-        f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
-        f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
-        f"✦ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
-        f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
-        f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-        f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-        f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
-        f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
-        f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
+    text, btn = build_chatbot_settings_payload(
+        chat_label,
+        enabled,
+        button_cls=InlineKeyboardButton,
+        markup_cls=InlineKeyboardMarkup,
     )
     await safe_reply_text(message, text, reply_markup=btn)
 
@@ -229,32 +211,12 @@ async def chatbot_callback_handler(client: Client, query: CallbackQuery):
         await query.answer("Chatbot disabled!", show_alert=False)
 
     enabled = await is_chatbot_enabled(chat_id)
-    status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if enabled else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
-
-    btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🟢 ᴇɴᴀʙʟᴇ", callback_data="cb_enable_chatbot"),
-            InlineKeyboardButton("🔴 ᴅɪsᴀʙʟᴇ", callback_data="cb_disable_chatbot"),
-        ],
-        [
-            InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-        ]
-    ])
-
     chat_label = escape_md(query.message.chat.title or getattr(query.message.chat, "first_name", None) or "This Chat")
-    text = (
-        f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-        f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
-        f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
-        f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
-        f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
-        f"✦ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
-        f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
-        f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-        f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-        f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
-        f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
-        f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
+    text, btn = build_chatbot_settings_payload(
+        chat_label,
+        enabled,
+        button_cls=InlineKeyboardButton,
+        markup_cls=InlineKeyboardMarkup,
     )
     await safe_edit_text(query.message, text, reply_markup=btn)
 
@@ -271,19 +233,7 @@ async def api_usage_cmd(client: Client, message: Message):
 
     status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ & sᴇʀᴠᴇʀ ǫᴜᴏᴛᴀ ᴄʜᴇᴄᴋ...**")
     dashboard_text = await format_api_usage_dashboard(live_check=True)
-    btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🔄 ʟɪᴠᴇ ʀᴇ-ᴛᴇsᴛ & ʀᴇғʀᴇsʜ", callback_data="cb_refresh_api_usage"),
-        ],
-        [
-            InlineKeyboardButton("🤖 ᴀᴜᴛᴏ ᴍᴏᴅᴇ", callback_data="cb_mode_auto"),
-            InlineKeyboardButton("🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ", callback_data="cb_mode_database"),
-            InlineKeyboardButton("⚡ sᴛʀɪᴄᴛ ᴀᴘɪ", callback_data="cb_mode_api"),
-        ],
-        [
-            InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-        ]
-    ])
+    btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
     await safe_edit_text(status_msg, dashboard_text, reply_markup=btn, fallback_message=message)
 
 
@@ -297,19 +247,7 @@ async def api_usage_callback_handler(client: Client, query: CallbackQuery):
 
     await query.answer("🔄 Live re-testing all AI APIs...", show_alert=False)
     dashboard_text = await format_api_usage_dashboard(live_check=True)
-    btn = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🔄 ʟɪᴠᴇ ʀᴇ-ᴛᴇsᴛ & ʀᴇғʀᴇsʜ", callback_data="cb_refresh_api_usage"),
-        ],
-        [
-            InlineKeyboardButton("🤖 ᴀᴜᴛᴏ ᴍᴏᴅᴇ", callback_data="cb_mode_auto"),
-            InlineKeyboardButton("🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ", callback_data="cb_mode_database"),
-            InlineKeyboardButton("⚡ sᴛʀɪᴄᴛ ᴀᴘɪ", callback_data="cb_mode_api"),
-        ],
-        [
-            InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-        ]
-    ])
+    btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
     await safe_edit_text(query.message, dashboard_text, reply_markup=btn)
 
 
@@ -456,7 +394,7 @@ async def ask_ai_command(client: Client, message: Message):
     if not query:
         return await safe_reply_text(
             message,
-            "💡 **Usage:** `/ask &lt;your question&gt;` or reply to a message with `/ask`\n\n"
+            "💡 **Usage:** `/ask <your question>` or reply to a message with `/ask`\n\n"
             "**Example:** `/ask who is cm of bihar`\n"
             "**Example:** `/ask how day is long`"
         )
@@ -470,7 +408,7 @@ async def love_command(client: Client, message: Message):
     if len(message.command) < 3:
         return await safe_reply_text(
             message,
-            "❤️ **Usage:** `/love &lt;Name1&gt; &lt;Name2&gt;`\n\n"
+            "❤️ **Usage:** `/love <Name1> <Name2>`\n\n"
             "**Example:** `/love Rahul Anshika`",
             quote=True
         )
@@ -523,7 +461,7 @@ async def draw_command(client: Client, message: Message):
     if not prompt:
         return await safe_reply_text(
             message,
-            "🎨 **Usage:** `/draw &lt;your prompt&gt;`\n\n"
+            "🎨 **Usage:** `/draw <your prompt>`\n\n"
             "**Example:** `/draw cute anime girl with flowers`\n"
             "**Example:** `/draw cyberpunk lord shiva 4k`"
         )
@@ -574,7 +512,7 @@ async def voice_command(client: Client, message: Message):
     if not text:
         return await safe_reply_text(
             message,
-            "🎤 **Usage:** `/voice &lt;your text&gt;` or reply to a message with `/voice`\n\n"
+            "🎤 **Usage:** `/voice <your text>` or reply to a message with `/voice`\n\n"
             "**Example:** `/voice Namaste ji, kaise ho aap?`"
         )
 
@@ -616,7 +554,7 @@ async def setname_command(client: Client, message: Message):
     if not new_name:
         return await safe_reply_text(
             message,
-            "🏷️ **Usage:** `/setname &lt;your nickname&gt;`\n\n"
+            "🏷️ **Usage:** `/setname <your nickname>`\n\n"
             "**Example:** `/setname Vicky`"
         )
 

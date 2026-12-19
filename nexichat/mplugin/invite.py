@@ -66,7 +66,7 @@ async def link_command_handler(client: Client, message: Message):
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
     if len(message.command) != 2:
-        await safe_reply_text(message, "**Invalid usage. Correct format: `/link &lt;group_id&gt;`**")
+        await safe_reply_text(message, "**Invalid usage. Correct format: `/link <group_id>`**")
         return
 
     group_id = message.command[1].strip()

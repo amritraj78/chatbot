@@ -46,10 +46,11 @@
 * `OWNER_USERNAME` - (Optional) Your Telegram username without @ (default: `Villanns`)
 * `SUPPORT_GRP` - (Optional) Support group username without @ (default: `amrit_feel`)
 * `UPDATE_CHNL` - (Optional) Updates channel username without @ (default: `privatethink`)
-* `MONGO_URL` - (Optional) MongoDB connection URI (leave empty for built-in in-memory DB)
-* `GROQ_API_KEY` - (Optional) Groq API key for fast conversational inference
-* `GEMINI_API_KEY` - (Optional) Google AI Gemini API key
+* `MONGO_URL` - (Optional) MongoDB connection URI (leave empty for built-in in-memory + SQLite + Telegram DB)
+* `GROQ_API_KEY` / `GROQ_API_KEYS` - (Optional) Groq API key(s) for fast conversational inference
+* `GEMINI_API_KEY` / `GEMINI_API_KEYS` - (Optional) Google AI Gemini key(s)
 * `NVIDIA_API_KEY` - (Optional) NVIDIA NIM API key
+* `INSTAGRAM_BOT_ENABLED` - (Optional) Enable optional Instagram DM AI userbot (`True`/`False`)
 * `PORT` - (Optional) Web port for health checks (default: `8000`)
 
 </details>
@@ -68,16 +69,28 @@
 /resetreactions - Reset emojis back to default
 /chatbot - Interactive chatbot toggle menu (/chatbot on|off)
 /ask <query> - Ask AI any question directly
+/setname <nick> - Set your custom nickname
+/forget - Clear your personal 14-day DM history & vivid memory
 /couples - Group couple of the day game 💍
 /propose - Propose to group member with Accept/Reject buttons 💕
 /afk <reason> - Set AFK status & auto-notify mentions 😴
 /tagall <msg> - Safe batch mention for group members 📢
 /cancel - Cancel active tagall process 🛑
+/security - Anti-link & anti-spam group protection settings 🛡️
 /voice <text> - Generate girl voice note (TTS)
 /draw <prompt> - Generate AI artwork/images (Free, no API key)
 /welcome <on|off> - Toggle interactive welcome & goodbye cards in groups
 /profile or /me - View your VIP profile card
 /storage - Server disk & RAM health monitor + cache cleaner (Owner)
+/panel - Live master control panel (Owner)
+/dbstats - Inspect RAM, SQLite Cold Store & Telegram Cloud DB stats (Owner)
+/dbsync or /syncdb - Sync & hydrate database from Telegram Cloud DB (Owner)
+/cleandb - Purge low-quality DB entries & curate SQLite Cold Store (Owner)
+/inspect <user_id> - Inspect 14-day user memory summary (Owner)
+/teach <trigger> | <reply> - Teach top-priority manual trigger & reply (Owner)
+/learn <q> | <a> - Save top-priority manual Q&A pair (Owner)
+/mode or /dbmode - Switch AI / Database reply mode (Owner)
+/api - Live AI API health & daily quota dashboard (Owner)
 /exportdb - Download full database JSON backup (Owner)
 /truth - Fun spicy truth questions
 /dare - Exciting dares & challenges
@@ -92,6 +105,9 @@
 /clone <token> - Clone your own reaction & chatbot
 /cloned - List all active cloned bots
 /delclone <token> - Delete your cloned bot
+/idclone <session> - Connect your Telegram ID as an AI userbot
+/idclones - List your active ID clones
+/delidclone - Remove your ID clone
 /ping - Check latency & server response time
 /stats - View served users & groups
 /id - Get user, chat, and message ID

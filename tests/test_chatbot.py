@@ -114,9 +114,30 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(word in resp.lower() for word in ["owner", "malik", "independent", "marzi"]))
 
     async def test_conversational_ai_identity(self):
-        resp = await generate_conversational_response("who are you")
-        self.assertIn("Anshika", resp)
-        self.assertTrue("Chamoli" in resp or "Uttarakhand" in resp)
+        # Strangers / unverified sessions get polite guarded intro without leaking hometown
+        resp_stranger = await generate_conversational_response("who are you")
+        self.assertIn("Anshika", resp_stranger)
+        self.assertNotIn("chamoli", resp_stranger.lower())
+        self.assertNotIn("uttarakhand", resp_stranger.lower())
+
+        # Verified friend sees full natural identity including hometown
+        from nexichat.database.chatbot import _user_vivid_memory, clear_vivid_user_memory
+        bestie_uid = 88112233
+        _user_vivid_memory[bestie_uid] = {
+            "user_id": bestie_uid,
+            "name": "Riya",
+            "interactions": 18,
+            "engagement_score": 6,
+            "topics": ["music", "mountains"],
+            "facts": ["mera naam Riya hai"],
+            "relationship_stage": "friendly",
+        }
+        try:
+            resp_friend = await generate_conversational_response("who are you", user_name="Riya", user_id=bestie_uid)
+            self.assertIn("Anshika", resp_friend)
+            self.assertTrue("Chamoli" in resp_friend or "Uttarakhand" in resp_friend)
+        finally:
+            await clear_vivid_user_memory(bestie_uid)
 
     async def test_conversational_ai_telugu(self):
         from nexichat.modules.helpers.ai import detect_language

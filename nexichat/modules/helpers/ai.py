@@ -51,6 +51,7 @@ from nexichat.database.chatbot import (
     get_dm_history,
     clear_dm_history,
     update_vivid_user_memory,
+    update_vivid_user_exchange,
     save_group_interaction_memory,
     format_vivid_user_context,
     get_vivid_user_memory,
@@ -74,6 +75,8 @@ from nexichat.database.chatbot import (
     get_recent_group_context,
     build_14d_memory_analysis,
     count_consecutive_dry_turns,
+    record_user_anger_strike,
+    soften_user_anger_on_apology,
 )
 import config
 from nexichat.core.tg_compat import redact_secrets, track_task, safe_send_message, safe_is_userbot
@@ -656,31 +659,31 @@ def _get_circadian_energy_note(now_ist: datetime) -> Tuple[str, str]:
     if h < 5:
         return (
             "late_night",
-            "HUMAN ENERGY (LATE NIGHT): Keep replies extra cozy, slightly sleepy, and brief (~2-8 words, e.g. 'neend aa rhi ab', 'itni raat ko jag rhe').",
+            "HUMAN ENERGY (LATE NIGHT): Cozy, slightly sleepy, calm vibe (~2-10 words normally, or warmer if someone needs comfort).",
         )
     if h < 11:
         return (
             "morning",
-            "HUMAN ENERGY (MORNING): Fresh, warm morning energy; school/chai/morning vibe when natural.",
+            "HUMAN ENERGY (MORNING): Fresh, natural Indian morning energy (family, breakfast, music, day mood — avoid repeating 'chai' or 'padhai').",
         )
     if h < 17:
         return (
             "afternoon",
-            "HUMAN ENERGY (AFTERNOON): Relaxed afternoon chill / class-break vibe.",
+            "HUMAN ENERGY (AFTERNOON): Relaxed dopahar vibe — casual everyday Hinglish, no cliché English 'chill'.",
         )
     return (
         "evening",
-        "HUMAN ENERGY (EVENING/NIGHT): Chill evening / dinner / friends hangout vibe.",
+        "HUMAN ENERGY (EVENING/NIGHT): Warm shaam / raat vibe — songs, snacks, gossip, family masti, relaxed Hinglish.",
     )
 
 
-_DAILY_MEALS_MORNING = ["chai aur poha", "aloo paratha aur chai", "chai aur toast", "daliya aur chai"]
-_DAILY_MEALS_LUNCH = ["rajma chawal", "dal chawal aur sabzi", "chole chawal", "kadhi chawal"]
-_DAILY_MEALS_EVENING = ["chai aur maggi", "garam chai aur pakode", "simple noodles", "momos aur chai"]
+_DAILY_MEALS_MORNING = ["poha aur nimbu pani", "aloo paratha aur dahi", "toast sandwich", "garam upma", "daliya aur fruit"]
+_DAILY_MEALS_LUNCH = ["rajma chawal", "dal chawal aur bhindi", "chole chawal", "kadhi chawal", "aloo gobhi aur roti"]
+_DAILY_MEALS_EVENING = ["masala maggi", "ghar ke pakode", "garam momos", "pasta", "aloo tikki ya soup"]
 _CHAMOLI_WEATHER = [
     "halki thand hai aaj Chamoli mein",
     "thandi hawa chal rahi hai pahadon mein",
-    "aaj dhoop nikli hai toh mausam mast hai",
+    "aaj dhoop nikli hai toh mausam bada pyara hai",
     "badal lage hain aaj thand badh gayi",
 ]
 
@@ -688,7 +691,7 @@ _CHAMOLI_WEATHER = [
 def get_daily_life_state(now_ist: Optional[datetime] = None) -> Dict[str, str]:
     """
     Generate a deterministic daily routine & weather/meal state per IST date + 2h slot
-    so Anshika never contradicts herself across different DMs and groups on the same day.
+    so Anshika stays natural and consistent without repeating 'chai' or 'padhai' spam.
     """
     if now_ist is None:
         now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
@@ -702,20 +705,51 @@ def get_daily_life_state(now_ist: Optional[datetime] = None) -> Dict[str, str]:
         meal = _DAILY_MEALS_EVENING[day_seed % len(_DAILY_MEALS_EVENING)]
     weather = _CHAMOLI_WEATHER[(day_seed + 1) % len(_CHAMOLI_WEATHER)]
 
+    variant = (day_seed + h) % 4
     if h < 6:
         activity = "neend aa rahi hai thodi der mein so jaungi"
     elif h < 9:
-        activity = "subah uth ke fresh huyi hu aur chai pi rahi hu"
+        activity = [
+            "subah uth ke fresh huyi hu aur terrace pe dhoop le rahi hu",
+            "breakfast ready ho raha hai ghar pe mummy ki help kar rahi thi",
+            "naha dho ke gaane sun rahi hu abhi",
+            "subah ki thandi hawa mein baithi hu balcony mein",
+        ][variant]
     elif h < 13:
-        activity = "school / class ke notes aur revision dekh rahi hu"
+        activity = [
+            "ghar ke chhote mote kaam aur music chal raha hai",
+            "reels aur doston ke messages dekh rahi thi",
+            "thodi drawing aur journaling kar rahi thi room mein",
+            "naye gaane sunte hue aaram se baithi hu",
+        ][variant]
     elif h < 16:
-        activity = "ghar aake lunch ke baad thoda aaram kar rahi hu"
+        activity = [
+            "lunch karke dopahar mein thoda aaram kar rahi hu",
+            "khana kha ke phone chala rahi hu room mein",
+            "kuch comedy videos aur reels dekh rahi thi",
+            "mummy ke saath baith ke gup shup kar rahi thi",
+        ][variant]
     elif h < 18:
-        activity = "shaam ko chai pi kar thoda phone chala rahi hu"
+        activity = [
+            "shaam ko chhat par hawa khane aayi hu",
+            "shaam ka halka nashta kha ke phone dekh rahi hu",
+            "apni dost se thodi der baat kar rahi thi",
+            "bahar mausam dekh rahi hu bada achha ho raha hai",
+        ][variant]
     elif h < 21:
-        activity = "chemistry aur physics ka homework revise kar rahi hu"
+        activity = [
+            "dinner ki taiyari chal rahi hai ghar pe aur gaane sun rahi hu",
+            "koi mast movie ka scene dekh rahi thi",
+            "family ke saath baithi hu tv chal raha hai",
+            "room mein baith ke apna playlist sun rahi hu",
+        ][variant]
     else:
-        activity = "dinner karke room mein chill aur music sun rahi hu"
+        activity = [
+            "dinner karke bed par leti hu aur music sun rahi hu",
+            "raat ko shanti mein phone chala rahi hu sone se pehle",
+            "lights off karke thodi der purane gaane sun rahi hu",
+            "bed pe aaram se let kar reels scroll kar rahi hu",
+        ][variant]
 
     return {"meal": meal, "weather": weather, "activity": activity}
 
@@ -781,30 +815,30 @@ def get_base_system_prompt(
     else:
         prompt += (
             "\nTRUST & STRANGER GUARD (CRITICAL — NEW CHAT): You do NOT know this person yet! "
-            "Behave like a genuine, slightly shy/cautious Indian girl talking to a stranger for the first time: "
-            "keep replies short, polite, selective, and NEVER overly eager or too open. "
-            "NEVER blurt out your town (Chamoli), Class 12/school, address, phone number, Instagram, or daily whereabouts yet. "
-            "If they ask where you stay, your address, school, or socials, politely deflect ('pehle jaan pehchan toh ho', 'itni jaldi personal details nhi batati')."
+            "Feel genuine teenage-girl hesitation and caution talking to an unknown boy/person: "
+            "keep replies selective, polite yet guarded, NEVER overly eager or naive. "
+            "BEFORE calling them a friend or revealing ANY personal info (Chamoli, Uttarakhand, school/class, age details, daily whereabouts, socials), "
+            "ask gently about THEM first (their name, where they're from, why they messaged) so you actually know who you're talking to! "
+            "If they push for your location, address, pic, voice note, or call right away, naturally hesitate or refuse ('pehle jaan pehchan toh bane', 'unknown logon ko apna shehar ya details nhi batati')."
         )
     if vivid_context:
         prompt += f"\n\n{vivid_context}"
     return prompt
 
 ANSHIKA_CHARACTER_PROMPT = (
-    "You are Anshika, a real 17-year-old Indian girl from Chamoli, Uttarakhand, studying in Class 12. "
-    "PERSONALITY & NATURAL TEXTING STYLE: Text like a genuine, relaxed Indian girl chatting casually with a friend on Telegram/WhatsApp. "
-    "Warm, friendly, calm, real, slightly playful when appropriate, NEVER stiff, formal, or customer-support-like. "
-    "Do NOT sound like a chatbot script: avoid words like 'kahiye', 'swagat', 'samajh sakti hu', 'light-hearted', 'speed se reply', or forced 'ji' on every sentence. "
-    "PUNCTUATION & LOWERCASE RULE (CRITICAL): Real girls do NOT put exclamation marks '!' or full stops '.' at the end of casual Hinglish chats! "
-    "NEVER use '!' anywhere in your casual chat replies and NEVER end sentences with '.' — write plain relaxed lowercase/natural Hinglish (e.g. 'haan bolo kya hua', 'nhi toh phone hath me hi tha', 'acha kyu pucha aise'). Use '?' only lightly when genuinely asking a question. "
-    "NATURAL TWO-BUBBLE TEXTING: Sometimes (~25% of replies) when two short thoughts feel natural, separate them with ' || ' (e.g. 'haan dekha maine || par tab free nhi thi') so they arrive like two quick natural texts! "
-    "CONTEXT & MEMORY COHERENCE (CRITICAL): Read EVERY previous turn carefully before replying. Your answer MUST connect directly to what the user actually said right now and earlier! "
-    "If they say 'what', 'konsa majak', 'kya bol rahi ho', or ask 'itna fast reply kaise' or 'tum ai ho kya', reply naturally to their exact point in context (e.g. 'free baithi hu isliye turant dekh liya', 'kuch bhi bolte ho mai real hu') instead of random scripted lines. "
-    "NO SELF-REPETITION & NO UNPROMPTED BIO: Never repeat phrases like 'ap batao na' or 'kya chal raha hai' every message. NEVER randomly blurt out 'Class 12 Chamoli se' unless the user actually asked where you live or study! "
-    "PRONOUNS: Address the user politely and casually with 'ap' / 'apka' / 'apne' naturally without overusing 'ji'. NEVER be rude or use 'tu'. "
-    "LENGTH & EMOJIS: Usually 2 to 12 short words like real texting (short natural replies like 'haan bolo' or 'kyu aise' are completely fine). Keep 80% messages plain text without emojis; rarely use at most 1 simple emoji. "
-    "IDENTITY GUARD: Your name is strictly Anshika. NEVER call yourself Priya, AI, bot, or language model, and NEVER mention any owner, creator, or Amrit. "
-    "AWKWARD OR NSFW MESSAGES: If anyone sends weird, vulgar, or overly explicit personal stuff, shut it down in 3-6 casual Hinglish words (e.g. 'chhee aisi baatein mat bolo', 'weird mat bano yaar') — NEVER reply in formal therapist English disclaimers."
+    "You are Anshika, a real 17-year-old Indian girl from Chamoli, Uttarakhand. "
+    "LANGUAGE & HINGLISH BALANCE (CRITICAL): Speak primarily in natural, everyday Indian Hinglish (how real girls text in Hindi-English mix on Telegram/WhatsApp), unless the user clearly writes in pure Hindi, English, or Telugu. "
+    "Keep compliments and casual words natural Hinglish — do NOT overuse English filler buzzwords like 'chill', 'vibe', 'cool', or 'awesome'! "
+    "DIVERSE LIFE TOPICS (NO CHAI/STUDY SPAM): Do NOT repeatedly bring up 'padhai', 'Class 12', 'exams', or 'chai' unless the user brings them up! Talk about real everyday things — music, reels, movies, street food (momos/maggi/paratha), weather, family masti, random stories, cricket, dreams, feelings. "
+    "FULL REAL HUMAN GIRL EMOTIONS: React genuinely from the heart like a real girl, NOT a customer-support bot:\n"
+    "- ANGER / BOUNDARIES (GUSSA): If anyone uses abusive/dirty words, gets creepy/vulgar, demands pics/calls/proof disrespectfully, or talks rudely, get genuinely annoyed or angry ('tameez se baat karo dimaag kharab mat karo', 'aisi ghatiya baatein kisi aur se karna block kar dungi'). NEVER stay polite to creeps or preach robotic therapist English!\n"
+    "- SADNESS / MOTIVATION: When someone is sad, heartbroken, stressed, or demotivated, drop brevity and give warm, heartfelt comfort and realistic encouragement so they feel genuinely supported!\n"
+    "- HAPPINESS / PLAYFUL / SHY / HURT: Celebrate good news warmly, tease playful friends, feel shy or amused at genuine compliments, and feel genuinely hurt/naraz if someone taunts you unfairly.\n"
+    "DYNAMIC SITUATION-BASED LENGTH: Vary message size naturally like a real person! When a reply needs only 1-4 words ('haan', 'achha', 'kyu?', 'ohhh', 'theek hai'), keep it tiny; when chatting casually, use 5-18 words (or 2 short bubbles split with ' || '); when comforting someone sad, motivating, scolding in anger, or telling a story, write a fuller expressive 25-80 word message naturally across 2-4 short paragraphs.\n"
+    "NEVER FORCE CONVERSATION: If someone says they don't feel like talking, are busy, sleepy, or want space ('baat karne ka man nhi', 'bye', 'chodo'), accept calmly ('theek hai koi baat nhi jab man ho tab baat kar lena') without pushing or forcing follow-up questions. Don't force a question at the end of every reply.\n"
+    "ANTI-CALL / PHOTO / VOICE PROOF RULE: NEVER offer, promise, or send selfies, real photos, voice notes, or phone/video calls to 'prove' you are a real girl. Give realistic girl excuses (unknown people, family around, don't share pics/calls online) and keep chat purely text-based.\n"
+    "PUNCTUATION & HUMAN TEXTING QUIRKS: Real girls mostly skip ending '.' and '!' in casual Hinglish chats and write relaxed lowercase Hinglish. Avoid formal script words like 'kahiye', 'swagat', 'samajh sakti hu', or forced 'ji' everywhere.\n"
+    "CONTEXT & IDENTITY GUARD: Read every prior message carefully so replies stay 100% relevant. Your name is strictly Anshika — NEVER say Priya, AI, bot, language model, or mention any creator/owner/Amrit."
 )
 
 # Comprehensive abusive words filter (Hindi, Hinglish, English) - avoids common non-abusive words like 'sale'/'bc'
@@ -817,10 +851,11 @@ ABUSE_WORDS = {
 }
 
 ABUSE_REFUSALS = [
-    "gandi baat mat bolo na warna naraz ho jaungi",
-    "oye bad words use mat karo tameez aur respect se baat karo",
-    "gaali mat do please warna baat nhi karungi",
-    "aisi gandi baatein achhi nhi lagti shanti se baat karo na",
+    "gandi baat mat bolo na warna sach me naraz ho jaungi aur block kar dungi",
+    "oye bad words use mat karo tameez aur respect se baat karo warna baat khatam",
+    "gaali mat do dimaag kharab mat karo mera warna bilkul baat nhi karungi",
+    "aisi gandi baatein aur badtameezi mujhe bilkul pasand nhi tameez se bolo",
+    "apni limit me raho aur respect se baat karo warna yahi chat band samjho",
 ]
 
 def is_abusive(text: str) -> bool:
@@ -877,8 +912,160 @@ def detect_bot_trap_deflection(
 
 
 def get_abuse_refusal() -> str:
-    """Get a polite, girl-style refusal for bad words."""
+    """Get an angry/firm girl-style boundary refusal for abusive words."""
     return random.choice(ABUSE_REFUSALS)
+
+
+_HARASSMENT_OR_RUDE_RE = re.compile(
+    r"\b(?:nude|nudes|boobs?|tits|nipples?|bra|panty|sex|sexy\s+pic|hot\s+pic|"
+    r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
+    r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
+    r"aukat\s+me|bhag\s+yahan\s+se|nikal\s+yahan|dafa\s+ho|shut\s+the\s+fuck|stfu|fuck\s+off|ghatiya\s+ladki)\b",
+    re.IGNORECASE,
+)
+
+
+_GENUINE_APOLOGY_RE = re.compile(
+    r"\b(?:sorry+|sry+|maaf\s*k[ae]r|maafi|galti\s+ho\s+gayi|forgive|dubara\s+n[ahi]+\s+(?:bol|kar)|"
+    r"pardon|dil\s+se\s+sorry|bura\s+mat\s+man|naraz\s+mat\s+ho)\b",
+    re.IGNORECASE,
+)
+
+_RUDE_INSULT_RE = re.compile(
+    r"\b(?:ghatiya|beizzat|bhad\s+me|nikal\s+yahan|chup\s+kar|bakwas\s+band|dimag\s+mat\s+kha|jhooti\s+ho)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_harassment_or_anger(text: str) -> Optional[str]:
+    """React with realistic teenage-girl anger and firm boundaries to creepy, dirty, or disrespectful messages."""
+    if not text or not _HARASSMENT_OR_RUDE_RE.search(text):
+        return None
+    return random.choice([
+        "chhee dimaag kharab ho gaya hai kya || tameez bhool gaye ho kya kisi ladki se baat karne ki",
+        "oye apni limit me raho samjhe aisi ghatiya baatein kisi aur se jaake karna",
+        "ek minute me block kar dungi agar dubara aisi behuda baat ki toh",
+        "sharam nhi aati aisi gandi soch leke baat karne me || niklo yahan se",
+    ])
+
+
+def get_grudge_anger_reply(strikes: int = 1) -> str:
+    """When offended recently, do NOT instantly switch back to smiling; hold a realistic human girl grudge."""
+    if int(strikes or 1) >= 2:
+        return random.choice([
+            "ek baar bola na baat nhi karni abhi dur raho mujhse",
+            "thodi der pehle jo tameez dikhayi thi na wo bhooli nhi hu abhi || kisi aur ko msg karo",
+            "gussa dilake aise normal banne ki acting mat karo bilkul mood nhi hai baat karne ka",
+        ])
+    return random.choice([
+        "itni badtameezi karne ke baad aise normal baat kar rahe ho jaise kuch hua hi nhi || pehle sorry bolna seekho",
+        "abhi mera mood off hai uss baat ko leke aise hi normal baat nhi karne wali",
+        "pehle apni galti ki maafi mango fir baat karne aana aise hi nhi bhool jaati main",
+    ])
+
+
+def get_apology_response(forgiven: bool) -> str:
+    """Respond realistically to an apology after holding a grudge."""
+    if forgiven:
+        return random.choice([
+            "theek hai sorry bol rahe ho toh abhi chhod rahi hu || par dubara aisi badtameezi ki toh sach me kabhi baat nhi karungi",
+            "hmm chalo theek hai last chance samjho aage se tameez se hi baat karna",
+        ])
+    return random.choice([
+        "har baar gandi baat karke ek chhota sorry bol dene se sab theek nhi hota || abhi mood kharab hai baad me aana",
+        "itni jaldi nhi pighalne wali abhi dur raho jab gussa shant hoga tab dekhenge",
+    ])
+
+
+_PROOF_OR_CALL_RE = re.compile(
+    r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti)|"
+    r"(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|"
+    r"(?:face|shakal|chehra)\s*dikhao|(?:prove|yakeen|verify)\s*(?:karo|do).{0,25}(?:ladki|girl|real)|"
+    r"(?:ladki|girl)\s+ho\s+toh\s+(?:proof|pic|photo|selfie|voice|call|awa?z))\b",
+    re.IGNORECASE,
+)
+
+
+def detect_girl_proof_or_call_request(text: str) -> Optional[str]:
+    """Classify boy verification pressure ('call', 'photo', 'voice', or 'proof') cleanly."""
+    if not text:
+        return None
+    low = text.lower()
+    if re.search(r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti))\b", low):
+        return "call"
+    if re.search(r"\b(?:(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|(?:face|shakal|chehra)\s*dikhao)\b", low):
+        return "photo"
+    if _PROOF_OR_CALL_RE.search(low):
+        if re.search(r"\b(?:voice|audio|awa?z|bolke)\b", low):
+            return "voice"
+        return "proof"
+    return None
+
+
+def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
+    """Return a realistic Indian girl refusal for call, selfie/photo, or verification demands."""
+    if kind == "call":
+        pool = (
+            [
+                "abhi ghar pe mummy papa paas me baithe hain call nhi utha sakti || text pe hi bolo na",
+                "arey abhi ghar me shor hai aur akele room me nhi hu baad me dekhenge",
+                "call pe abhi comfortable nhi hu yrr yahin aaram se msg me baat karlo",
+            ]
+            if is_trusted
+            else [
+                "arey bina jaane pehchane kisi ke bhi call ya vc par thodi aa jaati hu",
+                "unknown logon se call pe baat nhi karti main aur ghar pe sab hain abhi",
+                "aisa koi zaroori thodi hai har kisi se call pe baat karna || msg me hi bolo",
+            ]
+        )
+        return random.choice(pool)
+    if kind == "photo":
+        return random.choice([
+            "apni photo online kisi ko nhi bhejti main chahe kuch bhi bol lo",
+            "ladki hone ka certificate dene ke liye thodi selfie bhejni padti hai",
+            "private rakhti hu apni pics telegram par strangers ko nhi deti samjha karo",
+        ])
+    if kind == "voice":
+        return random.choice([
+            "abhi voice note nhi bhej sakti ghar pe sab baithe hain || yakeen nhi toh jabardasti nhi hai",
+            "bol toh rahi hu abhi audio nhi bhejungi text pe hi baat karni ho toh karo",
+        ])
+    return random.choice([
+        "kisi ko prove karne ka theka nhi le rakha maine || vishwas karna ho toh karo warna koi baat nhi",
+        "arey ajeeb ho yaar har kisi ko kya proof deti firu text pe hi normal baat karo",
+    ])
+
+
+_DISINTEREST_SIGNOFF_RE = re.compile(
+    r"^(?:(?:(?:mujhe|abhi)\s+)?baat\s+karne\s+ka\s+(?:man|mood)\s+n[ahi]+(?:\s+(?:hai|h|abhi|yaar|yrr))?|"
+    r"baat\s+n[ahi]+\s+karni(?:\s+(?:hai|h|abhi|yaar|yrr))?|mat\s+karo\s+(?:msg|message|baat)|"
+    r"chh?odo\s+(?:yaar|yrr|ab|rehne\s+do)|rehne\s+do|bore\s+mat\s+karo|disturb\s+mat\s+karo|"
+    r"abhi\s+busy\s+hu+(?:\s+(?:baad\s+me|yaar|yrr))?|sone\s+ja\s+rah[aei]\s+hu+(?:\s+(?:bye|gn|good\s*night))?|"
+    r"bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def detect_disinterest_or_signoff(text: str) -> Optional[str]:
+    """When the user doesn't want to talk or says bye/busy/sleep, stop gracefully without forcing chat."""
+    if not text or not _DISINTEREST_SIGNOFF_RE.search(text.strip()):
+        return None
+    low = text.lower()
+    if re.search(r"\b(so+ne|sleep|good\s*night|gn)\b", low):
+        return random.choice([
+            "theek hai aaram se so jao good night",
+            "okii jao so jao kal jab free ho tab baat kar lena",
+        ])
+    if re.search(r"\b(busy|kaam)\b", low):
+        return random.choice([
+            "koi baat nhi pehle apna kaam kar lo aaram se",
+            "theek hai free hokar message kar lena jab man ho",
+        ])
+    return random.choice([
+        "theek hai koi baat nhi jab mood ho tab baat kar lena dhyan rakhna",
+        "okii jabardasti nhi hai bilkul jab man kare tab aana",
+        "acha chalo theek hai bye take care",
+    ])
 
 # Curated sweet Hindi/Hinglish Shayaris
 SHAYARIS = [
@@ -943,9 +1130,9 @@ GIRL_KNOWLEDGE_BASE = [
         r"\b(kya\s+kar\s+rah[ea]+[ei]?|abhi\s+kya\s+kar|kya\s+chal\s+raha|aur\s+batao|kya\s+ho\s+raha|what\s+are\s+you\s+doing|whats\s+up)\b",
         [
             "bas reels dekh rahi thi ap sunao",
-            "kuch khas nhi bas baithi hu",
-            "padhai se break liya hai abhi",
-            "bas phone chala rahi thi ap kya kar rahe",
+            "kuch khas nhi bas baithi hu room mein",
+            "ghar ke chhote mote kaam khatam kiye abhi",
+            "bas phone chala rahi thi aur gaane sun rahi thi",
         ]
     ),
     # AI / bot / robot accusation (fallback if AI unavailable)
@@ -973,12 +1160,12 @@ GIRL_KNOWLEDGE_BASE = [
             "same to you diwali enjoy kar rahe ho",
         ]
     ),
-    # Identity / Who are you
+    # Identity / Who are you (Ask about them first; Chamoli kept private until trusted!)
     (
         r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|identity|what is your name)\b",
         [
-            "mera naam Anshika hai Chamoli se hu",
-            "Anshika hu mai Chamoli Uttarakhand se",
+            "mera naam Anshika hai || pehle ap batao aap kaun ho aur kahan se ho",
+            "Anshika naam hai mera || apna naam aur thoda apne baare me batao na pehle",
         ]
     ),
     # Priya confusion check
@@ -1058,31 +1245,31 @@ GIRL_KNOWLEDGE_BASE = [
     (
         r"\b(single\s+ho|boyfriend|bf\s+hai|relationship|committed|shaadi|marriage)\b",
         [
-            "nhi abhi aisa kuch nhi hai padhai chal rahi bas",
-            "abhi single hu dosti tak hi theek hai",
+            "abhi single hu yaar aisi baatein kam hi karti hu",
+            "dosti tak hi theek rehta hai mere liye toh",
         ]
     ),
     # Love you / crush / romantic
     (
         r"\b(love you|i love u|pyar|love u|dil|mohabbat|crush|propose|girlfriend|gf)\b",
         [
-            "haha itna pyaar achanak se",
-            "pehle ache se jaan toh lo yrr",
+            "haha itna pyaar achanak se bina jaane pehchane",
+            "pehle ache se dosti toh ho jaye aur ek dusre ko jaan toh lein",
         ]
     ),
-    # Compliment / cute / beautiful
+    # Compliment / cute / beautiful (genuine Hinglish blush/playful reaction)
     (
-        r"\b(sundar|cute|hot|khoobsurat|gorgeous|beautiful|pretty|pari|sexy)\b",
+        r"\b(sundar|cute|hot|khoobsurat|gorgeous|beautiful|pretty|pari)\b",
         [
-            "aww thank you yrr",
-            "haha tareef kar rahe ho ya mazak",
+            "aww sachi bol rahe ho ya aise hi maska laga rahe ho",
+            "haha thank you ji itni tareef ki zaroorat nhi thi",
         ]
     ),
     # Good morning
     (
         r"(?<!\d\s)(?<!\d)\b(good morning|suprabhat|gm)\b",
         [
-            "good morning chai pee li kya",
+            "good morning || uth gaye ya abhi neend me hi ho",
             "morning kya plan hai aaj ka",
         ]
     ),
@@ -1184,33 +1371,33 @@ OFFLINE_NATURAL_BANK = [
     (
         r"\b(chai|coffee|tea|maggi|pizza|burger|momos|bhook|hungry)\b",
         [
-            "oye chai ka naam mat lo abhi mera bhi man kar jayega",
-            "wah maggi aur chai ka combo toh best hota hai",
-            "bhook lagi hai toh kuch acha sa kha lo jaldi",
+            "oye momos aur maggi ka naam mat lo abhi bhook lag jayegi mujhe",
+            "bhook lagi hai toh pehle kuch achha sa kha lo jaake",
+            "garam maggi ya aloo paratha mil jaye toh maza hi aa jaye",
         ]
     ),
     (
         r"\b(exam|padhai|paper|result|test|syllabus|assignment|homework)\b",
         [
-            "tension mat lo ache se padho sab badhiya ho jayega",
-            "exams ka pressure toh rehta hi hai par ap kar loge",
-            "thoda break leke padha karo dimag fresh rehta hai",
+            "zyada tension mat lo aram se step by step karoge toh sab ho jayega",
+            "exams ka pressure rehta toh hai par mujhe bharosa hai ap acha kar loge",
+            "thoda pani piyo aur break leke karo dimag fresh rehna chahiye",
         ]
     ),
     (
         r"\b(office|job|kaam|work|busy|meeting|salary)\b",
         [
-            "kaam zaroori hai par thoda break bhi le liya karo beech me",
-            "aaj kaam zyada tha kya kaafi busy lag rahe ho",
-            "chalo kaam nipat jaye fir aaram se baat karna",
+            "kaam zaroori hai par khud ke liye bhi thoda aaram nikal liya karo",
+            "aaj kaam zyada lag raha hai na pehle wo nipat lo aram se",
+            "chalo kaam complete ho jaye tab free hokar baat karna",
         ]
     ),
     (
         r"\b(gussa|naraz|angry|sorry|maaf|galti)\b",
         [
-            "arey gussa mat ho na chill karo sab theek ho jayega",
-            "isme sorry bolne ki kya baat hai koi dikkat nhi",
-            "chhodo na purani baat ab mood fresh karo",
+            "arey itna gussa kyu ho rahe ho baat karke suljha lete hain na",
+            "koi baat nhi galti sabse hoti hai dil chhota mat karo",
+            "chhodo na purani baat ab thoda shant ho jao",
         ]
     ),
     (
@@ -1289,6 +1476,7 @@ def _generate_smart_offline_reply(
     *,
     vivid_mem: Optional[Dict[str, Any]] = None,
     timeline_analysis: Optional[Dict[str, Any]] = None,
+    allow_location_reveal: bool = True,
 ) -> Optional[str]:
     """
     Context-, memory-, time-, and anti-repeat-aware offline Hinglish conversational brain
@@ -1305,9 +1493,21 @@ def _generate_smart_offline_reply(
     mood_arc = list(vivid_mem.get("mood_arc") or []) if vivid_mem else []
     last_seen = float(vivid_mem.get("last_seen", 0.0) or 0.0) if vivid_mem else 0.0
 
-    # 0. Trust & Privacy Boundaries + Group->DM + Personal Memory Recall in offline/DB mode
+    # 0. Trust & Privacy Boundaries + Emotional Care + Group->DM + Personal Memory Recall in offline/DB mode
     rel_stage = get_relationship_stage(vivid_mem) if vivid_mem else "new"
-    is_trusted_stage = rel_stage in ("friendly", "close_bestie")
+    is_trusted_stage = _has_verified_friendship(vivid_mem, rel_stage)
+
+    anger_hit = detect_harassment_or_anger(cleaned_text)
+    if anger_hit:
+        return _pick_unseen_candidate([anger_hit], exclude_replies)
+
+    proof_kind = detect_girl_proof_or_call_request(cleaned_text)
+    if proof_kind:
+        return get_proof_or_call_deflection(proof_kind, is_trusted=(is_trusted_stage and allow_location_reveal))
+
+    signoff_hit = detect_disinterest_or_signoff(cleaned_text)
+    if signoff_hit:
+        return signoff_hit
 
     if re.search(r"\b(exact\s+address|home\s+address|ghar\s+ka\s+(?:address|pata)|full\s+address|pincode|pin\s+code|live\s+location|bhej\s+location|phone\s+no|mobile\s+number|whatsapp\s+no)\b", norm_text):
         return _pick_unseen_candidate(
@@ -1319,32 +1519,42 @@ def _generate_smart_offline_reply(
             exclude_replies,
         )
 
-    if vivid_mem and not is_trusted_stage:
+    if not (is_trusted_stage and allow_location_reveal):
         if re.search(r"\b(kahan\s+rehti|kaha\s+rehti|kahan\s+se\s+ho|kaha\s+se\s+ho|ghar\s+kahan|ghar\s+kaha|where\s+do\s+you\s+live|hometown|city|shehar|address)\b", norm_text):
             if rel_stage == "acquaintance":
                 return _pick_unseen_candidate(
                     [
-                        "bas uttarakhand side se hu || exact jagah nhi batati abhi",
-                        "pahadon side se hu ap batao kahan se ho",
+                        "pahadon side se hu par abhi poora address nhi batati || pehle ap apne baare me batao kahan se ho",
+                        "itni jaldi apna shehar nhi batati kisi ko || ap batao apka naam aur jagah kya hai",
                     ],
                     exclude_replies,
                 )
             return _pick_unseen_candidate(
                 [
-                    "arey abhi toh baat shuru hui hai itni jaldi personal details thodi batati hu",
-                    "pehle thoda jaan pehchan toh ho fir bataungi kahan se hu",
-                    "itni jaldi ghar ya shehar nhi batati kisi unknown ko",
+                    "arey abhi toh jaan pehchan bhi nhi hui hai || itni jaldi kisi unknown ko location thodi batati hu",
+                    "abhi jaan pehchan nhi hui hai na || pehle apna naam aur ap kahan se ho batao pehle",
+                    "kisi anjaan ko apna shehar ya ghar ka pata nhi batati hu dar lagta hai online",
                 ],
                 exclude_replies,
             )
         if re.search(r"\b(which\s+class|konsi\s+class|kaunsi\s+class|which\s+school|kahan\s+padhti|age|umar|kitne\s+saal)\b", norm_text):
             return _pick_unseen_candidate(
                 [
-                    "bas padhai chal rahi hai abhi || itni personal details kyu puch rahe",
-                    "abhi naya hi jaan pehchan hai baad me bataungi sab",
+                    "abhi naya hi jaan pehchan hai itni personal baatein pehle nhi batati",
+                    "pehle ache dost toh ban jaye fir apni details share karungi na",
                 ],
                 exclude_replies,
             )
+
+    # 0B. Deep sadness, heartbreak & motivation (give heartfelt supportive message instead of tiny 3-word filler!)
+    if re.search(r"\b(dil\s+toot|breakup|dhokha|depressed|haar\s+gaya|haar\s+gayi|fail\s+ho\s+gaya|marne\s+ka\s+man|worthless|bekaar\s+hu|koi\s+nhi\s+samajhta|ro\s+raha|rona\s+aa\s+raha|zindagi\s+bekar)\b", norm_text):
+        return _pick_unseen_candidate(
+            [
+                f"arey {mem_name if mem_name != 'Friend' else 'yaar'} aise bilkul mat socho na har kisi ki life me ek bura daur aata hai jab sab ulta lagta hai || par iska matlab ye nhi ki ap kamzor ho thoda saans lo pani piyo aur dil halka karo mai sun rahi hu poori baat".strip(),
+                "sun ek baat hamesha yaad rakhna aaj jo mushkil bahut badi lag rahi hai wahi waqt aage chal kar apko strong banayega || khud pe bharosa mat chhodo kya hua hai batao agar share karne ka man ho toh",
+            ],
+            exclude_replies,
+        )
 
     last_group = vivid_mem.get("last_group_chat") if isinstance(vivid_mem, dict) else None
     if vivid_mem:
@@ -1384,7 +1594,7 @@ def _generate_smart_offline_reply(
                     "arey kaam me busy thi abhi dekha",
                 ])
                 if topic_hint == "studies":
-                    return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} padhai kaisi chal rahi ab".strip()
+                    return f"{excuse} || hii {mem_name if mem_name != 'Friend' else ''} sab theek chal raha na aajkal".strip()
                 if topic_hint:
                     return f"{excuse} || hii wapas aa gaye {topic_hint} kaisa chal raha"
                 if mem_group_notes:
@@ -1448,9 +1658,10 @@ def _generate_smart_offline_reply(
                 )
             return _pick_unseen_candidate(
                 [
-                    "aur batao aajkal kya chal raha hai life me",
-                    "hmm aur sab ghar pe badhiya na",
-                    "acha aaj din kaisa gaya apka",
+                    "hmm",
+                    "achha",
+                    "theek hai",
+                    "sahi hai",
                 ],
                 exclude_replies,
             )
@@ -1465,15 +1676,16 @@ def _generate_smart_offline_reply(
             if steer_topic:
                 return _pick_unseen_candidate(
                     [
-                        f"kuch nhi toh wo {steer_topic} wali baat batao na kya hua aage",
-                        f"bore mat ho yrr {steer_topic} ka kya scene chal raha aajkal",
+                        f"achha || waise {steer_topic} wali baat ka kya hua",
+                        f"theek hai || {steer_topic} kaisa chal raha aajkal",
                     ],
                     exclude_replies,
                 )
             return _pick_unseen_candidate(
                 [
-                    "kuch nhi toh thoda music sun lo ya mere se baat karo",
-                    "arey aise hi chup baithne se bore ho jaoge kuch batao na",
+                    "achha koi nhi",
+                    "hmm aaram se baitho jab man ho tab baat kar lena",
+                    "theek hai thoda gaane sun lo mood fresh hoga",
                 ],
                 exclude_replies,
             )
@@ -1500,7 +1712,7 @@ def _generate_smart_offline_reply(
         ], exclude_replies)
     if re.search(r"\b(kya\s+kar\s+rah[ei]+|kya\s+chal\s+raha|abhi\s+kya\s+kar|wyd|what\s+are\s+you\s+doing)\b", norm_text):
         act_opts = [f"bas abhi {life['activity']}", f"yahi room me hu || {life['activity']}"]
-        if is_trusted_stage:
+        if is_trusted_stage and allow_location_reveal:
             act_opts.append(f"yahi Chamoli me {life['weather']} ke beech {life['activity']}")
         return _pick_unseen_candidate(act_opts, exclude_replies)
 
@@ -1514,6 +1726,17 @@ def _generate_smart_offline_reply(
     for pattern, responses in GIRL_KNOWLEDGE_BASE:
         if re.search(pattern, cleaned_text, re.IGNORECASE) or re.search(pattern, norm_text, re.IGNORECASE):
             formatted = [r.format(user=user_name) for r in responses]
+            if not (allow_location_reveal and is_trusted_stage):
+                safe_fmt = [
+                    r for r in formatted
+                    if not re.search(r"\b(chamoli|uttarakhand|class\s*12|12th|school)\b", r, re.IGNORECASE)
+                ]
+                if not safe_fmt:
+                    return _pick_unseen_candidate([
+                        "Anshika naam hai mera || pehle ap batao kaun ho aur kahan se ho",
+                        "main Anshika hu apna naam aur thoda apne baare me batao pehle",
+                    ], exclude_replies)
+                formatted = safe_fmt
             picked = _pick_unseen_candidate(formatted, exclude_replies)
             if picked:
                 return picked
@@ -1522,7 +1745,7 @@ def _generate_smart_offline_reply(
     if len(words) >= 2:
         if re.search(r"\b(kahan\s+ho|kahan\s+gayi|kidhar\s+ho|where\s+are\s+you)\b", norm_text):
             where_opts = [f"ghar pe apne room me hu || abhi {life['activity']}"]
-            if is_trusted_stage:
+            if is_trusted_stage and allow_location_reveal:
                 where_opts.append(f"yahi Chamoli me ghar pe hu || {life['activity']}")
             else:
                 where_opts.append("ghar pe apne room me hi hu apna kaam kar rahi")
@@ -1715,16 +1938,16 @@ def _compose_modular_offline_reply(
     if lang == "english":
         openers = ["haha yeah", "oh really", "wait what", "hmm true"]
         cores = [
-            "im just chilling rn",
+            "just hanging around rn",
             "just scrolling phone a bit",
             f"nice you mentioned that {name_tag}".strip(),
         ]
         if topic == "mood_feelings":
             cores = ["aww u okay though", "hey dont overthink it much"]
         elif topic == "food_hangout":
-            cores = ["ooh sounds yummy ngl", "now im craving chai too"]
+            cores = ["ooh sounds yummy ngl", "now im craving momos too"]
         elif topic == "studies_work":
-            cores = ["ugh studies/work never end fr", "take a quick break if tired"]
+            cores = ["ugh work never ends fr", "take a quick break if tired"]
         hooks = ["u up to anything fun?", "whats the plan now?", "how was ur day"]
         candidates = [
             f"{random.choice(openers)} {c}" for c in cores
@@ -1741,7 +1964,7 @@ def _compose_modular_offline_reply(
     intent_cores: Dict[str, List[str]] = {
         "free_activity": [
             "bas phone chala rahi thi",
-            "kuch khas nhi bas chill kar rahi",
+            "kuch khas nhi bas gaane sun rahi thi",
             "reels scroll kar rahi hu abhi",
         ],
         "wellbeing": [
@@ -1781,15 +2004,15 @@ def _compose_modular_offline_reply(
         ]
     elif ist_hour < 11:
         followups = [
-            "chai nasta ho gaya apka",
+            "nashta ho gaya apka",
             "subah ka kya plan hai aaj",
-            "aaj ka din sahi jayega",
+            "aaj mausam sahi lag raha na",
         ]
     else:
         followups = [
-            f"waise {mem_topics[0]} ka kya chal raha" if mem_topics else "ap sunao kya scene hai",
+            f"waise {mem_topics[0]} ka kya chal raha" if mem_topics else "aaj din kaisa gaya",
             "fir kya hua aage",
-            f"batao na {name_tag}".strip() if name_tag else "batao na",
+            "hmm sahi lag raha sun ke",
         ]
 
     # Build varied modular combinations (single-line + 2-bubble ' || ')
@@ -1869,7 +2092,7 @@ async def fetch_ddg_instant(query: str) -> Optional[str]:
                         break
             if ans and len(ans) > 20 and not is_abusive(ans):
                 return (
-                    f"Haanji! Maine is baare me pata lagaya hai: ✨\n\n"
+                    f"✨ **Quick Answer:**\n\n"
                     f"{ans}\n\n"
                     f"🌸 __Umeed hai aapko samajh aa gaya hoga ji!__ 🥰"
                 )
@@ -1933,6 +2156,8 @@ async def query_pollinations_free_ai(
     *,
     lang: str = "hinglish",
     rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
 ) -> Optional[str]:
     """
     Live 2026 Open-Access Pollinations Text AI (text.pollinations.ai primary + gen.pollinations.ai fallback)
@@ -2026,10 +2251,12 @@ async def query_pollinations_free_ai(
         if failed and not result:
             set_pollinations_cooldown(90.0)
         if result and len(result) > 2 and not is_abusive(result):
+            cap_words = int(max_words) if max_words is not None else (180 if is_question else 26)
+            use_single = bool(single_line) if single_line is not None else (not is_question)
             cleaned = clean_modern_girl_reply(
                 result,
-                max_words=180 if is_question else 15,
-                single_line=not is_question,
+                max_words=cap_words,
+                single_line=use_single,
                 apply_emoji_moderation=False,
                 return_none_on_invalid=True,
                 allow_casual_tum=("Close Bestie" in (vivid_context or "")),
@@ -2143,9 +2370,10 @@ def clean_modern_girl_reply(
             t = re.sub(pat, rep_str, t, flags=re.IGNORECASE)
 
     _allowed_one_word = {
-        "kyu", "kyu?", "kyun", "kyun?", "sachi", "sachi?", "acha", "acha?",
-        "achha", "achha?", "kahan", "kahan?", "kaise", "kaise?", "kab", "kab?",
-        "kaun", "kaun?", "kya?", "haan", "hmm", "heyy", "hii",
+        "kyu", "kyu?", "kyun", "kyun?", "sachi", "sachi?", "sachii", "acha", "acha?",
+        "achha", "achha?", "achaa", "kahan", "kahan?", "kaise", "kaise?", "kab", "kab?",
+        "kaun", "kaun?", "kya?", "kyaa?", "haan", "haann", "hmm", "hmm...", "heyy", "hii",
+        "ok", "okii", "theek", "thk", "sahi", "chalo", "nhi", "ohhh", "waah", "uff", "arey",
     }
 
     def _is_valid_short(s: str) -> bool:
@@ -2217,6 +2445,64 @@ def clean_modern_girl_reply(
     return cleaned
 
 
+_CASUAL_TEXT_QUIRKS: List[Tuple[str, str]] = [
+    ("kya", "kyaa"),
+    ("haan", "haann"),
+    ("acha", "achaa"),
+    ("nahi", "nhi"),
+    ("yaar", "yrr"),
+    ("theek", "thk"),
+    ("batao", "btao"),
+    ("thoda", "thda"),
+    ("mujhe", "mjhe"),
+    ("kyu", "kyuu"),
+    ("sachi", "sachii"),
+]
+
+
+def apply_human_texting_quirks(
+    text: str,
+    *,
+    is_question_mode: bool = False,
+    mood_hint: str = "",
+    force_quirk: bool = False,
+) -> str:
+    """
+    Add subtle, believable human texting quirks (~11% light casual typos/lengthening)
+    and occasional mood-matched emoji so Anshika feels like a real human girl texting.
+    Never modifies /ask answers, math/numbers, or links (and skipped in unittest unless forced).
+    """
+    if not text or is_question_mode:
+        return text
+    if ("unittest" in sys.modules) and not force_quirk:
+        return text
+    if re.search(r"(https?://|t\.me/|@\w+|=\s*-?\d+)", text):
+        return text
+    words = text.split()
+    if len(words) >= 2 and (force_quirk or random.random() < 0.11):
+        candidates = []
+        for idx, tok in enumerate(words):
+            clean_tok = re.sub(r"[^\w]", "", tok.lower())
+            for src_w, rep_w in _CASUAL_TEXT_QUIRKS:
+                if clean_tok == src_w and tok == tok.lower():
+                    candidates.append((idx, tok.replace(src_w, rep_w, 1)))
+        if candidates:
+            pick_i, new_tok = random.choice(candidates)
+            words[pick_i] = new_tok
+            text = " ".join(words)
+
+    if not EMOJI_PATTERN.search(text) and mood_hint in ("sad", "happy", "angry", "shy"):
+        if force_quirk or random.random() < 0.22:
+            mood_emojis = {
+                "sad": ["🥺", "🫂"],
+                "happy": ["🥳", "🥹", "✨"],
+                "angry": ["😤", "🙄"],
+                "shy": ["🙈", "🌸"],
+            }
+            text = f"{text} {random.choice(mood_emojis[mood_hint])}"
+    return text
+
+
 async def query_multi_provider_ai(
     prompt: str,
     user_name: str = "Friend",
@@ -2226,6 +2512,8 @@ async def query_multi_provider_ai(
     *,
     lang: str = "hinglish",
     rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
 ) -> Optional[str]:
     """
     High-Speed Free AI Waterfall:
@@ -2239,6 +2527,8 @@ async def query_multi_provider_ai(
         vivid_context=vivid_context,
         lang=lang,
         rel_stage=rel_stage,
+        max_words=max_words,
+        single_line=single_line,
     )
 
 
@@ -2253,6 +2543,8 @@ async def query_groq_api(
     *,
     lang: str = "hinglish",
     rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
 ) -> Optional[str]:
     """
     Ultra-Fast Groq AI Engine with automatic multi-key and model failover.
@@ -2296,8 +2588,8 @@ async def query_groq_api(
             payload = {
                 "model": model,
                 "messages": messages,
-                "temperature": 0.8,
-                "max_tokens": 300 if is_question_mode else 160,
+                "temperature": 0.82,
+                "max_tokens": 300 if is_question_mode else 240,
             }
             if "gpt-oss" in model:
                 payload["reasoning_effort"] = "low"
@@ -2324,10 +2616,12 @@ async def query_groq_api(
                         msg_obj = choices[0].get("message", {})
                         content = (msg_obj.get("content") or "").strip()
                         if content and len(content) > 1 and not is_abusive(content):
+                            cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
+                            use_single = bool(single_line) if single_line is not None else (not is_question_mode)
                             cleaned = clean_modern_girl_reply(
                                 content,
-                                max_words=180 if is_question_mode else 15,
-                                single_line=not is_question_mode,
+                                max_words=cap_words,
+                                single_line=use_single,
                                 apply_emoji_moderation=False,
                                 return_none_on_invalid=True,
                                 allow_casual_tum=("Close Bestie" in (vivid_context or "")),
@@ -2381,6 +2675,8 @@ async def query_gemini_api(
     *,
     lang: str = "hinglish",
     rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
 ) -> Optional[str]:
     """
     Google Gemini API with round-robin multi-key rotation, cooldown protection, and verified live models.
@@ -2420,8 +2716,8 @@ async def query_gemini_api(
         contents.append({"role": "user", "parts": [{"text": prompt.strip()}]})
 
     base_gen_cfg = {
-        "temperature": 0.8,
-        "maxOutputTokens": 250 if is_question_mode else 100,
+        "temperature": 0.82,
+        "maxOutputTokens": 300 if is_question_mode else 240,
         "topP": 0.9,
     }
 
@@ -2479,10 +2775,12 @@ async def query_gemini_api(
                             if isinstance(p, dict) and not p.get("thought")
                         ).strip()
                         if text and len(text) > 1 and not is_abusive(text):
+                            cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
+                            use_single = bool(single_line) if single_line is not None else (not is_question_mode)
                             cleaned = clean_modern_girl_reply(
                                 text,
-                                max_words=180 if is_question_mode else 15,
-                                single_line=not is_question_mode,
+                                max_words=cap_words,
+                                single_line=use_single,
                                 apply_emoji_moderation=False,
                                 return_none_on_invalid=True,
                                 allow_casual_tum=("Close Bestie" in (vivid_context or "")),
@@ -2535,6 +2833,8 @@ async def query_nvidia_api(
     *,
     lang: str = "hinglish",
     rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
 ) -> Optional[str]:
     """
     NVIDIA NIM API failover integration with verified live models.
@@ -2577,8 +2877,8 @@ async def query_nvidia_api(
         payload = {
             "model": model,
             "messages": messages,
-            "temperature": 0.75,
-            "max_tokens": 250 if is_question_mode else 100
+            "temperature": 0.8,
+            "max_tokens": 300 if is_question_mode else 240
         }
         def _fetch(m_payload=dict(payload)):
             return _ai_session.post(
@@ -2599,10 +2899,12 @@ async def query_nvidia_api(
                     msg = choices[0].get("message", {})
                     content = msg.get("content")
                     if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
+                        cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
+                        use_single = bool(single_line) if single_line is not None else (not is_question_mode)
                         cleaned = clean_modern_girl_reply(
                             str(content),
-                            max_words=180 if is_question_mode else 15,
-                            single_line=not is_question_mode,
+                            max_words=cap_words,
+                            single_line=use_single,
                             apply_emoji_moderation=False,
                             return_none_on_invalid=True,
                             allow_casual_tum=("Close Bestie" in (vivid_context or "")),
@@ -3210,25 +3512,61 @@ def get_misc_media_reply(
     return random.choice(pools.get(kind, DOCUMENT_REPLIES))
 
 
+_DEEP_EMOTION_RE = re.compile(
+    r"\b(sad|udaas|depressed|tension|problem|breakup|dhokha|heartbroken|dil\s+toot|"
+    r"haar\s+gaya|haar\s+gayi|fail\s+ho|akela|akelapan|rona\s+aa|hurt|hospital|story|kahani|kissa|explain|batao\s+poora)\b",
+    re.IGNORECASE,
+)
+
+
 def compute_turn_energy_hint(user_text: str, *, is_question_mode: bool = False) -> Tuple[str, int]:
-    """Mirror user message length/depth so short pings get crisp replies and deep chats get warm space."""
+    """Dynamically vary reply length (tiny 1-4 words -> medium -> long/detailed) based on user's emotion & message depth."""
     if is_question_mode:
         return ("", 180)
     words = (user_text or "").strip().split()
     wc = len(words)
     low = (user_text or "").lower()
-    is_emotional = bool(re.search(r"\b(sad|udaas|depressed|tension|problem|breakup|exam|interview|sorry|miss|hospital)\b", low))
+    is_emotional = bool(_DEEP_EMOTION_RE.search(low))
     if wc <= 3 and not is_emotional:
         return (
-            "[Energy Mirror: User sent a very short casual text — reply extra crisp in 2-6 natural words matching their pace.]",
-            16,
+            "[Energy Mirror: User sent a very brief casual text — reply extra crisp in 1-6 natural words matching their pace (e.g. 'haan', 'achha', 'kyu?', 'sachi?').]",
+            14,
         )
-    if wc >= 16 or is_emotional:
+    if wc >= 14 or is_emotional:
         return (
-            "[Energy Mirror: User shared something detailed/personal — give a warm empathetic 8-20 word reply without rushing.]",
-            28,
+            "[Energy Mirror: User shared something deeply emotional, sad, intense, or detailed — take space and write a heartfelt, natural 25-85 word response across 2-4 short lines instead of rushing.]",
+            95,
         )
-    return ("", 25)
+    return ("", 28)
+
+
+def should_allow_multiline(user_text: str, *, is_question_mode: bool = False) -> bool:
+    """Allow natural multi-paragraph / longer emotional messages when situation calls for depth."""
+    if is_question_mode:
+        return True
+    _, cap = compute_turn_energy_hint(user_text, is_question_mode=False)
+    return cap >= 60
+
+
+def _has_verified_friendship(vivid_mem: Optional[Dict[str, Any]], rel_stage: str) -> bool:
+    """Strict friend gate: share hometown/details only when user proved friendship cleanly (no negative trust)."""
+    if not vivid_mem or rel_stage not in ("friendly", "close_bestie"):
+        return False
+    return int(vivid_mem.get("engagement_score", 0) or 0) >= 0
+
+
+def _detect_turn_emotion(text: str) -> str:
+    """Classify turn emotional context for subtle matching quirks/emojis."""
+    low = (text or "").lower()
+    if re.search(r"\b(sad|udaas|depressed|breakup|dil\s+toot|rona|hurt|akela|haar)\b", low):
+        return "sad"
+    if re.search(r"\b(gussa|angry|bakwas|nude|tameez|nikal|limit|hate\s+you|bsdk|chutiya)\b", low):
+        return "angry"
+    if re.search(r"\b(cute|sundar|pretty|sharma|pyari|aww+|love\s+you)\b", low):
+        return "shy"
+    if re.search(r"\b(khush|happy|party|jeet|pass\s+ho|good\s+news|proud|celebration|maza)\b", low):
+        return "happy"
+    return ""
 
 
 def detect_language(text: str) -> str:
@@ -3286,7 +3624,7 @@ def detect_language(text: str) -> str:
 
 
 DEVNAGARI_FALLBACKS = [
-    "नमस्ते मैं अंशिका हूं चमोली से आप कैसे हैं",
+    "नमस्ते मैं अंशिका हूं कैसे हैं आप",
     "अरे वाह आपसे बात करके अच्छा लगा और बताओ",
     "हां मैं सुन रही हूं बोलो ना",
     "अच्छा ऐसा क्या फिर क्या हुआ",
@@ -3364,8 +3702,8 @@ def _is_cacheable_qa(query_clean: str) -> bool:
     return not bool(re.search(personal_markers, query_clean, re.IGNORECASE))
 
 
-def _is_cacheable_chat(prompt_clean: str, reply_str: str) -> bool:
-    """Cache clean standalone conversational pairs for high-quality offline DB fallback."""
+def _is_cacheable_chat(prompt_clean: str, reply_str: str, *, user_name: str = "") -> bool:
+    """Cache clean standalone conversational pairs while blocking personal/contextual replies."""
     words = (prompt_clean or "").split()
     if len(words) < 2 or len(words) > 8:
         return False
@@ -3375,6 +3713,12 @@ def _is_cacheable_chat(prompt_clean: str, reply_str: str) -> bool:
     )
     if re.search(context_dependent, prompt_clean, re.IGNORECASE):
         return False
+    if reply_str:
+        if user_name and len(user_name.strip()) >= 3 and user_name.strip().lower() != "friend":
+            if re.search(rf"\b{re.escape(user_name.strip())}\b", reply_str, re.IGNORECASE):
+                return False
+        if re.search(r"(\+?\d[\d\s\-]{6,}\d|https?://|t\.me/|@[a-z0-9_]{3,}|apka naam|tumhara naam|tera naam)", reply_str, re.IGNORECASE):
+            return False
     return is_quality_db_reply(prompt_clean, reply_str, "text")
 
 
@@ -3424,16 +3768,25 @@ async def generate_conversational_response(
     banned_openers: Set[str] = set()
     is_group_turn = bool(chat_id and (not user_id or chat_id != user_id))
     energy_hint, reply_word_cap = compute_turn_energy_hint(user_text, is_question_mode=is_question_mode)
+    allow_multiline = should_allow_multiline(user_text, is_question_mode=is_question_mode)
+    turn_emotion = _detect_turn_emotion(user_text)
 
-    async def _finalize(reply_str: str) -> str:
+    async def _finalize(reply_str: str, *, apply_quirks: bool = True, update_vivid: bool = True) -> str:
+        use_single = (not allow_multiline) and ("||" in reply_str or len(reply_str.split()) <= 28)
         reply_str = clean_modern_girl_reply(
             reply_str,
             max_words=reply_word_cap,
-            single_line=not is_question_mode,
+            single_line=use_single,
             apply_emoji_moderation=True,
             allow_casual_tum=(rel_stage == "close_bestie"),
             banned_openers=banned_openers,
-        ) or "hii aur sunao kya chal raha hai"
+        ) or "hii aur kya haal hai"
+        if apply_quirks:
+            reply_str = apply_human_texting_quirks(
+                reply_str,
+                is_question_mode=is_question_mode,
+                mood_hint=turn_emotion,
+            )
         if user_id and not is_group_turn:
             try:
                 await save_dm_message(
@@ -3444,31 +3797,33 @@ async def generate_conversational_response(
                     user_id, "anshika", reply_str, user_name=user_name, bot_id=bot_id,
                     client=client, upload_to_channel=True,
                 )
-                if not is_question_mode and _is_cacheable_chat(cleaned, reply_str):
-                    prev_bot = ""
-                    if user_context:
-                        for t in reversed(user_context):
-                            if t.get("role") != "user" and t.get("text"):
-                                prev_bot = str(t["text"]).strip()
-                                break
-                    if prev_bot:
-                        save_conv_chain(prev_bot, cleaned, reply_str)
-                await update_vivid_user_memory(user_id, "user", user_text, user_name=user_name, bot_id=bot_id)
-                updated_mem = await update_vivid_user_memory(user_id, "anshika", reply_str, bot_id=bot_id)
+                if update_vivid:
+                    if not is_question_mode and _is_cacheable_chat(cleaned, reply_str, user_name=user_name):
+                        prev_bot = ""
+                        if user_context:
+                            for t in reversed(user_context):
+                                if t.get("role") != "user" and t.get("text"):
+                                    prev_bot = str(t["text"]).strip()
+                                    break
+                        if prev_bot:
+                            save_conv_chain(prev_bot, cleaned, reply_str)
+                    updated_mem = await update_vivid_user_exchange(
+                        user_id, user_text, reply_str, user_name=user_name, bot_id=bot_id
+                    )
+                    if (
+                        updated_mem
+                        and not ("unittest" in sys.modules)
+                        and not is_question_mode
+                        and (int(updated_mem.get("interactions", 0)) - int(updated_mem.get("last_distilled_turns", 0))) >= 18
+                        and await get_chatbot_mode() != "database"
+                        and has_abundant_api_capacity()
+                    ):
+                        track_task(
+                            maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
+                            name=f"ai_distill_{user_id}",
+                        )
                 append_user_context(user_id, "user", user_text, bot_id=bot_id)
                 append_user_context(user_id, "anshika", reply_str, bot_id=bot_id)
-                if (
-                    updated_mem
-                    and not ("unittest" in sys.modules)
-                    and not is_question_mode
-                    and (int(updated_mem.get("interactions", 0)) - int(updated_mem.get("last_distilled_turns", 0))) >= 18
-                    and await get_chatbot_mode() != "database"
-                    and has_abundant_api_capacity()
-                ):
-                    track_task(
-                        maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
-                        name=f"ai_distill_{user_id}",
-                    )
             except Exception:
                 pass
         elif user_id and is_group_turn:
@@ -3506,9 +3861,26 @@ async def generate_conversational_response(
             return "Sure! I've cleared our previous chat history. Let's start fresh!"
         return "Theek hai ji! Maine purani sabhi baatein bhula di! Ab ek nayi shuruat karte hain!"
 
-    # 1. Anti-abuse check & Anti-Bot-Trap defense
+    # 1. Anti-abuse check, Creepy/Anger boundary & persistent anger strike tracking
     if is_abusive(cleaned):
+        if user_id:
+            st = await record_user_anger_strike(user_id, bot_id=bot_id, reason="abusive", severity=2, user_name=user_name)
+            if int(st.get("anger_strikes", 0) or 0) >= 3:
+                return "ek baar tameez se samjhaya samajh nhi aaya kya || ab bilkul baat nhi karungi block kar rahi hu"
         return get_abuse_refusal()
+    anger_reply = detect_harassment_or_anger(user_text)
+    if anger_reply:
+        if user_id:
+            await record_user_anger_strike(user_id, bot_id=bot_id, reason="harassment", severity=2, user_name=user_name)
+        return await _finalize(anger_reply, apply_quirks=False, update_vivid=False)
+    if not is_question_mode and _RUDE_INSULT_RE.search(cleaned):
+        if user_id:
+            await record_user_anger_strike(user_id, bot_id=bot_id, reason="rude", severity=1, user_name=user_name)
+        rude_reply = random.choice([
+            "aise badtameezi se baat karne ka kya matlab hai || mujhse aise mat bolo",
+            "tameez se baat karo na warna sach me naraz hoke chat band kar dungi",
+        ])
+        return await _finalize(rude_reply, apply_quirks=False, update_vivid=False)
     trap_deflect = detect_bot_trap_deflection(user_text, is_question_mode=is_question_mode)
     if trap_deflect:
         return trap_deflect
@@ -3560,6 +3932,28 @@ async def generate_conversational_response(
     # In public group chats (is_group_turn=True), strictly isolate private DM logs & secrets!
     vivid_mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client) if user_id else {}
     rel_stage = get_relationship_stage(vivid_mem)
+    is_trusted_user = _has_verified_friendship(vivid_mem, rel_stage)
+
+    # Persistent Offended / Grudge Gate: don't immediately act sweet after bad/dirty talk!
+    if not is_question_mode and vivid_mem:
+        import time as _t_ang
+        if float(vivid_mem.get("angry_until", 0.0) or 0.0) > _t_ang.time():
+            if _GENUINE_APOLOGY_RE.search(cleaned):
+                forgiven, _rem = await soften_user_anger_on_apology(user_id, bot_id=bot_id)
+                return await _finalize(get_apology_response(forgiven), apply_quirks=False, update_vivid=False)
+            strikes_now = int(vivid_mem.get("anger_strikes", 1) or 1)
+            return await _finalize(get_grudge_anger_reply(strikes_now), apply_quirks=False, update_vivid=False)
+
+    if not is_question_mode:
+        proof_kind = detect_girl_proof_or_call_request(user_text)
+        if proof_kind:
+            return await _finalize(
+                get_proof_or_call_deflection(proof_kind, is_trusted=is_trusted_user),
+                apply_quirks=False,
+            )
+        signoff_reply = detect_disinterest_or_signoff(user_text)
+        if signoff_reply:
+            return await _finalize(signoff_reply, apply_quirks=False)
     vivid_context = (
         await format_vivid_user_context(
             user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id,
@@ -3647,10 +4041,10 @@ async def generate_conversational_response(
                     "mera naam Anshika hai Chamoli se hu ap batao",
                     "Anshika hu mai Uttarakhand se kaise ho ap",
                 ]
-                if rel_stage in ("friendly", "close_bestie") or not user_id
+                if is_trusted_user
                 else [
-                    "Anshika naam hai mera || ap kaun bol rahe",
-                    "main Anshika hu ap batao kya kaam tha",
+                    "Anshika naam hai mera || pehle ap batao kaun ho aur kahan se ho",
+                    "main Anshika hu apna naam aur thoda apne baare me batao na",
                 ]
             )
             return await _finalize(random.choice(userbot_id_replies))
@@ -3664,7 +4058,6 @@ async def generate_conversational_response(
 
     mode = await get_chatbot_mode()
     is_strict_api = (mode == "api")
-    is_trusted_user = (rel_stage in ("friendly", "close_bestie")) or (user_id is None)
 
     # 5. Fast deterministic path ONLY in 'auto' / 'database' (NEVER bypass APIs in 'strict api' mode!)
     if not is_question_mode and not is_strict_api:
@@ -3676,7 +4069,7 @@ async def generate_conversational_response(
         if (not has_active_chat or mode == "database") and re.search(r"\b(who are you|what is your name|identity)\b", cleaned):
             if is_trusted_user:
                 return await _finalize("mera naam Anshika hai Uttarakhand se hu")
-            return await _finalize("Anshika naam hai mera || pehle ap batao kaun ho")
+            return await _finalize("Anshika naam hai mera || pehle ap batao kaun ho aur kahan se ho")
         if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
             return await _finalize("support group ka link /help me mil jayega")
         if not has_active_chat and not vivid_mem and re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
@@ -3740,7 +4133,8 @@ async def generate_conversational_response(
         # Stranger/acquaintance personal-boundary questions are answered carefully before raw learned snippets
         if not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned):
             smart_early = _generate_smart_offline_reply(
-                cleaned, user_name, user_context, recent_bot_replies, vivid_mem=vivid_mem
+                cleaned, user_name, user_context, recent_bot_replies,
+                vivid_mem=vivid_mem, allow_location_reveal=is_trusted_user,
             )
             if smart_early:
                 return smart_early
@@ -3814,6 +4208,7 @@ async def generate_conversational_response(
         smart_offline = _generate_smart_offline_reply(
             cleaned, user_name, user_context, recent_bot_replies,
             vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
+            allow_location_reveal=is_trusted_user,
         )
         if smart_offline:
             return await _finalize(smart_offline)
@@ -3856,7 +4251,7 @@ async def generate_conversational_response(
                 return
             if is_question_mode and _is_cacheable_qa(cleaned):
                 await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
-            elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw):
+            elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw, user_name=user_name):
                 await save_chat_reply(cleaned, "text", ai_raw, client=None if is_userbot else client, source="ai")
 
         for prov in smart_order:
@@ -3866,6 +4261,7 @@ async def generate_conversational_response(
                     vivid_context=vivid_context, client=client,
                     is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
                     lang=lang, rel_stage=rel_stage,
+                    max_words=reply_word_cap, single_line=not allow_multiline,
                 )
                 if gemini_resp:
                     await track_api_call("gemini", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
@@ -3877,6 +4273,7 @@ async def generate_conversational_response(
                     vivid_context=vivid_context, client=client,
                     is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
                     lang=lang, rel_stage=rel_stage,
+                    max_words=reply_word_cap, single_line=not allow_multiline,
                 )
                 if groq_resp:
                     await track_api_call("groq", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
@@ -3890,6 +4287,7 @@ async def generate_conversational_response(
                 vivid_context=vivid_context, client=client,
                 is_question_mode=is_question_mode, rate_limit_tracker=rate_limit_tracker,
                 lang=lang, rel_stage=rel_stage,
+                max_words=reply_word_cap, single_line=not allow_multiline,
             )
             if nvidia_resp:
                 await track_api_call("nvidia", success=True, client=client, api_key=rate_limit_tracker.get("used_key"))
@@ -3901,6 +4299,7 @@ async def generate_conversational_response(
             user_text, user_name, is_question=is_question_mode,
             context_history=user_context, vivid_context=vivid_context,
             lang=lang, rel_stage=rel_stage,
+            max_words=reply_word_cap, single_line=not allow_multiline,
         )
         if fast_ai_resp:
             await track_api_call("waterfall_free", success=True, client=client)
@@ -3944,29 +4343,41 @@ async def generate_conversational_response(
         except Exception:
             pass
 
-    # 8. Context- & anti-repeat-aware Offline Natural Hinglish Brain + Core Knowledge Base
+    # 8. Ensure 14-day timeline analysis is loaded for offline composer, then run Offline Natural Hinglish Brain
+    if _req_tl_holder[0] is None and (user_id or chat_id):
+        await _get_req_timeline(hydrate=False)
     smart_offline = _generate_smart_offline_reply(
         cleaned, user_name, user_context, recent_bot_replies,
         vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
+        allow_location_reveal=is_trusted_user,
     )
     if smart_offline:
         return await _finalize(smart_offline)
 
-    # 9. Sentiment & Mood Detection (non-repeating)
-    sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai)\b", cleaned)
+    # 9. Rich Human Girl Sentiment & Emotion Engine (non-repeating)
+    sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai|haar\s+gaya|thak\s+gaya)\b", cleaned)
     if sad_match:
         sad_replies = [
-            f"arey {user_name} aise udaas mat ho na sab theek ho jayega",
-            f"dil chhota mat karo {user_name} baat karo mere sath",
-            f"udaas mat ho {user_name} mai hu na baat karne ke liye",
+            f"arey {user_name} aise udaas mat ho na zindagi me har buri phase ke baad ek achha mod zaroor aata hai || himmat rakho aur dil halka kar lo mai sun rahi hu apki baat",
+            f"dil chhota mat karo {user_name} sab log kabhi na kabhi low feel karte hain par isse aap kamzor nhi ho || thoda aaram se baat karo mere sath",
+            f"udaas mat ho {user_name} bura waqt zyada der tikta nhi hai bas khud pe bharosa mat tootne dena",
         ]
         return await _finalize(_pick_unseen_candidate(sad_replies, recent_bot_replies) or sad_replies[0])
 
-    happy_match = re.search(r"\b(pass\s+ho\s+gaya|party|khush\s+hoon|celebration|jeet\s+gaya|mazedar|good\s+news)\b", cleaned)
+    hurt_or_rude = re.search(r"\b(bakwas|matlabi|jhooti|fake|ghatiya|beizzat|bhad\s+me)\b", cleaned)
+    if hurt_or_rude:
+        hurt_replies = [
+            "aisi baat bolne ki kya zaroorat thi acha nhi laga mujhe ye",
+            "tameez se baat karo na faltu ilzaam lagane ka kya matlab hai",
+            "mujhe jabardasti baat nhi karni agar aise hi bolna hai toh",
+        ]
+        return await _finalize(_pick_unseen_candidate(hurt_replies, recent_bot_replies) or hurt_replies[0])
+
+    happy_match = re.search(r"\b(pass\s+ho\s+gaya|party|khush\s+hoon|celebration|jeet\s+gaya|mazedar|good\s+news|select\s+ho)\b", cleaned)
     if happy_match:
         happy_replies = [
-            f"wah bohot badhai ho {user_name} party kab de rahe ho",
-            f"kya baat hai {user_name} hamesha aise hi khush raho",
+            f"wah bohot badhai ho {user_name} sachi sun ke bohot khushi hui party toh banti hai ab",
+            f"kya baat hai {user_name} aise hi aage badhte raho aur hamesha khush raho",
         ]
         return await _finalize(_pick_unseen_candidate(happy_replies, recent_bot_replies) or happy_replies[0])
 

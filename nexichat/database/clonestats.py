@@ -20,7 +20,7 @@ Kaise kaam karta hai?
 
 from nexichat import db as mongodb
 
-cloneownerdb = mongodb.cloneownerdb
+cloneownerdb = mongodb.clone_owners
 clonebotdb = mongodb.clonebotdb
 
 
@@ -49,20 +49,24 @@ async def is_served_cuser(bot_id, user_id: int) -> bool:
         return False
 
 
-async def add_served_cuser(bot_id, user_id: int, client=None, user=None):
+async def add_served_cuser(bot_id, user_id: int, client=None, user=None, *, is_dm: bool = True):
     if bot_id is None or not user_id:
         return None
     try:
         usersdb = get_bot_users_collection(bot_id)
         is_served = await is_served_cuser(bot_id, user_id)
-        if is_served:
+        if is_served and not is_dm:
             return None
+        update_doc = {"$set": {"user_id": user_id, "dm_started": True}} if is_dm else {
+            "$set": {"user_id": user_id},
+            "$setOnInsert": {"dm_started": False},
+        }
         res = await usersdb.update_one(
             {"user_id": user_id},
-            {"$set": {"user_id": user_id}},
+            update_doc,
             upsert=True,
         )
-        if client and user:
+        if not is_served and client and user:
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
                 await log_user_to_telegram(client, user)
@@ -73,12 +77,13 @@ async def add_served_cuser(bot_id, user_id: int, client=None, user=None):
         return None
 
 
-async def get_served_cusers(bot_id) -> list:
+async def get_served_cusers(bot_id, *, dm_only: bool = False) -> list:
     if bot_id is None:
         return []
     try:
         usersdb = get_bot_users_collection(bot_id)
-        return await usersdb.find({"user_id": {"$gt": 0}}).to_list(length=None)
+        filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
+        return await usersdb.find(filt).to_list(length=None)
     except Exception:
         return []
 

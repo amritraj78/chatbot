@@ -105,12 +105,31 @@ class InMemoryCursor:
         return self
 
     def sort(self, key_or_list, direction: int = 1):
+        def _sort_val_key(val):
+            if val is None:
+                return (0, 0, "")
+            if isinstance(val, bool):
+                return (1, int(val), "")
+            if isinstance(val, (int, float)):
+                return (2, float(val), "")
+            if isinstance(val, str):
+                return (3, 0, val)
+            return (4, 0, repr(val))
+
+        specs = []
         if isinstance(key_or_list, list) and key_or_list:
-            for key, dir_val in reversed(key_or_list):
-                self._data.sort(key=lambda d: (d.get(key) is None, d.get(key)), reverse=(dir_val < 0))
+            specs = [(k, int(d)) for k, d in key_or_list]
         elif isinstance(key_or_list, str):
-            rev = (direction < 0) if isinstance(direction, int) else False
-            self._data.sort(key=lambda d: (d.get(key_or_list) is None, d.get(key_or_list)), reverse=rev)
+            rev = int(direction) if isinstance(direction, int) else 1
+            specs = [(key_or_list, rev)]
+
+        for key, dir_val in reversed(specs):
+            is_desc = dir_val < 0
+            non_null = [d for d in self._data if d.get(key) is not None]
+            nulls = [d for d in self._data if d.get(key) is None]
+            non_null.sort(key=lambda d: _sort_val_key(d.get(key)), reverse=is_desc)
+            # Match MongoDB: nulls sort first on ascending, last on descending
+            self._data = (non_null + nulls) if is_desc else (nulls + non_null)
         return self
 
     def __aiter__(self):
@@ -133,8 +152,57 @@ class InMemoryCursor:
 
 
 class InMemoryCollection:
+    _id_counter = 0
+
     def __init__(self):
         self._data = []
+
+    @classmethod
+    def _next_id(cls) -> str:
+        cls._id_counter += 1
+        return f"mem_{cls._id_counter:012d}"
+
+    @staticmethod
+    def _apply_projection(doc: dict, projection=None) -> dict:
+        out = copy.deepcopy(doc)
+        if not isinstance(projection, dict) or not projection:
+            return out
+        include_keys = {k for k, v in projection.items() if v}
+        exclude_keys = {k for k, v in projection.items() if not v}
+        if include_keys - {"_id"}:
+            projected = {k: out[k] for k in include_keys if k in out}
+            if projection.get("_id", 1) and "_id" in out:
+                projected["_id"] = out["_id"]
+            return projected
+        for k in exclude_keys:
+            out.pop(k, None)
+        return out
+
+    @staticmethod
+    def _get_nested(doc: dict, path: str, default=None):
+        if "." not in path:
+            return doc.get(path, default)
+        cur = doc
+        for part in path.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return default
+            cur = cur[part]
+        return cur
+
+    @staticmethod
+    def _set_nested(doc: dict, path: str, val) -> None:
+        if "." not in path:
+            doc[path] = val
+            return
+        parts = path.split(".")
+        cur = doc
+        for part in parts[:-1]:
+            nxt = cur.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cur[part] = nxt
+            cur = nxt
+        cur[parts[-1]] = val
 
     def _matches(self, doc, filt):
         for k, v in filt.items():
@@ -143,7 +211,7 @@ class InMemoryCollection:
                     return False
                 continue
             if isinstance(v, dict):
-                val = doc.get(k)
+                val = self._get_nested(doc, k)
                 if "$gt" in v:
                     if not isinstance(val, (int, float)) or not (val > v["$gt"]):
                         return False
@@ -183,20 +251,20 @@ class InMemoryCollection:
                                 return False
                     except re.error:
                         return False
-            elif doc.get(k) != v:
+            elif self._get_nested(doc, k) != v:
                 return False
         return True
 
-    def find_one(self, filt=None):
+    def find_one(self, filt=None, projection=None):
         filt = filt or {}
         for d in self._data:
             if self._matches(d, filt):
-                return AwaitableDict(copy.deepcopy(d))
+                return AwaitableDict(self._apply_projection(d, projection))
         return AwaitableNone()
 
-    def find(self, filt=None):
+    def find(self, filt=None, projection=None):
         filt = filt or {}
-        matched = [copy.deepcopy(d) for d in self._data if self._matches(d, filt)]
+        matched = [self._apply_projection(d, projection) for d in self._data if self._matches(d, filt)]
         return InMemoryCursor(matched)
 
     def count_documents(self, filt=None):
@@ -205,15 +273,22 @@ class InMemoryCollection:
         return AwaitableResult(cnt)
 
     def insert_one(self, doc):
-        self._data.append(copy.deepcopy(doc))
+        entry = copy.deepcopy(doc)
+        entry.setdefault("_id", self._next_id())
+        self._data.append(entry)
         return AwaitableResult(True)
 
-    def _apply_update(self, doc, update):
+    def _apply_update(self, doc, update, *, is_insert: bool = False):
+        if "$setOnInsert" in update and is_insert:
+            for k, val in update["$setOnInsert"].items():
+                self._set_nested(doc, k, copy.deepcopy(val))
         if "$set" in update:
-            doc.update(copy.deepcopy(update["$set"]))
+            for k, val in update["$set"].items():
+                self._set_nested(doc, k, copy.deepcopy(val))
         if "$inc" in update:
             for k, delta in update["$inc"].items():
-                doc[k] = (doc.get(k, 0) or 0) + delta
+                cur = self._get_nested(doc, k, 0) or 0
+                self._set_nested(doc, k, cur + delta)
         if "$addToSet" in update:
             for k, val in update["$addToSet"].items():
                 cur = doc.get(k)
@@ -250,21 +325,21 @@ class InMemoryCollection:
         for d in self._data:
             if self._matches(d, filt):
                 if is_ops:
-                    self._apply_update(d, update)
+                    self._apply_update(d, update, is_insert=False)
                 else:
                     d.update(copy.deepcopy(update))
                 found = True
                 break
         if not found and upsert:
-            new_doc = {
-                k: copy.deepcopy(v)
-                for k, v in filt.items()
-                if not k.startswith("$") and not isinstance(v, dict)
-            }
+            new_doc = {}
+            for k, v in filt.items():
+                if not k.startswith("$") and not isinstance(v, dict):
+                    self._set_nested(new_doc, k, copy.deepcopy(v))
             if is_ops:
-                self._apply_update(new_doc, update)
+                self._apply_update(new_doc, update, is_insert=True)
             else:
                 new_doc.update(copy.deepcopy(update))
+            new_doc.setdefault("_id", self._next_id())
             self._data.append(new_doc)
         return AwaitableResult(True)
 
@@ -324,8 +399,8 @@ if config.MONGO_URL and "unittest" not in sys.modules and not os.getenv("TESTING
         mongo.admin.command("ping")
         _mongo_async = MongoCli(config.MONGO_URL, serverSelectionTimeoutMS=4000)
         db = _mongo_async.Anonymous
-        mongodb = mongo.VIP
-        LOGGER.info("Connected to MongoDB Atlas.")
+        mongodb = mongo.Anonymous
+        LOGGER.info("Connected to MongoDB Atlas (unified DB: Anonymous).")
     except Exception as e:
         LOGGER.warning(f"MongoDB connection failed: {e}. Falling back to in-memory store.")
         db = InMemoryDatabase()
@@ -348,6 +423,19 @@ def sudo():
     try:
         sudoersdb = mongodb.sudoers
         res = sudoersdb.find_one({"sudo": "sudo"})
+        if not res and mongo is not None and not getattr(mongo, "is_in_memory", False):
+            # Migrate legacy VIP.sudoers doc into unified Anonymous DB once if present
+            try:
+                legacy_res = mongo.VIP.sudoers.find_one({"sudo": "sudo"})
+                if isinstance(legacy_res, dict) and legacy_res.get("sudoers"):
+                    res = legacy_res
+                    sudoersdb.update_one(
+                        {"sudo": "sudo"},
+                        {"$set": {"sudoers": list(legacy_res["sudoers"])}},
+                        upsert=True,
+                    )
+            except Exception:
+                pass
         sudoers = list(res.get("sudoers", [])) if isinstance(res, dict) else []
         if isinstance(OWNER, int) and OWNER > 0 and OWNER not in sudoers:
             sudoers.append(OWNER)

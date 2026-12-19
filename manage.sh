@@ -19,7 +19,7 @@ case "$ACTION" in
         find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
         find . -type f -name "*.py[cod]" -delete 2>/dev/null || true
         find . -type f -name "*.session-journal" -delete 2>/dev/null || true
-        find cache -maxdepth 1 -type f ! -name ".gitkeep" ! -name "ig_session.json" ! -name "chatbot_mode.txt" -delete 2>/dev/null || true
+        find cache -maxdepth 1 -type f ! -name ".gitkeep" ! -name "ig_session.json" ! -name "chatbot_mode.txt" ! -name "cold_memory.sqlite" ! -name "cold_memory.sqlite-wal" ! -name "cold_memory.sqlite-shm" -delete 2>/dev/null || true
         touch cache/.gitkeep 2>/dev/null || true
         echo "✅ Cleanup complete!"
         ;;

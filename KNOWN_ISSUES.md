@@ -21,11 +21,10 @@
 - **Implemented Mitigation:**
   1. Python GC thresholds tuned aggressively (`gc.set_threshold(700, 10, 10)`).
   2. LRU limits enforced across all in-memory collections:
-     - `_qa_cache` capped to 2,500 entries.
-     - `_replies_cache` capped to 1,500 entries.
-     - `_stickers_cache` capped to 500 entries.
-     - User conversational history capped to last 3 turns (100 chars each).
-  3. `sentinel_monitor_loop` automatically triggers `gc.collect()` and purges ephemeral temp audio/image files if memory reaches 85%, while preserving protected files (`ig_session.json`, `chatbot_mode.txt`, `.gitkeep`).
+     - `_qa_cache` and `_replies_cache` each keep `_HOT_RAM_CAP = 1200` hot entries in RAM, spilling lowest-priority/oldest entries automatically into local SQLite WAL (`cache/cold_memory.sqlite`).
+     - `_stickers_cache` capped to 500 entries per bot scope.
+     - User conversational history capped in RAM (`_conversation_context` 6 turns) while persisting up to 14 days in SQLite/Telegram timeline buckets.
+  3. `sentinel_monitor_loop` automatically triggers `gc.collect()` and purges ephemeral temp audio/image files if memory reaches 85%, while preserving protected files (`ig_session.json`, `chatbot_mode.txt`, `cold_memory.sqlite*`, `.gitkeep`).
 
 ---
 
@@ -78,5 +77,5 @@
 | `bash manage.sh check` | `nexichat/core/diagnostics.py` | Validates environment, port availability & tokens |
 | `/storage` | `nexichat/modules/sentinel.py` | Real-time RAM, CPU, and disk usage report |
 | `/ping` | `nexichat/modules/ping.py` | Telegram MTProto ping and gateway latency |
-| `/exportdb` | `nexichat/modules/exportdb.py` | Complete JSON database export for backup |
+| `/exportdb` | `nexichat/modules/broadcast.py` | Complete JSON database export for backup |
 | `/health` | `nexichat/core/keepalive.py` | JSON HTTP health check endpoint for Koyeb |

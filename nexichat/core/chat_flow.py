@@ -1732,7 +1732,7 @@ async def handle_inspect_command(
     elif getattr(message, "from_user", None):
         target_uid = int(message.from_user.id)
     if not target_uid:
-        await safe_reply_text(message, "ℹ️ **Usage:** `/inspect &lt;user_id&gt;` or reply to a user's message.", quote=True)
+        await safe_reply_text(message, "ℹ️ **Usage:** `/inspect <user_id>` or reply to a user's message.", quote=True)
         return
     report = await format_user_inspect_report(target_uid, bot_id=bot_id, client=client)
     await safe_reply_text(message, report, quote=True)
@@ -1749,7 +1749,7 @@ async def handle_teach_command(
     if not arg or "|" not in arg:
         await safe_reply_text(
             message,
-            "✍️ **Usage:** `/teach &lt;trigger&gt; | &lt;reply&gt;`\n\n"
+            "✍️ **Usage:** `/teach <trigger> | <reply>`\n\n"
             "**Example:** `/teach chai piyo | abhi just pi kar aayi hu`",
             quote=True,
         )
@@ -1867,11 +1867,11 @@ async def handle_incoming_media_message(
         )
         stk_emoji = getattr(message.sticker, "emoji", None) or ""
         stk_mood = detect_sticker_mood(reply_hint or stk_emoji)
-        await save_sticker(message.sticker.file_id, client=log_client, bot_id=bot_id, mood=stk_mood)
+        await save_sticker(message.sticker.file_id, client=log_client, bot_id=db_bot_id, mood=stk_mood)
         reply_stk = get_mood_sticker(
             reply_hint or stk_emoji,
             fallback=message.sticker.file_id,
-            bot_id=bot_id,
+            bot_id=db_bot_id,
             exclude_file_id=message.sticker.file_id,
         )
 
@@ -1981,3 +1981,58 @@ async def handle_incoming_media_message(
         return True
 
     return await handle_misc_media_turn(client, message, raw_text, bot_id=bot_id)
+
+
+def build_chatbot_settings_payload(chat_label: str, enabled: bool, *, button_cls=None, markup_cls=None):
+    """Build shared chatbot settings text and inline keyboard for main bot and clones."""
+    if button_cls is None or markup_cls is None:
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        button_cls = button_cls or InlineKeyboardButton
+        markup_cls = markup_cls or InlineKeyboardMarkup
+
+    status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if enabled else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
+    btn = markup_cls([
+        [
+            button_cls("🟢 ᴇɴᴀʙʟᴇ", callback_data="cb_enable_chatbot"),
+            button_cls("🔴 ᴅɪsᴀʙʟᴇ", callback_data="cb_disable_chatbot"),
+        ],
+        [
+            button_cls("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
+        ],
+    ])
+    text = (
+        f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
+        f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
+        f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
+        f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
+        f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
+        f"✦ **ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
+        f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
+        f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
+        f"• `/ask <query>` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
+        f"• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
+        f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
+        f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
+    )
+    return text, btn
+
+
+def build_api_usage_markup(*, button_cls=None, markup_cls=None):
+    """Build shared API usage & quota control buttons for main bot and clones."""
+    if button_cls is None or markup_cls is None:
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        button_cls = button_cls or InlineKeyboardButton
+        markup_cls = markup_cls or InlineKeyboardMarkup
+    return markup_cls([
+        [
+            button_cls("🔄 ʟɪᴠᴇ ʀᴇ-ᴛᴇsᴛ & ʀᴇғʀᴇsʜ", callback_data="cb_refresh_api_usage"),
+        ],
+        [
+            button_cls("🤖 ᴀᴜᴛᴏ ᴍᴏᴅᴇ", callback_data="cb_mode_auto"),
+            button_cls("🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ", callback_data="cb_mode_database"),
+            button_cls("⚡ sᴛʀɪᴄᴛ ᴀᴘɪ", callback_data="cb_mode_api"),
+        ],
+        [
+            button_cls("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
+        ],
+    ])

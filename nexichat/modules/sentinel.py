@@ -574,9 +574,9 @@ async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = 
         if b_val is not None:
             try:
                 from nexichat.modules.clone import USER_CLONES, CLONE_CLIENTS
-                target_cli = USER_CLONES.get(b_val) or CLONE_CLIENTS.get(b_val) or client
+                target_cli = USER_CLONES.get(b_val) or CLONE_CLIENTS.get(b_val)
             except Exception:
-                target_cli = client
+                target_cli = None
         if target_cli and getattr(target_cli, "is_connected", False):
             res = await safe_send_message(target_cli, uid, msg_txt, silent_errors=True)
             if res:

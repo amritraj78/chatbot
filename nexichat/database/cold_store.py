@@ -230,12 +230,16 @@ def _invalidate_conn(conn: Optional[sqlite3.Connection]) -> None:
         _disk_conn_path = None
 
 
-def _maybe_close(conn: sqlite3.Connection) -> None:
-    if conn is not _mem_conn and conn is not _disk_conn:
+def _maybe_close(conn: Optional[sqlite3.Connection]) -> None:
+    if conn is not None and conn is not _mem_conn and conn is not _disk_conn:
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _escape_like(term: str) -> str:
+    return str(term).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def upsert_cold_reply(
@@ -253,8 +257,9 @@ def upsert_cold_reply(
     wn = (word_norm or word).strip().lower()[:180]
     wskel = (word_skel if word_skel is not None else consonant_skeleton(wn or word))[:180]
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             conn.execute(
                 """
                 INSERT INTO cold_replies (word, word_norm, word_skel, content, source, priority, score)
@@ -264,7 +269,7 @@ def upsert_cold_reply(
                     word_skel=CASE WHEN excluded.word_skel != '' THEN excluded.word_skel ELSE cold_replies.word_skel END,
                     source=CASE WHEN excluded.priority > cold_replies.priority THEN excluded.source ELSE cold_replies.source END,
                     priority=MAX(cold_replies.priority, excluded.priority),
-                    score=excluded.score
+                    score=CASE WHEN excluded.score != 0 THEN excluded.score ELSE cold_replies.score END
                 """,
                 (word.strip().lower()[:180], wn, wskel, content.strip()[:400], source, int(priority), int(score)),
             )
@@ -293,8 +298,9 @@ def record_quarantine_reply(
         return 0
     now = time.time()
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             conn.execute(
                 """
                 INSERT INTO quarantine_replies (word_norm, content, word, source, hits, updated_at)
@@ -333,8 +339,9 @@ def upsert_cold_qa(q_norm: str, q_raw: str, answer: str, priority: int = 1) -> N
     if not q_norm or not answer:
         return
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             conn.execute(
                 """
                 INSERT INTO cold_qa (q_norm, q_raw, a, priority)
@@ -363,8 +370,9 @@ def flush_to_cold_store(
     """Batch-save in-memory caches to disk SQLite before shrinking Koyeb RAM."""
     saved = 0
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             r_rows = []
             for r in replies_list:
                 w = str(r.get("word") or "").strip().lower()
@@ -381,7 +389,7 @@ def flush_to_cold_store(
                     ON CONFLICT(word, content) DO UPDATE SET
                         word_skel=CASE WHEN excluded.word_skel != '' THEN excluded.word_skel ELSE cold_replies.word_skel END,
                         priority=MAX(cold_replies.priority, excluded.priority),
-                        score=excluded.score
+                        score=CASE WHEN excluded.score != 0 THEN excluded.score ELSE cold_replies.score END
                     """,
                     r_rows,
                 )
@@ -399,6 +407,7 @@ def flush_to_cold_store(
                     INSERT INTO cold_qa (q_norm, q_raw, a, priority)
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(q_norm) DO UPDATE SET
+                        a=CASE WHEN excluded.priority >= cold_qa.priority THEN excluded.a ELSE cold_qa.a END,
                         priority=MAX(cold_qa.priority, excluded.priority)
                     """,
                     q_rows,
@@ -430,8 +439,9 @@ def lookup_cold_reply(
     probes = [p for p in [word_clean, word_norm, *(candidates_list or [])] if p]
     skel = (word_skel if word_skel is not None else consonant_skeleton(word_norm or word_clean)).strip()
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             rows = []
             if probes:
                 placeholders = ",".join("?" for _ in probes)
@@ -440,7 +450,7 @@ def lookup_cold_reply(
                     SELECT word, word_norm, content, source, priority, score
                     FROM cold_replies
                     WHERE (word IN ({placeholders}) OR word_norm IN ({placeholders}))
-                      AND (source = 'manual' OR score > -3)
+                      AND (source = 'manual' OR score > -2)
                     ORDER BY priority DESC, score DESC
                     LIMIT 12
                     """,
@@ -453,7 +463,7 @@ def lookup_cold_reply(
                     SELECT word, word_norm, content, source, priority, score
                     FROM cold_replies
                     WHERE word_skel = ?
-                      AND (source = 'manual' OR score > -3)
+                      AND (source = 'manual' OR score > -2)
                     ORDER BY priority DESC, score DESC
                     LIMIT 10
                     """,
@@ -468,7 +478,7 @@ def lookup_cold_reply(
                     SELECT word, word_norm, content, source, priority, score, word_skel
                     FROM cold_replies
                     WHERE word_skel != '' AND LENGTH(word_skel) BETWEEN ? AND ?
-                      AND (source = 'manual' OR score > -3)
+                      AND (source = 'manual' OR score > -2)
                     ORDER BY priority DESC, score DESC
                     LIMIT 50
                     """,
@@ -525,16 +535,17 @@ def lookup_cold_semantic(
     if not probes:
         return None
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
-            like_clauses = " OR ".join("word_norm LIKE ?" for _ in probes)
-            params = [f"%{p}%" for p in probes]
+            conn = _connect()
+            like_clauses = " OR ".join("word_norm LIKE ? ESCAPE '\\'" for _ in probes)
+            params = [f"%{_escape_like(p)}%" for p in probes]
             cur = conn.execute(
                 f"""
                 SELECT word, word_norm, content, source, priority, score
                 FROM cold_replies
                 WHERE ({like_clauses})
-                  AND (source = 'manual' OR score > -3)
+                  AND (source = 'manual' OR score > -2)
                 ORDER BY priority DESC, score DESC
                 LIMIT 40
                 """,
@@ -604,8 +615,9 @@ def lookup_cold_qa(
         return None
     excl = exclude_set or set()
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             placeholders = ",".join("?" for _ in probes)
             cur = conn.execute(
                 f"""
@@ -637,8 +649,9 @@ def lookup_cold_qa(
 def count_cold_entries() -> Tuple[int, int]:
     """Return (replies_count, qa_count) stored in SQLite cold index."""
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             r_cnt = conn.execute("SELECT COUNT(*) FROM cold_replies").fetchone()[0]
             q_cnt = conn.execute("SELECT COUNT(*) FROM cold_qa").fetchone()[0]
             return int(r_cnt), int(q_cnt)
@@ -781,8 +794,9 @@ def append_cold_timeline_turn(
     ctitle = " ".join(str(chat_title or "").split())[:42]
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             # Dedup consecutive identical turns within 45s (anti-spam & anti-double-write shield)
             dup = conn.execute(
                 """
@@ -863,6 +877,7 @@ def query_cold_timeline(
     limit: int = 120,
     days: int = TIMELINE_RETENTION_DAYS,
     now_ts: Optional[float] = None,
+    min_ts: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Retrieve chronologically ordered turns within the last N days (up to 14d) for DM or Group."""
     sc = "group" if scope == "group" else "dm"
@@ -870,23 +885,37 @@ def query_cold_timeline(
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - (max(1, int(days)) * 86400)
     lim = max(1, min(600, int(limit)))
+    dm_min_ts = float(min_ts or 0.0)
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             if sc == "dm":
                 if not user_id:
                     return []
-                cur = conn.execute(
-                    """
-                    SELECT role, text, ts, sender_name, chat_title, day_key
-                    FROM cold_timeline
-                    WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ?
-                    ORDER BY ts DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (int(user_id), bkey, cutoff, lim),
-                )
+                if dm_min_ts > 0.0:
+                    cur = conn.execute(
+                        """
+                        SELECT role, text, ts, sender_name, chat_title, day_key
+                        FROM cold_timeline
+                        WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ? AND ts > ?
+                        ORDER BY ts DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (int(user_id), bkey, cutoff, dm_min_ts, lim),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        SELECT role, text, ts, sender_name, chat_title, day_key
+                        FROM cold_timeline
+                        WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ?
+                        ORDER BY ts DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (int(user_id), bkey, cutoff, lim),
+                    )
             else:
                 if not chat_id:
                     return []
@@ -930,21 +959,28 @@ def get_cold_14d_digests(
     bot_id: Optional[Any] = None,
     max_days: int = TIMELINE_RETENTION_DAYS,
     now_ts: Optional[float] = None,
+    min_ts: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """Fetch day-by-day 14-day digest cards (enforcing private DM isolation when include_dm=False)."""
     bkey = _tl_bot_key(bot_id)
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - TIMELINE_RETENTION_SEC
     lim = max(1, min(14, int(max_days)))
+    dm_min_ts = float(min_ts or 0.0)
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             clauses: List[str] = []
             params: List[Any] = []
             if include_dm and user_id:
-                clauses.append("(scope='dm' AND entity_id=? AND bot_id=? AND updated_ts >= ?)")
-                params.extend([int(user_id), bkey, cutoff])
+                if dm_min_ts > 0.0:
+                    clauses.append("(scope='dm' AND entity_id=? AND bot_id=? AND updated_ts >= ? AND updated_ts > ?)")
+                    params.extend([int(user_id), bkey, cutoff, dm_min_ts])
+                else:
+                    clauses.append("(scope='dm' AND entity_id=? AND bot_id=? AND updated_ts >= ?)")
+                    params.extend([int(user_id), bkey, cutoff])
             if chat_id:
                 clauses.append("(scope='group' AND entity_id=? AND bot_id=? AND updated_ts >= ?)")
                 params.extend([int(chat_id), bkey, cutoff])
@@ -992,6 +1028,7 @@ def search_cold_timeline_flashbacks(
     min_age_sec: float = 0.0,
     limit: int = 4,
     now_ts: Optional[float] = None,
+    min_ts: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """
     Search up to 14 days of DM + Group timeline history in SQLite (<2ms).
@@ -1001,11 +1038,13 @@ def search_cold_timeline_flashbacks(
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - TIMELINE_RETENTION_SEC
     max_ts = ref_now - max(0.0, float(min_age_sec))
+    dm_min_ts = float(min_ts or 0.0)
     toks = {t for t in (query_tokens or set()) if len(t) >= 3 and t not in _TL_STOPWORDS}
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             # Strict privacy gate: include_dm=False NEVER queries scope='dm'
             if not include_dm:
                 if chat_id and user_id:
@@ -1032,10 +1071,14 @@ def search_cold_timeline_flashbacks(
                 else:
                     return []
 
+            if dm_min_ts > 0.0 and include_dm:
+                scope_sql = f"({scope_sql}) AND (scope != 'dm' OR ts > ?)"
+                scope_params.append(dm_min_ts)
+
             probes = sorted(toks, key=len, reverse=True)[:5]
             if probes:
-                like_sql = " OR ".join("norm_text LIKE ?" for _ in probes)
-                like_params = [f"%{p}%" for p in probes]
+                like_sql = " OR ".join("norm_text LIKE ? ESCAPE '\\'" for _ in probes)
+                like_params = [f"%{_escape_like(p)}%" for p in probes]
                 sql = f"""
                     SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
                     FROM cold_timeline
@@ -1106,28 +1149,77 @@ def export_14d_timeline_bucket_rows(
     now_ts: Optional[float] = None,
     max_rows: int = 4500,
 ) -> List[Dict[str, Any]]:
-    """Export compact non-expired (<=14d) timeline rows for bucket_id (0..9) for gzip Telegram DB backup."""
+    """Export compact non-expired (<=14d) timeline rows fairly across every user & group in bucket_id (0..9)."""
     b_int = abs(int(bucket_id)) % 10
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - TIMELINE_RETENTION_SEC
+    budget = max(100, int(max_rows))
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
-            cur = conn.execute(
+            conn = _connect()
+            entities = conn.execute(
                 """
-                SELECT scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, ts
+                SELECT scope,
+                       CASE WHEN scope = 'dm' OR chat_id = 0 THEN user_id ELSE chat_id END AS eid,
+                       bot_id,
+                       MAX(ts) AS last_ts
                 FROM cold_timeline
                 WHERE ts >= ?
                   AND (CASE WHEN scope = 'dm' OR chat_id = 0 THEN ABS(user_id) ELSE ABS(chat_id) END) % 10 = ?
-                ORDER BY ts DESC, id DESC
-                LIMIT ?
+                GROUP BY scope, eid, bot_id
+                ORDER BY last_ts DESC
+                LIMIT 300
                 """,
-                (cutoff, b_int, max(100, int(max_rows))),
-            )
-            rows = cur.fetchall()
+                (cutoff, b_int),
+            ).fetchall()
+
+            rows: List[Tuple[Any, ...]] = []
+            if len(entities) <= 1:
+                rows = conn.execute(
+                    """
+                    SELECT scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, ts, id
+                    FROM cold_timeline
+                    WHERE ts >= ?
+                      AND (CASE WHEN scope = 'dm' OR chat_id = 0 THEN ABS(user_id) ELSE ABS(chat_id) END) % 10 = ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (cutoff, b_int, budget),
+                ).fetchall()
+            else:
+                per_cap = max(24, min(500, budget // len(entities)))
+                for e_sc, eid, e_bid, _last_ts in entities:
+                    if e_sc == "dm":
+                        sub = conn.execute(
+                            """
+                            SELECT scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, ts, id
+                            FROM cold_timeline
+                            WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ?
+                            ORDER BY ts DESC, id DESC
+                            LIMIT ?
+                            """,
+                            (int(eid), str(e_bid), cutoff, per_cap),
+                        ).fetchall()
+                    else:
+                        sub = conn.execute(
+                            """
+                            SELECT scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, ts, id
+                            FROM cold_timeline
+                            WHERE scope='group' AND chat_id=? AND bot_id=? AND ts >= ?
+                            ORDER BY ts DESC, id DESC
+                            LIMIT ?
+                            """,
+                            (int(eid), str(e_bid), cutoff, per_cap),
+                        ).fetchall()
+                    rows.extend(sub)
+                rows.sort(key=lambda r: (float(r[8]), int(r[9])), reverse=True)
+                rows = rows[:budget]
+
             out: List[Dict[str, Any]] = []
-            for sc, uid, cid, bid, role, sname, ctitle, txt, r_ts in reversed(rows):
+            for r in reversed(rows):
+                sc, uid, cid, bid, role, sname, ctitle, txt, r_ts = r[:9]
                 rec: Dict[str, Any] = {
                     "s": "g" if sc == "group" else "d",
                     "u": int(uid),
@@ -1158,6 +1250,7 @@ def import_14d_timeline_bucket_rows(
     rows: List[Dict[str, Any]],
     *,
     now_ts: Optional[float] = None,
+    forget_ts_map: Optional[Dict[Tuple[int, str], float]] = None,
 ) -> int:
     """Import compact gzip bucket rows restored from Telegram #TIMELINE_BUCKET into SQLite without duplicates."""
     if not rows:
@@ -1167,8 +1260,9 @@ def import_14d_timeline_bucket_rows(
     inserted = 0
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             for rec in rows:
                 if not isinstance(rec, dict):
                     continue
@@ -1186,6 +1280,10 @@ def import_14d_timeline_bucket_rows(
                 if sc == "group" and cid == 0 and uid <= 0:
                     continue
                 bkey = str(rec.get("b") or "main")
+                if sc == "dm" and forget_ts_map:
+                    f_ts = float(forget_ts_map.get((uid, bkey)) or forget_ts_map.get((uid, "*")) or 0.0)
+                    if f_ts > 0.0 and r_ts <= f_ts:
+                        continue
                 role = "user" if str(rec.get("r") or "u").lower().startswith("u") else "anshika"
                 sname = str(rec.get("n") or "")[:32]
                 ctitle = str(rec.get("ti") or "")[:42]
@@ -1242,8 +1340,9 @@ def clear_user_cold_timeline(user_id: int, bot_id: Optional[Any] = None) -> int:
     bkey = _tl_bot_key(bot_id)
     uid = int(user_id)
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             cur = conn.execute(
                 "DELETE FROM cold_timeline WHERE scope='dm' AND user_id=? AND bot_id=?",
                 (uid, bkey),
@@ -1268,8 +1367,9 @@ def prune_expired_timeline(*, now_ts: Optional[float] = None) -> int:
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - TIMELINE_RETENTION_SEC
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             cur = conn.execute("DELETE FROM cold_timeline WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM cold_digests WHERE updated_ts < ?", (cutoff,))
             conn.commit()
@@ -1286,8 +1386,9 @@ def prune_expired_timeline(*, now_ts: Optional[float] = None) -> int:
 def count_cold_timeline() -> Tuple[int, int, int]:
     """Return (dm_turns_14d, group_turns_14d, digest_days) stored locally."""
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             dm_cnt = conn.execute("SELECT COUNT(*) FROM cold_timeline WHERE scope='dm'").fetchone()[0]
             grp_cnt = conn.execute("SELECT COUNT(*) FROM cold_timeline WHERE scope='group'").fetchone()[0]
             dig_cnt = conn.execute("SELECT COUNT(*) FROM cold_digests").fetchone()[0]
@@ -1318,8 +1419,9 @@ def curate_cold_store(
     stats = {"replies_removed": 0, "qa_removed": 0, "quarantine_removed": 0, "timeline_removed": 0}
 
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             cur_bad = conn.execute(
                 "DELETE FROM cold_replies WHERE source != 'manual' AND score <= -2"
             )
@@ -1361,11 +1463,41 @@ def curate_cold_store(
             _maybe_close(conn)
 
 
+def update_cold_reply_score(word: str, content: str, delta: int) -> None:
+    """Sync usefulness feedback score changes down to SQLite cold store."""
+    if not content or not delta:
+        return
+    c_clean = content.strip()[:400]
+    w_clean = word.strip().lower()[:180] if word else ""
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if w_clean:
+                conn.execute(
+                    "UPDATE cold_replies SET score = MAX(-10, MIN(50, score + ?)) WHERE word = ? AND content = ?",
+                    (int(delta), w_clean, c_clean),
+                )
+            else:
+                conn.execute(
+                    "UPDATE cold_replies SET score = MAX(-10, MIN(50, score + ?)) WHERE content = ?",
+                    (int(delta), c_clean),
+                )
+            conn.commit()
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+        except Exception:
+            pass
+        finally:
+            _maybe_close(conn)
+
+
 def clear_cold_store() -> None:
     """Reset cold SQLite tables cleanly."""
     with _lock:
-        conn = _connect()
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = _connect()
             conn.execute("DELETE FROM cold_replies")
             conn.execute("DELETE FROM cold_qa")
             conn.execute("DELETE FROM quarantine_replies")

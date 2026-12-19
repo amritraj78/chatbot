@@ -18,9 +18,11 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import logging
 from typing import List, Optional
 from nexichat import db
 
+logger = logging.getLogger(__name__)
 reactionsdb = db.reactions
 
 # Default emojis used when no custom emojis are set for a chat (All 100% supported by Telegram Bot API)
@@ -33,45 +35,62 @@ def _chat_query(chat_id: int, bot_id: Optional[int] = None) -> dict:
 
 async def is_reactions_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if automatic reactions are enabled for this chat (defaults to True)."""
-    chat = await reactionsdb.find_one(_chat_query(chat_id, bot_id))
-    if not chat:
+    try:
+        chat = await reactionsdb.find_one(_chat_query(chat_id, bot_id))
+        if not chat:
+            return True
+        return chat.get("enabled", True)
+    except Exception as e:
+        logger.debug(f"is_reactions_enabled error: {e}")
         return True
-    return chat.get("enabled", True)
 
 
 async def set_reactions_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable reactions for a specific chat."""
-    await reactionsdb.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"enabled": enabled}},
-        upsert=True
-    )
+    try:
+        await reactionsdb.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"enabled": enabled}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_reactions_enabled failed for {chat_id}: {e}")
 
 
 async def get_chat_emojis(chat_id: int, bot_id: Optional[int] = None) -> List[str]:
     """Get the list of emojis configured for a chat. Returns DEFAULT_EMOJIS if unset."""
-    chat = await reactionsdb.find_one(_chat_query(chat_id, bot_id))
-    if not chat or "emojis" not in chat or not chat["emojis"]:
+    try:
+        chat = await reactionsdb.find_one(_chat_query(chat_id, bot_id))
+        if not chat or "emojis" not in chat or not chat["emojis"]:
+            return list(DEFAULT_EMOJIS)
+        return list(chat["emojis"])
+    except Exception as e:
+        logger.debug(f"get_chat_emojis error: {e}")
         return list(DEFAULT_EMOJIS)
-    return list(chat["emojis"])
 
 
 async def set_chat_emojis(chat_id: int, emojis: List[str], bot_id: Optional[int] = None):
     """Set custom reaction emojis for a specific chat."""
-    await reactionsdb.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"emojis": list(emojis)}},
-        upsert=True
-    )
+    try:
+        await reactionsdb.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"emojis": list(emojis)}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_chat_emojis failed for {chat_id}: {e}")
 
 
 async def reset_chat_emojis(chat_id: int, bot_id: Optional[int] = None):
     """Reset a chat's custom emojis back to the default list."""
-    await reactionsdb.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"emojis": list(DEFAULT_EMOJIS)}},
-        upsert=True
-    )
+    try:
+        await reactionsdb.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"emojis": list(DEFAULT_EMOJIS)}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"reset_chat_emojis failed for {chat_id}: {e}")
 
 
 welcome_db = db.welcome_status
@@ -79,19 +98,26 @@ welcome_db = db.welcome_status
 
 async def is_welcome_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if welcome messages are enabled for a chat (defaults to True)."""
-    doc = await welcome_db.find_one(_chat_query(chat_id, bot_id))
-    if not doc:
+    try:
+        doc = await welcome_db.find_one(_chat_query(chat_id, bot_id))
+        if not doc:
+            return True
+        return doc.get("enabled", True)
+    except Exception as e:
+        logger.debug(f"is_welcome_enabled error: {e}")
         return True
-    return doc.get("enabled", True)
 
 
 async def set_welcome_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable welcome messages for a chat."""
-    await welcome_db.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"enabled": enabled}},
-        upsert=True
-    )
+    try:
+        await welcome_db.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"enabled": enabled}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_welcome_enabled failed for {chat_id}: {e}")
 
 
 security_db = db.security_status
@@ -99,33 +125,47 @@ security_db = db.security_status
 
 async def is_antilink_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if Anti-Link is enabled for a group (defaults to False)."""
-    doc = await security_db.find_one(_chat_query(chat_id, bot_id))
-    if not doc:
+    try:
+        doc = await security_db.find_one(_chat_query(chat_id, bot_id))
+        if not doc:
+            return False
+        return doc.get("antilink", False)
+    except Exception as e:
+        logger.debug(f"is_antilink_enabled error: {e}")
         return False
-    return doc.get("antilink", False)
 
 
 async def set_antilink_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable Anti-Link for a group."""
-    await security_db.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"antilink": enabled}},
-        upsert=True
-    )
+    try:
+        await security_db.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"antilink": enabled}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_antilink_enabled failed for {chat_id}: {e}")
 
 
 async def is_antispam_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if Anti-Spam is enabled for a group (defaults to True)."""
-    doc = await security_db.find_one(_chat_query(chat_id, bot_id))
-    if not doc:
+    try:
+        doc = await security_db.find_one(_chat_query(chat_id, bot_id))
+        if not doc:
+            return True
+        return doc.get("antispam", True)
+    except Exception as e:
+        logger.debug(f"is_antispam_enabled error: {e}")
         return True
-    return doc.get("antispam", True)
 
 
 async def set_antispam_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable Anti-Spam for a group."""
-    await security_db.update_one(
-        _chat_query(chat_id, bot_id),
-        {"$set": {"antispam": enabled}},
-        upsert=True
-    )
+    try:
+        await security_db.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"antispam": enabled}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_antispam_enabled failed for {chat_id}: {e}")

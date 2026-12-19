@@ -28,6 +28,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardBu
 
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
+from nexichat.core.chat_flow import build_api_usage_markup, build_chatbot_settings_payload
 from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text
 from nexichat.database.chatbot import (
     set_chatbot_enabled,
@@ -173,30 +174,12 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await set_chatbot_enabled(chat_id, is_en)
         await _safe_answer(query, "Chatbot enabled! 🌸" if is_en else "Chatbot disabled! 😴", show_alert=False)
 
-        status_icon = "🟢 **ᴇɴᴀʙʟᴇᴅ**" if is_en else "🔴 **ᴅɪsᴀʙʟᴇᴅ**"
-        btn = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("🟢 ᴇɴᴀʙʟᴇ", callback_data="cb_enable_chatbot"),
-                InlineKeyboardButton("🔴 ᴅɪsᴀʙʟᴇ", callback_data="cb_disable_chatbot"),
-            ],
-            [
-                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-            ]
-        ])
         chat_label = escape_md(query.message.chat.title or query.message.chat.first_name or "This Chat")
-        text = (
-            f"🤖 **ᴀɪ ᴄʜᴀᴛʙᴏᴛ sᴇᴛᴛɪɴɢs**\n\n"
-            f"✦ **ᴄʜᴀᴛ:** {chat_label}\n"
-            f"✦ **sᴛᴀᴛᴜs:** {status_icon}\n"
-            f"✦ **ᴘᴇʀsᴏɴᴀ:** sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ (ᴀɴsʜɪᴋᴀ) 🌸\n\n"
-            f"ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, ɪ ᴡɪʟʟ ʀᴇᴘʟʏ ᴛᴏ ᴍᴇssᴀɢᴇs, ǫᴜᴇsᴛɪᴏɴs, sᴛɪᴄᴋᴇʀs ᴀɴᴅ ᴍᴇᴅɪᴀ!\n\n"
-            f"**ǫᴜɪᴄᴋ ᴄᴏᴍᴍᴀɴᴅs:**\n"
-            f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
-            f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
-            f"• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-            f"• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ\n"
-            f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
-            f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
+        text, btn = build_chatbot_settings_payload(
+            chat_label,
+            is_en,
+            button_cls=InlineKeyboardButton,
+            markup_cls=InlineKeyboardMarkup,
         )
         await _safe_edit(query, text, reply_markup=btn)
 
@@ -235,19 +218,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             return await _safe_answer(query, "❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
         await _safe_answer(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
         dashboard_text = await format_api_usage_dashboard(live_check=True)
-        btn = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("🔄 ʟɪᴠᴇ ʀᴇ-ᴛᴇsᴛ & ʀᴇғʀᴇsʜ", callback_data="cb_refresh_api_usage"),
-            ],
-            [
-                InlineKeyboardButton("🤖 ᴀᴜᴛᴏ ᴍᴏᴅᴇ", callback_data="cb_mode_auto"),
-                InlineKeyboardButton("🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ", callback_data="cb_mode_database"),
-                InlineKeyboardButton("⚡ sᴛʀɪᴄᴛ ᴀᴘɪ", callback_data="cb_mode_api"),
-            ],
-            [
-                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")
-            ]
-        ])
+        btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
         await _safe_edit(query, dashboard_text, reply_markup=btn)
 
     elif data == "soon":

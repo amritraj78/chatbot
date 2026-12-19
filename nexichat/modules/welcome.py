@@ -141,8 +141,8 @@ async def new_member_welcome(client: Client, message: Message):
         if getattr(member, "is_bot", False):
             continue
 
-        # Normal user joined
-        await add_served_user(member.id, client=client, user=member)
+        # Normal user joined (passive group sight — do not mark dm_started=True)
+        await add_served_user(member.id, client=client, user=member, is_dm=False)
         text, btn = await build_smart_member_welcome(
             member.id,
             member.mention,

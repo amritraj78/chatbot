@@ -230,7 +230,7 @@ def api_chat():
         return resp
     except Exception as e:
         logger.error(f"Mini App /api/chat error: {e}")
-        resp = jsonify({"reply": "Hii! Main thoda padhai mein busy thi, aap batao kaise ho? 😊🌸"})
+        resp = jsonify({"reply": "Hii! Thoda phone door rakha tha abhi dekha, aap kaise ho? 🌸"})
         resp.headers["Access-Control-Allow-Origin"] = "*"
         return resp
 
@@ -245,7 +245,7 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
         "stage_key": "new",
         "stage_label": "✨ ɴᴇᴡ",
         "topics": ["general chat"],
-        "mood": "chill",
+        "mood": "normal",
         "interactions": 0,
     }
     if verified_uid:
@@ -292,9 +292,15 @@ def _build_webapp_history_payload(init_data: str, bot_token: str, *, limit: int 
         return {"authenticated": False, "messages": []}
 
     rows: list = []
+    forget_ts = 0.0
+    try:
+        from nexichat.database.chatbot import _DM_FORGET_TIMESTAMPS, _scoped_key
+        forget_ts = float(_DM_FORGET_TIMESTAMPS.get(_scoped_key(verified_uid, None), 0.0) or 0.0)
+    except Exception:
+        forget_ts = 0.0
     try:
         from nexichat.database.cold_store import query_cold_timeline
-        rows = query_cold_timeline("dm", user_id=verified_uid, limit=limit)
+        rows = query_cold_timeline("dm", user_id=verified_uid, limit=limit, min_ts=forget_ts)
     except Exception:
         rows = []
 

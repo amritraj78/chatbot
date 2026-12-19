@@ -92,6 +92,7 @@ def get_db_chats() -> List[str]:
 
 
 _TG_FLOODWAIT_UNTIL: float = 0.0
+_ARCHIVE_TIP_MID: Dict[str, int] = {}
 
 
 def is_telegram_channel_cooling_down() -> bool:
@@ -237,6 +238,9 @@ async def send_to_telegram_db(
                     pass
 
         if ref is not None:
+            if isinstance(ref[1], int) and ref[1] > 0:
+                peer_key = str(normalize_peer(ref[0]))
+                _ARCHIVE_TIP_MID[peer_key] = max(_ARCHIVE_TIP_MID.get(peer_key, 0), ref[1])
             return ref
     return None
 
@@ -893,6 +897,80 @@ async def _read_bucket_map_from_msg(
     return None
 
 
+def _norm_bucket_bot_id(bid: Any) -> Optional[Any]:
+    if bid is None or isinstance(bid, bool):
+        return None
+    if isinstance(bid, int):
+        return bid if bid != 0 else None
+    s = str(bid).strip()
+    if not s or s.lower() == "main":
+        return None
+    try:
+        val = int(s)
+        return val if val != 0 else None
+    except (TypeError, ValueError):
+        return s
+
+
+def _bucket_owner(rec: Any) -> Optional[Any]:
+    if not isinstance(rec, dict):
+        return None
+    return _norm_bucket_bot_id(rec.get("_b"))
+
+
+def _find_bucket_key(b_map: Dict[str, Any], uid_int: int, owner_bid: Optional[Any]) -> Optional[str]:
+    if owner_bid is not None:
+        sk = f"{owner_bid}:{uid_int}"
+        if sk in b_map:
+            return sk
+    pk = str(uid_int)
+    if pk in b_map and _bucket_owner(b_map[pk]) == owner_bid:
+        return pk
+    return None
+
+
+def _put_bucket_entry(
+    b_map: Dict[str, Any],
+    uid_int: int,
+    owner_bid: Optional[Any],
+    new_rec: Dict[str, Any],
+    *,
+    merge: bool = False,
+) -> str:
+    rec_copy = dict(new_rec)
+    if owner_bid is not None:
+        rec_copy["_b"] = owner_bid
+    else:
+        rec_copy.pop("_b", None)
+
+    ek = _find_bucket_key(b_map, uid_int, owner_bid)
+    if ek is not None:
+        if merge and isinstance(b_map.get(ek), dict):
+            merged_rec = dict(b_map[ek])
+            for fk, fv in rec_copy.items():
+                if fv or fk == "_b":
+                    merged_rec[fk] = fv
+            b_map[ek] = merged_rec
+        else:
+            b_map[ek] = rec_copy
+        return ek
+
+    pk = str(uid_int)
+    if pk not in b_map:
+        b_map[pk] = rec_copy
+        return pk
+
+    existing_owner = _bucket_owner(b_map[pk])
+    if owner_bid is None and existing_owner is not None:
+        b_map[f"{existing_owner}:{uid_int}"] = b_map.pop(pk)
+        b_map[pk] = rec_copy
+        return pk
+
+    sk = f"{owner_bid}:{uid_int}" if owner_bid is not None else pk
+    b_map[sk] = rec_copy
+    return sk
+
+
 async def save_user_buckets_to_telegram(
     client: Optional[Client],
     profiles_list: List[Dict[str, Any]],
@@ -922,7 +1000,8 @@ async def save_user_buckets_to_telegram(
             continue
         b_key = str(uid_int % 10)
         b_map = buckets_payload.setdefault(b_key, {})
-        mids, peer_str = _resolve_user_dm_ref(uid_int, prof.get("bot_id"), user_refs_map, idx_users)
+        prof_bid = _norm_bucket_bot_id(prof.get("bot_id"))
+        mids, peer_str = _resolve_user_dm_ref(uid_int, prof_bid, user_refs_map, idx_users)
         rec: Dict[str, Any] = {
             "n": str(prof.get("name") or "Friend")[:24],
             "i": int(prof.get("interactions", 1)),
@@ -954,29 +1033,29 @@ async def save_user_buckets_to_telegram(
             rec["mids"] = mids
             if peer_str:
                 rec["peer"] = peer_str
-        b_map[str(uid_int)] = rec
+        _put_bucket_entry(b_map, uid_int, prof_bid, rec)
 
     for k, ref_info in list(user_refs_map.items()):
         if isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], int):
-            uid_int = k[1]
+            ref_bid, uid_int = _norm_bucket_bot_id(k[0]), k[1]
         elif isinstance(k, int):
-            uid_int = k
+            ref_bid, uid_int = None, k
         else:
             continue
         b_key = str(uid_int % 10)
         b_map = buckets_payload.setdefault(b_key, {})
-        uid_s = str(uid_int)
-        mids, peer_str = _resolve_user_dm_ref(uid_int, k[0] if isinstance(k, tuple) else None, user_refs_map, idx_users)
-        if uid_s in b_map:
-            if mids and not b_map[uid_s].get("mids"):
-                b_map[uid_s]["mids"] = mids
+        existing_k = _find_bucket_key(b_map, uid_int, ref_bid)
+        mids, peer_str = _resolve_user_dm_ref(uid_int, ref_bid, user_refs_map, idx_users)
+        if existing_k is not None:
+            if mids and not b_map[existing_k].get("mids"):
+                b_map[existing_k]["mids"] = mids
                 if peer_str:
-                    b_map[uid_s]["peer"] = peer_str
+                    b_map[existing_k]["peer"] = peer_str
         elif mids:
             entry: Dict[str, Any] = {"n": "Friend", "mids": mids}
             if peer_str:
                 entry["peer"] = peer_str
-            b_map[uid_s] = entry
+            _put_bucket_entry(b_map, uid_int, ref_bid, entry)
 
     existing_buckets = dict(_MASTER_INDEX_CACHE.get("buckets") or {})
     changed_refs: Dict[str, Dict[str, Any]] = {}
@@ -1006,15 +1085,15 @@ async def save_user_buckets_to_telegram(
             except Exception:
                 pass
         for uid_s, new_rec in users_dict.items():
-            old_rec = merged_users.get(uid_s)
-            if isinstance(old_rec, dict):
-                merged_rec = dict(old_rec)
-                for fk, fv in new_rec.items():
-                    if fv:
-                        merged_rec[fk] = fv
-                merged_users[uid_s] = merged_rec
-            else:
-                merged_users[uid_s] = new_rec
+            uid_s_str = str(uid_s)
+            try:
+                uid_int_entry = int(uid_s_str.split(":")[-1])
+            except (TypeError, ValueError):
+                continue
+            entry_owner = _bucket_owner(new_rec)
+            if entry_owner is None and ":" in uid_s_str:
+                entry_owner = _norm_bucket_bot_id(uid_s_str.split(":", 1)[0])
+            _put_bucket_entry(merged_users, uid_int_entry, entry_owner, new_rec, merge=True)
 
         body_json = json.dumps(merged_users, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         if existing_mid > 0 and _LAST_BUCKET_STATE.get(b_key) == (existing_mid, body_json):
@@ -1095,7 +1174,9 @@ async def fetch_user_from_bucket_telegram(
     if not isinstance(bucket_map, dict):
         return None
 
-    u_rec = bucket_map.get(str(int(user_id)))
+    norm_bid = _norm_bucket_bot_id(bot_id)
+    rec_key = _find_bucket_key(bucket_map, int(user_id), norm_bid)
+    u_rec = bucket_map.get(rec_key) if rec_key is not None else None
     if not isinstance(u_rec, dict):
         return None
 
@@ -1220,7 +1301,14 @@ async def fetch_topic_shard_from_telegram(topic: str, client: Optional[Client] =
     hydrated = 0
     from nexichat.database.chatbot import save_chat_reply, save_qa_pair
     for item in replies_out:
-        await save_chat_reply(item["word"], "text", item["content"], client=None, source=item.get("source", "group"))
+        await save_chat_reply(
+            item["word"],
+            "text",
+            item["content"],
+            client=None,
+            source=item.get("source", "group"),
+            score=int(item.get("score", 0) or 0),
+        )
         hydrated += 1
     for q, a in qa_out.items():
         await save_qa_pair(q, a, client=None, source="ai")
@@ -1457,12 +1545,20 @@ async def save_group_vault_to_telegram(
             reverse=True,
         )[:6])
         compact[str(gkey)] = {
-            "slogans": list(gdata.get("slogans") or [])[-6:],
-            "vibe": str(gdata.get("vibe") or "chill")[:30],
-            "mood": str(gdata.get("mood") or "fun")[:24],
+            "speakers": list(gdata.get("speakers") or [])[-8:],
+            "topics": list(gdata.get("topics") or [])[-6:],
+            "phrases": list(gdata.get("phrases") or [])[-5:],
+            "uid_names": dict(list((gdata.get("uid_names") or {}).items())[-12:]),
             "obs_count": int(gdata.get("obs_count", 0)),
+            "ts": round(float(gdata.get("ts") or time.time())),
             "pairs": pairs,
         }
+        if gdata.get("slogans"):
+            compact[str(gkey)]["slogans"] = list(gdata.get("slogans") or [])[-6:]
+        if gdata.get("vibe"):
+            compact[str(gkey)]["vibe"] = str(gdata.get("vibe"))[:30]
+        if gdata.get("mood"):
+            compact[str(gkey)]["mood"] = str(gdata.get("mood"))[:24]
 
     if not compact:
         return None
@@ -1529,13 +1625,22 @@ async def restore_group_vault_from_telegram(client: Optional[Client] = None) -> 
                     target_key = int(gk)
                 existing = _group_culture_memory.get(target_key)
                 if not existing or int(gv.get("obs_count", 0)) >= int(existing.get("obs_count", 0)):
-                    _group_culture_memory[target_key] = {
-                        "slogans": list(gv.get("slogans") or []),
-                        "vibe": gv.get("vibe") or "chill",
-                        "mood": gv.get("mood") or "fun",
+                    restored_entry = {
+                        "speakers": list(gv.get("speakers") or []),
+                        "topics": list(gv.get("topics") or []),
+                        "phrases": list(gv.get("phrases") or []),
+                        "uid_names": dict(gv.get("uid_names") or {}),
                         "obs_count": int(gv.get("obs_count", 0)),
+                        "ts": float(gv.get("ts") or time.time()),
                         "pairs": dict(gv.get("pairs") or {}),
                     }
+                    if "slogans" in gv:
+                        restored_entry["slogans"] = list(gv.get("slogans") or [])
+                    if "vibe" in gv:
+                        restored_entry["vibe"] = gv.get("vibe") or "chill"
+                    if "mood" in gv:
+                        restored_entry["mood"] = gv.get("mood") or "fun"
+                    _group_culture_memory[target_key] = restored_entry
                     restored += 1
     return restored
 
@@ -1642,8 +1747,8 @@ async def save_timeline_buckets_to_telegram(
             _DIRTY_TL_BUCKETS.discard(b_int)
             continue
 
-        payload_json = json.dumps({"v": 1, "b": b_int, "rows": rows}, ensure_ascii=False, separators=(",", ":"))
-        digest = hashlib.sha1(payload_json.encode("utf-8")).hexdigest()
+        content_json = json.dumps({"v": 1, "b": b_int, "rows": rows}, ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha1(content_json.encode("utf-8")).hexdigest()
         cur_ref = existing_tl.get(b_key) or {}
         cur_mid = int(cur_ref.get("msg_id") or 0)
         if not force and cur_mid > 0 and _LAST_TL_BUCKET_STATE.get(b_key) == (cur_mid, digest):
@@ -1655,12 +1760,18 @@ async def save_timeline_buckets_to_telegram(
         if not target_peer:
             continue
 
+        payload_json = json.dumps(
+            {"v": 1, "b": b_int, "gen_ts": time.time(), "rows": rows},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         gz_bytes = gzip.compress(payload_json.encode("utf-8"))
         caption = (
             f"✦ **#DATABASE #TIMELINE_BUCKET_{b_key}** ✦\n"
             f"🕒 `14d_turns={len(rows)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`"
         )
         sent_ref = None
+        hit_floodwait = False
         for cli in (main_app, client):
             if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
                 try:
@@ -1673,11 +1784,16 @@ async def save_timeline_buckets_to_telegram(
                         break
                 except FloodWait as fw:
                     _note_telegram_floodwait(fw)
+                    hit_floodwait = True
                     break
                 except Exception as e:
                     if _note_telegram_floodwait(e):
+                        hit_floodwait = True
                         break
                     continue
+
+        if hit_floodwait:
+            break
 
         if sent_ref and sent_ref[1] > 0:
             _DIRTY_TL_BUCKETS.discard(b_int)
@@ -1741,7 +1857,43 @@ async def restore_timeline_bucket_from_telegram(
             return 0
 
         from nexichat.database.cold_store import import_14d_timeline_bucket_rows
-        return import_14d_timeline_bucket_rows(rows)
+        forget_map: Dict[Tuple[int, str], float] = {}
+        try:
+            from nexichat.database.chatbot import _DM_FORGET_TIMESTAMPS, _HYDRATED_TL_BUCKETS, tg_archive_db
+            for ck, ts_v in list(_DM_FORGET_TIMESTAMPS.items()):
+                if isinstance(ck, tuple) and len(ck) == 2:
+                    f_bid, f_uid = str(ck[0] or "main"), ck[1]
+                else:
+                    f_uid, f_bid = ck, "main"
+                try:
+                    forget_map[(int(f_uid), f_bid)] = max(forget_map.get((int(f_uid), f_bid), 0.0), float(ts_v or 0.0))
+                except (TypeError, ValueError):
+                    pass
+            try:
+                cur_fg = tg_archive_db.find({"_meta": "dm_forget"})
+                for doc in await cur_fg.to_list(length=500):
+                    skey = str(doc.get("scope_key") or "")
+                    ts_v = float(doc.get("ts") or 0.0)
+                    if ":" in skey and ts_v > 0:
+                        bid_p, uid_p = skey.split(":", 1)
+                        try:
+                            forget_map[(int(uid_p), bid_p or "main")] = max(
+                                forget_map.get((int(uid_p), bid_p or "main"), 0.0),
+                                ts_v,
+                            )
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:
+                pass
+            _HYDRATED_TL_BUCKETS.add(b_int)
+        except Exception:
+            pass
+        gen_ts = float(parsed.get("gen_ts") or 0.0)
+        active_forgets = {
+            k: v for k, v in forget_map.items()
+            if v > 0.0 and (gen_ts <= 0.0 or v >= gen_ts)
+        }
+        return import_14d_timeline_bucket_rows(rows, forget_ts_map=active_forgets or None)
 
 
 async def restore_14d_timeline_from_telegram(
@@ -2018,11 +2170,10 @@ async def log_dm_chat_to_telegram(
         and (now - float(edit_state.get("ts", 0))) < 21600
     ):
         merged_turns = list(edit_state.get("turns") or [])
-        seen_t = {(t.get("role"), t.get("text")) for t in merged_turns}
         for t in turns:
             pair = (t.get("role"), t.get("text"))
-            if pair not in seen_t:
-                seen_t.add(pair)
+            last_pair = (merged_turns[-1].get("role"), merged_turns[-1].get("text")) if merged_turns else None
+            if pair != last_pair:
                 merged_turns.append(t)
         if len(merged_turns) <= 12:
             text_edited = _format_dm_transcript_block(
@@ -2098,7 +2249,7 @@ async def log_dm_chat_to_telegram(
 
 
 async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
-    """Flush one buffered user's DM transcript to Telegram DB channel."""
+    """Flush one buffered user's DM transcript to Telegram DB channel safely."""
     timer = _DM_UPLOAD_TIMERS.pop(key, None)
     if timer and not timer.done() and timer is not asyncio.current_task():
         timer.cancel()
@@ -2111,7 +2262,7 @@ async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
     try:
         from nexichat.database.chatbot import get_vivid_user_memory
         mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
-        await log_dm_chat_to_telegram(
+        ref = await log_dm_chat_to_telegram(
             buf.get("client"),
             user_id,
             buf.get("user_name") or mem.get("name") or "Friend",
@@ -2121,8 +2272,20 @@ async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
             facts=mem.get("facts") or [],
             summary=mem.get("last_summary") or "",
         )
+        if not ref and is_telegram_channel_cooling_down():
+            # Restore turns into buffer if rate-limited so graceful shutdown or next flush retries
+            cur = _DM_UPLOAD_BUFFERS.setdefault(
+                key,
+                {"turns": [], "user_name": buf.get("user_name") or "Friend", "client": buf.get("client")},
+            )
+            cur["turns"] = (list(buf["turns"]) + cur["turns"])[-24:]
     except Exception as e:
         logger.debug(f"DM chat upload flush notice: {e}")
+        cur = _DM_UPLOAD_BUFFERS.setdefault(
+            key,
+            {"turns": [], "user_name": buf.get("user_name") or "Friend", "client": buf.get("client")},
+        )
+        cur["turns"] = (list(buf["turns"]) + cur["turns"])[-24:]
 
 
 async def flush_all_dm_chat_uploads(client: Optional[Client] = None) -> None:
@@ -2160,7 +2323,10 @@ def queue_dm_chat_upload(
     if len(_DM_UPLOAD_BUFFERS) > 300 and key not in _DM_UPLOAD_BUFFERS:
         try:
             oldest = next(iter(_DM_UPLOAD_BUFFERS))
-            _DM_UPLOAD_BUFFERS.pop(oldest, None)
+            try:
+                track_task(flush_dm_chat_upload(oldest), name=f"dm_overflow_{oldest[1]}")
+            except RuntimeError:
+                _DM_UPLOAD_BUFFERS.pop(oldest, None)
         except Exception:
             pass
 
@@ -2195,16 +2361,24 @@ def queue_dm_chat_upload(
         pass
 
 
-async def log_sticker_to_telegram(client: Optional[Client], sticker_file_id: str, mood: str = "general"):
-    """Save learned sticker (with mood tag) to Telegram database channel/group."""
+async def log_sticker_to_telegram(
+    client: Optional[Client],
+    sticker_file_id: str,
+    mood: str = "general",
+    *,
+    bot_id: Optional[int] = None,
+):
+    """Save learned sticker (with mood & bot_id scope tag) to Telegram database channel/group."""
     if not sticker_file_id:
         return
     bot_label = _get_bot_source_label(client)
+    scope_tag = str(bot_id) if bot_id is not None else "main"
     clean_mood = (mood or "general").strip().lower()
     text = (
         f"✦ **#DATABASE #STICKER_LEARNED** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 **Bot:** {bot_label}\n"
+        f"🔑 **Bot ID:** `{scope_tag}`\n"
         f"🎭 **Mood:** `{clean_mood}`\n"
         f"🎨 **Sticker ID:** `{sticker_file_id}`\n"
         f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -2366,11 +2540,15 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
             await save_chat_reply(w_str, rtype, c_str, client=None, source=src)
 
     if "#sticker_learned" in text_lower:
-        fields = _parse_multiline_fields(msg_text, ["mood", "sticker id"])
+        fields = _parse_multiline_fields(msg_text, ["bot id", "mood", "sticker id"])
         fid_m = (fields.get("sticker id") or "").strip("` ")
         mood_m = (fields.get("mood") or "general").strip("` ").lower()
+        bid_raw = (fields.get("bot id") or "main").strip("` ").lower()
+        parsed_bid: Optional[int] = None
+        if bid_raw and bid_raw != "main" and bid_raw.lstrip("-").isdigit():
+            parsed_bid = int(bid_raw)
         if fid_m:
-            await save_sticker(fid_m, client=None, mood=mood_m)
+            await save_sticker(fid_m, client=None, bot_id=parsed_bid, mood=mood_m)
             counts["stickers"] += 1
     elif "#dm_chat" in text_lower:
         parsed_dm = parse_dm_chat_block(msg_text)
@@ -2429,7 +2607,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
     return counts
 
 
-def _resolve_archive_anchor_mid() -> int:
+def _resolve_archive_anchor_mid(chat_target: Optional[Any] = None) -> int:
     """Find highest known message_id in Telegram DB channel from #MASTER_INDEX pointers."""
     anchor = int(_MASTER_INDEX_LOC[1] or 0)
     idx = _MASTER_INDEX_CACHE or {}
@@ -2448,6 +2626,10 @@ def _resolve_archive_anchor_mid() -> int:
             for umid in (uref.get("msg_ids") or []):
                 if isinstance(umid, int):
                     anchor = max(anchor, umid)
+    if anchor <= 0 and chat_target is not None:
+        tip_mid = _ARCHIVE_TIP_MID.get(str(normalize_peer(chat_target)), 0)
+        if isinstance(tip_mid, int) and tip_mid > 0:
+            anchor = tip_mid
     return anchor
 
 
@@ -2496,9 +2678,9 @@ async def scan_telegram_archive_by_ids(
         except Exception:
             pass
 
-    anchor_mid = _resolve_archive_anchor_mid()
     targets = get_db_chats()
     chat_target = _MASTER_INDEX_LOC[0] or (normalize_peer(targets[0]) if targets else None)
+    anchor_mid = _resolve_archive_anchor_mid(chat_target)
     if not chat_target or anchor_mid <= 0:
         return totals
 

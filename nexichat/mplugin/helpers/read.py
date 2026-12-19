@@ -67,11 +67,11 @@ TOOLS_DATA_READ = f"""⚙️ **ᴜᴛɪʟɪᴛʏ ᴛᴏᴏʟs**
 • `/speedtest` - sᴇʀᴠᴇʀ sᴘᴇᴇᴅ ᴛᴇsᴛ
 • `/id` - ɢᴇᴛ ᴜsᴇʀ, ᴄʜᴀᴛ & ᴍᴇssᴀɢᴇ ɪᴅ
 • `/stats` - ᴠɪᴇᴡ sᴇʀᴠᴇᴅ ᴜsᴇʀs & ᴄʜᴀᴛs
-• `/link &lt;chat_id&gt;` - ɢᴇᴛ ɪɴᴠɪᴛᴇ ʟɪɴᴋ
+• `/link <chat_id>` - ɢᴇᴛ ɪɴᴠɪᴛᴇ ʟɪɴᴋ
 • `/storage` - sᴇʀᴠᴇʀ ᴅɪsᴋ & ʀᴀᴍ ʜᴇᴀʟᴛʜ 💾
 • `/panel` - ᴍᴀsᴛᴇʀ ʟɪᴠᴇ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ 🎛️
 • `/dbstats` - ʀᴀᴍ, sǫʟɪᴛᴇ & ᴛɢ-ᴅʙ sᴛᴀᴛs 🧠
-• `/inspect &lt;id&gt;` / `/teach` - 14ᴅ ᴍᴇᴍᴏʀʏ & ᴛʀᴀɪɴᴇʀ 🔍
+• `/inspect <id>` / `/teach` - 14ᴅ ᴍᴇᴍᴏʀʏ & ᴛʀᴀɪɴᴇʀ 🔍
 • `/syncdb` / `/cleandb` - ᴅʙ sʏɴᴄ & ǫᴜᴀʟɪᴛʏ ᴄʟᴇᴀɴ 🔄
 • `/exportdb` - ᴅᴏᴡɴʟᴏᴀᴅ ᴅʙ ʙᴀᴄᴋᴜᴘ 📁
 • `/broadcast` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ (ᴏᴡɴᴇʀ)
@@ -87,10 +87,10 @@ CHATBOT_READ = f"""⚡ **ᴀᴜᴛᴏ ʀᴇᴀᴄᴛɪᴏɴs**
 • `/reactions off` - ᴛᴜʀɴ ʀᴇᴀᴄᴛɪᴏɴs ᴏғғ
 • `/setreactions 👍 ❤️ 🔥` - sᴇᴛ ᴄᴜsᴛᴏᴍ ʀᴇᴀᴄᴛɪᴏɴs
 • `/resetreactions` - ʀᴇsᴇᴛ ᴛᴏ ᴅᴇғᴀᴜʟᴛ
-• `/clone &lt;token&gt;` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ᴏᴡɴ ʙᴏᴛ
+• `/clone <token>` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ᴏᴡɴ ʙᴏᴛ
 • `/cloned` - ʟɪsᴛ ᴀʟʟ ᴄʟᴏɴᴇᴅ ʙᴏᴛs
-• `/delclone &lt;token&gt;` - ᴅᴇʟᴇᴛᴇ ʙᴏᴛ ᴄʟᴏɴᴇ
-• `/idclone &lt;session&gt;` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ɪᴅ
+• `/delclone <token>` - ᴅᴇʟᴇᴛᴇ ʙᴏᴛ ᴄʟᴏɴᴇ
+• `/idclone <session>` - ᴄʟᴏɴᴇ ʏᴏᴜʀ ɪᴅ
 • `/idclones` - ʟɪsᴛ ᴀʟʟ ɪᴅ ᴄʟᴏɴᴇs
 • `/delidclone` - ᴅᴇʟᴇᴛᴇ ʏᴏᴜʀ ɪᴅ ᴄʟᴏɴᴇ
 
@@ -104,12 +104,12 @@ AI_CHATBOT_READ = f"""🌸 **ᴀɪ ɢɪʀʟ ᴄʜᴀᴛ & ᴍᴇᴍᴏʀʏ**
 • `/chatbot` - ᴏᴘᴇɴ ᴛᴏɢɢʟᴇ ᴍᴇɴᴜ
 • `/chatbot on` - ᴇɴᴀʙʟᴇ ɪɴ ᴄʜᴀᴛ
 • `/chatbot off` - ᴅɪsᴀʙʟᴇ ɪɴ ᴄʜᴀᴛ
-• `/ask &lt;query&gt;` - ᴀsᴋ ᴀɴʏᴛʜɪɴɢ
-• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %
+• `/ask <query>` - ᴀsᴋ ᴀɴʏᴛʜɪɴɢ
+• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %
 • `/shayri` - sᴡᴇᴇᴛ ʜɪɴᴅɪ sʜᴀʏᴀʀɪ
 • `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs
-• `/draw &lt;prompt&gt;` - ᴀɪ ɪᴍᴀɢᴇ ɢᴇɴᴇʀᴀᴛᴏʀ 🎨
-• `/setname &lt;nick&gt;` - sᴇᴛ ʏᴏᴜʀ ɴɪᴄᴋɴᴀᴍᴇ
+• `/draw <prompt>` - ᴀɪ ɪᴍᴀɢᴇ ɢᴇɴᴇʀᴀᴛᴏʀ 🎨
+• `/setname <nick>` - sᴇᴛ ʏᴏᴜʀ ɴɪᴄᴋɴᴀᴍᴇ
 • `/forget` - ʀᴇsᴇᴛ ʏᴏᴜʀ ᴏᴡɴ ᴅᴍ ᴍᴇᴍᴏʀʏ 🧹
 • `/mode` / `/dbmode` - ᴀᴘɪ / ᴅᴀᴛᴀʙᴀsᴇ sᴡɪᴛᴄʜ (ᴏᴡɴᴇʀ) 🗄️
 • `/api` - ʟɪᴠᴇ ᴀɪ ǫᴜᴏᴛᴀ ᴅᴀsʜʙᴏᴀʀᴅ 📊
@@ -128,21 +128,21 @@ SOURCE_READ = f"""🌟 **ᴘʀᴏᴊᴇᴄᴛ & ᴄᴏᴘʏʀɪɢʜᴛ**
 
 ADMIN_READ = f"""👑 **ᴏᴡɴᴇʀ & ᴀᴅᴍɪɴ**
 
-• `/gcast &lt;msg&gt;` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ
+• `/gcast <msg>` - ɢʟᴏʙᴀʟ ʙʀᴏᴀᴅᴄᴀsᴛ
 • `/stats` - sᴇʀᴠᴇᴅ ᴜsᴇʀs & ᴄʜᴀᴛs
 • `/storage` - sᴇʀᴠᴇʀ ᴅɪsᴋ & ʀᴀᴍ ʜᴇᴀʟᴛʜ 💾
 • `/panel` - ᴍᴀsᴛᴇʀ ʟɪᴠᴇ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ 🎛️
 • `/dbstats` - ʀᴀᴍ, sǫʟɪᴛᴇ & ᴛɢ-ᴅʙ sᴛᴀᴛs 🧠
-• `/inspect &lt;id&gt;` / `/teach` - 14ᴅ ᴍᴇᴍᴏʀʏ & ᴛʀᴀɪɴᴇʀ 🔍
+• `/inspect <id>` / `/teach` - 14ᴅ ᴍᴇᴍᴏʀʏ & ᴛʀᴀɪɴᴇʀ 🔍
 • `/syncdb` / `/cleandb` - ᴅʙ sʏɴᴄ & ǫᴜᴀʟɪᴛʏ ᴄʟᴇᴀɴ 🔄
 • `/exportdb` - ᴅᴏᴡɴʟᴏᴀᴅ ᴅʙ ʙᴀᴄᴋᴜᴘ 📁
 • `/ping` - ᴄʜᴇᴄᴋ ʙᴏᴛ ʟᴀᴛᴇɴᴄʏ
 • `/speedtest` - sᴇʀᴠᴇʀ sᴘᴇᴇᴅ ᴛᴇsᴛ
 • `/id` - ɢᴇᴛ ᴜsᴇʀ, ᴄʜᴀᴛ & ᴍsɢ ɪᴅ
-• `/clone &lt;token&gt;` - ᴍᴀᴋᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
+• `/clone <token>` - ᴍᴀᴋᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
 • `/cloned` - ʟɪsᴛ ᴀʟʟ ᴄʟᴏɴᴇ ʙᴏᴛs
 • `/delclone` - ᴅᴇʟᴇᴛᴇ ᴄʟᴏɴᴇ ʙᴏᴛ
-• `/idclone &lt;session&gt;` - ᴍᴀᴋᴇ ɪᴅ ᴄʟᴏɴᴇ
+• `/idclone <session>` - ᴍᴀᴋᴇ ɪᴅ ᴄʟᴏɴᴇ
 • `/idclones` - ʟɪsᴛ ᴀʟʟ ɪᴅ ᴄʟᴏɴᴇs
 • `/delidclone` - ᴅᴇʟᴇᴛᴇ ɪᴅ ᴄʟᴏɴᴇ
 • `/mode` / `/dbmode [on/off]` - ᴛᴏɢɢʟᴇ ᴅʙ / ᴀᴘɪ ᴍᴏᴅᴇ 🗄️
@@ -161,7 +161,7 @@ HELP_GAMES_READ = f"""🎮 **ɢᴀᴍᴇs & ғᴜɴ**
 • `/dare` - ғᴜɴ ᴅᴀʀᴇ ᴄʜᴀʟʟᴇɴɢᴇs 🎯
 • `/flirt` - sᴡᴇᴇᴛ ʀᴏᴍᴀɴᴛɪᴄ ғʟɪʀᴛs 💖
 • `/roast` - ғᴜɴɴʏ ʀᴏᴀsᴛs 🔥
-• `/love &lt;name1&gt; &lt;name2&gt;` - ʟᴏᴠᴇ % ᴛᴇsᴛ 🔮
+• `/love <name1> <name2>` - ʟᴏᴠᴇ % ᴛᴇsᴛ 🔮
 • `/couples` - ᴛᴏᴅᴀʏ's ɢʀᴏᴜᴘ ᴄᴏᴜᴘʟᴇ 💑
 • `/propose` - ᴘʀᴏᴘᴏsᴇ sᴏᴍᴇᴏɴᴇ 💍
 • `/shayri` - sᴡᴇᴇᴛ ʜɪɴᴅɪ sʜᴀʏᴀʀɪ 🌺
@@ -177,7 +177,7 @@ HELP_GROUP_READ = f"""👥 **ɢʀᴏᴜᴘ & ᴡᴇʟᴄᴏᴍᴇ**
 • `/welcome` - ᴄʜᴇᴄᴋ ᴡᴇʟᴄᴏᴍᴇ sᴛᴀᴛᴜs
 • `/welcome on` - ᴇɴᴀʙʟᴇ ᴡᴇʟᴄᴏᴍᴇ ᴄᴀʀᴅ
 • `/welcome off` - ᴅɪsᴀʙʟᴇ ᴡᴇʟᴄᴏᴍᴇ ᴄᴀʀᴅ
-• `/tagall &lt;text&gt;` - ᴛᴀɢ ᴀʟʟ ᴍᴇᴍʙᴇʀs 📢
+• `/tagall <text>` - ᴛᴀɢ ᴀʟʟ ᴍᴇᴍʙᴇʀs 📢
 • `/cancel` - sᴛᴏᴘ ᴛᴀɢɢɪɴɢ 🛑
 • `/afk [reason]` - sᴇᴛ ᴀғᴋ sᴛᴀᴛᴜs 💤
 • `/security` - sᴇᴄᴜʀɪᴛʏ sʜɪᴇʟᴅ 🛡️
