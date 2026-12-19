@@ -116,16 +116,9 @@ async def anony_boot():
     track_task(restart_bots(), name="restart_bots")
     track_task(restart_user_clones(), name="restart_user_clones")
 
-    # 5. Restore & Sync Database from Telegram Cloud & Initialize DB Indexes
+    # 5. Restore & Sync Database Strictly by Priority: #1 Telegram Cloud -> #2 MongoDB Atlas -> #3 Koyeb Cache
     try:
         from nexichat.database.chatbot import ensure_database_indexes, load_replies_cache
-        track_task(ensure_database_indexes(), name="db_indexes")
-        track_task(load_replies_cache(), name="db_cache_preload")
-        try:
-            from nexichat.modules.helpers.ai import load_runtime_state_from_db
-            await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
-        except Exception as ex:
-            LOGGER.debug(f"AI runtime state restore notice: {ex}")
         from nexichat.database.telegram_db import (
             sync_database_from_telegram,
             sync_using_owner_userbot,
@@ -133,12 +126,24 @@ async def anony_boot():
             restore_from_telegram_master_index,
         )
 
+        # Tier 1: Hydrate Telegram Master Index + Buckets + Shards FIRST before Mongo/Koyeb caches
+        try:
+            await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=10.0)
+        except Exception as ex:
+            LOGGER.debug(f"Telegram Cloud Master Index startup notice: {ex}")
+
+        try:
+            from nexichat.modules.helpers.ai import load_runtime_state_from_db
+            await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
+        except Exception as ex:
+            LOGGER.debug(f"AI runtime state restore notice: {ex}")
+
+        # Tier 2 & 3: Ensure MongoDB indexes & fill Koyeb micro-cache AFTER Telegram Priority #1
+        track_task(ensure_database_indexes(), name="db_indexes")
+        track_task(load_replies_cache(client=nexichat), name="db_cache_preload")
+
         async def _initial_tg_sync():
-            await asyncio.sleep(6)
-            try:
-                await restore_from_telegram_master_index(nexichat)
-            except Exception as ex:
-                LOGGER.debug(f"Master Index restore notice: {ex}")
+            await asyncio.sleep(2)
             try:
                 from nexichat.modules.clone import USER_CLONES
                 if not await sync_using_owner_userbot(USER_CLONES):
@@ -146,7 +151,7 @@ async def anony_boot():
             except Exception:
                 await sync_database_from_telegram(nexichat)
             try:
-                await asyncio.sleep(14)
+                await asyncio.sleep(10)
                 from nexichat.database.chatbot import purge_low_quality_db_entries
                 await purge_low_quality_db_entries()
             except Exception:

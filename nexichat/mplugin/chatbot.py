@@ -60,6 +60,7 @@ from nexichat.core.chat_flow import (
     extract_ephemeral_message_context,
     extract_quoted_context,
     handle_forget_command,
+    handle_business_connection_update,
     handle_incoming_media_message,
     handle_inspect_command,
     handle_teach_command,
@@ -68,6 +69,7 @@ from nexichat.core.chat_flow import (
     record_group_fight_signal,
     run_media_cadence,
     send_natural_chat_reply,
+    should_process_business_message,
     should_reply_in_group,
     should_skip_duplicate_album,
 )
@@ -875,3 +877,36 @@ if hasattr(Client, "on_edited_message"):
         (filters.private | filters.group),
         group=3,
     )(auto_edited_clone_chatbot_listener)
+
+
+async def auto_clone_business_connection_handler(client: Client, connection):
+    """Persist Telegram Business Secretary Mode connection status for clone bots."""
+    await handle_business_connection_update(client, connection)
+
+
+async def auto_clone_business_chatbot_listener(client: Client, message: Message):
+    """Handle incoming Telegram Business DMs for cloned bots without echoing owner."""
+    if not await should_process_business_message(client, message):
+        return
+    await auto_chatbot_listener(client, message)
+
+
+async def auto_edited_clone_business_chatbot_listener(client: Client, message: Message):
+    """Update pending Business DM draft on clone bots when sender edits a typo."""
+    if not await should_process_business_message(client, message):
+        return
+    await auto_edited_clone_chatbot_listener(client, message)
+
+
+if hasattr(Client, "on_business_connection"):
+    auto_clone_business_connection_handler = Client.on_business_connection()(
+        auto_clone_business_connection_handler
+    )
+if hasattr(Client, "on_business_message"):
+    auto_clone_business_chatbot_listener = Client.on_business_message(group=3)(
+        auto_clone_business_chatbot_listener
+    )
+if hasattr(Client, "on_edited_business_message"):
+    auto_edited_clone_business_chatbot_listener = Client.on_edited_business_message(group=3)(
+        auto_edited_clone_business_chatbot_listener
+    )

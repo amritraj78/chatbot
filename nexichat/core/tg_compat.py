@@ -36,6 +36,16 @@ _SECRET_PATTERNS = [
 ]
 
 
+def get_business_connection_id(obj: Any) -> Optional[str]:
+    """Return validated Telegram Business connection ID string if present (safe under mocks)."""
+    if not obj:
+        return None
+    bc = getattr(obj, "business_connection_id", None)
+    if isinstance(bc, str) and bc.strip():
+        return bc.strip()
+    return None
+
+
 def redact_secrets(text: Any) -> str:
     """Scrub API keys, bot tokens, and MongoDB credentials from logs and error alerts."""
     if text is None:
@@ -496,12 +506,21 @@ async def safe_edit_text(
     return None
 
 
-async def safe_reply_sticker(message: Any, sticker: str, *, quote: Optional[bool] = None) -> Any:
+async def safe_reply_sticker(
+    message: Any,
+    sticker: str,
+    *,
+    quote: Optional[bool] = None,
+    business_connection_id: Optional[str] = None,
+) -> Any:
     """Safely send sticker reply across Kurigram 2.x (no quote arg) and Pyrogram 2.x."""
     fn = message.reply_sticker
     kwargs: Dict[str, Any] = {}
     if quote is not None and _supports_param(fn, "quote"):
         kwargs["quote"] = quote
+    bc_id = business_connection_id if isinstance(business_connection_id, str) and business_connection_id else get_business_connection_id(message)
+    if bc_id and _supports_param(fn, "business_connection_id"):
+        kwargs["business_connection_id"] = bc_id
     try:
         return await fn(sticker, **kwargs)
     except TypeError:
@@ -517,9 +536,10 @@ async def safe_send_message(
     reply_markup: Any = None,
     parse_mode: Any = None,
     reply_to_message_id: Optional[int] = None,
+    business_connection_id: Optional[str] = None,
     silent_errors: bool = False,
 ) -> Any:
-    """Cross-compatible Client.send_message with preview/reply adaptation and FloodWait safety."""
+    """Cross-compatible Client.send_message with preview/reply/business adaptation and FloodWait safety."""
     fn = client.send_message
     kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
     if reply_markup is not None:
@@ -529,6 +549,9 @@ async def safe_send_message(
     if isinstance(reply_to_message_id, int) and reply_to_message_id > 0:
         if _supports_param(fn, "reply_to_message_id"):
             kwargs["reply_to_message_id"] = reply_to_message_id
+    if isinstance(business_connection_id, str) and business_connection_id.strip():
+        if _supports_param(fn, "business_connection_id"):
+            kwargs["business_connection_id"] = business_connection_id.strip()
     try:
         return await fn(chat_id, text, **kwargs)
     except TypeError:

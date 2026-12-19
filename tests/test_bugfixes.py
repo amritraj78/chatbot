@@ -5079,6 +5079,368 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier22_fts5_circuit_anger_bucket_and_full_history(self):
+        import ast
+        import pathlib
+        import time
+        from pyrogram.enums import ChatType
+        import nexichat.database.cold_store as cs
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.core.chat_flow as cf
+        import nexichat.core.webapp_html as webapp_html
+        import nexichat.modules.helpers.ai as ai_mod
+
+        # 1. Verify no duplicate top-level functions in chatbot.py
+        src = pathlib.Path(cb.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        defs = {}
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs[n.name] = defs.get(n.name, 0) + 1
+        self.assertEqual(defs.get("record_user_anger_strike"), 1)
+        self.assertEqual(defs.get("soften_user_anger_on_apology"), 1)
+
+        async def run():
+            now_t = time.time()
+            # 2. SQLite FTS5 indexing & full timeline user summary + strict DM isolation
+            cs.clear_cold_store()
+            try:
+                cs.upsert_cold_reply("golgappe pasand hai", "golgappe pasand hai", "uff golgappe ka naam mat lo abhi", source="ai", priority=2, score=2)
+                cs.upsert_cold_qa("india national bird name", "india national bird name", "Peacock (Mor) Bharat ka national bird hai ji", priority=2)
+                cs.append_cold_timeline_turn("dm", user_id=88001, role="user", sender_name="Kabir", text="kal mera physics practical exam hai", ts=now_t - 3600)
+                cs.append_cold_timeline_turn("dm", user_id=88001, role="user", sender_name="Kabir", text="mere cricket match ka score kaisa raha?", ts=now_t - 120)
+                self.assertTrue(cs.is_fts5_enabled())
+                sem_hit = cs.lookup_cold_semantic({"golgappe", "pasand"})
+                self.assertIsNotNone(sem_hit)
+                self.assertIn("golgappe", sem_hit["content"])
+                qa_fuzzy = cs.lookup_cold_qa("india national bird", "india national bird")
+                self.assertIsNotNone(qa_fuzzy)
+                self.assertIn("Peacock", qa_fuzzy)
+
+                full_sum = cs.get_cold_timeline_user_summary(user_id=88001, include_dm=True)
+                self.assertGreaterEqual(full_sum.get("total_msgs", 0), 2)
+                self.assertIn("cricket", full_sum.get("top_keywords", []))
+                self.assertIn("cricket", full_sum.get("pending_question", "").lower())
+                # Strict DM isolation in group summary
+                grp_sum = cs.get_cold_timeline_user_summary(user_id=88001, chat_id=-10088001, include_dm=False)
+                self.assertEqual(grp_sum, {})
+
+                # 3. #USER_BUCKET full anger/pause/mood_arc roundtrip via Telegram Channel
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._LAST_BUCKET_STATE.clear()
+                tg_db._MASTER_INDEX_LOC = ("-100999888777", 0)
+                stored_msgs = {}
+                next_mid = [400]
+
+                async def fake_send(peer, text="", **kw):
+                    next_mid[0] += 1
+                    m = MagicMock(id=next_mid[0], text=text, caption=None)
+                    stored_msgs[next_mid[0]] = m
+                    return m
+
+                async def fake_edit(peer, mid, text="", **kw):
+                    stored_msgs[mid].text = text
+                    return stored_msgs[mid]
+
+                async def fake_get_msgs(peer, message_ids=None, pinned=None, **kw):
+                    if isinstance(message_ids, list):
+                        return [stored_msgs[m] for m in message_ids if m in stored_msgs]
+                    return stored_msgs.get(message_ids)
+
+                fake_cli = MagicMock(
+                    is_connected=True,
+                    send_message=AsyncMock(side_effect=fake_send),
+                    edit_message_text=AsyncMock(side_effect=fake_edit),
+                    get_messages=AsyncMock(side_effect=fake_get_msgs),
+                    pin_chat_message=AsyncMock(),
+                )
+                prof_angry = {
+                    "user_id": 88002,
+                    "name": "Troubler",
+                    "interactions": 5,
+                    "last_seen": now_t,
+                    "topics": ["general"],
+                    "facts": [],
+                    "mood": "angry",
+                    "mood_arc": ["normal", "angry"],
+                    "angry_until": now_t + 3600.0,
+                    "anger_strikes": 2,
+                    "anger_reason": "rude",
+                    "paused_until": now_t + 1800.0,
+                    "relationship_stage": "new",
+                    "engagement_score": -6,
+                }
+                with patch("nexichat.nexichat", fake_cli), \
+                     patch.object(tg_db, "get_db_chats", return_value=["-100999888777"]), \
+                     patch.object(tg_db, "normalize_peer", side_effect=lambda x: str(x)):
+                    await tg_db.save_user_buckets_to_telegram(fake_cli, [prof_angry], {})
+                    cb._user_vivid_memory.clear()
+                    restored_prof = await tg_db.fetch_user_from_bucket_telegram(88002, client=fake_cli)
+                self.assertIsNotNone(restored_prof)
+                self.assertGreater(float(restored_prof.get("angry_until") or 0.0), now_t)
+                self.assertEqual(int(restored_prof.get("anger_strikes") or 0), 2)
+                self.assertGreater(float(restored_prof.get("paused_until") or 0.0), now_t)
+                self.assertEqual(restored_prof.get("mood"), "angry")
+
+                # 4. Anger/Pause Reaction Guard + Quiet Seen-Zone in chat_flow
+                dm_msg = MagicMock(
+                    id=101,
+                    text="ok",
+                    chat=MagicMock(id=88002, type=ChatType.PRIVATE),
+                    from_user=MagicMock(id=88002, first_name="Troubler", is_bot=False),
+                )
+                ub_cli = MagicMock(
+                    me=MagicMock(id=111, is_bot=False),
+                    send_reaction=AsyncMock(),
+                    read_chat_history=AsyncMock(),
+                    send_message=AsyncMock(),
+                )
+                with patch.dict(cf.TIMING_CONFIG, {"dead_ack_react_prob": 1.0, "typing_min": 0.01, "read_delay_min": 0.01, "read_delay_max": 0.01, "post_read_min": 0.01, "post_read_max": 0.01, "debounce_quiet_s": 0.01}):
+                    self.assertFalse(await cf.maybe_handle_dead_ack_dm(ub_cli, dm_msg, "ok"))
+                    self.assertIsNone(await cf.maybe_react_dm(ub_cli, dm_msg, "haha cute", prob_override=1.0))
+                    # Seen-zone when paused_until > now on dry 'ok'
+                    cb._user_vivid_memory[88002]["angry_until"] = 0.0
+                    coord = cf.ChatTurnCoordinator()
+                    called_factory = AsyncMock(return_value="should not be called")
+                    res_paused = await coord.process_text_turn(ub_cli, dm_msg, "ok", called_factory, bot_id=0)
+                    self.assertIsNone(res_paused)
+                    called_factory.assert_not_awaited()
+
+                # 5. Auto Mode Circuit Breaker skips slow API probes & answers immediately offline
+                ai_mod.set_auto_api_circuit_open(30.0)
+                try:
+                    with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="auto")), \
+                         patch.object(ai_mod, "query_gemini_api", AsyncMock()) as mock_gem, \
+                         patch.object(ai_mod, "query_groq_api", AsyncMock()) as mock_groq:
+                        fast_ans = await ai_mod.generate_conversational_response("mera sar dard ho raha aur bukhar sa lag raha", "Kabir", user_id=88003)
+                        mock_gem.assert_not_awaited()
+                        mock_groq.assert_not_awaited()
+                        self.assertTrue(any(w in fast_ans.lower() for w in ("aaram", "dhyan", "dawai", "pani")))
+                finally:
+                    ai_mod.reset_auto_api_circuit()
+                    await cb.clear_dm_history(88003)
+                    await cb.clear_vivid_user_memory(88003)
+
+                # 6. Indian girl offline shyness & WebApp live audio controls
+                shy_reply = ai_mod._generate_smart_offline_reply(
+                    "tum bahut sundar aur cute ho yaar",
+                    "Arjun",
+                    vivid_mem={"name": "Arjun", "interactions": 12, "topics": ["cricket"], "facts": ["Delhi se hai"], "engagement_score": 5},
+                )
+                self.assertTrue(any(w in shy_reply.lower() for w in ("maska", "tareef", "chup", "jhootha")))
+                self.assertIn("toggleVoiceCall", webapp_html.WEBAPP_HTML)
+                self.assertIn("toggleMicInput", webapp_html.WEBAPP_HTML)
+                self.assertIn("speakAnshikaReply", webapp_html.WEBAPP_HTML)
+            finally:
+                cb._user_vivid_memory.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._LAST_BUCKET_STATE.clear()
+                cs.clear_cold_store()
+
+        self.loop.run_until_complete(run())
+
+    def test_tier23_db_priority_short_girl_replies_and_business_automation(self):
+        """
+        Verify Tier 23:
+        1) Database Priority 1st Telegram -> 2nd MongoDB -> 3rd Koyeb + MILESTONES=[80, 90, 95]
+        2) Short Indian girl replies, no mid-sentence cutoffs ('wahi bol'), no false 'sad the na'
+        3) Telegram Business (Secretary Mode) connection, owner-echo guard, delivery, reaction skip
+        """
+        import time as time_mod
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.sentinel as sentinel_mod
+        import nexichat.modules.helpers.ai as ai_mod
+        import nexichat.core.chat_flow as cf
+        import nexichat.modules.chatbot as bot_mod
+        import nexichat.mplugin.chatbot as clone_bot_mod
+        import nexichat.modules.reaction as react_mod
+        import nexichat.mplugin.reaction as clone_react_mod
+
+        async def run():
+            try:
+                # 1. Database Priority Redesign (1st Telegram -> 2nd MongoDB -> 3rd Koyeb)
+                self.assertEqual(cb.DATABASE_PRIORITY_ORDER, ("telegram", "mongodb", "koyeb"))
+                self.assertEqual(cb._HOT_RAM_CAP, 350)
+                self.assertEqual(sentinel_mod.MILESTONES, [80, 90, 95])
+                self.assertNotIn(40, sentinel_mod.MILESTONES)
+
+                cb._user_vivid_memory.clear()
+                cb._dm_history_cache.clear()
+                fake_tg_client = MagicMock(me=MagicMock(id=999000))
+                tg_profile = {
+                    "user_id": 89001,
+                    "name": "TelegramFirstUser",
+                    "interactions": 19,
+                    "topics": ["music"],
+                    "facts": ["From Telegram Bucket"],
+                    "mood": "normal",
+                }
+                tg_history = [
+                    {"role": "user", "text": "hello ji", "ts": time_mod.time() - 60},
+                    {"role": "bot", "text": "hii kya haal", "ts": time_mod.time() - 30},
+                ]
+                mongo_find_mock = AsyncMock(return_value={"user_id": 89001, "name": "StaleMongoUser"})
+                with patch.object(tg_db, "fetch_user_from_bucket_telegram", AsyncMock(return_value=dict(tg_profile))), \
+                     patch.object(cb.user_vivid_memory_db, "find_one", mongo_find_mock):
+                    mem = await cb.get_vivid_user_memory(89001, client=fake_tg_client)
+                self.assertEqual(mem["name"], "TelegramFirstUser")
+                mongo_find_mock.assert_not_awaited()
+
+                mongo_hist_mock = AsyncMock(return_value={"messages": [{"role": "user", "text": "stale mongo"}]})
+                with patch.object(cb, "recall_dm_from_telegram_channel", AsyncMock(return_value=list(tg_history))), \
+                     patch.object(cb.dm_history_db, "find_one", mongo_hist_mock):
+                    hist = await cb.get_dm_history(89001, client=fake_tg_client)
+                self.assertTrue(any(turn.get("text") == "hello ji" for turn in hist))
+                mongo_hist_mock.assert_not_awaited()
+
+                # 2. Short Girl Replies, No Mid-Sentence Cutoffs, No Hallucinated Sadness
+                self.assertFalse(cb.is_quality_db_reply("Hello", "hello haan bolo kya hua tum toh abhi sad the na"))
+
+                # Energy caps: short casual vs emotional
+                _, e_hi_cap = ai_mod.compute_turn_energy_hint("Hello")
+                _, e_cas_cap = ai_mod.compute_turn_energy_hint("kya kar rahi ho aaj")
+                _, e_sad_cap = ai_mod.compute_turn_energy_hint("mera dil bahut toot gaya hai aaj bahut rona aa raha")
+                self.assertLessEqual(e_hi_cap, 10)
+                self.assertLessEqual(e_cas_cap, 14)
+                self.assertGreaterEqual(e_sad_cap, 80)
+
+                # Trimmer must never end mid-clause like 'wahi bol'
+                long_rant = (
+                    "pagal wagal nahi hu yaar, bas kabhi kabhi ho jata hai na ki "
+                    "insaan bolna chahta hai par samajh nahi aata ki kya bole, wahi bol"
+                )
+                trimmed = ai_mod.clean_modern_girl_reply(long_rant, max_words=14)
+                self.assertLessEqual(len(trimmed.split()), 14)
+                self.assertFalse(trimmed.lower().endswith("wahi bol"))
+                self.assertFalse(trimmed.lower().endswith("bol"))
+
+                # Live screenshot pushback regressions must NOT loop therapist sympathy
+                ai_mod.set_auto_api_circuit_open(30.0)
+                try:
+                    with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="auto")):
+                        r_hello = await ai_mod.generate_conversational_response("Hello", "Arjun", user_id=89002)
+                        self.assertLessEqual(len(r_hello.split()), 14)
+                        self.assertNotIn("sad", r_hello.lower())
+
+                        r_why_sad = await ai_mod.generate_conversational_response("Mai kyu hogi sad", "Priya", user_id=89002)
+                        self.assertLessEqual(len(r_why_sad.split()), 16)
+                        self.assertNotIn("halka ho jaye", r_why_sad.lower())
+
+                        r_no_share = await ai_mod.generate_conversational_response("Mai share kyu kru", "Priya", user_id=89002)
+                        self.assertLessEqual(len(r_no_share.split()), 16)
+                        self.assertNotIn("kisi se bolna hi enough", r_no_share.lower())
+
+                        r_pagal = await ai_mod.generate_conversational_response("Heinn tm pgl wgl ho ky", "Priya", user_id=89002)
+                        self.assertLessEqual(len(r_pagal.split()), 16)
+                        self.assertFalse(r_pagal.lower().endswith("wahi bol"))
+                finally:
+                    ai_mod.reset_auto_api_circuit()
+                    await cb.clear_dm_history(89002)
+                    await cb.clear_vivid_user_memory(89002)
+
+                # 3. Telegram Business Automation (Secretary Mode)
+                cb._business_connections.clear()
+                bot_me = MagicMock(id=777001, is_bot=True, first_name="Anshika")
+                biz_client = MagicMock(
+                    me=bot_me,
+                    send_message=AsyncMock(),
+                    send_chat_action=AsyncMock(),
+                    read_chat_history=AsyncMock(),
+                )
+                conn_obj = MagicMock(
+                    id="bc_sec_123",
+                    user=MagicMock(id=5001),
+                    is_enabled=True,
+                    rights=MagicMock(can_reply=True),
+                )
+                await bot_mod.auto_business_connection_handler(biz_client, conn_obj)
+                saved_conn = await cb.get_business_connection("bc_sec_123")
+                self.assertIsNotNone(saved_conn)
+                self.assertEqual(saved_conn["user_id"], 5001)
+                self.assertTrue(saved_conn["is_enabled"])
+
+                # Owner echo (from_user.id == 5001) & outgoing=True must be skipped
+                owner_msg = MagicMock(
+                    id=10,
+                    text="hello customer",
+                    business_connection_id="bc_sec_123",
+                    outgoing=False,
+                    chat=MagicMock(id=9001, type=ChatType.PRIVATE),
+                    from_user=MagicMock(id=5001, first_name="Owner", is_bot=False),
+                )
+                self.assertFalse(await cf.should_process_business_message(biz_client, owner_msg))
+
+                outgoing_msg = MagicMock(
+                    id=11,
+                    text="my manual reply",
+                    business_connection_id="bc_sec_123",
+                    outgoing=True,
+                    chat=MagicMock(id=9001, type=ChatType.PRIVATE),
+                    from_user=MagicMock(id=9001, first_name="Customer", is_bot=False),
+                )
+                self.assertFalse(await cf.should_process_business_message(biz_client, outgoing_msg))
+
+                # Valid incoming customer business DM passes guard & forwards business_connection_id
+                cust_msg = MagicMock(
+                    id=12,
+                    text="hii kaise ho",
+                    business_connection_id="bc_sec_123",
+                    outgoing=False,
+                    chat=MagicMock(id=9001, type=ChatType.PRIVATE),
+                    from_user=MagicMock(id=9001, first_name="Customer", is_bot=False),
+                )
+                self.assertTrue(await cf.should_process_business_message(biz_client, cust_msg))
+
+                with patch.object(bot_mod, "auto_chatbot_listener", AsyncMock()) as mock_auto_cb:
+                    await bot_mod.auto_business_chatbot_listener(biz_client, owner_msg)
+                    mock_auto_cb.assert_not_awaited()
+                    await bot_mod.auto_business_chatbot_listener(biz_client, cust_msg)
+                    mock_auto_cb.assert_awaited_once_with(biz_client, cust_msg)
+
+                with patch.object(clone_bot_mod, "auto_chatbot_listener", AsyncMock()) as mock_clone_cb:
+                    await clone_bot_mod.auto_clone_business_chatbot_listener(biz_client, cust_msg)
+                    mock_clone_cb.assert_awaited_once_with(biz_client, cust_msg)
+
+                with patch.object(bot_mod, "auto_edited_chatbot_listener", AsyncMock()) as mock_edit_cb:
+                    await bot_mod.auto_edited_business_chatbot_listener(biz_client, owner_msg)
+                    mock_edit_cb.assert_not_awaited()
+                    await bot_mod.auto_edited_business_chatbot_listener(biz_client, cust_msg)
+                    mock_edit_cb.assert_awaited_once_with(biz_client, cust_msg)
+
+                # Delivery sends with business_connection_id="bc_sec_123"
+                with patch.dict(cf.TIMING_CONFIG, {"typing_min": 0.01, "typing_max": 0.02, "bubble_gap_min": 0.01, "bubble_gap_max": 0.02, "read_delay_min": 0.01, "read_delay_max": 0.01, "post_read_min": 0.01, "post_read_max": 0.01}):
+                    await cf.deliver_chat_reply(biz_client, cust_msg, "hii badhiya hu")
+                self.assertTrue(biz_client.send_message.await_count >= 1)
+                self.assertEqual(
+                    biz_client.send_message.await_args_list[0].kwargs.get("business_connection_id"),
+                    "bc_sec_123",
+                )
+
+                # Disabled connection blocks processing
+                await cb.set_business_connection("bc_sec_123", user_id=5001, is_enabled=False, can_reply=True)
+                self.assertFalse(await cf.should_process_business_message(biz_client, cust_msg))
+
+                # Reaction handlers skip Telegram Business Secretary Mode messages
+                with patch.object(react_mod, "is_reactions_enabled", AsyncMock()) as mock_rx_en:
+                    await react_mod.auto_react_handler(biz_client, cust_msg)
+                    mock_rx_en.assert_not_awaited()
+                with patch.object(clone_react_mod, "is_reactions_enabled", AsyncMock()) as mock_crx_en:
+                    await clone_react_mod.clone_auto_react_handler(biz_client, cust_msg)
+                    mock_crx_en.assert_not_awaited()
+            finally:
+                cb._user_vivid_memory.clear()
+                cb._dm_history_cache.clear()
+                cb._business_connections.clear()
+                tg_db._MASTER_INDEX_CACHE.clear()
+                tg_db._MASTER_INDEX_LOC = (None, 0)
+                tg_db._LAST_BUCKET_STATE.clear()
+
+        self.loop.run_until_complete(run())
+
 
 if __name__ == "__main__":
     unittest.main()

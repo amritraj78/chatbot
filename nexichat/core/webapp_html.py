@@ -154,6 +154,54 @@ WEBAPP_HTML = """<!DOCTYPE html>
       color: #f9a8d4;
     }
 
+    .voice-call-btn, .mic-btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: var(--text-color);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .voice-call-btn.active, .mic-btn.active {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(16, 185, 129, 0.7);
+      color: #ffffff;
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.45);
+    }
+
+    .mic-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      flex-shrink: 0;
+    }
+
+    .call-status-bar {
+      display: none;
+      padding: 6px 14px;
+      background: rgba(16, 185, 129, 0.14);
+      border-bottom: 1px solid rgba(16, 185, 129, 0.25);
+      color: #a7f3d0;
+      font-size: 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .call-status-bar.active {
+      display: flex;
+    }
+
     .retry-btn {
       display: inline-block;
       margin-top: 6px;
@@ -446,18 +494,24 @@ WEBAPP_HTML = """<!DOCTYPE html>
           <div class="profile-name-row">
             <h1 class="profile-name">Anshika</h1>
             <span class="flower-badge">🌸</span>
+            <button type="button" class="voice-call-btn" id="voiceCallBtn" onclick="toggleVoiceCall()">📞 Call</button>
             <button type="button" class="reset-btn" id="resetChatBtn" onclick="resetWebAppChat()">🧹 Reset</button>
           </div>
-          <div class="profile-tagline">17yo Student • Chamoli, Uttarakhand</div>
+          <div class="profile-tagline">17yo Student • Hills of Uttarakhand</div>
           <div class="profile-status">● Active & Ready to Chat</div>
         </div>
       </div>
       <div class="chips-row">
         <span class="chip" id="vibeChip">✨ New Friend</span>
-        <span class="chip" id="moodChip">💭 chill</span>
+        <span class="chip" id="moodChip">💭 normal</span>
         <span class="chip" id="topicChip">💬 general chat</span>
-        <span class="chip">🏔️ Chamoli</span>
+        <span class="chip">🏔️ Mountains</span>
       </div>
+    </div>
+
+    <div class="call-status-bar" id="callStatusBar">
+      <span id="callStatusText">📞 Live Audio Mode active — speak or type cleanly!</span>
+      <button type="button" class="reset-btn" onclick="toggleVoiceCall()">End</button>
     </div>
 
     <!-- Live Chat Messages -->
@@ -467,7 +521,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
           <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
         </div>
         <div class="msg-bubble">
-          Hii! Main Anshika hoon! Chamoli se... Padhai se thoda break liya tha. Aap batao kaise ho? 😊🌸
+          Hii! Main Anshika hoon... Abhi phone chala rahi thi. Aap batao kaun ho aur kaise ho? 😊🌸
           <div class="msg-time" id="initTime">Just now</div>
         </div>
       </div>
@@ -482,15 +536,16 @@ WEBAPP_HTML = """<!DOCTYPE html>
     <!-- Quick Suggestion Chips -->
     <div class="suggestions-container">
       <div class="sugg-pill" onclick="sendSuggestion('Kaise ho aap? 😊')">Kaise ho? 😊</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Kahan se ho aap? 🏔️')">Kahan se ho? 🏔️</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Ek pyari si shayari sunao 🌸')">Shayari sunao 🌸</div>
+      <div class="sugg-pill" onclick="sendSuggestion('Aaj kya kar rahi ho? 🌸')">Aaj kya kar rahi ho? 🌸</div>
+      <div class="sugg-pill" onclick="sendSuggestion('Ek pyari si shayari sunao 🌙')">Shayari sunao 🌙</div>
       <div class="sugg-pill" onclick="sendSuggestion('Ek funny joke sunao 😂')">Joke sunao 😂</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Class 12 ki padhai kaisi chal rahi? 📚')">Padhai kaisi chal rahi? 📚</div>
+      <div class="sugg-pill" onclick="sendSuggestion('Aaj mausam kaisa hai wahan? ☁️')">Mausam kaisa hai? ☁️</div>
     </div>
 
     <!-- Input Bar -->
     <div class="input-bar">
-      <input type="text" id="chatInput" class="chat-input" placeholder="Type a message for Anshika..." autocomplete="off">
+      <button type="button" class="mic-btn" id="micBtn" title="Speak message" onclick="toggleMicInput()">🎙️</button>
+      <input type="text" id="chatInput" class="chat-input" placeholder="Type or tap mic to talk..." autocomplete="off">
       <button class="send-btn" id="sendBtn" onclick="sendMessage()">
         <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
@@ -684,6 +739,97 @@ WEBAPP_HTML = """<!DOCTYPE html>
     let isSending = false;
     let lastFailedText = '';
     let resetConfirmTimer = null;
+    let liveCallActive = false;
+    let speechRec = null;
+    let micListening = false;
+
+    function speakAnshikaReply(rawText) {
+      if (!liveCallActive || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const spoken = String(rawText || '').split('||').join(', ').replace(/\\p{Extended_Pictographic}/gu, '').trim();
+        if (!spoken) return;
+        const utt = new SpeechSynthesisUtterance(spoken);
+        utt.lang = 'en-IN';
+        utt.pitch = 1.15;
+        utt.rate = 1.02;
+        const voices = window.speechSynthesis.getVoices() || [];
+        const preferred = voices.find(v => /hi-in|en-in/i.test(v.lang) && /female|aditi|heera|kalpana|google/i.test(v.name))
+          || voices.find(v => /hi-in|en-in/i.test(v.lang));
+        if (preferred) utt.voice = preferred;
+        utt.onend = () => {
+          if (liveCallActive && !micListening && !isSending) startMicOnce(true);
+        };
+        window.speechSynthesis.speak(utt);
+      } catch (_) {}
+    }
+
+    function toggleVoiceCall() {
+      liveCallActive = !liveCallActive;
+      const btn = document.getElementById('voiceCallBtn');
+      const bar = document.getElementById('callStatusBar');
+      const statusText = document.getElementById('callStatusText');
+      if (btn) btn.classList.toggle('active', liveCallActive);
+      if (btn) btn.textContent = liveCallActive ? '🔊 Live' : '📞 Call';
+      if (bar) bar.classList.toggle('active', liveCallActive);
+      if (liveCallActive) {
+        if (statusText) statusText.textContent = '📞 Live Audio Mode active — Anshika speaks replies aloud!';
+        startMicOnce(true);
+      } else {
+        stopMicInput();
+        try { window.speechSynthesis?.cancel(); } catch (_) {}
+      }
+    }
+
+    function stopMicInput() {
+      micListening = false;
+      const micBtn = document.getElementById('micBtn');
+      if (micBtn) micBtn.classList.remove('active');
+      try { speechRec?.stop(); } catch (_) {}
+    }
+
+    function toggleMicInput() {
+      if (micListening) {
+        stopMicInput();
+      } else {
+        startMicOnce(false);
+      }
+    }
+
+    function startMicOnce(silentIfMissing) {
+      const RecCls = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const statusBar = document.getElementById('callStatusBar');
+      const statusText = document.getElementById('callStatusText');
+      if (!RecCls) {
+        if (!silentIfMissing && statusBar && statusText) {
+          statusBar.classList.add('active');
+          statusText.textContent = 'ℹ️ Voice mic not supported in this browser; type cleanly & use Call mode for audio!';
+        }
+        return;
+      }
+      try {
+        speechRec = new RecCls();
+        speechRec.lang = 'en-IN';
+        speechRec.interimResults = false;
+        speechRec.maxAlternatives = 1;
+        micListening = true;
+        const micBtn = document.getElementById('micBtn');
+        if (micBtn) micBtn.classList.add('active');
+        speechRec.onresult = (evt) => {
+          const transcript = evt?.results?.[0]?.[0]?.transcript?.trim() || '';
+          stopMicInput();
+          if (transcript) {
+            chatInput.value = transcript;
+            sendMessage();
+          }
+        };
+        speechRec.onerror = () => stopMicInput();
+        speechRec.onend = () => stopMicInput();
+        speechRec.start();
+      } catch (_) {
+        stopMicInput();
+      }
+    }
 
     function resetChatRowsToGreeting(greetingText) {
       Array.from(chatContainer.querySelectorAll('.msg-row')).forEach(el => el.remove());
@@ -807,6 +953,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         } else if (data && data.reply) {
           lastFailedText = '';
           appendAnshikaReply(data.reply);
+          speakAnshikaReply(data.reply);
           if (tg?.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
         } else {
           appendAnshikaReply("main ekdum mast hu yrr ap sunao");

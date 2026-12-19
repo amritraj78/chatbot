@@ -417,6 +417,7 @@ def api_forget():
 
 
 @app.route("/health")
+@app.route("/ping")
 def health():
     bot_connected = False
     try:
@@ -428,9 +429,15 @@ def health():
         metrics = get_system_health_report()
     except Exception:
         metrics = {"status": "healthy"}
+    try:
+        from nexichat.database.cold_store import is_fts5_enabled
+        fts5_ok = is_fts5_enabled()
+    except Exception:
+        fts5_ok = False
     return jsonify({
         "status": "healthy",
         "bot_connected": bot_connected,
+        "fts5_enabled": fts5_ok,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "hostname": os.environ.get("HOSTNAME", "localhost"),
         **metrics,
@@ -494,12 +501,21 @@ def _http_get_ping(url: str, timeout: int = 8) -> None:
 
 
 async def run_koyeb_keepalive(port: int, public_url: str = None):
-    """Background keep-alive loop to prevent Koyeb free tier suspension."""
+    """Background keep-alive loop to prevent Koyeb free tier suspension across configured endpoints."""
     import config
     local_url = f"http://127.0.0.1:{port}/health"
 
     if not public_url:
         public_url = getattr(config, "KOYEB_PUBLIC_URL", None) or os.environ.get("KOYEB_PUBLIC_URL") or os.environ.get("PING_URL")
+
+    extra_raw = os.environ.get("PING_URLS", "") or ""
+    ping_targets = []
+    for raw_u in [public_url, *extra_raw.split(",")]:
+        clean_u = str(raw_u or "").strip().rstrip("/")
+        if clean_u:
+            target = clean_u if clean_u.endswith(("/health", "/ping")) else f"{clean_u}/health"
+            if target not in ping_targets:
+                ping_targets.append(target)
 
     bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN")
     if bot_token and public_url:
@@ -508,16 +524,15 @@ async def run_koyeb_keepalive(port: int, public_url: str = None):
     fail_streak = 0
     while True:
         try:
-            sleep_duration = 90 + random.randint(5, 30)
+            sleep_duration = 75 + random.randint(5, 30)
             await asyncio.sleep(sleep_duration)
 
             await asyncio.to_thread(_http_get_ping, local_url, 8)
 
-            if public_url and str(public_url).strip():
-                clean_url = str(public_url).strip().rstrip("/")
-                target = clean_url if clean_url.endswith("/health") else f"{clean_url}/health"
-                await asyncio.to_thread(_http_get_ping, target, 12)
-                logger.info(f"Koyeb 24/7 Keep-Alive Ping successful to {target}.")
+            if ping_targets:
+                for target in ping_targets:
+                    await asyncio.to_thread(_http_get_ping, target, 12)
+                logger.info(f"Koyeb 24/7 Keep-Alive Ping successful ({len(ping_targets)} target(s)).")
             else:
                 logger.debug("Local keepalive ping successful (KOYEB_PUBLIC_URL unset).")
             fail_streak = 0
@@ -525,7 +540,7 @@ async def run_koyeb_keepalive(port: int, public_url: str = None):
             break
         except Exception as e:
             fail_streak += 1
-            if fail_streak >= 3:
-                logger.warning(f"Keep-Alive ping warning ({fail_streak}x): {e}")
+            if fail_streak in (1, 3) or fail_streak % 10 == 0:
+                logger.warning(f"Koyeb Keep-Alive Ping notice (streak={fail_streak}): {e}")
             else:
                 logger.debug(f"Keep-Alive notice: {e}")

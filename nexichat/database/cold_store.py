@@ -42,6 +42,28 @@ _db_path_override: Optional[str] = None
 _mem_conn: Optional[sqlite3.Connection] = None
 _disk_conn: Optional[sqlite3.Connection] = None
 _disk_conn_path: Optional[str] = None
+_fts5_enabled: bool = False
+
+
+def is_fts5_enabled() -> bool:
+    """Return True when SQLite FTS5 virtual full-text indexes are active."""
+    return bool(_fts5_enabled)
+
+
+def _build_fts_or_query(tokens: Set[str], *, max_terms: int = 8) -> str:
+    """Build a safe SQLite FTS5 OR match expression from normalized tokens."""
+    clean_toks: List[str] = []
+    for raw in sorted((tokens or set()), key=len, reverse=True):
+        for piece in re.findall(r"[a-zA-Z0-9\u0900-\u097F\u0C00-\u0C7F]{2,}", str(raw).lower()):
+            if piece not in _TL_STOPWORDS and piece not in clean_toks:
+                clean_toks.append(piece)
+                if len(clean_toks) >= max_terms:
+                    break
+        if len(clean_toks) >= max_terms:
+            break
+    if not clean_toks:
+        return ""
+    return " OR ".join(f'"{tok}"' for tok in clean_toks)
 
 
 def _is_test_env() -> bool:
@@ -211,7 +233,81 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    _init_fts5(conn)
     conn.commit()
+
+
+def _init_fts5(conn: sqlite3.Connection) -> bool:
+    """Create & auto-sync external-content FTS5 full-text indexes with safe fallback."""
+    global _fts5_enabled
+    try:
+        had_tl_fts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_timeline_fts'").fetchone())
+        had_rep_fts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_replies_fts'").fetchone())
+        had_qa_fts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_qa_fts'").fetchone())
+
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS cold_timeline_fts USING fts5(text, norm_text, content='cold_timeline', content_rowid='id')"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_tl_ai AFTER INSERT ON cold_timeline BEGIN "
+            "INSERT INTO cold_timeline_fts(rowid, text, norm_text) VALUES (new.id, new.text, new.norm_text); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_tl_ad AFTER DELETE ON cold_timeline BEGIN "
+            "INSERT INTO cold_timeline_fts(cold_timeline_fts, rowid, text, norm_text) VALUES ('delete', old.id, old.text, old.norm_text); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_tl_au AFTER UPDATE ON cold_timeline BEGIN "
+            "INSERT INTO cold_timeline_fts(cold_timeline_fts, rowid, text, norm_text) VALUES ('delete', old.id, old.text, old.norm_text); "
+            "INSERT INTO cold_timeline_fts(rowid, text, norm_text) VALUES (new.id, new.text, new.norm_text); END"
+        )
+
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS cold_replies_fts USING fts5(word, word_norm, content='cold_replies', content_rowid='rowid')"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_rep_ai AFTER INSERT ON cold_replies BEGIN "
+            "INSERT INTO cold_replies_fts(rowid, word, word_norm) VALUES (new.rowid, new.word, new.word_norm); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_rep_ad AFTER DELETE ON cold_replies BEGIN "
+            "INSERT INTO cold_replies_fts(cold_replies_fts, rowid, word, word_norm) VALUES ('delete', old.rowid, old.word, old.word_norm); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_rep_au AFTER UPDATE ON cold_replies BEGIN "
+            "INSERT INTO cold_replies_fts(cold_replies_fts, rowid, word, word_norm) VALUES ('delete', old.rowid, old.word, old.word_norm); "
+            "INSERT INTO cold_replies_fts(rowid, word, word_norm) VALUES (new.rowid, new.word, new.word_norm); END"
+        )
+
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS cold_qa_fts USING fts5(q_norm, q_raw, content='cold_qa', content_rowid='rowid')"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_qa_ai AFTER INSERT ON cold_qa BEGIN "
+            "INSERT INTO cold_qa_fts(rowid, q_norm, q_raw) VALUES (new.rowid, new.q_norm, new.q_raw); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_qa_ad AFTER DELETE ON cold_qa BEGIN "
+            "INSERT INTO cold_qa_fts(cold_qa_fts, rowid, q_norm, q_raw) VALUES ('delete', old.rowid, old.q_norm, old.q_raw); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS trg_cold_qa_au AFTER UPDATE ON cold_qa BEGIN "
+            "INSERT INTO cold_qa_fts(cold_qa_fts, rowid, q_norm, q_raw) VALUES ('delete', old.rowid, old.q_norm, old.q_raw); "
+            "INSERT INTO cold_qa_fts(rowid, q_norm, q_raw) VALUES (new.rowid, new.q_norm, new.q_raw); END"
+        )
+
+        if not had_tl_fts and conn.execute("SELECT 1 FROM cold_timeline LIMIT 1").fetchone():
+            conn.execute("INSERT INTO cold_timeline_fts(cold_timeline_fts) VALUES ('rebuild')")
+        if not had_rep_fts and conn.execute("SELECT 1 FROM cold_replies LIMIT 1").fetchone():
+            conn.execute("INSERT INTO cold_replies_fts(cold_replies_fts) VALUES ('rebuild')")
+        if not had_qa_fts and conn.execute("SELECT 1 FROM cold_qa LIMIT 1").fetchone():
+            conn.execute("INSERT INTO cold_qa_fts(cold_qa_fts) VALUES ('rebuild')")
+
+        _fts5_enabled = True
+        return True
+    except sqlite3.OperationalError:
+        _fts5_enabled = False
+        return False
 
 
 def _invalidate_conn(conn: Optional[sqlite3.Connection]) -> None:
@@ -538,20 +634,40 @@ def lookup_cold_semantic(
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = _connect()
-            like_clauses = " OR ".join("word_norm LIKE ? ESCAPE '\\'" for _ in probes)
-            params = [f"%{_escape_like(p)}%" for p in probes]
-            cur = conn.execute(
-                f"""
-                SELECT word, word_norm, content, source, priority, score
-                FROM cold_replies
-                WHERE ({like_clauses})
-                  AND (source = 'manual' OR score > -2)
-                ORDER BY priority DESC, score DESC
-                LIMIT 40
-                """,
-                params,
-            )
-            rows = cur.fetchall()
+            rows: List[Tuple[Any, ...]] = []
+            fts_query = _build_fts_or_query(q_kw, max_terms=6)
+            if _fts5_enabled and fts_query:
+                try:
+                    cur = conn.execute(
+                        """
+                        SELECT r.word, r.word_norm, r.content, r.source, r.priority, r.score
+                        FROM cold_replies_fts
+                        JOIN cold_replies r ON r.rowid = cold_replies_fts.rowid
+                        WHERE cold_replies_fts MATCH ?
+                          AND (r.source = 'manual' OR r.score > -2)
+                        ORDER BY r.priority DESC, r.score DESC, cold_replies_fts.rank
+                        LIMIT 40
+                        """,
+                        (fts_query,),
+                    )
+                    rows = cur.fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                like_clauses = " OR ".join("word_norm LIKE ? ESCAPE '\\'" for _ in probes)
+                params = [f"%{_escape_like(p)}%" for p in probes]
+                cur = conn.execute(
+                    f"""
+                    SELECT word, word_norm, content, source, priority, score
+                    FROM cold_replies
+                    WHERE ({like_clauses})
+                      AND (source = 'manual' OR score > -2)
+                    ORDER BY priority DESC, score DESC
+                    LIMIT 40
+                    """,
+                    params,
+                )
+                rows = cur.fetchall()
             if not rows:
                 return None
             best_score = 0.0
@@ -636,6 +752,32 @@ def lookup_cold_qa(
                 if is_valid_fn and not is_valid_fn(ans):
                     continue
                 return ans
+            if _fts5_enabled:
+                q_toks = {t for t in re.findall(r"[a-zA-Z0-9\u0900-\u097F\u0C00-\u0C7F]{3,}", " ".join(probes).lower()) if t not in _TL_STOPWORDS}
+                fts_q = _build_fts_or_query(q_toks, max_terms=6)
+                if len(q_toks) >= 2 and fts_q:
+                    try:
+                        fts_rows = conn.execute(
+                            """
+                            SELECT q.q_norm, q.q_raw, q.a
+                            FROM cold_qa_fts
+                            JOIN cold_qa q ON q.rowid = cold_qa_fts.rowid
+                            WHERE cold_qa_fts MATCH ?
+                            ORDER BY q.priority DESC, cold_qa_fts.rank
+                            LIMIT 10
+                            """,
+                            (fts_q,),
+                        ).fetchall()
+                        for cand_qn, cand_qr, ans in fts_rows:
+                            if not ans or re.sub(r"[^\w\s]", "", ans.strip().lower()) in excl:
+                                continue
+                            if is_valid_fn and not is_valid_fn(ans):
+                                continue
+                            cand_toks = {t for t in re.findall(r"[a-zA-Z0-9\u0900-\u097F\u0C00-\u0C7F]{3,}", str(cand_qn or cand_qr).lower()) if t not in _TL_STOPWORDS}
+                            if cand_toks and (len(q_toks & cand_toks) / float(len(q_toks | cand_toks))) >= 0.68:
+                                return ans
+                    except sqlite3.OperationalError:
+                        pass
             return None
         except sqlite3.Error:
             _invalidate_conn(conn)
@@ -1077,16 +1219,40 @@ def search_cold_timeline_flashbacks(
 
             probes = sorted(toks, key=len, reverse=True)[:5]
             if probes:
-                like_sql = " OR ".join("norm_text LIKE ? ESCAPE '\\'" for _ in probes)
-                like_params = [f"%{_escape_like(p)}%" for p in probes]
-                sql = f"""
-                    SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
-                    FROM cold_timeline
-                    WHERE ({scope_sql}) AND ts >= ? AND ts <= ? AND ({like_sql})
-                    ORDER BY ts DESC
-                    LIMIT 80
-                """
-                rows = conn.execute(sql, [*scope_params, cutoff, max_ts, *like_params]).fetchall()
+                rows: List[Tuple[Any, ...]] = []
+                fts_query = _build_fts_or_query(toks, max_terms=8)
+                if _fts5_enabled and fts_query:
+                    try:
+                        fts_scope_sql = (
+                            scope_sql
+                            .replace("scope=", "t.scope=")
+                            .replace("user_id=", "t.user_id=")
+                            .replace("chat_id=", "t.chat_id=")
+                            .replace("bot_id=", "t.bot_id=")
+                            .replace("ts >", "t.ts >")
+                        )
+                        fts_sql = f"""
+                            SELECT t.scope, t.user_id, t.chat_id, t.role, t.sender_name, t.chat_title, t.text, t.norm_text, t.ts, t.day_key
+                            FROM cold_timeline_fts
+                            JOIN cold_timeline t ON t.id = cold_timeline_fts.rowid
+                            WHERE cold_timeline_fts MATCH ? AND ({fts_scope_sql}) AND t.ts >= ? AND t.ts <= ?
+                            ORDER BY t.ts DESC
+                            LIMIT 80
+                        """
+                        rows = conn.execute(fts_sql, [fts_query, *scope_params, cutoff, max_ts]).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = []
+                if not rows:
+                    like_sql = " OR ".join("norm_text LIKE ? ESCAPE '\\'" for _ in probes)
+                    like_params = [f"%{_escape_like(p)}%" for p in probes]
+                    sql = f"""
+                        SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
+                        FROM cold_timeline
+                        WHERE ({scope_sql}) AND ts >= ? AND ts <= ? AND ({like_sql})
+                        ORDER BY ts DESC
+                        LIMIT 80
+                    """
+                    rows = conn.execute(sql, [*scope_params, cutoff, max_ts, *like_params]).fetchall()
             else:
                 sql = f"""
                     SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
@@ -1139,6 +1305,112 @@ def search_cold_timeline_flashbacks(
             return []
         except Exception:
             return []
+        finally:
+            _maybe_close(conn)
+
+
+def get_cold_timeline_user_summary(
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    include_dm: bool = True,
+    bot_id: Optional[Any] = None,
+    now_ts: Optional[float] = None,
+    min_ts: float = 0.0,
+    scan_limit: int = 400,
+) -> Dict[str, Any]:
+    """
+    Analyze up to 14 days of full user chat history in SQLite (<3ms) to extract:
+    - total_msgs, user_msgs, active_days
+    - top recurring interest keywords across the whole chat
+    - open / unanswered recent user question (if Anshika didn't answer it clearly yet)
+    - earliest notable user statement & respect/conflict count
+    Strictly isolates private DM rows when include_dm=False.
+    """
+    bkey = _tl_bot_key(bot_id)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    dm_min_ts = float(min_ts or 0.0)
+
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if not include_dm:
+                if not chat_id:
+                    return {}
+                scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
+                params: List[Any] = [int(chat_id), bkey, cutoff]
+            else:
+                if user_id and chat_id:
+                    scope_sql = "bot_id=? AND ts >= ? AND ((scope='dm' AND user_id=?) OR (scope='group' AND chat_id=?))"
+                    params = [bkey, cutoff, int(user_id), int(chat_id)]
+                elif user_id:
+                    scope_sql = "scope='dm' AND user_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(user_id), bkey, cutoff]
+                elif chat_id:
+                    scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(chat_id), bkey, cutoff]
+                else:
+                    return {}
+            if dm_min_ts > 0.0 and include_dm:
+                scope_sql = f"({scope_sql}) AND (scope != 'dm' OR ts > ?)"
+                params.append(dm_min_ts)
+
+            rows = conn.execute(
+                f"""
+                SELECT role, text, norm_text, ts, day_key, scope
+                FROM cold_timeline
+                WHERE {scope_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ?
+                """,
+                [*params, max(50, int(scan_limit))],
+            ).fetchall()
+            if not rows:
+                return {}
+
+            days_set: Set[str] = set()
+            kw_freq: Dict[str, int] = {}
+            user_msgs = 0
+            pending_question = ""
+            pending_topic = ""
+            oldest_user_highlight = ""
+
+            for idx_r, (role, txt, ntxt, r_ts, dkey, sc) in enumerate(rows):
+                if dkey:
+                    days_set.add(str(dkey))
+                if role == "user":
+                    user_msgs += 1
+                    clean_t = str(txt or "").strip()
+                    if len(clean_t.split()) >= 4 and (not include_dm or sc == "dm" or not user_id):
+                        oldest_user_highlight = clean_t[:85]
+                    if idx_r <= 5 and not pending_question and (
+                        "?" in clean_t
+                        or re.search(r"\b(kya|kaise|kahan|kab|kyun|batao|bata\s+na|yaad\s+hai)\b", str(ntxt or ""))
+                    ) and len(clean_t.split()) >= 3:
+                        pending_question = clean_t[:95]
+                    for w in str(ntxt or "").split():
+                        if len(w) >= 4 and w not in _TL_STOPWORDS and not w.isdigit():
+                            kw_freq[w] = kw_freq.get(w, 0) + 1
+
+            top_keywords = [k for k, _ in sorted(kw_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]
+            if top_keywords:
+                pending_topic = ", ".join(top_keywords[:4])
+            return {
+                "total_msgs": len(rows),
+                "user_msgs": user_msgs,
+                "active_days": len(days_set),
+                "top_keywords": top_keywords,
+                "pending_topic": pending_topic,
+                "pending_question": pending_question,
+                "oldest_user_highlight": oldest_user_highlight,
+            }
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return {}
+        except Exception:
+            return {}
         finally:
             _maybe_close(conn)
 

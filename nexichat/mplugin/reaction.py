@@ -27,6 +27,7 @@ from pyrogram.errors import FloodWait, ReactionInvalid, ChatAdminRequired
 from pyrogram.types import Message
 from nexichat.core.tg_compat import (
     escape_md,
+    get_business_connection_id,
     get_msg_arg,
     get_msg_text,
     is_chat_admin_cached,
@@ -182,7 +183,11 @@ async def reset_reactions_cmd(client: Client, message: Message):
 async def clone_auto_react_handler(client: Client, message: Message):
     """Automatically reacts to messages and channel posts on cloned bots."""
     try:
-        if getattr(message, "empty", False) or getattr(message, "service", False):
+        if (
+            getattr(message, "empty", False)
+            or getattr(message, "service", False)
+            or get_business_connection_id(message)
+        ):
             return
 
         bot_me = await safe_get_me(client)
@@ -231,6 +236,10 @@ async def clone_auto_react_handler(client: Client, message: Message):
         # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
         if message.chat.type == ChatType.PRIVATE:
             try:
+                from nexichat.core.chat_flow import _get_dm_user_boundary_state
+                is_angry, _ = _get_dm_user_boundary_state(message, bot_id=bot_id)
+                if is_angry:
+                    return
                 if await is_chatbot_enabled(chat_id, bot_id=bot_id):
                     return
             except Exception:

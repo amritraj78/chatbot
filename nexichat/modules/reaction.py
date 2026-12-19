@@ -43,6 +43,7 @@ from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
 from nexichat.core.tg_compat import (
     escape_md,
+    get_business_connection_id,
     get_msg_arg,
     get_msg_text,
     is_chat_admin_cached,
@@ -204,8 +205,12 @@ async def reset_reactions_cmd(client: Client, message: Message):
 async def auto_react_handler(client: Client, message: Message):
     """Automatically reacts to messages and channel posts."""
     try:
-        # Ignore empty or service messages
-        if getattr(message, "empty", False) or getattr(message, "service", False):
+        # Ignore empty, service, or Telegram Business Secretary Mode messages
+        if (
+            getattr(message, "empty", False)
+            or getattr(message, "service", False)
+            or get_business_connection_id(message)
+        ):
             return
 
         # Ignore bots, inline bots, and self
@@ -248,6 +253,10 @@ async def auto_react_handler(client: Client, message: Message):
         # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
         if message.chat.type == ChatType.PRIVATE:
             try:
+                from nexichat.core.chat_flow import _get_dm_user_boundary_state
+                is_angry, _ = _get_dm_user_boundary_state(message, bot_id=getattr(me, "id", 0) or 0)
+                if is_angry:
+                    return
                 if await is_chatbot_enabled(chat_id):
                     return
             except Exception:

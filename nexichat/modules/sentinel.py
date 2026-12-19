@@ -48,8 +48,8 @@ CACHE_DIR = os.path.join(BASE_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt", "cold_memory.sqlite", "cold_memory.sqlite-wal", "cold_memory.sqlite-shm"}
 
-# Step-by-step milestones to notify owner
-MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95]
+# Step-by-step warning milestones (80%+ only to avoid noisy 40% owner alert spam)
+MILESTONES = [80, 90, 95]
 _reported_ram_milestones: Set[int] = set()
 _reported_disk_milestones: Set[int] = set()
 _last_clean_time = 0
@@ -537,22 +537,24 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
-ᴠ2.0
+ᴠ2.1 • **ᴘʀɪᴏʀɪᴛʏ:** ᴛᴇʟᴇɢʀᴀᴍ 🥇 → ᴍᴏɴɢᴏᴅʙ 🥈 → ᴋᴏʏᴇʙ 🥉
 
 {action_line}🌸 **ᴀɴsʜɪᴋᴀ sᴇʀᴠᴇʀ sᴇɴᴛɪɴᴇʟ ᴍᴏɴɪᴛᴏʀ**
-ᴍɪʟᴇsᴛᴏɴᴇ ʀᴇᴘᴏʀᴛɪɴɢ: 10% – 90% ᴀᴄᴛɪᴠᴇ
+ᴀʟᴇʀᴛ ᴛʜʀᴇsʜᴏʟᴅ: ≥ 80% ᴡᴀʀɴɪɴɢ / ᴀᴜᴛᴏ-ᴄʟᴇᴀɴ
 ⏱️ **ʟᴀsᴛ ᴄʜᴇᴄᴋᴇᴅ:** `{now_ist}` ɪsᴛ (ʟɪᴠᴇ)
 
-📦 **ᴋᴏʏᴇʙ ᴄᴏɴᴛᴀɪɴᴇʀ (ᴇᴄᴏ-ᴍɪᴄʀᴏ)**
+☁️ **1. ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (ᴘʀɪᴍᴀʀʏ ᴅʙ >1000ɢʙ)**
+• **sᴛᴀᴛᴜs:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️{tg_index_line}
+
+🗄️ **2. ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs (sᴇᴄᴏɴᴅᴀʀʏ 512ᴍʙ)**
+{mongo_line}
+📦 **3. ᴋᴏʏᴇʙ ᴇᴄᴏ-ᴍɪᴄʀᴏ (ʟᴏᴄᴀʟ ᴄᴀᴄʜᴇ)**
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ʀᴀᴍ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}%)
 • **ᴘʀᴏᴄᴇss ʀᴀᴍ:** `{proc_ram} MB` (ʙᴏᴛ ᴇɴɢɪɴᴇ)
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ᴅɪsᴋ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)
 • **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`
 • **ᴄᴀᴄʜᴇ ғɪʟᴇs:** `{cache_files} files` ({cache_mb} MB)
 • **ᴀᴄᴛɪᴠᴇ ᴛʜʀᴇᴀᴅs:** `{thread_count} threads`
-
-☁️ **ᴘᴇʀᴍᴀɴᴇɴᴛ ᴄʟᴏᴜᴅ sᴛᴏʀᴀɢᴇ**
-{mongo_line}• **ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️{tg_index_line}
 • **ʜᴇᴀʟᴛʜ sᴛᴀᴛᴜs:** {status_text}
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}
 
@@ -618,18 +620,15 @@ async def format_dbstats_text(client: Optional[Client] = None) -> str:
     return (
         f"🧠 **ᴀɴsʜɪᴋᴀ ʙʀᴀɪɴ & ᴛɢ-ᴅʙ sᴛᴀᴛs**\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚡ **ʀᴀᴍ ᴍɪᴄʀᴏ-ᴄᴀᴄʜᴇ ({ram['used_mb']} / {ram['total_mb']} MB):**\n"
-        f"• Hot Replies: `{len(_replies_cache)} / {_HOT_RAM_CAP}`\n"
-        f"• Hot Q&A: `{len(_qa_cache)} / {_HOT_RAM_CAP}`\n"
-        f"• Live DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
-        f"• Groups Watched: `{len(_group_culture_memory)}` | Stickers: `{len(_stickers_cache)}`\n\n"
-        f"💾 **ᴅɪsᴋ sǫʟɪᴛᴇ (0 ᴍʙ ʀᴀᴍ):**\n"
-        f"• Indexed Replies: `{cold_r}` | Q&A: `{cold_q}`\n"
-        f"• 14-Day Timeline: `{tl_dm} DM` / `{tl_grp} Group` | Digests: `{tl_dig}`\n\n"
-        f"☁️ **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx (`#{idx_info.get('index_msg_id', 0)}`):**\n"
+        f"🥇 **1. ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (`#{idx_info.get('index_msg_id', 0)}`):**\n"
         f"• Snapshot ID: `#{idx_info.get('snap_msg_id', 0)}`\n"
         f"• Topic Shards: `{idx_info.get('shards_count', 0)}` | User Buckets: `{idx_info.get('buckets_count', 0)}/10` | 14d Cloud Buckets: `{idx_info.get('tl_buckets_count', 0)}/10`\n"
         f"• Hot DM Pointers: `{idx_info.get('users_count', 0)}`\n\n"
+        f"🥈 **2. ᴍᴏɴɢᴏᴅʙ ᴀᴛʟᴀs + 🥉 3. ᴋᴏʏᴇʙ ᴄᴀᴄʜᴇ ({ram['used_mb']} / {ram['total_mb']} MB):**\n"
+        f"• Hot Replies: `{len(_replies_cache)} / {_HOT_RAM_CAP}` | Hot Q&A: `{len(_qa_cache)} / {_HOT_RAM_CAP}`\n"
+        f"• Live DM Sessions: `{len(_dm_history_cache)}` | Profiles: `{len(_user_vivid_memory)}`\n"
+        f"• Groups Watched: `{len(_group_culture_memory)}` | Stickers: `{len(_stickers_cache)}`\n"
+        f"• Disk SQLite Cold: `{cold_r} Replies` | `{cold_q} Q&A` | `{tl_dm} DM` / `{tl_grp} Group` (`{tl_dig}` Digests)\n\n"
         f"🔑 **ᴀɪ ᴋᴇʏ sʜɪᴇʟᴅ (Mode: `{mode.upper()}`):**\n"
         f"• Gemini Keys Live: `{gem_live}/{len(gem_keys)}` (Slots: `{slot_h['gemini_ready_slots']}/{slot_h['gemini_total_slots']}`)\n"
         f"• Groq Keys Live: `{groq_live}/{len(groq_keys)}` (Slots: `{slot_h['groq_ready_slots']}/{slot_h['groq_total_slots']}`)\n"

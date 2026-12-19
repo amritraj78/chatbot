@@ -21,6 +21,7 @@ from pyrogram.enums import ChatAction, ChatType
 from nexichat.core.tg_compat import (
     escape_code,
     escape_md,
+    get_business_connection_id,
     get_msg_arg,
     is_userbot_me,
     safe_edit_text,
@@ -417,6 +418,8 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
     if chat_id is None:
         return False
 
+    if get_business_connection_id(message):
+        return False
     try:
         me = await safe_get_me(client)
         if not is_userbot_me(me):
@@ -432,7 +435,13 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
         return False
 
 
-async def run_typing_indicator(client: Any, chat_id: Any, duration_s: float) -> None:
+async def run_typing_indicator(
+    client: Any,
+    chat_id: Any,
+    duration_s: float,
+    *,
+    business_connection_id: Optional[str] = None,
+) -> None:
     """
     Emit periodic TYPING chat actions across duration_s with a realistic mid-thought pause
     on longer replies (>= 4.0s) so typing looks genuinely human.
@@ -441,11 +450,22 @@ async def run_typing_indicator(client: Any, chat_id: Any, duration_s: float) -> 
     pause_done = False
     pause_len = float(TIMING_CONFIG.get("typing_pause_s", 1.1))
     initial_total = remaining
+    has_bc = isinstance(business_connection_id, str) and bool(business_connection_id.strip())
 
     while remaining > 0.0:
         if client and hasattr(client, "send_chat_action"):
             try:
-                await client.send_chat_action(chat_id, ChatAction.TYPING)
+                if has_bc:
+                    try:
+                        await client.send_chat_action(
+                            chat_id,
+                            ChatAction.TYPING,
+                            business_connection_id=business_connection_id.strip(),
+                        )
+                    except TypeError:
+                        await client.send_chat_action(chat_id, ChatAction.TYPING)
+                else:
+                    await client.send_chat_action(chat_id, ChatAction.TYPING)
             except Exception:
                 pass
         chunk = min(2.4, remaining)
@@ -537,6 +557,36 @@ async def _record_dead_ack_memory(
         pass
 
 
+_PAUSE_SEEN_RE = re.compile(
+    r"^(?:ok+|okk+|kk|hm+|hmm+|k|theek\s+hai|bye+|byee+|tata|gn|good\s*night|achha|acha|sahi|👍|👌|👋)[!.,\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _get_dm_user_boundary_state(message: Any, bot_id: Any = 0) -> Tuple[bool, bool]:
+    """Check cached vivid memory for active DM anger (grudge) or user-requested pause."""
+    try:
+        uid = getattr(getattr(message, "from_user", None), "id", None)
+        if not uid:
+            uid = getattr(getattr(message, "chat", None), "id", None)
+        if not uid:
+            return (False, False)
+        from nexichat.database.chatbot import _user_vivid_memory, _scoped_key
+        scope_bid = bot_id if bot_id else None
+        mem = _user_vivid_memory.get(_scoped_key(uid, scope_bid))
+        if mem is None and scope_bid is not None:
+            mem = _user_vivid_memory.get(_scoped_key(uid, None))
+        if not isinstance(mem, dict):
+            return (False, False)
+        now = time.time()
+        return (
+            float(mem.get("angry_until", 0.0) or 0.0) > now,
+            float(mem.get("paused_until", 0.0) or 0.0) > now,
+        )
+    except Exception:
+        return (False, False)
+
+
 async def maybe_handle_dead_ack_dm(
     client: Any,
     message: Any,
@@ -547,11 +597,14 @@ async def maybe_handle_dead_ack_dm(
     """
     When user sends a dry dead acknowledgment ('ok', 'kk', '👍') in DM and no question is pending,
     sometimes (~45%) just react with a warm emoji like a real human instead of forcing text chatter,
-    and still record the interaction into 14d memory / last_seen.
+    and still record the interaction into 14d memory / last_seen. Never reacts warmly while angry.
     """
     if not client or not message or not is_private_chat(message):
         return False
     if not hasattr(client, "send_reaction"):
+        return False
+    is_angry, _ = _get_dm_user_boundary_state(message, bot_id=bot_id)
+    if is_angry:
         return False
     stripped = (text or "").strip()
     if not stripped or not _DEAD_ACK_RE.match(stripped):
@@ -575,6 +628,8 @@ async def maybe_handle_dead_ack_dm(
     except Exception:
         pass
 
+    if get_business_connection_id(message):
+        return False
     try:
         me = await safe_get_me(client)
         if not is_userbot_me(me):
@@ -721,10 +776,13 @@ async def maybe_react_dm(
     bot_id: Any = 0,
     prob_override: Optional[float] = None,
 ) -> Optional[str]:
-    """Leave a situational human emoji reaction on an incoming DM message with anti-spam cooldown."""
+    """Leave a situational human emoji reaction on an incoming DM message with anti-spam & anger cooldown."""
     if not client or not message or not is_private_chat(message):
         return None
     if not hasattr(client, "send_reaction"):
+        return None
+    is_angry, is_paused = _get_dm_user_boundary_state(message, bot_id=bot_id)
+    if is_angry or is_paused:
         return None
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     bscope = bot_id or 0
@@ -854,7 +912,8 @@ async def deliver_chat_reply(
 ) -> Any:
     """Send unquoted messages in Private DM (supporting situational quote-tagging & rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
-    if is_private_chat(message) and client and hasattr(client, "send_message") and chat_id is not None:
+    bc_id = get_business_connection_id(message)
+    if (is_private_chat(message) or bc_id) and client and hasattr(client, "send_message") and chat_id is not None:
         bubbles = split_human_bubbles(response_text)
         if not bubbles:
             return None
@@ -868,7 +927,7 @@ async def deliver_chat_reply(
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
-                await run_typing_indicator(client, chat_id, gap)
+                await run_typing_indicator(client, chat_id, gap, business_connection_id=bc_id)
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
             should_quote = (
                 idx == 0
@@ -877,7 +936,14 @@ async def deliver_chat_reply(
                 and (len(bubbles) >= 2 or allow_single_bubble_quote)
             )
             qid = selective_quote_id if should_quote else None
-            last_sent = await safe_send_message(client, chat_id, send_txt, reply_to_message_id=qid, silent_errors=True)
+            last_sent = await safe_send_message(
+                client,
+                chat_id,
+                send_txt,
+                reply_to_message_id=qid,
+                business_connection_id=bc_id,
+                silent_errors=True,
+            )
 
         if typo_str and last_sent is not None:
             sent_mid = getattr(last_sent, "id", None)
@@ -1038,15 +1104,27 @@ async def deliver_video_or_gif_turn(
 
 
 async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str) -> bool:
-    """Send sticker without quoting in Private DM, and quoted in Groups."""
+    """Send sticker without quoting in Private DM / Business DM, and quoted in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
-    if is_private_chat(message) and client and hasattr(client, "send_sticker") and chat_id is not None:
+    bc_id = get_business_connection_id(message)
+    if (is_private_chat(message) or bc_id) and client and hasattr(client, "send_sticker") and chat_id is not None:
         try:
-            await client.send_sticker(chat_id, sticker_file_id)
+            if bc_id:
+                try:
+                    await client.send_sticker(chat_id, sticker_file_id, business_connection_id=bc_id)
+                except TypeError:
+                    await client.send_sticker(chat_id, sticker_file_id)
+            else:
+                await client.send_sticker(chat_id, sticker_file_id)
             return True
         except Exception:
             pass
-    res = await safe_reply_sticker(message, sticker_file_id, quote=not is_private_chat(message))
+    res = await safe_reply_sticker(
+        message,
+        sticker_file_id,
+        quote=not is_private_chat(message),
+        business_connection_id=bc_id,
+    )
     return bool(res)
 
 
@@ -1085,7 +1163,12 @@ async def send_natural_chat_reply(
 
         typing_s = _compute_typing_duration(response_text)
         if chat_id is not None:
-            await run_typing_indicator(client, chat_id, typing_s)
+            await run_typing_indicator(
+                client,
+                chat_id,
+                typing_s,
+                business_connection_id=get_business_connection_id(message),
+            )
         return await deliver_chat_reply(
             client,
             message,
@@ -1296,10 +1379,22 @@ class ChatTurnCoordinator:
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
             await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
-            if private_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
+            is_angry_dm, is_paused_dm = (
+                _get_dm_user_boundary_state(latest_msg, bot_id=bot_id) if private_dm else (False, False)
+            )
+            if private_dm and is_paused_dm and (
+                _PAUSE_SEEN_RE.match(merged_text.strip()) or len(merged_text.split()) <= 2
+            ):
                 _last_chat_activity[key] = time.monotonic()
                 return None
-            reacted_this_turn = bool(await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id))
+            if private_dm and not is_angry_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
+                _last_chat_activity[key] = time.monotonic()
+                return None
+            reacted_this_turn = (
+                bool(await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id))
+                if not is_angry_dm
+                else False
+            )
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
             await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
@@ -1307,7 +1402,7 @@ class ChatTurnCoordinator:
             if _absorb_late_dm_batch():
                 latest_id = getattr(latest_msg, "id", None)
                 await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0)
-                if not reacted_this_turn:
+                if not reacted_this_turn and not is_angry_dm:
                     await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id)
 
             # 4. Generate context-aware reply
@@ -1317,7 +1412,15 @@ class ChatTurnCoordinator:
 
             # Outgoing AI chat voice notes stay disabled so replies always arrive in natural text.
 
-            # 5. Global Cross-Chat Pacing Gap per bot_id + realistic typing + spontaneous mood sticker
+            # 5. Parallel natural typing per chat (lag-free!), then serialized global send gap
+            typing_s = _compute_typing_duration(reply_text)
+            if typing_s > 0.0:
+                await run_typing_indicator(
+                    client,
+                    chat_id,
+                    typing_s,
+                    business_connection_id=get_business_connection_id(latest_msg),
+                )
             glock = _global_send_locks.get(bscope)
             if glock is None:
                 glock = asyncio.Lock()
@@ -1328,11 +1431,11 @@ class ChatTurnCoordinator:
                     elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
                     if elapsed < gap_s:
                         await asyncio.sleep(gap_s - elapsed)
-                sent_obj = await send_natural_chat_reply(
+                sent_obj = await deliver_chat_reply(
                     client,
                     latest_msg,
                     reply_text,
-                    skip_read_wait=True,
+                    allow_typo_edit=True,
                     selective_quote_id=selective_qid,
                     allow_single_bubble_quote=allow_single_q,
                 )
@@ -2036,3 +2139,58 @@ def build_api_usage_markup(*, button_cls=None, markup_cls=None):
             button_cls("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
         ],
     ])
+
+
+async def handle_business_connection_update(client: Any, connection: Any) -> Optional[Dict[str, Any]]:
+    """Persist Telegram Business connection state & reply permissions for Secretary Mode."""
+    conn_id = getattr(connection, "id", None)
+    if not isinstance(conn_id, str) or not conn_id.strip():
+        return None
+    owner_obj = getattr(connection, "user", None)
+    owner_uid = getattr(owner_obj, "id", None) or getattr(connection, "user_chat_id", None) or 0
+    rights = getattr(connection, "rights", None)
+    can_reply = bool(getattr(rights, "can_reply", True)) if rights is not None else True
+    raw_enabled = getattr(connection, "is_enabled", None)
+    is_enabled = True if raw_enabled is None else bool(raw_enabled)
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    from nexichat.database.chatbot import get_business_connection, set_business_connection
+    clean_cid = conn_id.strip()
+    await set_business_connection(
+        clean_cid,
+        user_id=int(owner_uid or 0),
+        bot_id=bot_id,
+        is_enabled=is_enabled,
+        can_reply=can_reply,
+    )
+    return await get_business_connection(clean_cid)
+
+
+async def should_process_business_message(client: Any, message: Any) -> bool:
+    """Validate incoming Telegram Business message and guard against owner/bot echo."""
+    if not message:
+        return False
+    bc_id = get_business_connection_id(message)
+    if not bc_id:
+        return False
+    if getattr(message, "outgoing", False):
+        return False
+    from_user = getattr(message, "from_user", None)
+    if not from_user or getattr(from_user, "is_bot", False):
+        return False
+    if not getattr(message, "chat", None):
+        return False
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", None)
+    sender_id = getattr(from_user, "id", None)
+    if bot_id and sender_id == bot_id:
+        return False
+    from nexichat.database.chatbot import get_business_connection
+    conn = await get_business_connection(bc_id)
+    if conn:
+        if not conn.get("is_enabled", True) or not conn.get("can_reply", True):
+            return False
+        owner_uid = conn.get("user_id") or 0
+        if owner_uid and sender_id == owner_uid:
+            return False
+    return True

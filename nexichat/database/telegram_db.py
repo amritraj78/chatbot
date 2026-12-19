@@ -947,6 +947,10 @@ def _put_bucket_entry(
     if ek is not None:
         if merge and isinstance(b_map.get(ek), dict):
             merged_rec = dict(b_map[ek])
+            is_full_profile_sync = "i" in rec_copy
+            if is_full_profile_sync:
+                for state_k in ("ang", "aks", "agr", "psd"):
+                    merged_rec.pop(state_k, None)
             for fk, fv in rec_copy.items():
                 if fv or fk == "_b":
                     merged_rec[fk] = fv
@@ -1029,6 +1033,28 @@ async def save_user_buckets_to_telegram(
             rec["st"] = prof["relationship_stage"]
         if int(prof.get("engagement_score", 0)) != 0:
             rec["e"] = int(prof["engagement_score"])
+        now_b = time.time()
+        ang_u = float(prof.get("angry_until", 0.0) or 0.0)
+        if ang_u > now_b:
+            rec["ang"] = round(ang_u)
+        aks_v = int(prof.get("anger_strikes", 0) or 0)
+        if aks_v > 0:
+            rec["aks"] = aks_v
+        agr_v = str(prof.get("anger_reason") or "")
+        if agr_v and ang_u > now_b:
+            rec["agr"] = agr_v[:24]
+        psd_u = float(prof.get("paused_until", 0.0) or 0.0)
+        if psd_u > now_b:
+            rec["psd"] = round(psd_u)
+        mood_v = str(prof.get("mood") or "normal")
+        if mood_v and mood_v not in ("chill", "normal"):
+            rec["m"] = mood_v[:16]
+        arc_v = [str(x)[:16] for x in (prof.get("mood_arc") or []) if x][-3:]
+        if arc_v and arc_v != ["normal"]:
+            rec["ma"] = arc_v
+        sp_v = prof.get("style_pref")
+        if isinstance(sp_v, dict) and sp_v.get("lang") and sp_v.get("lang") != "hinglish":
+            rec["sp"] = {"lang": str(sp_v.get("lang"))[:12], "len": str(sp_v.get("len") or "short")[:12]}
         if mids:
             rec["mids"] = mids
             if peer_str:
@@ -1197,24 +1223,47 @@ async def fetch_user_from_bucket_telegram(
             "ts": float(lg_raw.get("ts") or 0.0),
         }
 
+    now_rest = time.time()
+    ang_until = float(u_rec.get("ang") or 0.0)
+    psd_until = float(u_rec.get("psd") or 0.0)
+    sp_raw = u_rec.get("sp")
+    style_pref = {
+        "lang": str((sp_raw or {}).get("lang") or "hinglish") if isinstance(sp_raw, dict) else "hinglish",
+        "len": str((sp_raw or {}).get("len") or "short") if isinstance(sp_raw, dict) else "short",
+        "eng_cnt": 0,
+        "hi_cnt": 0,
+        "hg_cnt": 0,
+    }
+    mood_val = str(u_rec.get("m") or "normal")
+    mood_arc_val = list(u_rec.get("ma") or [mood_val])[-3:]
+
     mem_obj = {
         "user_id": int(user_id),
         "name": u_rec.get("n") or "Friend",
         "username": "",
         "interactions": int(u_rec.get("i", 1)),
-        "created_at": time.time(),
+        "created_at": now_rest,
         "last_seen": float(u_rec.get("ls") or 0.0),
         "topics": list(u_rec.get("t") or []),
         "facts": list(u_rec.get("f") or []),
         "group_notes": list(u_rec.get("gn") or []),
         "last_group_chat": last_group_chat,
         "call_names": [],
-        "mood": "chill",
-        "chat_vibe": "warm/friendly",
+        "mood": mood_val,
+        "mood_arc": mood_arc_val,
+        "chat_vibe": "guarded/strict" if ang_until > now_rest else "warm/friendly",
         "engagement_score": int(u_rec.get("e", 0)),
+        "paused_until": psd_until if psd_until > now_rest else 0.0,
+        "angry_until": ang_until if ang_until > now_rest else 0.0,
+        "anger_strikes": int(u_rec.get("aks", 0) or 0),
+        "anger_reason": str(u_rec.get("agr") or "") if ang_until > now_rest else "",
         "relationship_stage": u_rec.get("st") or "new",
+        "style_pref": style_pref,
+        "ai_life_notes": [],
+        "last_distilled_turns": 0,
         "diary_card": u_rec.get("d") or "",
         "last_summary": "",
+        "scheduled_events": [],
         "dialogue": [],
     }
     _user_vivid_memory[_scoped_key(int(user_id), bot_id)] = mem_obj
