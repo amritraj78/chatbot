@@ -2190,6 +2190,61 @@ async def handle_business_connection_update(client: Any, connection: Any) -> Opt
     return await get_business_connection(clean_cid)
 
 
+_business_owner_pause: Dict[Tuple[str, int], float] = {}
+
+
+def record_business_owner_takeover(bc_id: str, chat_id: Any, *, duration_s: float = 600.0) -> None:
+    """Pause Secretary Mode auto-replies in this customer chat when the account owner manually steps in."""
+    if not bc_id or chat_id is None:
+        return
+    if len(_business_owner_pause) >= 1500:
+        now_m = time.monotonic()
+        for k in list(_business_owner_pause.keys()):
+            if _business_owner_pause[k] <= now_m:
+                _business_owner_pause.pop(k, None)
+        if len(_business_owner_pause) >= 1500:
+            _business_owner_pause.pop(next(iter(_business_owner_pause)), None)
+    _business_owner_pause[(str(bc_id), int(chat_id))] = time.monotonic() + max(30.0, float(duration_s))
+
+
+def is_business_owner_taking_over(bc_id: str, chat_id: Any) -> bool:
+    """Return True while the Business owner's manual takeover pause window is active for chat_id."""
+    if not bc_id or chat_id is None:
+        return False
+    key = (str(bc_id), int(chat_id))
+    exp = _business_owner_pause.get(key)
+    if exp is None:
+        return False
+    if time.monotonic() < exp:
+        return True
+    _business_owner_pause.pop(key, None)
+    return False
+
+
+def clear_business_owner_takeovers(*, bc_id: Optional[str] = None, chat_id: Optional[int] = None) -> int:
+    """Resume Secretary Mode immediately (for one chat/connection or all chats)."""
+    cleared = 0
+    for k in list(_business_owner_pause.keys()):
+        if (bc_id is None or k[0] == str(bc_id)) and (chat_id is None or k[1] == int(chat_id)):
+            _business_owner_pause.pop(k, None)
+            cleared += 1
+    return cleared
+
+
+def record_business_owner_takeover_if_outgoing(message: Any, *, duration_s: float = 600.0) -> bool:
+    """Pause Secretary Mode for 10 mins in a Business chat whenever an outgoing (manual owner) message arrives."""
+    if not message:
+        return False
+    bc_id = get_business_connection_id(message)
+    if not bc_id or not getattr(message, "outgoing", False):
+        return False
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return False
+    record_business_owner_takeover(bc_id, chat_id, duration_s=duration_s)
+    return True
+
+
 async def should_process_business_message(client: Any, message: Any) -> bool:
     """Validate incoming Telegram Business message and guard against owner/bot echo."""
     if not message:
@@ -2202,7 +2257,10 @@ async def should_process_business_message(client: Any, message: Any) -> bool:
     from_user = getattr(message, "from_user", None)
     if not from_user or getattr(from_user, "is_bot", False):
         return False
-    if not getattr(message, "chat", None):
+    chat_obj = getattr(message, "chat", None)
+    if not chat_obj:
+        return False
+    if is_business_owner_taking_over(bc_id, getattr(chat_obj, "id", None)):
         return False
     me = await safe_get_me(client)
     bot_id = getattr(me, "id", None)
@@ -2277,6 +2335,10 @@ async def handle_secretary_command(client: Any, message: Any, *, bot_id: Optiona
         return
 
     low = arg.strip().lower()
+    if low == "resume":
+        cnt = clear_business_owner_takeovers()
+        await safe_reply_text(message, f"▶️ **Secretary Mode Resumed!** (Cleared {cnt} manual takeover pause(s)).", quote=True)
+        return
     if low in ("anshika", "friend", "girl", "default", "reset"):
         rec = await set_secretary_mode(uid, "anshika", "", bot_id=bot_id)
         await safe_reply_text(message, f"✅ **Secretary Mode set to:** `{rec['mode']}` (Sweet Anshika tone 🌸)", quote=True)

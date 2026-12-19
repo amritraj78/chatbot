@@ -441,23 +441,35 @@ class InstagramUserbot:
 
                         LOGGER.info(f"📩 [Instagram DM] New message from {sender_name}: '{user_text}'")
 
-                        # Generate AI response via Anshika sweet girl brain (isolated Instagram memory scope)
+                        # Generate AI response via Anshika sweet girl brain (isolated Instagram memory scope + Telegram Cloud #1)
+                        tg_cli = None
+                        try:
+                            from nexichat import nexichat as _tg_app
+                            if _tg_app and getattr(_tg_app, "is_connected", False):
+                                tg_cli = _tg_app
+                        except Exception:
+                            tg_cli = None
+
                         reply_text = None
                         if generate_conversational_response is not None:
+                            ai_kwargs = dict(
+                                user_text=user_text,
+                                user_name=sender_name,
+                                user_id=int(sender_id) if sender_id.isdigit() else None,
+                                bot_id="instagram",
+                            )
+                            if tg_cli is not None:
+                                ai_kwargs["client"] = tg_cli
                             try:
-                                reply_text = await generate_conversational_response(
-                                    user_text=user_text,
-                                    user_name=sender_name,
-                                    user_id=int(sender_id) if sender_id.isdigit() else None,
-                                    bot_id="instagram",
-                                )
+                                reply_text = await generate_conversational_response(**ai_kwargs)
                             except TypeError:
-                                # Fallback for mocked signatures without bot_id
-                                reply_text = await generate_conversational_response(
-                                    user_text=user_text,
-                                    user_name=sender_name,
-                                    user_id=int(sender_id) if sender_id.isdigit() else None,
-                                )
+                                # Fallback for mocked signatures without client/bot_id
+                                ai_kwargs.pop("client", None)
+                                try:
+                                    reply_text = await generate_conversational_response(**ai_kwargs)
+                                except TypeError:
+                                    ai_kwargs.pop("bot_id", None)
+                                    reply_text = await generate_conversational_response(**ai_kwargs)
                             except Exception as ai_err:
                                 LOGGER.warning(f"⚠️ [Instagram] AI response error: {ai_err}")
 
@@ -479,13 +491,14 @@ class InstagramUserbot:
                                             build_14d_memory_analysis,
                                             get_relationship_stage,
                                         )
-                                        ig_vmem = await get_vivid_user_memory(ig_uid, bot_id="instagram")
-                                        ig_ctx = await get_dm_history(ig_uid, limit=20, bot_id="instagram")
+                                        ig_vmem = await get_vivid_user_memory(ig_uid, bot_id="instagram", client=tg_cli)
+                                        ig_ctx = await get_dm_history(ig_uid, limit=20, bot_id="instagram", client=tg_cli)
                                         ig_tl = await build_14d_memory_analysis(
                                             user_id=ig_uid,
                                             current_query=user_text,
                                             include_dm_secrets=True,
                                             bot_id="instagram",
+                                            client=tg_cli,
                                         )
                                     ig_stage = get_relationship_stage(ig_vmem) if ig_vmem else "new"
                                     reply_text = _generate_smart_offline_reply(
@@ -507,8 +520,14 @@ class InstagramUserbot:
                             if ig_uid and reply_text:
                                 try:
                                     from nexichat.database.chatbot import save_dm_message, update_vivid_user_exchange
-                                    await save_dm_message(ig_uid, "user", user_text, user_name=sender_name, bot_id="instagram", upload_to_channel=False)
-                                    await save_dm_message(ig_uid, "anshika", reply_text, user_name=sender_name, bot_id="instagram", upload_to_channel=False)
+                                    await save_dm_message(
+                                        ig_uid, "user", user_text, user_name=sender_name,
+                                        bot_id="instagram", client=tg_cli, upload_to_channel=bool(tg_cli),
+                                    )
+                                    await save_dm_message(
+                                        ig_uid, "anshika", reply_text, user_name=sender_name,
+                                        bot_id="instagram", client=tg_cli, upload_to_channel=bool(tg_cli),
+                                    )
                                     await update_vivid_user_exchange(ig_uid, user_text, reply_text, user_name=sender_name, bot_id="instagram")
                                 except Exception:
                                     pass

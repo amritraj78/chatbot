@@ -656,24 +656,30 @@ INDIAN_FESTIVALS_MAP = {
 def _get_circadian_energy_note(now_ist: datetime) -> Tuple[str, str]:
     """Return (short_tag, prompt_instruction) matching Indian daytime/late-night human rhythm."""
     h = now_ist.hour
+    day_mood_flavors = [
+        "Feeling cheerful & playful today",
+        "Feeling slightly lazy & relaxed today",
+        "Feeling talkative & observant today",
+    ]
+    flavor = day_mood_flavors[int(now_ist.strftime("%Y%m%d")) % len(day_mood_flavors)]
     if h < 5:
         return (
             "late_night",
-            "HUMAN ENERGY (LATE NIGHT): Cozy, slightly sleepy, calm vibe (~2-10 words normally, or warmer if someone needs comfort).",
+            f"HUMAN ENERGY (LATE NIGHT, {flavor}): Cozy, slightly sleepy, calm vibe (~2-10 words normally, or warmer if someone needs comfort).",
         )
     if h < 11:
         return (
             "morning",
-            "HUMAN ENERGY (MORNING): Fresh, natural Indian morning energy (family, breakfast, music, day mood — avoid repeating 'chai' or 'padhai').",
+            f"HUMAN ENERGY (MORNING, {flavor}): Fresh, natural Indian morning energy (family, breakfast, music, day mood — avoid repeating 'chai' or 'padhai').",
         )
     if h < 17:
         return (
             "afternoon",
-            "HUMAN ENERGY (AFTERNOON): Relaxed dopahar vibe — casual everyday Hinglish, no cliché English 'chill'.",
+            f"HUMAN ENERGY (AFTERNOON, {flavor}): Relaxed dopahar vibe — casual everyday Hinglish, no cliché English buzzwords.",
         )
     return (
         "evening",
-        "HUMAN ENERGY (EVENING/NIGHT): Warm shaam / raat vibe — songs, snacks, gossip, family masti, relaxed Hinglish.",
+        f"HUMAN ENERGY (EVENING/NIGHT, {flavor}): Warm shaam / raat vibe — songs, snacks, gossip, family masti, relaxed Hinglish.",
     )
 
 
@@ -1039,11 +1045,11 @@ def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
 
 
 _DISINTEREST_SIGNOFF_RE = re.compile(
-    r"^(?:(?:(?:mujhe|abhi)\s+)?baat\s+karne\s+ka\s+(?:man|mood)\s+n[ahi]+(?:\s+(?:hai|h|abhi|yaar|yrr))?|"
-    r"baat\s+n[ahi]+\s+karni(?:\s+(?:hai|h|abhi|yaar|yrr))?|mat\s+karo\s+(?:msg|message|baat)|"
+    r"(?:^|\b)(?:(?:(?:mujhe|abhi)\s+)?baat\s+karne\s+ka\s+(?:man|mood)\s+n[ahi]+(?:\s+(?:hai|h|abhi|yaar|yrr|bye+|byee+|tata|gn))*|"
+    r"baat\s+n[ahi]+\s+karni(?:\s+(?:hai|h|abhi|yaar|yrr|bye+|byee+|tata|gn))*|mat\s+karo\s+(?:msg|message|baat)|"
     r"chh?odo\s+(?:yaar|yrr|ab|rehne\s+do)|rehne\s+do|bore\s+mat\s+karo|disturb\s+mat\s+karo|"
-    r"abhi\s+busy\s+hu+(?:\s+(?:baad\s+me|yaar|yrr))?|sone\s+ja\s+rah[aei]\s+hu+(?:\s+(?:bye|gn|good\s*night))?|"
-    r"bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
+    r"abhi\s+busy\s+hu+(?:\s+(?:baad\s+me|yaar|yrr|bye+|byee+))*|sone\s+ja\s+rah[aei]\s+hu+(?:\s+(?:bye+|gn|good\s*night))*|"
+    r"^(?:ok+\s+|acha\s+|theek\s+(?:hai\s+)?)?(?:bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+)|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
     re.IGNORECASE,
 )
 
@@ -2979,6 +2985,92 @@ async def query_gemini_api(
     return None
 
 
+_EXTRA_OPENAI_PROVIDERS: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] = (
+    ("cerebras", "CEREBRAS_API_KEYS", "https://api.cerebras.ai/v1/chat/completions", ("llama-3.3-70b", "llama3.1-8b")),
+    ("mistral", "MISTRAL_API_KEYS", "https://api.mistral.ai/v1/chat/completions", ("mistral-small-latest", "open-mistral-nemo")),
+    ("openrouter", "OPENROUTER_API_KEYS", "https://openrouter.ai/api/v1/chat/completions", ("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-12b-it:free")),
+)
+
+
+async def _query_openai_compat_provider(
+    *,
+    provider_name: str,
+    endpoint_url: str,
+    api_keys: List[str],
+    models: List[str],
+    prompt: str,
+    user_name: str = "Friend",
+    context_history: Optional[List[Dict[str, str]]] = None,
+    vivid_context: Optional[str] = None,
+    is_question_mode: bool = False,
+    rate_limit_tracker: Optional[Dict[str, Any]] = None,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
+    timeout_s: float = 7.0,
+) -> Optional[str]:
+    """Shared async failover caller for OpenAI-compatible AI providers (NVIDIA, Cerebras, Mistral, OpenRouter)."""
+    keys = [k for k in (api_keys or []) if k and not is_key_cooling_down(k)]
+    if not keys:
+        return None
+    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
+    if is_question_mode:
+        system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
+    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
+    loop = asyncio.get_running_loop()
+
+    for _, api_key in _iter_rotated_keys(provider_name, keys):
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        for model in rank_models(provider_name, models):
+            if is_model_dead(provider_name, model) or is_key_model_cooling_down(api_key, model):
+                continue
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.8,
+                "max_tokens": 300 if is_question_mode else (75 if (max_words is not None and int(max_words) <= 16) else 200),
+            }
+            def _fetch(m_payload=dict(payload), m_hdrs=headers):
+                return _ai_session.post(endpoint_url, headers=m_hdrs, json=m_payload, timeout=timeout_s)
+            try:
+                t0 = time.monotonic()
+                resp = await loop.run_in_executor(None, _fetch)
+                if resp.status_code == 200:
+                    reset_key_strikes(api_key)
+                    record_model_latency(provider_name, model, time.monotonic() - t0)
+                    choices = (resp.json() or {}).get("choices", [])
+                    content = (choices[0].get("message", {}) or {}).get("content") if choices else None
+                    if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
+                        cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
+                        use_single = bool(single_line) if single_line is not None else (not is_question_mode)
+                        cleaned = clean_modern_girl_reply(
+                            str(content),
+                            max_words=cap_words,
+                            single_line=use_single,
+                            apply_emoji_moderation=False,
+                            return_none_on_invalid=True,
+                            allow_casual_tum=(rel_stage == "close_bestie" or "Close Bestie" in (vivid_context or "")),
+                        )
+                        if cleaned:
+                            if rate_limit_tracker is not None:
+                                rate_limit_tracker["used_key"] = api_key
+                            return cleaned
+                elif resp.status_code in (401, 402, 403):
+                    set_key_cooldown(api_key, 86400.0)
+                    break
+                elif resp.status_code == 429:
+                    if rate_limit_tracker is not None:
+                        rate_limit_tracker["hit"] = True
+                    record_key_rate_limit(api_key, base_seconds=60.0)
+                    break
+                elif resp.status_code in (404, 410):
+                    mark_model_dead(provider_name, model)
+            except Exception as e:
+                logger.debug(f"{provider_name} ({model}) notice: {e}")
+    return None
+
+
 async def query_nvidia_api(
     prompt: str,
     user_name: str = "Friend",
@@ -2999,13 +3091,6 @@ async def query_nvidia_api(
     api_key = getattr(config, "NVIDIA_API_KEY", None)
     if not api_key or is_key_cooling_down(api_key):
         return None
-
-    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
-    if is_question_mode:
-        system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
-
-    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
-
     models = [
         "google/gemma-3-12b-it",
         "google/gemma-3-4b-it",
@@ -3013,87 +3098,31 @@ async def query_nvidia_api(
         "qwen/qwen4-35b-a3b",
         "z-ai/glm-5.3-flash",
     ]
-
-    loop = asyncio.get_running_loop()
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-
-    for model in rank_models("nvidia", models):
-        if is_model_dead("nvidia", model):
-            continue
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.8,
-            "max_tokens": 300 if is_question_mode else (75 if (max_words is not None and int(max_words) <= 16) else 200)
-        }
-        def _fetch(m_payload=dict(payload)):
-            return _ai_session.post(
-                "https://integrate.api.nvidia.com/v1/chat/completions",
-                headers=headers,
-                json=m_payload,
-                timeout=8
-            )
-        try:
-            t0 = time.monotonic()
-            resp = await loop.run_in_executor(None, _fetch)
-            if resp.status_code == 200:
-                reset_key_strikes(api_key)
-                record_model_latency("nvidia", model, time.monotonic() - t0)
-                data = resp.json()
-                choices = data.get("choices", [])
-                if choices:
-                    msg = choices[0].get("message", {})
-                    content = msg.get("content")
-                    if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
-                        cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
-                        use_single = bool(single_line) if single_line is not None else (not is_question_mode)
-                        cleaned = clean_modern_girl_reply(
-                            str(content),
-                            max_words=cap_words,
-                            single_line=use_single,
-                            apply_emoji_moderation=False,
-                            return_none_on_invalid=True,
-                            allow_casual_tum=("Close Bestie" in (vivid_context or "")),
-                        )
-                        if cleaned:
-                            if rate_limit_tracker is not None:
-                                rate_limit_tracker["used_key"] = api_key
-                            return cleaned
-            elif resp.status_code in [401, 402, 403]:
-                set_key_cooldown(api_key, 86400.0)
-                logger.warning(f"NVIDIA NIM API unauthorized/credits exhausted (HTTP {resp.status_code}), cooling down 24h...")
-                break
-            elif resp.status_code == 429:
-                if rate_limit_tracker is not None:
-                    rate_limit_tracker["hit"] = True
-                retry_after = 60.0
-                try:
-                    ra = resp.headers.get("retry-after")
-                    if ra:
-                        retry_after = max(float(ra), 30.0)
-                except Exception:
-                    pass
-                applied_cd = record_key_rate_limit(api_key, base_seconds=retry_after)
-                logger.warning(f"NVIDIA NIM API quota reached (429), exponential cooldown {int(applied_cd)}s...")
-                track_task(notify_owner_api_switch(
-                    "NVIDIA NIM AI",
-                    "Free Waterfall AI",
-                    reason=f"Rate limit reached (HTTP 429, cooling down {int(applied_cd)}s)",
-                    client=client
-                ), name="nvidia_switch_alert")
-                break
-            elif resp.status_code in [404, 410]:
-                mark_model_dead("nvidia", model)
-                continue
-            else:
-                logger.debug(f"NVIDIA NIM API ({model}) returned {resp.status_code}")
-        except Exception as e:
-            logger.debug(f"NVIDIA NIM API ({model}) exception: {e}")
-
-    return None
+    res = await _query_openai_compat_provider(
+        provider_name="nvidia",
+        endpoint_url="https://integrate.api.nvidia.com/v1/chat/completions",
+        api_keys=[api_key],
+        models=models,
+        prompt=prompt,
+        user_name=user_name,
+        context_history=context_history,
+        vivid_context=vivid_context,
+        is_question_mode=is_question_mode,
+        rate_limit_tracker=rate_limit_tracker,
+        lang=lang,
+        rel_stage=rel_stage,
+        max_words=max_words,
+        single_line=single_line,
+        timeout_s=8.0,
+    )
+    if not res and rate_limit_tracker and rate_limit_tracker.get("hit"):
+        track_task(notify_owner_api_switch(
+            "NVIDIA NIM AI",
+            "Backup AI Providers",
+            reason="Rate limit reached (HTTP 429)",
+            client=client,
+        ), name="nvidia_switch_alert")
+    return res
 
 
 
@@ -3984,6 +4013,32 @@ async def _resolve_live_ai_provider_reply(
         ans = await _accept("nvidia", await query_nvidia_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
         if ans:
             return ans
+
+    for pname, attr_name, url_str, model_tuple in _EXTRA_OPENAI_PROVIDERS:
+        pkeys = list(getattr(config, attr_name, None) or [])
+        if pkeys:
+            ans = await _accept(
+                pname,
+                await _query_openai_compat_provider(
+                    provider_name=pname,
+                    endpoint_url=url_str,
+                    api_keys=pkeys,
+                    models=list(model_tuple),
+                    prompt=user_text,
+                    user_name=user_name,
+                    context_history=user_context,
+                    vivid_context=vivid_context,
+                    is_question_mode=is_question_mode,
+                    rate_limit_tracker=rate_limit_tracker,
+                    lang=lang,
+                    rel_stage=rel_stage,
+                    max_words=reply_word_cap,
+                    single_line=not allow_multiline,
+                ),
+                track_key=rate_limit_tracker.get("used_key"),
+            )
+            if ans:
+                return ans
 
     fast_resp = await query_multi_provider_ai(
         user_text, user_name, is_question=is_question_mode,

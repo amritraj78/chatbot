@@ -3308,7 +3308,7 @@ async def build_14d_memory_analysis(
     q_norm = normalize_hinglish((current_query or "").strip().lower())
     q_tokens = {
         w for w in q_norm.split()
-        if len(w) >= 3 and w not in _OFFLINE_STOPWORDS and w not in _TIME_RECALL_NOISE
+        if (len(w) >= 3 or w in ("ex", "gf", "bf")) and w not in _OFFLINE_STOPWORDS and w not in _TIME_RECALL_NOISE
     }
 
     broad_past_q = bool(re.search(

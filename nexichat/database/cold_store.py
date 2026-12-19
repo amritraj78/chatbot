@@ -10,6 +10,7 @@
 import os
 import re
 import sys
+import math
 import time
 import atexit
 import difflib
@@ -1160,6 +1161,76 @@ def get_cold_14d_digests(
             _maybe_close(conn)
 
 
+_SEMANTIC_CONCEPT_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "love_relationship": (
+        "love", "breakup", "pyar", "pyaar", "crush", "gf", "bf", "girlfriend",
+        "boyfriend", "ex", "relationship", "dil", "heart", "heartbroken", "cheat", "dhokha", "shadi",
+    ),
+    "health_wellness": (
+        "health", "fever", "bukhar", "bimar", "beemar", "sick", "headache", "dard",
+        "doctor", "dawai", "medicine", "hospital", "tabiyat", "khansi", "cold",
+    ),
+    "study_exam": (
+        "study", "padhai", "exam", "test", "paper", "result", "marks", "college",
+        "school", "class", "olympiad", "jee", "neet", "notes", "assignment", "revision",
+    ),
+    "work_career": (
+        "work", "job", "office", "career", "interview", "coding", "python", "project",
+        "salary", "company", "internship", "resume", "client", "business",
+    ),
+    "food_craving": (
+        "khana", "food", "hungry", "bhook", "momos", "maggi", "biryani", "pizza",
+        "golgappe", "paratha", "samosa", "coffee", "chai", "dinner", "lunch",
+    ),
+    "travel_trip": (
+        "trip", "travel", "ghoomne", "manali", "shimla", "pahad", "train", "flight",
+        "bus", "vacation", "tour", "hostel", "safar",
+    ),
+    "mood_stress": (
+        "sad", "udaas", "tension", "stress", "depressed", "akela", "lonely", "rona",
+        "crying", "pareshan", "problem", "upset", "hurt", "anxious",
+    ),
+}
+
+
+def _extract_semantic_concepts(tokens: Set[str]) -> Set[str]:
+    """Map surface words/substrings to shared Hinglish/English meaning concepts."""
+    found: Set[str] = set()
+    if not tokens:
+        return found
+    joined = " ".join(sorted(tokens))
+    for concept, kws in _SEMANTIC_CONCEPT_GROUPS.items():
+        if any(t in kws or any(kw in t or t in kw for kw in kws if len(kw) >= 4) for t in tokens):
+            found.add(concept)
+        elif any(f" {kw} " in f" {joined} " for kw in kws):
+            found.add(concept)
+    return found
+
+
+def _build_trigram_vec(text: str) -> Dict[str, float]:
+    """Build normalized character 3-gram frequency map for fuzz-tolerant semantic matching."""
+    clean = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", (text or "").lower())).strip()
+    if len(clean) < 3:
+        return {}
+    vec: Dict[str, float] = {}
+    for i in range(len(clean) - 2):
+        tri = clean[i : i + 3]
+        if "  " not in tri:
+            vec[tri] = vec.get(tri, 0.0) + 1.0
+    norm = math.sqrt(sum(v * v for v in vec.values()))
+    if norm <= 0.0:
+        return {}
+    return {k: v / norm for k, v in vec.items()}
+
+
+def _trigram_cosine_similarity(vec_a: Dict[str, float], vec_b: Dict[str, float]) -> float:
+    if not vec_a or not vec_b:
+        return 0.0
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+    return sum(val * vec_b.get(k, 0.0) for k, val in vec_a.items())
+
+
 def search_cold_timeline_flashbacks(
     query_tokens: Set[str],
     *,
@@ -1253,6 +1324,15 @@ def search_cold_timeline_flashbacks(
                         LIMIT 80
                     """
                     rows = conn.execute(sql, [*scope_params, cutoff, max_ts, *like_params]).fetchall()
+                if not rows:
+                    sem_sql = f"""
+                        SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
+                        FROM cold_timeline
+                        WHERE ({scope_sql}) AND ts >= ? AND ts <= ? AND role='user' AND LENGTH(text) >= 8
+                        ORDER BY ts DESC
+                        LIMIT 100
+                    """
+                    rows = conn.execute(sem_sql, [*scope_params, cutoff, max_ts]).fetchall()
             else:
                 sql = f"""
                     SELECT scope, user_id, chat_id, role, sender_name, chat_title, text, norm_text, ts, day_key
@@ -1266,6 +1346,8 @@ def search_cold_timeline_flashbacks(
             if not rows and not probes:
                 return []
 
+            q_concepts = _extract_semantic_concepts(toks) if toks else set()
+            q_trivec = _build_trigram_vec(" ".join(sorted(toks))) if toks else {}
             scored: List[Tuple[float, Dict[str, Any]]] = []
             seen_txt: Set[str] = set()
             for sc, r_uid, r_cid, role, sname, ctitle, txt, ntxt, r_ts, dkey in rows:
@@ -1274,14 +1356,18 @@ def search_cold_timeline_flashbacks(
                     continue
                 row_toks = set(str(ntxt or "").split()) - _TL_STOPWORDS
                 shared = toks & row_toks if toks else set()
-                if probes and not shared:
+                r_concepts = _extract_semantic_concepts(row_toks) if (q_concepts and not shared) else set()
+                shared_concepts = q_concepts & r_concepts
+                tri_sim = _trigram_cosine_similarity(q_trivec, _build_trigram_vec(str(ntxt or txt))) if (q_trivec and not shared and not shared_concepts) else 0.0
+                if probes and not shared and not shared_concepts and tri_sim < 0.24:
                     continue
                 seen_txt.add(low_key)
                 age_days = max(0.0, (ref_now - float(r_ts)) / 86400.0)
                 recency_w = max(0.15, 1.0 - (age_days / 16.0))
                 overlap_w = (len(shared) / float(max(1, len(toks)))) if toks else 0.4
+                concept_w = (len(shared_concepts) / float(max(1, len(q_concepts)))) if shared_concepts else 0.0
                 role_w = 0.15 if role == "user" else 0.0
-                score = overlap_w * 2.0 + recency_w * 0.5 + role_w
+                score = overlap_w * 2.0 + concept_w * 1.4 + tri_sim * 1.1 + recency_w * 0.5 + role_w
                 scored.append((
                     score,
                     {

@@ -496,6 +496,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
             <span class="flower-badge">🌸</span>
             <button type="button" class="voice-call-btn" id="voiceCallBtn" onclick="toggleVoiceCall()">📞 Call</button>
             <button type="button" class="reset-btn" id="resetChatBtn" onclick="resetWebAppChat()">🧹 Reset</button>
+            <button type="button" class="reset-btn" id="ownerAdminBtn" style="display:none" onclick="openOwnerAdmin()">⚙️</button>
           </div>
           <div class="profile-tagline">17yo Student • Hills of Uttarakhand</div>
           <div class="profile-status">● Active & Ready to Chat</div>
@@ -558,6 +559,29 @@ WEBAPP_HTML = """<!DOCTYPE html>
       <a href="https://t.me/Villanns" target="_blank" class="qa-btn">👑 Creator</a>
       <a href="https://t.me/anishikabot?startgroup=true" target="_blank" class="qa-btn">➕ Add Bot</a>
     </div>
+
+    <!-- Owner Admin Modal (Verified via Telegram initData HMAC on backend) -->
+    <div id="ownerAdminModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,0.82);backdrop-filter:blur(8px);z-index:99;align-items:center;justify-content:center;padding:16px;">
+      <div style="width:100%;max-width:360px;background:#0f172a;border:1px solid rgba(236,72,153,0.35);border-radius:18px;padding:16px;color:#f8fafc;box-shadow:0 18px 40px rgba(0,0,0,0.5);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <strong style="font-size:15px;">👑 Owner Control Center</strong>
+          <button type="button" class="reset-btn" onclick="closeOwnerAdmin()">✕</button>
+        </div>
+        <div id="ownerAdminStats" style="font-size:12px;color:#cbd5e1;line-height:1.5;margin-bottom:12px;">Loading live telemetry...</div>
+        <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Reply Source Mode:</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','auto')">🤖 Auto</button>
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','database')">🗄️ DB Only</button>
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','api')">⚡ Strict API</button>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Business Secretary Mode:</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_secretary','anshika')">🌸 Anshika</button>
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_secretary','assistant')">💼 Assistant</button>
+          <button type="button" class="reset-btn" onclick="applyOwnerControl('resume_secretary','')">▶️ Resume</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -610,6 +634,54 @@ WEBAPP_HTML = """<!DOCTYPE html>
         if (topicEl && Array.isArray(prof.topics) && prof.topics.length) {
           topicEl.textContent = '💬 ' + prof.topics.slice(0, 2).join(', ');
         }
+        const adminBtn = document.getElementById('ownerAdminBtn');
+        if (adminBtn && prof.is_owner) adminBtn.style.display = 'inline-block';
+      } catch (_) {}
+    }
+
+    async function refreshOwnerAdmin() {
+      const statsEl = document.getElementById('ownerAdminStats');
+      if (!statsEl) return;
+      try {
+        const res = await fetch('/api/admin/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ init_data: tg?.initData || '' })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.authorized) {
+          statsEl.textContent = 'Access denied (Owner/Sudo required).';
+          return;
+        }
+        statsEl.innerHTML =
+          `• <b>Mode:</b> ${escapeHtml(d.chatbot_mode)}<br>` +
+          `• <b>Secretary:</b> ${escapeHtml(d.secretary_mode)} (${d.business_connections || 0} conn)<br>` +
+          `• <b>DB Priority:</b> ${escapeHtml(d.db_priority)}<br>` +
+          `• <b>RAM:</b> ${d.ram_mb || 0} MB | FTS5: ${d.fts5_enabled ? 'ON' : 'OFF'}`;
+      } catch (_) {
+        statsEl.textContent = 'Could not load owner status.';
+      }
+    }
+
+    function openOwnerAdmin() {
+      const modal = document.getElementById('ownerAdminModal');
+      if (modal) modal.style.display = 'flex';
+      refreshOwnerAdmin();
+    }
+
+    function closeOwnerAdmin() {
+      const modal = document.getElementById('ownerAdminModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function applyOwnerControl(action, value) {
+      try {
+        await fetch('/api/admin/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, value, init_data: tg?.initData || '' })
+        });
+        await refreshOwnerAdmin();
       } catch (_) {}
     }
 

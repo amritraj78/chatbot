@@ -78,6 +78,7 @@ from nexichat.core.chat_flow import (
     handle_teach_command,
     mark_as_read,
     maybe_react_group_silent,
+    record_business_owner_takeover_if_outgoing,
     record_group_fight_signal,
     resolve_business_secretary_prompt,
     run_media_cadence,
@@ -868,6 +869,8 @@ async def auto_business_connection_handler(client: Client, connection):
 
 async def auto_business_chatbot_listener(client: Client, message: Message):
     """Handle incoming Telegram Business DMs for Secretary Mode without echoing owner."""
+    if record_business_owner_takeover_if_outgoing(message):
+        return
     if not await should_process_business_message(client, message):
         return
     await auto_chatbot_listener(client, message)

@@ -235,11 +235,55 @@ def api_chat():
         return resp
 
 
+def _is_verified_admin_uid(verified_uid: Optional[int]) -> bool:
+    """Return True strictly when verified Telegram WebApp user matches OWNER_ID or active SUDOERS."""
+    if not verified_uid or int(verified_uid) <= 0:
+        return False
+    try:
+        import config
+        owner_id = int(getattr(config, "OWNER_ID", 0) or 0)
+        if owner_id and int(verified_uid) == owner_id:
+            return True
+    except Exception:
+        pass
+    try:
+        from nexichat import SUDOERS
+        if int(verified_uid) in SUDOERS:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _run_coro_sync(coro_factory: Any, timeout_s: float = 8.0) -> Any:
+    """Run an async coroutine cleanly on the main loop (or isolated worker loop) from Flask threads."""
+    if _main_event_loop and _main_event_loop.is_running():
+        fut = asyncio.run_coroutine_threadsafe(coro_factory(), _main_event_loop)
+        return fut.result(timeout=timeout_s)
+
+    def _run_fresh():
+        new_loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(new_loop)
+            return new_loop.run_until_complete(coro_factory())
+        finally:
+            new_loop.close()
+
+    try:
+        asyncio.get_running_loop()
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            return ex.submit(_run_fresh).result(timeout=timeout_s)
+    except RuntimeError:
+        return _run_fresh()
+
+
 def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
     """Resolve authenticated Telegram WebApp user's live friendship stage, topics & mood."""
     verified_uid, verified_name = _verify_telegram_webapp_user(init_data, bot_token)
     payload = {
         "authenticated": bool(verified_uid),
+        "is_owner": _is_verified_admin_uid(verified_uid),
         "user_id": verified_uid,
         "name": verified_name or "Friend",
         "stage_key": "new",
@@ -251,18 +295,7 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
     if verified_uid:
         try:
             from nexichat.database.chatbot import get_profile_vibe_data
-            if _main_event_loop and _main_event_loop.is_running():
-                fut = asyncio.run_coroutine_threadsafe(
-                    get_profile_vibe_data(verified_uid),
-                    _main_event_loop,
-                )
-                payload.update(fut.result(timeout=8))
-            else:
-                new_loop = asyncio.new_event_loop()
-                try:
-                    payload.update(new_loop.run_until_complete(get_profile_vibe_data(verified_uid)))
-                finally:
-                    new_loop.close()
+            payload.update(_run_coro_sync(lambda: get_profile_vibe_data(verified_uid)))
         except Exception as e:
             logger.debug(f"WebApp /api/profile fallback notice: {e}")
     return payload
@@ -485,6 +518,95 @@ def api_tts():
     )
 
 
+def _build_webapp_admin_status_payload(init_data: str, bot_token: str) -> Tuple[dict, int]:
+    """Return Owner/Sudo live DB Priority, RAM, FTS5 & Secretary Mode dashboard state (403 otherwise)."""
+    verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
+    if not _is_verified_admin_uid(verified_uid):
+        return {"authenticated": bool(verified_uid), "authorized": False, "error": "Owner/Sudo access required."}, 403
+
+    async def _collect():
+        from nexichat.database.chatbot import (
+            DATABASE_PRIORITY_ORDER,
+            _business_connections,
+            get_chatbot_mode,
+            get_secretary_mode,
+        )
+        from nexichat.database.cold_store import is_fts5_enabled
+        c_mode = await get_chatbot_mode()
+        s_cfg = await get_secretary_mode(int(verified_uid))
+        metrics = get_system_health_report()
+        return {
+            "authenticated": True,
+            "authorized": True,
+            "chatbot_mode": c_mode,
+            "secretary_mode": s_cfg.get("mode", "anshika"),
+            "secretary_custom": s_cfg.get("custom_prompt", ""),
+            "db_priority": " -> ".join(DATABASE_PRIORITY_ORDER),
+            "fts5_enabled": is_fts5_enabled(),
+            "business_connections": len(_business_connections),
+            "ram_mb": metrics.get("ram_mb", 0),
+        }
+
+    return _run_coro_sync(_collect), 200
+
+
+def _build_webapp_admin_control_payload(data: dict, bot_token: str) -> Tuple[dict, int]:
+    """Execute Owner/Sudo mode or Secretary Mode switch from Mini App Dashboard."""
+    init_data = str((data or {}).get("init_data") or "")
+    verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
+    if not _is_verified_admin_uid(verified_uid):
+        return {"authenticated": bool(verified_uid), "authorized": False, "error": "Owner/Sudo access required."}, 403
+
+    action = str((data or {}).get("action") or "").strip().lower()
+    value = str((data or {}).get("value") or "").strip()
+    custom_text = str((data or {}).get("custom_prompt") or "").strip()
+
+    async def _apply():
+        from nexichat.database.chatbot import set_chatbot_mode, set_secretary_mode
+        if action == "set_mode" and value.lower() in ("auto", "database", "api"):
+            await set_chatbot_mode(value.lower())
+            return {"ok": True, "chatbot_mode": value.lower()}
+        if action == "set_secretary" and value.lower() in ("anshika", "assistant", "custom"):
+            rec = await set_secretary_mode(int(verified_uid), value.lower(), custom_text)
+            return {"ok": True, "secretary_mode": rec.get("mode")}
+        if action == "resume_secretary":
+            from nexichat.core.chat_flow import clear_business_owner_takeovers
+            cnt = clear_business_owner_takeovers()
+            return {"ok": True, "resumed": cnt}
+        return {"ok": False, "error": "unsupported_action"}
+
+    res = _run_coro_sync(_apply)
+    return {"authorized": True, **res}, (200 if res.get("ok") else 400)
+
+
+@app.route("/api/admin/status", methods=["POST", "OPTIONS"])
+def api_admin_status():
+    """HMAC-authenticated Owner/Sudo live status endpoint for Mini App dashboard."""
+    if request.method == "OPTIONS":
+        return _cors_preflight_response()
+    import config
+    data = request.get_json(silent=True) or {}
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    payload, code = _build_webapp_admin_status_payload(str(data.get("init_data") or ""), bot_token)
+    resp = jsonify(payload)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp, code
+
+
+@app.route("/api/admin/control", methods=["POST", "OPTIONS"])
+def api_admin_control():
+    """HMAC-authenticated Owner/Sudo control endpoint for Mini App dashboard."""
+    if request.method == "OPTIONS":
+        return _cors_preflight_response()
+    import config
+    data = request.get_json(silent=True) or {}
+    bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+    payload, code = _build_webapp_admin_control_payload(data, bot_token)
+    resp = jsonify(payload)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp, code
+
+
 @app.route("/health")
 @app.route("/ping")
 def health():
@@ -554,7 +676,7 @@ def start_flask_server(port: int = 8000):
 
     def _run():
         try:
-            app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+            app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False, threaded=True)
         except Exception as e:
             logger.error(f"Flask Web Health Server failed on port {port}: {e}")
 
