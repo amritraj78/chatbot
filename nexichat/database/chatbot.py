@@ -33,7 +33,7 @@ import random
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any, List, Union, Tuple
+from typing import Optional, Dict, Any, List, Set, Union, Tuple
 from nexichat import db
 from nexichat.core.tg_compat import track_task, safe_send_message
 from nexichat.database.cold_store import (
