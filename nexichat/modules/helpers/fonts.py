@@ -31,13 +31,12 @@ SMALL_CAPS_MAP = {
 
 
 def to_small_caps(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
     """
     Converts plain text to aesthetic Small Capitals font.
     Preserves markdown symbols, links, emojis, and code formatting.
     """
-    if not text:
-        return text
-
     # Split lines and transform text while preserving markdown tags and commands
     result_chars = []
     i = 0

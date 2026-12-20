@@ -38,7 +38,9 @@ from nexichat.core.chat_flow import (
 from nexichat.database.chatbot import is_chatbot_enabled, set_user_afk, get_user_afk, remove_user_afk
 
 # Throttle per (chat_id, target_user_id) so we don't cross-mute AFK alerts across groups
-_afk_notified: Dict[Any, float] = {}
+from nexichat.core.cache_utils import BoundedDict as _BoundedDict
+from nexichat.core.self_heal import register_bounded_cache as _reg_cache
+_afk_notified: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=1000))
 
 
 def format_duration(seconds: float) -> str:

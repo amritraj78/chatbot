@@ -72,12 +72,6 @@ _DEFERRED_ANSWER_QUERIES = {
 
 @Client.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
-    if not query.message:
-        try:
-            await query.answer("Message expired or unavailable.", show_alert=True)
-        except Exception:
-            pass
-        return
     data = query.data
 
     if data not in HANDLED_QUERIES:
@@ -88,6 +82,13 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 raise
             except Exception:
                 pass
+        return
+
+    if not query.message:
+        try:
+            await query.answer("Message expired or unavailable.", show_alert=True)
+        except Exception:
+            pass
         return
 
     if data not in _DEFERRED_ANSWER_QUERIES:
@@ -104,7 +105,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
         except Exception:
             pass
     elif data in ["BACK", "SBACK"]:
-        first_name = escape_md(query.from_user.first_name if query.from_user else "Friend")
+        first_name = escape_md(query.from_user.first_name) if (query.from_user and query.from_user.first_name) else "Friend"
         back_text = (
             f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
             f"ᴠ2.0\n\n"
@@ -138,12 +139,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await _safe_edit(query, text=AI_CHATBOT_READ, reply_markup=InlineKeyboardMarkup(CHATBOT_BACK))
     elif data in ["cb_enable_chatbot", "cb_disable_chatbot"]:
         chat_id = query.message.chat.id
-        user_id = query.from_user.id if query.from_user else 0
         me = await safe_get_me(client)
         bot_id = getattr(me, "id", None)
-        is_privileged = await is_owner(bot_id, user_id)
 
-        if is_group_chat(query.message.chat) and not is_privileged:
+        if is_group_chat(query.message.chat):
             if not await is_callback_admin_cached(
                 client, query, sudoers=SUDOERS, owner_id=OWNER_ID, owner_check=is_owner, ttl_s=120.0
             ):
@@ -163,7 +162,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             button_cls=InlineKeyboardButton,
             markup_cls=InlineKeyboardMarkup,
         )
-        await safe_edit_text(query.message, text, reply_markup=btn)
+        await _safe_edit(query, text, reply_markup=btn)
 
     elif data in ["cb_mode_auto", "cb_mode_database", "cb_mode_api"]:
         user_id = query.from_user.id if query.from_user else 0
@@ -201,7 +200,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await query.answer("🔄 Live re-testing all AI APIs...", show_alert=False)
         dashboard_text = await format_api_usage_dashboard(live_check=True)
         btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
-        await safe_edit_text(query.message, dashboard_text, reply_markup=btn)
+        await _safe_edit(query, dashboard_text, reply_markup=btn)
 
     elif data == "soon":
         await query.answer("🚀 This feature is coming soon in the next update! Stay tuned! 🌸", show_alert=True)

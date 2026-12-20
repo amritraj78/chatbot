@@ -15,7 +15,7 @@ Is file ka kya kaam hai?
 """
 
 import time
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, MessageEntityType
 from pyrogram.types import Message
@@ -38,7 +38,9 @@ from nexichat.core.chat_flow import (
 from nexichat.database.chatbot import is_chatbot_enabled, set_user_afk, get_user_afk, remove_user_afk
 from nexichat.mplugin.helpers import is_owner
 
-_afk_notified: Dict[Tuple[int, int, int], float] = {}
+from nexichat.core.cache_utils import BoundedDict as _BoundedDict
+from nexichat.core.self_heal import register_bounded_cache as _reg_cache
+_afk_notified: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=1000))
 
 
 def format_duration(seconds: float) -> str:

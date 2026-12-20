@@ -126,10 +126,72 @@ def _iter_rotated_keys(provider: str, keys: List[str]):
     return [((start + offset) % len(keys), keys[(start + offset) % len(keys)]) for offset in range(len(keys))]
 
 
+_ORIG_EXEC_POST = None
+_ORIG_SESSION_POST = _ai_session.post
+_ASYNC_HTTP_CLIENTS = None
+_ASYNC_HTTP_SEMS = None
+
+
+def _get_async_http_client_and_sem():
+    """Return a loop-scoped pooled httpx.AsyncClient and asyncio.Semaphore(8) (zero event-loop blocking)."""
+    global _ASYNC_HTTP_CLIENTS, _ASYNC_HTTP_SEMS
+    import weakref as _wr
+    import httpx as _httpx
+
+    if _ASYNC_HTTP_CLIENTS is None:
+        _ASYNC_HTTP_CLIENTS = _wr.WeakKeyDictionary()
+    if _ASYNC_HTTP_SEMS is None:
+        _ASYNC_HTTP_SEMS = _wr.WeakKeyDictionary()
+
+    loop = asyncio.get_running_loop()
+    client = _ASYNC_HTTP_CLIENTS.get(loop)
+    if client is None or getattr(client, "is_closed", False):
+        client = _httpx.AsyncClient(
+            limits=_httpx.Limits(max_connections=30, max_keepalive_connections=20),
+            follow_redirects=True,
+        )
+        _ASYNC_HTTP_CLIENTS[loop] = client
+    sem = _ASYNC_HTTP_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(8)
+        _ASYNC_HTTP_SEMS[loop] = sem
+    return client, sem
+
+
+async def close_async_http_clients() -> None:
+    """Gracefully close all pooled httpx.AsyncClient instances on shutdown."""
+    if not _ASYNC_HTTP_CLIENTS:
+        return
+    for cli in list(_ASYNC_HTTP_CLIENTS.values()):
+        try:
+            if not getattr(cli, "is_closed", False):
+                await cli.aclose()
+        except Exception:
+            pass
+    _ASYNC_HTTP_CLIENTS.clear()
+
+
 def _exec_post_guarded(url: str, json_payload: dict, headers: dict, timeout: float):
     """Bound concurrent outbound API requests to protect keys from RPM burst bans."""
     with _api_burst_sem:
         return _ai_session.post(url, json=json_payload, headers=headers, timeout=timeout)
+
+
+_ORIG_EXEC_POST = _exec_post_guarded
+
+
+async def _async_post_guarded(url: str, json_payload: dict, headers: dict, timeout: float):
+    """Native non-blocking async httpx POST with per-loop connection pooling & safe requests fallback."""
+    if _exec_post_guarded is not _ORIG_EXEC_POST or _ai_session.post is not _ORIG_SESSION_POST:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _exec_post_guarded, url, json_payload, headers, timeout)
+    try:
+        client, sem = _get_async_http_client_and_sem()
+        async with sem:
+            return await client.post(url, json=json_payload, headers=headers, timeout=timeout)
+    except ImportError:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _exec_post_guarded, url, json_payload, headers, timeout)
 
 
 def is_key_cooling_down(key: str) -> bool:
@@ -214,11 +276,11 @@ def _record_rate_limit_headers(key: str, model: str, resp: Any) -> None:
     _key_model_quota[(key, model)] = snap
 
     if req_rem is not None and req_rem <= 0:
-        # Daily RPD exhausted (~100) vs short RPM window
-        cool_s = 1800.0 if (req_lim is not None and req_lim >= 50) else 65.0
+        # Only apply 30-min RPD cooldown when limit is clearly daily (>=500); RPM windows (30-100/min) recover in ~62s
+        cool_s = 1800.0 if (req_lim is not None and req_lim >= 500) else 62.0
         set_key_model_cooldown(key, model, cool_s)
     elif tok_rem is not None and tok_rem < 1100:
-        set_key_model_cooldown(key, model, 25.0)
+        set_key_model_cooldown(key, model, 18.0)
 
 
 def get_key_model_health_summary() -> Dict[str, Any]:
@@ -309,7 +371,14 @@ def _key_fingerprint(key: str) -> str:
 def _collect_configured_api_keys() -> List[str]:
     """Gather unique configured provider keys for fingerprint re-hydration on startup."""
     seen: List[str] = []
-    for attr in ("GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_API_KEY"):
+    for attr in (
+        "GROQ_API_KEYS", "GROQ_API_KEY",
+        "GEMINI_API_KEYS", "GEMINI_API_KEY",
+        "NVIDIA_API_KEYS", "NVIDIA_API_KEY",
+        "CEREBRAS_API_KEYS", "CEREBRAS_API_KEY",
+        "MISTRAL_API_KEYS", "MISTRAL_API_KEY",
+        "OPENROUTER_API_KEYS", "OPENROUTER_API_KEY",
+    ):
         raw = getattr(config, attr, None)
         items = raw if isinstance(raw, (list, tuple, set)) else [raw]
         for item in items:
@@ -760,7 +829,7 @@ def get_daily_life_state(now_ist: Optional[datetime] = None) -> Dict[str, str]:
     return {"meal": meal, "weather": weather, "activity": activity}
 
 
-def get_current_indian_context() -> str:
+def get_current_indian_context(*, include_location_details: bool = True) -> str:
     """
     Computes real-time Indian Standard Time (IST) date, time, day of week,
     consistent Daily Life Simulator state, circadian mood energy, and festivals.
@@ -790,12 +859,18 @@ def get_current_indian_context() -> str:
             f"If asked 'aaj kya hai', answer casually like 'arey aaj {now_ist.strftime('%A')} hai bas normal day' without exclamation marks."
         )
 
+    loc_line = (
+        f"Activity right now: {life['activity']}; Food/drink today: {life['meal']}; Chamoli weather: {life['weather']}.\n"
+        f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Hindu girl from Chamoli, Uttarakhand (ONLY mention Chamoli, Uttarakhand, or Class 12 if someone specifically asks where you live or study). "
+        if include_location_details
+        else f"Activity right now: {life['activity']}; Food/drink today: {life['meal']}.\n"
+        f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Indian Hindu girl (keep exact hometown/city, school, and class private until genuine friendship is built). "
+    )
     return (
         f"CURRENT REAL-WORLD DATE & TIME: {date_str}.\n"
         f"{energy_note}\n"
         f"TODAY'S CONSISTENT LIFE STATE (stay 100% consistent across all chats if asked what you're doing/ate/weather): "
-        f"Activity right now: {life['activity']}; Food/drink today: {life['meal']}; Chamoli weather: {life['weather']}.\n"
-        f"RELIGIOUS & CULTURAL IDENTITY: You are Anshika, a 17-year-old Hindu girl from Chamoli, Uttarakhand (ONLY mention Chamoli, Uttarakhand, or Class 12 if someone specifically asks where you live or study). "
+        f"{loc_line}"
         f"If asked 'tum Hindu ho ya Muslim', reply casually like 'main hindu hu ap batao'.\n"
         f"{fest_note}"
     )
@@ -807,7 +882,8 @@ def get_base_system_prompt(
     rel_stage: str = "new",
 ) -> str:
     """Build complete character prompt with real-time Indian date, circadian energy, trust boundaries & memory context."""
-    prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{get_current_indian_context()}"
+    include_loc = rel_stage in ("friendly", "close_bestie")
+    prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{get_current_indian_context(include_location_details=include_loc)}"
     if lang == "english":
         prompt += "\nVIBE MIRROR: The user is texting in relaxed casual English — reply naturally in short casual lowercase English to match them."
     elif lang == "hindi":
@@ -852,9 +928,9 @@ ANSHIKA_CHARACTER_PROMPT = (
 # Comprehensive abusive words filter (Hindi, Hinglish, English) - avoids common non-abusive words like 'sale'/'bc'
 ABUSE_WORDS = {
     "bsdk", "bhosdike", "bhosadike", "madarchod", "madarchodh", "behenchod",
-    "bhenchod", "chutiya", "chutiye", "chut", "lodu", "lauda",
+    "bhenchod", "chutiya", "chutiyaa", "chutiye", "chutiyapa", "chut", "lodu", "lauda",
     "loda", "gand", "gaand", "gandu", "gaandu", "randi", "rndi", "harami",
-    "kamina", "kamine", "kutti", "kutta", "saale", "fuck", "fucking",
+    "kamina", "kamine", "kutti", "kutta", "bkl", "bkc", "fuck", "fucking",
     "bitch", "asshole", "bastard", "cunt", "dick", "pussy", "tatte", "jhant"
 }
 
@@ -868,7 +944,7 @@ ABUSE_REFUSALS = [
 
 def is_abusive(text: str) -> bool:
     """Check if the text contains any vulgar or abusive words."""
-    if not text:
+    if not isinstance(text, str) or not text:
         return False
     tokens = re.findall(r"\b\w+\b", text.lower())
     for token in tokens:
@@ -886,7 +962,7 @@ def detect_bot_trap_deflection(
     Deflect classic 'bot verification traps' (repeat-after-me, system prompt injection,
     coding/essay dumps, and copy-paste echo-trolling) like a real teenage girl. Skipped under /ask.
     """
-    if is_question_mode or not text:
+    if is_question_mode or not isinstance(text, str) or not text:
         return None
     low = text.strip().lower()
     if recent_bot_replies:
@@ -1251,15 +1327,15 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     # Relationship / single / shaadi
     (
-        r"\b(single\s+ho|boyfriend|bf\s+hai|relationship|committed|shaadi|marriage)\b",
+        r"\b(single\s+ho|boyfriend|bf\s+hai|committed|tumhari\s+shaadi|apki\s+shaadi|shadi\s+kab)\b",
         [
-            "abhi single hu yaar aisi baatein kam hi karti hu",
+            "abhi aisi baatein kam hi karti hu pehle achi dosti honi chahiye",
             "dosti tak hi theek rehta hai mere liye toh",
         ]
     ),
     # Love you / crush / romantic
     (
-        r"\b(love you|i love u|pyar|love u|dil|mohabbat|crush|propose|girlfriend|gf)\b",
+        r"\b(love\s+you|i\s+love\s+u|pyar\s+karta|pyar\s+hu|love\s+u|mohabbat|crush|propose|meri\s+girlfriend|meri\s+gf)\b",
         [
             "haha itna pyaar achanak se bina jaane pehchane",
             "pehle ache se dosti toh ho jaye aur ek dusre ko jaan toh lein",
@@ -1393,7 +1469,7 @@ OFFLINE_NATURAL_BANK = [
         ]
     ),
     (
-        r"\b(office|job|kaam|work|busy|meeting|salary)\b",
+        r"\b(office|job|kaam\s+(?:zyada|bada)|work\s+load|busy\s+h[ou]+|meeting|salary)\b",
         [
             "kaam zaroori hai par khud ke liye bhi thoda aaram nikal liya karo",
             "aaj kaam zyada lag raha hai na pehle wo nipat lo aram se",
@@ -1401,9 +1477,9 @@ OFFLINE_NATURAL_BANK = [
         ]
     ),
     (
-        r"\b(gussa|naraz|angry|sorry|maaf|galti)\b",
+        r"\b(tum\s+gussa|ap\s+gussa|sorry|maaf\s+kar|galti\s+ho\s+gayi)\b",
         [
-            "arey itna gussa kyu ho rahe ho baat karke suljha lete hain na",
+            "arey gussa kyu honge baat karke suljha lete hain na",
             "koi baat nhi galti sabse hoti hai dil chhota mat karo",
             "chhodo na purani baat ab thoda shant ho jao",
         ]
@@ -1441,7 +1517,7 @@ OFFLINE_NATURAL_BANK = [
         ]
     ),
     (
-        r"\b(batao|aur sunao|kuch naya|naya batao|special)\b",
+        r"^(?:aur\s+batao|kuch\s+naya\s+batao|kuch\s+special\s+batao|batao\s+na)[!.,?\s]*$",
         [
             "sab wahi purana chal raha hai ap batao aaj kya naya kiya",
             "kuch khas nhi bas normal din hai ap apna sunao",
@@ -1493,6 +1569,7 @@ def _generate_smart_offline_reply(
     import time as _time
     norm_text = normalize_hinglish(cleaned_text)
     words = norm_text.split()
+    life = get_daily_life_state()
 
     mem_name = (vivid_mem.get("name") if vivid_mem else None) or user_name or "Friend"
     mem_topics = list(vivid_mem.get("topics") or []) if vivid_mem else []
@@ -1528,7 +1605,7 @@ def _generate_smart_offline_reply(
         )
 
     if not (is_trusted_stage and allow_location_reveal):
-        if re.search(r"\b(kahan\s+rehti|kaha\s+rehti|kahan\s+se\s+ho|kaha\s+se\s+ho|ghar\s+kahan|ghar\s+kaha|where\s+do\s+you\s+live|hometown|city|shehar|address)\b", norm_text):
+        if re.search(r"\b(kahan\s+rehti|kaha\s+rehti|kahan\s+se\s+ho|kaha\s+se\s+ho|kahan\s+ki\s+ho|kaha\s+ki\s+ho|ghar\s+kahan|ghar\s+kaha|where\s+do\s+you\s+live|where\s+(?:are|r)\s+(?:you|u)\s+from|hometown|city|shehar|address)\b", norm_text):
             if rel_stage == "acquaintance":
                 return _pick_unseen_candidate(
                     [
@@ -1661,7 +1738,7 @@ def _generate_smart_offline_reply(
                         break
             if not steer_kw and mem_topics:
                 steer_kw = str(mem_topics[0])
-            if (dry_streak >= 2 or len(words) <= 2) and steer_kw and steer_kw != "general":
+            if dry_streak >= 2 and steer_kw and steer_kw != "general":
                 return _pick_unseen_candidate(
                     [
                         f"itna shant kyu ho aaj || wo {steer_kw} wali baat ka kya update hai",
@@ -1802,7 +1879,6 @@ def _generate_smart_offline_reply(
         )
 
     # 2B. Real-time IST Daily Life sync for location / current activity offline queries
-    life = get_daily_life_state()
     if wants_explicit_voice_reply(cleaned_text):
         return _pick_unseen_candidate([
             "arey abhi ghar pe sab paas hain voice note nhi bhej sakti text pe bolo na",
@@ -1870,7 +1946,7 @@ _INDIC_OFFLINE_TOPICS: Dict[str, Dict[str, List[str]]] = {
             "मन हल्का रखो सब ठीक हो जाएगा बताओ क्या हुआ",
         ],
         "food_hangout": [
-            "चाय और कुछ गरम खाने का मौसम हो रहा है आज",
+            "गरम मोमोज़ या मैगी खाने का मौसम हो रहा है आज",
             "अभी खाना पीना हुआ आपका या कुछ बनाना है",
         ],
         "studies_work": [
@@ -1888,7 +1964,7 @@ _INDIC_OFFLINE_TOPICS: Dict[str, Dict[str, List[str]]] = {
             "నేను ఉన్నాను కదా ఫ్రీగా మాట్లాడండి",
         ],
         "food_hangout": [
-            "టీ తాగారా ఇంకా లేదా భోజనం అయిందా",
+            "భోజనం అయిందా లేదా ఏదైనా స్నాక్స్ తింటున్నారా",
             "మంచి ఫుడ్ తిని కొంచెం రిలాక్స్ అవ్వండి",
         ],
         "studies_work": [
@@ -2156,7 +2232,9 @@ def _get_today_festival_reply() -> str:
 
 
 # In-memory user preferences (synced fallback alongside database/chatbot.py)
-_user_nicknames: Dict[int, str] = {}
+from nexichat.core.cache_utils import BoundedDict as _BoundedDict
+from nexichat.core.self_heal import register_bounded_cache as _reg_cache
+_user_nicknames: Dict[int, str] = _reg_cache(_BoundedDict(max_size=2000))
 
 
 def set_user_nickname(user_id: int, nickname: str) -> None:
@@ -2262,22 +2340,37 @@ def reset_auto_api_circuit() -> None:
     _auto_api_circuit_until = 0.0
 
 
+def _get_dynamic_history_window() -> Tuple[int, int]:
+    """Quality-First (>20% quota -> 44 turns, 320 chars) vs Last-20% Conservation (18 turns, 220 chars)."""
+    try:
+        from nexichat.core.api_shield import get_cached_or_live_quota_policy_sync
+        policy = get_cached_or_live_quota_policy_sync()
+        if policy.get("mode") == "last_20_conservation":
+            return (18, 220)
+    except Exception:
+        pass
+    return (44, 320)
+
+
 def _build_llm_history_messages(
     system_prompt: str,
     prompt: str,
     context_history: Optional[List[Dict[str, str]]] = None,
     *,
-    max_turns: int = 28,
-    max_chars: int = 280,
+    max_turns: Optional[int] = None,
+    max_chars: Optional[int] = None,
 ) -> List[Dict[str, str]]:
-    """Format full recent dialogue window uniformly across OpenAI-compatible AI providers."""
+    """Format deep dialogue window uniformly across OpenAI-compatible AI providers."""
+    dyn_turns, dyn_chars = _get_dynamic_history_window()
+    eff_turns = dyn_turns if max_turns is None else int(max_turns)
+    eff_chars = dyn_chars if max_chars is None else int(max_chars)
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
     if context_history:
-        for turn in context_history[-max_turns:]:
+        for turn in context_history[-eff_turns:]:
             role = "user" if turn.get("role") == "user" else "assistant"
             t = str(turn.get("text") or "").strip()
             if t:
-                messages.append({"role": role, "content": t[:max_chars]})
+                messages.append({"role": role, "content": t[:eff_chars]})
     messages.append({"role": "user", "content": prompt.strip()})
     return messages
 
@@ -2310,7 +2403,7 @@ async def query_pollinations_free_ai(
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
+    messages = _build_llm_history_messages(system_prompt, prompt, context_history)
 
     def _is_banner(raw: str) -> bool:
         low = raw.lstrip().lower()
@@ -2387,7 +2480,7 @@ async def query_pollinations_free_ai(
                 single_line=use_single,
                 apply_emoji_moderation=False,
                 return_none_on_invalid=True,
-                allow_casual_tum=("Close Bestie" in (vivid_context or "")),
+                allow_casual_tum=(rel_stage == "close_bestie" or "Close Bestie" in (vivid_context or "")),
             )
             if cleaned:
                 return cleaned
@@ -2444,8 +2537,8 @@ def clean_modern_girl_reply(
         if re.search(pattern, t):
             return None if return_none_on_invalid else random.choice(GIRL_FALLBACK_REPLIES)
 
-    # Intercept any Priya or AI / Amrit creation claims
-    if re.search(r"(?i)\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", t):
+    # Intercept any Priya or AI / Amrit creation claims (preserve /ask technical answers)
+    if (single_line or max_words < 100) and re.search(r"(?i)\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", t):
         return "mera naam Anshika hai real ladki hu mai"
     if re.search(r"(?i)\b(mera naam priya|main priya|i am priya)\b", t):
         t = re.sub(r"(?i)\b(mera naam priya|main priya|i am priya)\b", "Mera naam Anshika", t)
@@ -2462,6 +2555,20 @@ def clean_modern_girl_reply(
             "ye sab mat bolo ajeeb lagta hai",
         ])
 
+    # Enforce feminine self-grammar in Hinglish (avoid accidental masculine verb slips)
+    for masc_pat, fem_rep in (
+        (r"\bkarunga\b", "karungi"),
+        (r"\bjaunga\b", "jaungi"),
+        (r"\baaunga\b", "aaungi"),
+        (r"\bdunga\b", "dungi"),
+        (r"\blunga\b", "lungi"),
+        (r"\bbaitha\s+h[ou]+\b", "baithi hu"),
+        (r"\brahta\s+h[ou]+\b", "rehti hu"),
+        (r"\bkarta\s+h[ou]+\b", "karti hu"),
+        (r"\bsochta\s+h[ou]+\b", "sochti hu"),
+    ):
+        t = re.sub(masc_pat, fem_rep, t, flags=re.IGNORECASE)
+
     # Enforce 'ap' for new/friendly chats; allow natural warm 'tum' once close_bestie stage is reached
     def _cap_replace(repl: str):
         return lambda m: repl.capitalize() if m.group(0)[0].isupper() else repl
@@ -2475,6 +2582,11 @@ def clean_modern_girl_reply(
         t = re.sub(r"\btumhara\b", _cap_replace("apka"), t, flags=re.IGNORECASE)
         t = re.sub(r"\btumhari\b", _cap_replace("apki"), t, flags=re.IGNORECASE)
         t = re.sub(r"\btumhare\b", _cap_replace("apke"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btu\b", _cap_replace("ap"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btera\b", _cap_replace("apka"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\bteri\b", _cap_replace("apki"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btere\b", _cap_replace("apke"), t, flags=re.IGNORECASE)
+        t = re.sub(r"\btujhe\b", _cap_replace("apko"), t, flags=re.IGNORECASE)
         t = re.sub(r"\btu bata na\b", "ap batao na", t, flags=re.IGNORECASE)
         t = re.sub(r"\btu sunao\b", "ap sunao", t, flags=re.IGNORECASE)
     else:
@@ -2719,11 +2831,11 @@ async def query_groq_api(
     """
     Ultra-Fast Groq AI Engine with automatic multi-key and model failover.
     """
-    keys = getattr(config, "GROQ_API_KEYS", [])
+    keys = [k.strip() for k in (getattr(config, "GROQ_API_KEYS", []) or []) if isinstance(k, str) and k.strip()]
     if not keys:
         single = getattr(config, "GROQ_API_KEY", None)
-        if single:
-            keys = [single]
+        if isinstance(single, str) and single.strip():
+            keys = [single.strip()]
     if not keys:
         return None
 
@@ -2732,9 +2844,7 @@ async def query_groq_api(
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
-    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
-
-    loop = asyncio.get_running_loop()
+    messages = _build_llm_history_messages(system_prompt, prompt, context_history)
 
     for idx, api_key in _iter_rotated_keys("groq", keys):
         if is_key_cooling_down(api_key):
@@ -2759,16 +2869,14 @@ async def query_groq_api(
             elif "qwen" in model:
                 payload["reasoning_effort"] = "none"
 
-            def _fetch(m_payload=dict(payload), m_headers=headers):
-                return _exec_post_guarded(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    m_payload,
-                    m_headers,
-                    6.0,
-                )
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _async_post_guarded(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    dict(payload),
+                    headers,
+                    6.0,
+                )
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
                     record_model_latency("groq", model, time.monotonic() - t0)
@@ -2797,6 +2905,8 @@ async def query_groq_api(
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
                     applied_cd, is_daily = _parse_rate_limit_cooldown(resp, default_s=40.0)
+                    if is_daily:
+                        record_key_rate_limit(api_key, base_seconds=applied_cd)
                     set_key_model_cooldown(api_key, model, applied_cd)
                     kind_lbl = "daily quota" if is_daily else "TPM/RPM limit"
                     logger.warning(f"Groq key #{idx + 1} [{model}] hit 429 ({kind_lbl}), cooling slot {int(applied_cd)}s and switching model...")
@@ -2844,11 +2954,11 @@ async def query_gemini_api(
     """
     Google Gemini API with round-robin multi-key rotation, cooldown protection, and verified live models.
     """
-    keys = getattr(config, "GEMINI_API_KEYS", [])
+    keys = [k.strip() for k in (getattr(config, "GEMINI_API_KEYS", []) or []) if isinstance(k, str) and k.strip()]
     if not keys:
         single = getattr(config, "GEMINI_API_KEY", None)
-        if single:
-            keys = [single]
+        if isinstance(single, str) and single.strip():
+            keys = [single.strip()]
     if not keys:
         return None
 
@@ -2857,17 +2967,18 @@ async def query_gemini_api(
     if is_question_mode:
         system_instruction_text += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
+    dyn_turns, dyn_chars = _get_dynamic_history_window()
     contents = []
     if context_history:
         last_role = None
-        for turn in context_history[-28:]:
+        for turn in context_history[-dyn_turns:]:
             role = "user" if turn.get("role") == "user" else "model"
             t = str(turn.get("text") or "").strip()
             if t:
                 if role == last_role and contents:
-                    contents[-1]["parts"][0]["text"] += f"\n{t[:280]}"
+                    contents[-1]["parts"][0]["text"] += f"\n{t[:dyn_chars]}"
                 else:
-                    contents.append({"role": role, "parts": [{"text": t[:280]}]})
+                    contents.append({"role": role, "parts": [{"text": t[:dyn_chars]}]})
                     last_role = role
 
     while contents and contents[0]["role"] != "user":
@@ -2884,7 +2995,6 @@ async def query_gemini_api(
         "topP": 0.9,
     }
 
-    loop = asyncio.get_running_loop()
     for idx, api_key in _iter_rotated_keys("gemini", keys):
         if is_key_cooling_down(api_key):
             continue
@@ -2905,12 +3015,9 @@ async def query_gemini_api(
                 "generationConfig": gen_cfg,
             }
 
-            def _fetch(m_url=url, m_payload=payload, m_headers=req_headers):
-                return _exec_post_guarded(m_url, m_payload, m_headers, 6.0)
-
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _async_post_guarded(url, payload, req_headers, 6.0)
                 if resp.status_code == 400:
                     err_low = str(getattr(resp, "text", "") or "").lower()
                     if any(tok in err_low for tok in ("api_key", "api key", "expired", "permission", "invalid_argument" if not use_think_zero else "api_key_invalid")):
@@ -2920,10 +3027,7 @@ async def query_gemini_api(
                             break
                     if "thinkingConfig" in gen_cfg:
                         no_think_payload = dict(payload, generationConfig=dict(base_gen_cfg))
-                        resp = await loop.run_in_executor(
-                            None,
-                            lambda m_url=url, mp=no_think_payload, mh=req_headers: _exec_post_guarded(m_url, mp, mh, 6.0),
-                        )
+                        resp = await _async_post_guarded(url, no_think_payload, req_headers, 6.0)
 
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
@@ -2955,7 +3059,9 @@ async def query_gemini_api(
                 elif resp.status_code == 429:
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
-                    applied_cd, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                    applied_cd, is_daily_gem = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                    if is_daily_gem:
+                        record_key_rate_limit(api_key, base_seconds=applied_cd)
                     set_key_model_cooldown(api_key, model, applied_cd)
                     logger.warning(f"Gemini key #{idx + 1} [{model}] hit 429, cooling slot {int(applied_cd)}s and switching model...")
                     if all(is_key_model_cooling_down(api_key, m) for m, _ in gemini_models):
@@ -3017,8 +3123,7 @@ async def _query_openai_compat_provider(
     system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
-    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
-    loop = asyncio.get_running_loop()
+    messages = _build_llm_history_messages(system_prompt, prompt, context_history)
 
     for _, api_key in _iter_rotated_keys(provider_name, keys):
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -3031,11 +3136,9 @@ async def _query_openai_compat_provider(
                 "temperature": 0.8,
                 "max_tokens": 300 if is_question_mode else (75 if (max_words is not None and int(max_words) <= 16) else 200),
             }
-            def _fetch(m_payload=dict(payload), m_hdrs=headers):
-                return _ai_session.post(endpoint_url, headers=m_hdrs, json=m_payload, timeout=timeout_s)
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _async_post_guarded(endpoint_url, dict(payload), headers, timeout_s)
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
                     record_model_latency(provider_name, model, time.monotonic() - t0)
@@ -3295,6 +3398,19 @@ async def generate_voice_note_reply(
     chat_id: Optional[int] = None,
 ) -> str:
     """Actually listen to a voice note via Groq Whisper and reply in context (zero disk writes)."""
+    is_ub_cli = bool(
+        client and hasattr(client, "me") and client.me
+        and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
+    )
+    mem_v = None
+    if user_id:
+        try:
+            mem_v = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
+            if float((mem_v or {}).get("angry_until", 0.0) or 0.0) > time.time():
+                strikes_now = int((mem_v or {}).get("anger_strikes", 1) or 1)
+                return get_grudge_anger_reply(strikes_now)
+        except Exception:
+            mem_v = None
     try:
         if await get_chatbot_mode() != "database":
             audio_bytes = await _download_media_bytes_in_memory(client, message, max_bytes=3_500_000)
@@ -3302,6 +3418,8 @@ async def generate_voice_note_reply(
                 transcript = await transcribe_voice_via_groq(audio_bytes)
                 if transcript:
                     if is_abusive(transcript):
+                        if user_id:
+                            await record_user_anger_strike(user_id, bot_id=bot_id, reason="abusive_voice", severity=2, user_name=user_name)
                         return get_abuse_refusal()
                     return await generate_conversational_response(
                         transcript,
@@ -3320,8 +3438,9 @@ async def generate_voice_note_reply(
         try:
             is_grp_v = bool(chat_id and chat_id != user_id)
             if not is_grp_v:
-                await save_dm_message(user_id, "user", "[Voice note sent (could not listen)]", user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
-                await save_dm_message(user_id, "anshika", fallback_v, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                tg_cli_log = None if is_ub_cli else client
+                await save_dm_message(user_id, "user", "[Voice note sent (could not listen)]", user_name=user_name, bot_id=bot_id, client=tg_cli_log, upload_to_channel=(not is_ub_cli))
+                await save_dm_message(user_id, "anshika", fallback_v, user_name=user_name, bot_id=bot_id, client=tg_cli_log, upload_to_channel=(not is_ub_cli))
             else:
                 await save_group_interaction_memory(user_id, "[Voice note sent]", fallback_v, user_name=user_name, chat_id=chat_id, bot_id=bot_id)
         except Exception:
@@ -3340,14 +3459,28 @@ async def generate_photo_vision_reply(
 ) -> str:
     """Look at a sent photo via Gemini Vision (with or without caption) and react naturally."""
     caption = (getattr(message, "caption", None) or "").strip()
+    is_ub_cli = bool(
+        client and hasattr(client, "me") and client.me
+        and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
+    )
+    mem_p = None
+    if user_id:
+        try:
+            mem_p = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
+            if float((mem_p or {}).get("angry_until", 0.0) or 0.0) > time.time():
+                strikes_now = int((mem_p or {}).get("anger_strikes", 1) or 1)
+                return get_grudge_anger_reply(strikes_now)
+        except Exception:
+            mem_p = None
 
     async def _log_photo_turn(user_tag: str, bot_rep: str, include_vivid: bool = False) -> None:
         if not user_id:
             return
         is_grp_photo = bool(chat_id and chat_id != user_id)
         if not is_grp_photo:
-            await save_dm_message(user_id, "user", user_tag, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
-            await save_dm_message(user_id, "anshika", bot_rep, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+            tg_cli_log = None if is_ub_cli else client
+            await save_dm_message(user_id, "user", user_tag, user_name=user_name, bot_id=bot_id, client=tg_cli_log, upload_to_channel=(not is_ub_cli))
+            await save_dm_message(user_id, "anshika", bot_rep, user_name=user_name, bot_id=bot_id, client=tg_cli_log, upload_to_channel=(not is_ub_cli))
             if include_vivid:
                 await update_vivid_user_memory(user_id, "user", f"photo: {caption or bot_rep[:60]}", user_name=user_name, bot_id=bot_id)
                 await update_vivid_user_memory(user_id, "anshika", bot_rep, bot_id=bot_id)
@@ -3415,49 +3548,7 @@ async def maybe_send_explicit_voice_reply(
     is_private: bool = True,
     force: bool = False,
 ) -> bool:
-    """
-    AI chat outgoing voice notes are disabled (AI_VOICE_REPLY_ENABLED=False); always returns False
-    so chat conversations stay strictly in natural text even on voice requests or incoming voice notes.
-    """
-    if not AI_VOICE_REPLY_ENABLED:
-        return False
-    if not client or not message or not reply_text:
-        return False
-    if not force and not wants_explicit_voice_reply(user_text):
-        return False
-    if not (hasattr(client, "send_voice") or hasattr(message, "reply_voice")):
-        return False
-
-    from nexichat.modules.helpers.media_gen import generate_voice_file
-    from pyrogram.enums import ChatAction
-
-    spoken_clean = reply_text.replace("||", ", ").strip()[:200]
-    voice_path = None
-    try:
-        voice_path = await asyncio.to_thread(generate_voice_file, spoken_clean)
-        if not voice_path or not os.path.exists(voice_path):
-            return False
-        chat_id = getattr(getattr(message, "chat", None), "id", None)
-        if chat_id and hasattr(client, "send_chat_action"):
-            try:
-                await client.send_chat_action(chat_id, ChatAction.RECORD_AUDIO)
-                await asyncio.sleep(0.02 if float(os.getenv("TESTING_FAST", "0") or 0) else 0.8)
-            except Exception:
-                pass
-        if is_private and chat_id and hasattr(client, "send_voice"):
-            await client.send_voice(chat_id, voice_path)
-            return True
-        if hasattr(message, "reply_voice"):
-            await message.reply_voice(voice_path)
-            return True
-    except Exception as e:
-        logger.debug(f"Explicit voice note delivery notice: {e}")
-    finally:
-        if voice_path and os.path.exists(voice_path):
-            try:
-                os.remove(voice_path)
-            except Exception:
-                pass
+    """Strictly text-only mode: outgoing AI voice notes are permanently disabled."""
     return False
 
 
@@ -3523,7 +3614,7 @@ async def maybe_ai_distill_user_memory(
                 except Exception:
                     pass
                 txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
-                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
+                if txt and re.sub(r"[^\w]", "", txt.strip().lower()) != "none" and len(txt.split()) >= 3:
                     clean_note = " ".join(txt.split())[:115]
                     await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
                     return clean_note
@@ -3532,11 +3623,13 @@ async def maybe_ai_distill_user_memory(
                 cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
                 set_key_model_cooldown(g_key, "openai/gpt-oss-20b", cd_s)
         except Exception:
-            break
+            continue
 
-    gem_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+    gem_keys = [k.strip() for k in (getattr(config, "GEMINI_API_KEYS", []) or []) if isinstance(k, str) and k.strip()]
+    if not gem_keys and isinstance(getattr(config, "GEMINI_API_KEY", None), str) and getattr(config, "GEMINI_API_KEY", "").strip():
+        gem_keys = [getattr(config, "GEMINI_API_KEY").strip()]
     for _, ak in _iter_rotated_keys("gemini", gem_keys):
-        if is_key_cooling_down(ak):
+        if is_key_cooling_down(ak) or is_key_model_cooling_down(ak, "gemini-3.1-flash-lite"):
             continue
         try:
             resp = await loop.run_in_executor(
@@ -3555,13 +3648,16 @@ async def maybe_ai_distill_user_memory(
                     pass
                 parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
                 txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
+                if txt and re.sub(r"[^\w]", "", txt.strip().lower()) != "none" and len(txt.split()) >= 3:
                     clean_note = " ".join(txt.split())[:115]
                     await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
                     return clean_note
                 return None
+            if resp.status_code == 429:
+                cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                set_key_model_cooldown(ak, "gemini-3.1-flash-lite", cd_s)
         except Exception:
-            break
+            continue
     return None
 
 
@@ -4095,6 +4191,10 @@ async def generate_conversational_response(
     user_context: List[Dict[str, Any]] = []
     banned_openers: Set[str] = set()
     is_group_turn = bool(chat_id and (not user_id or chat_id != user_id))
+    is_userbot = bool(
+        client and hasattr(client, "me") and client.me
+        and isinstance(getattr(client.me, "is_bot", None), bool) and not client.me.is_bot
+    )
     energy_hint, reply_word_cap = compute_turn_energy_hint(user_text, is_question_mode=is_question_mode)
     allow_multiline = should_allow_multiline(user_text, is_question_mode=is_question_mode)
     turn_emotion = _detect_turn_emotion(user_text)
@@ -4107,7 +4207,7 @@ async def generate_conversational_response(
         max_words: Optional[int] = None,
     ) -> str:
         eff_cap = max_words if max_words is not None else reply_word_cap
-        use_single = (not allow_multiline) and ("||" in reply_str or len(reply_str.split()) <= 28)
+        use_single = (not allow_multiline)
         reply_str = clean_modern_girl_reply(
             reply_str,
             max_words=eff_cap,
@@ -4124,13 +4224,14 @@ async def generate_conversational_response(
             )
         if user_id and not is_group_turn:
             try:
+                tg_save_cli = None if is_userbot else client
                 await save_dm_message(
                     user_id, "user", user_text, user_name=user_name, bot_id=bot_id,
-                    client=client, upload_to_channel=True,
+                    client=tg_save_cli, upload_to_channel=(not is_userbot),
                 )
                 await save_dm_message(
                     user_id, "anshika", reply_str, user_name=user_name, bot_id=bot_id,
-                    client=client, upload_to_channel=True,
+                    client=tg_save_cli, upload_to_channel=(not is_userbot),
                 )
                 if update_vivid:
                     if not is_question_mode and _is_cacheable_chat(cleaned, reply_str, user_name=user_name):
@@ -4153,8 +4254,13 @@ async def generate_conversational_response(
                         and await get_chatbot_mode() != "database"
                         and has_abundant_api_capacity()
                     ):
+                        distill_turns = [
+                            *(user_context or updated_mem.get("dialogue", [])),
+                            {"role": "user", "text": user_text},
+                            {"role": "anshika", "text": reply_str},
+                        ]
                         track_task(
-                            maybe_ai_distill_user_memory(user_id, user_context or updated_mem.get("dialogue", []), user_name=user_name, bot_id=bot_id),
+                            maybe_ai_distill_user_memory(user_id, distill_turns[-24:], user_name=user_name, bot_id=bot_id),
                             name=f"ai_distill_{user_id}",
                         )
                 append_user_context(user_id, "user", user_text, bot_id=bot_id)
@@ -4183,8 +4289,11 @@ async def generate_conversational_response(
                 pass
         return reply_str
 
-    # Multi-turn Context Reset Check
+    # Multi-turn Context Reset Check (blocked while angry/grudge is still active!)
     if user_id and re.search(r"\b(bhool jao|forget everything|reset chat|clear context|clear history|purani baatein bhool jao)\b", cleaned):
+        pre_mem = await get_vivid_user_memory(user_id, bot_id=bot_id, client=client)
+        if pre_mem and float(pre_mem.get("angry_until", 0.0) or 0.0) > time.time():
+            return await _finalize(get_grudge_anger_reply(int(pre_mem.get("anger_strikes", 1) or 1)), apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 36))
         clear_user_context(user_id, bot_id=bot_id)
         await clear_dm_history(user_id, bot_id=bot_id)
         await clear_vivid_user_memory(user_id, bot_id=bot_id)
@@ -4308,7 +4417,35 @@ async def generate_conversational_response(
             f"{vivid_context}\n[Voice Note Disabled Rule: NEVER promise or send an audio/voice note; "
             f"casually say in short Hinglish text that you can't send voice notes right now and prefer texting.]"
         ).strip()
-    user_context = await get_dm_history(user_id, limit=32, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
+    if is_group_turn:
+        from nexichat.database.chatbot import get_recent_group_turns
+        user_context = get_recent_group_turns(chat_id, bot_id=bot_id or 0, limit=12)
+    else:
+        user_context = await get_dm_history(user_id, limit=60, bot_id=bot_id, client=client) if user_id else []
+    try:
+        from nexichat.core.persona_analyzer import analyze_chat_turn
+        _hist_u = [str(t.get("text") or "") for t in (user_context or []) if t.get("role") == "user"]
+        _hist_b = [str(t.get("text") or "") for t in (user_context or []) if t.get("role") != "user"]
+        _pre_ana = analyze_chat_turn(
+            user_id or chat_id or 0,
+            user_text,
+            history_user_texts=_hist_u,
+            recent_bot_replies=_hist_b,
+            is_rude=bool(is_abusive(user_text)),
+        )
+        _ana_bits = [
+            f"intent={_pre_ana.get('intent', 'casual')}",
+            f"mood={_pre_ana.get('mood', 'normal')}",
+            f"mirror={_pre_ana.get('pronoun', 'ap')}",
+            f"len={_pre_ana.get('target_length', 'short')}",
+        ]
+        if int(_pre_ana.get("naraz_level") or 0) > 0:
+            _ana_bits.append(f"naraz_level={_pre_ana['naraz_level']}")
+        if _pre_ana.get("open_question"):
+            _ana_bits.append(f"open_q='{str(_pre_ana['open_question'])[:80]}'")
+        vivid_context = f"{vivid_context}\n[Deep Pre-Reply Analysis: {', '.join(_ana_bits)}]".strip()
+    except Exception:
+        pass
     if not is_question_mode and count_consecutive_dry_turns(user_context) >= 2:
         vivid_context = (
             f"{vivid_context}\n[Dry Chat Steering: User gave short dry replies twice — naturally pivot by bringing back "
@@ -4409,23 +4546,25 @@ async def generate_conversational_response(
             )
             from nexichat.database.chatbot import get_due_event_followup_hint
             has_due_evt = bool(vivid_mem and get_due_event_followup_hint(vivid_mem, mark_asked=False))
-            if not secretary_prompt and not recent_sad_active and not has_returning_topic and not has_due_evt and (not has_active_chat or not vivid_mem or (time.time() - float((vivid_mem or {}).get("last_seen", 0.0) or 0.0)) > 1800.0):
+            has_grp_bridge = bool(vivid_mem and isinstance(vivid_mem.get("last_group_chat"), dict) and vivid_mem["last_group_chat"].get("ts"))
+            mood_arc_sad = bool(vivid_mem and len(vivid_mem.get("mood_arc") or []) >= 2 and "sad" in str((vivid_mem.get("mood_arc") or [])[-2]).lower())
+            if not secretary_prompt and not recent_sad_active and not has_returning_topic and not has_due_evt and not has_grp_bridge and not mood_arc_sad and (not has_active_chat or not vivid_mem or (time.time() - float((vivid_mem or {}).get("last_seen", 0.0) or 0.0)) > 1800.0):
                 return await _finalize(random.choice([
                     "hii bolo kya haal hai",
                     "heyy sab badhiya na",
                     "hello bolo kaise ho",
                     "hii kya chal raha",
                 ]))
-        # Zero-Burn API Shield: serve verified high-priority DB replies on routine greetings & confirmed phrases cleanly
-        _is_ctx_sensitive = bool(re.search(r"\b(kyu|kyun|kaise|kahan|kaha|kab|kaun|kya\s+bol|ai\s+ho|bot\s+ho|owner|what|why|who|iska|uska|address|ghar|school|class|insta|number|pehc?h?ana|yaad|group)\b", cleaned))
+        # Zero-Burn API Shield: serve verified high-priority DB replies ONLY when safe for trust stage, language, and non-emotional routine chatter
+        _is_ctx_sensitive = bool(re.search(r"\b(kyu|kyun|kaise|kahan|kaha|kab|kaun|kya\s+bol|ai\s+ho|bot\s+ho|owner|what|why|who|iska|uska|address|ghar|school|class|insta|number|pehc?h?ana|yaad|group|sad|udaas|depressed|breakup|bukhar|fever|tabiyat|bimar|sar\s+dard|exam|birthday)\b", cleaned))
         _is_routine_ping = bool(re.match(
-            r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|chai\s+pe(?:e|li|ya)|"
+            r"^(?:kaise\s+ho(?:\s+ap)?|kya\s+haal(?:\s+hai)?|khana\s+kha(?:ya|liya)|"
             r"kkrh|kya\s+kar\s+rah[ei]\s+ho|kya\s+kar\s+rhi(?:\s+ho)?|so\s+rah[ei]\s+ho|jag\s+rah[ei]\s+ho|"
             r"aur\s+batao|sab\s+theek(?:\s+hai)?|bore\s+ho\s+rah[aei]|neend\s+aa\s+rah[ei]|"
             r"good\s+(?:morning|afternoon|evening|night)|subh\s+ratri|gn|gm|ga|ge|bye+|byee+|tata)$",
             cleaned,
         ))
-        if mode == "auto" and not quoted_context and (_is_routine_ping or (len(cleaned.split()) <= 5 and not _is_ctx_sensitive)):
+        if mode == "auto" and not secretary_prompt and lang == "hinglish" and not quoted_context and (_is_routine_ping or (len(cleaned.split()) <= 5 and not _is_ctx_sensitive)):
             try:
                 fast_db = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
                 min_score = 0 if _is_routine_ping else 2
@@ -4436,6 +4575,7 @@ async def generate_conversational_response(
                     and fast_db.get("content")
                     and not is_abusive(fast_db["content"])
                     and not is_toxic_or_canned_reply(fast_db["content"])
+                    and _is_reply_safe_for_offline_stage(fast_db["content"], cleaned, rel_stage)
                 ):
                     mark_db_reply_used(user_id, bot_id, fast_db.get("word") or cleaned, fast_db["content"])
                     return await _finalize(fast_db["content"])
@@ -4467,8 +4607,11 @@ async def generate_conversational_response(
         """Shared DB + Telegram Channel 14-day timeline recall pipeline for Database mode and Auto fallback."""
         await track_db_fallback_call()
 
-        # Stranger/acquaintance personal-boundary questions are answered carefully before raw learned snippets
-        if not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned):
+        # Personal/emotion/health/recognition cues must check smart empathy/memory BEFORE raw generic DB replies
+        if (
+            (not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned))
+            or re.search(r"\b(bukhar|fever|tabiyat|bimar|sar\s+dard|dil\s+toot|breakup|pehc?h?ana|mere\s+bare\s+me)\b", cleaned)
+        ):
             smart_early = _generate_smart_offline_reply(
                 cleaned, user_name, user_context, recent_bot_replies,
                 vivid_mem=vivid_mem, allow_location_reveal=is_trusted_user,
@@ -4537,6 +4680,7 @@ async def generate_conversational_response(
         return None
 
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + 14-Day Telegram Cloud immediately!
+    tried_smart_offline = False
     if mode == "database":
         sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
         if sec_offline:
@@ -4546,6 +4690,7 @@ async def generate_conversational_response(
             is_recall_hit = ("bole the" in db_hit or "bola tha" in db_hit or "baat hui thi" in db_hit or "yaad hai mujhe" in db_hit)
             return await _finalize(db_hit, max_words=max(reply_word_cap, 36) if is_recall_hit else None)
 
+        tried_smart_offline = True
         smart_offline = _generate_smart_offline_reply(
             cleaned, user_name, user_context, recent_bot_replies,
             vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
@@ -4576,10 +4721,16 @@ async def generate_conversational_response(
             quoted_context=quoted_context,
         )
         if live_ans:
-            return await _finalize(live_ans)
+            try:
+                from nexichat.core.persona_analyzer import check_reply_quality
+                _qchk = check_reply_quality(live_ans, recent_bot_replies=recent_bot_replies)
+                if _qchk.get("ok") or _qchk.get("reason") == "repetitive_reply" or is_question_mode or is_strict_api:
+                    return await _finalize(live_ans)
+            except Exception:
+                return await _finalize(live_ans)
 
-        if mode == "auto" and rate_limit_tracker["hit"]:
-            set_auto_api_circuit_open(45.0)
+        if mode == "auto":
+            set_auto_api_circuit_open(45.0 if rate_limit_tracker["hit"] else 25.0)
 
     # =========================================================================
     # STRICT API ONLY GUARD: NEVER fall back to offline DB / scripted templates!
@@ -4620,19 +4771,20 @@ async def generate_conversational_response(
             pass
 
     # 8. Ensure 14-day timeline analysis is loaded for offline composer, then run Offline Natural Hinglish Brain
-    sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
-    if sec_offline:
-        return await _finalize(sec_offline, max_words=max(reply_word_cap, 24))
-    if _req_tl_holder[0] is None and (user_id or chat_id):
-        await _get_req_timeline(hydrate=False)
-    smart_offline = _generate_smart_offline_reply(
-        cleaned, user_name, user_context, recent_bot_replies,
-        vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
-        allow_location_reveal=is_trusted_user,
-    )
-    if smart_offline:
-        _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events"))) else None
-        return await _finalize(smart_offline, max_words=_ret_cap)
+    if not tried_smart_offline:
+        sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
+        if sec_offline:
+            return await _finalize(sec_offline, max_words=max(reply_word_cap, 24))
+        if _req_tl_holder[0] is None and (user_id or chat_id):
+            await _get_req_timeline(hydrate=False)
+        smart_offline = _generate_smart_offline_reply(
+            cleaned, user_name, user_context, recent_bot_replies,
+            vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
+            allow_location_reveal=is_trusted_user,
+        )
+        if smart_offline:
+            _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events"))) else None
+            return await _finalize(smart_offline, max_words=_ret_cap)
 
     # 9. Rich Human Girl Sentiment & Emotion Engine (non-repeating)
     sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai|haar\s+gaya|thak\s+gaya)\b", cleaned)

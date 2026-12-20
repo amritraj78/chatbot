@@ -182,7 +182,8 @@ class TestInstagramBot(unittest.TestCase):
             }
         }
         # First call is seeding, subsequent calls are the loop
-        mock_client.get_inbox_threads.side_effect = [empty_inbox, new_dm_inbox, new_dm_inbox, new_dm_inbox]
+        _ig_calls = iter([empty_inbox, new_dm_inbox])
+        mock_client.get_inbox_threads.side_effect = lambda *a, **kw: next(_ig_calls, new_dm_inbox)
         mock_client.send_direct_text = MagicMock(return_value={"status": "ok"})
         userbot.client = mock_client
 

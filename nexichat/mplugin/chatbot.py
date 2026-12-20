@@ -124,7 +124,9 @@ _blocklist = {}
 
 _NICK_STOPWORDS = {
     "baby", "babu", "shona", "yaar", "yrr", "later", "soon", "back",
-    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now"
+    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now",
+    "kya", "not", "batao", "bhool", "kaun", "what", "nhi", "nahi", "koi", "pagal",
+    "kaise", "naam", "hai", "hu", "hoon", "ho",
 }
 
 
@@ -587,10 +589,22 @@ async def setname_command(client: Client, message: Message):
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Only personal users can set a nickname.**")
 
+    clean_nick = " ".join(str(new_name).split()).strip()
+    if (
+        len(clean_nick) < 2
+        or len(clean_nick) > 25
+        or is_abusive(clean_nick)
+        or re.search(r"(https?://|t\.me/|telegram\.me|www\.|@)", clean_nick, re.IGNORECASE)
+    ):
+        return await safe_reply_text(
+            message,
+            "❌ **Please enter a clean, short nickname (2-25 characters, without links or inappropriate words).**",
+        )
+
     me = await safe_get_me(client)
     bot_id = getattr(me, "id", None)
-    await save_user_nickname(message.from_user.id, new_name, bot_id=bot_id)
-    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
+    await save_user_nickname(message.from_user.id, clean_nick, bot_id=bot_id)
+    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(clean_nick)}** bulaungi! ✨")
 
 
 @Client.on_message(filters.command(["forget", "newchat", "clearmem"]))
@@ -660,10 +674,10 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if message.from_user.id == bot_id:
         return
 
-    # 4. Ignore cloned bots or userbots running on this system
+    # 4. Ignore cloned bots running on this system (never block human USER_CLONES owners)
     try:
-        from nexichat.modules.clone import CLONES, USER_CLONES
-        if message.from_user.id in CLONES or message.from_user.id in USER_CLONES:
+        from nexichat.modules.clone import CLONES
+        if message.from_user.id in CLONES:
             return
     except Exception:
         pass
@@ -690,29 +704,22 @@ async def auto_chatbot_listener(client: Client, message: Message):
     chat_id = message.chat.id
     is_userbot = is_userbot_me(bot_me)
     current_time = datetime.now()
-
-    # Do NOT leak private contacts/chats from personal userbot ID clones into central Telegram DB
-    log_client = None if is_userbot else client
-    if message.chat.type == ChatType.PRIVATE:
-        await add_served_cuser(bot_id, user_id, client=log_client, user=message.from_user)
-    else:
-        await add_served_cchat(bot_id, chat_id, client=log_client, chat=message.chat)
+    is_private = message.chat.type == ChatType.PRIVATE
+    bc_id = get_business_connection_id(message)
 
     if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
         return
 
     bot_username = (getattr(bot_me, "username", None) or "").lower()
-    is_private = message.chat.type == ChatType.PRIVATE
     is_reply_to_bot = bool(
         message.reply_to_message
         and message.reply_to_message.from_user
         and message.reply_to_message.from_user.id == bot_id
     )
-    is_mentioned = bool(bot_username and (f"@{bot_username}" in raw_text.lower()))
+    is_mentioned = bool(bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE))
 
-    # Userbot ID Clones: In groups, ONLY reply when directly replied to or @mentioned!
-    if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
-        return
+    # Do NOT leak private contacts/chats from personal userbot ID clones or Business DMs into central DB/gcast
+    log_client = None if is_userbot else client
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:
@@ -740,6 +747,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 name="clone_passive_obs",
             )
         record_group_fight_signal(bot_id, chat_id, raw_text, is_abusive_fn=is_abusive)
+        # Userbot ID Clones: In groups, ONLY reply when directly replied to or @mentioned!
+        if is_userbot and not is_reply_to_bot and not is_mentioned:
+            return
         if replied_u and not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
                 return
@@ -783,7 +793,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             _message_counts.pop(flood_key, None)
             warn_text = "arey thoda aaram se bhejo na ek sath itne msg 😅"
             if is_private:
-                await safe_send_message(client, chat_id, warn_text, silent_errors=True)
+                await safe_send_message(client, chat_id, warn_text, business_connection_id=bc_id, silent_errors=True)
             else:
                 await safe_reply_text(
                     message,
@@ -791,6 +801,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     quote=True,
                 )
             return
+
+    if is_private:
+        if not bc_id:
+            await add_served_cuser(bot_id, user_id, client=log_client, user=message.from_user)
+    else:
+        await add_served_cchat(bot_id, chat_id, client=log_client, chat=message.chat)
 
     saved_name = await get_user_nickname(user_id, bot_id=bot_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
@@ -832,9 +848,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
             if 2 <= len(extracted) <= 20 and extracted.lower() not in _NICK_STOPWORDS and not is_abusive(extracted):
                 await save_user_nickname(user_id, extracted, bot_id=bot_id)
                 cur_name = extracted.title()
-
-        if is_abusive(merged_text):
-            return get_abuse_refusal()
 
         try:
             quoted_ctx = extract_ephemeral_message_context(latest_msg)

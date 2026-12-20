@@ -33,7 +33,7 @@ import hashlib
 import inspect
 import logging
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Any, Dict, Tuple, Set
 from pyrogram import Client
 from pyrogram.errors import FloodWait
@@ -192,6 +192,8 @@ async def send_to_telegram_db(
     Safely sends a database entry to Telegram central database channel or group.
     Returns (chat_target, message_id) so callers can store lightweight Telegram archive pointers.
     """
+    if is_telegram_channel_cooling_down():
+        return None
     from nexichat import nexichat as main_app
 
     targets = get_db_chats()
@@ -326,7 +328,7 @@ async def _edit_or_send_db_message(
     from nexichat import nexichat as main_app
 
     peer = normalize_peer(chat_target)
-    if not peer or not text:
+    if not peer or not text or is_telegram_channel_cooling_down():
         return None
 
     clients: List[Client] = []
@@ -427,7 +429,7 @@ def format_master_index_block(index_data: Dict[str, Any]) -> str:
 
     return (
         f"✦ **#DATABASE #MASTER_INDEX** ✦\n"
-        f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+        f"📅 `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}`\n"
         f"```json\n{payload_str}\n```"
     )
 
@@ -574,6 +576,19 @@ async def load_master_index_from_telegram(
     return found_data
 
 
+_MASTER_INDEX_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _get_master_index_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _MASTER_INDEX_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MASTER_INDEX_LOCKS[key] = lock
+    return lock
+
+
 async def upsert_master_index(
     client: Optional[Client] = None,
     *,
@@ -589,6 +604,30 @@ async def upsert_master_index(
     Create or edit-in-place the single Pinned #MASTER_INDEX catalog message in Telegram DB
     so bots can locate snapshots, topic shards, 10 user buckets, 10 14-day timeline buckets, sticker/group vaults, and user transcripts directly.
     """
+    async with _get_master_index_lock():
+        return await _upsert_master_index_unlocked(
+            client=client,
+            snapshot_ref=snapshot_ref,
+            shard_refs=shard_refs,
+            bucket_refs=bucket_refs,
+            timeline_bucket_refs=timeline_bucket_refs,
+            sticker_vault_ref=sticker_vault_ref,
+            group_vault_ref=group_vault_ref,
+            user_ref=user_ref,
+        )
+
+
+async def _upsert_master_index_unlocked(
+    client: Optional[Client] = None,
+    *,
+    snapshot_ref: Optional[Dict[str, Any]] = None,
+    shard_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    timeline_bucket_refs: Optional[Dict[str, Dict[str, Any]]] = None,
+    sticker_vault_ref: Optional[Dict[str, Any]] = None,
+    group_vault_ref: Optional[Dict[str, Any]] = None,
+    user_ref: Optional[Tuple[int, Any, int]] = None,
+) -> Optional[Tuple[Any, int]]:
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
     if not _MASTER_INDEX_CACHE:
         try:
@@ -793,7 +832,7 @@ async def save_topic_shards_to_telegram(
             page_suffix = "" if p_idx == 0 else f" (PAGE {p_idx + 1})"
             shard_text = (
                 f"✦ **#DATABASE #TOPIC_SHARD #{topic.upper()}{page_suffix}** ✦\n"
-                f"📅 `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+                f"📅 `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}`\n"
                 f"```json\n{p_json}\n```"
             )
             cur_edit_mid = existing_pages[p_idx] if p_idx < len(existing_pages) else 0
@@ -949,8 +988,14 @@ def _put_bucket_entry(
             merged_rec = dict(b_map[ek])
             is_full_profile_sync = "i" in rec_copy
             if is_full_profile_sync:
-                for state_k in ("ang", "aks", "agr", "psd"):
-                    merged_rec.pop(state_k, None)
+                now_b = time.time()
+                for state_k in ("ang", "psd"):
+                    if float(merged_rec.get(state_k) or 0.0) <= now_b:
+                        merged_rec.pop(state_k, None)
+                        if state_k == "ang":
+                            merged_rec.pop("agr", None)
+                            if "aks" not in rec_copy:
+                                merged_rec.pop("aks", None)
             for fk, fv in rec_copy.items():
                 if fv or fk == "_b":
                     merged_rec[fk] = fv
@@ -1130,7 +1175,7 @@ async def save_user_buckets_to_telegram(
         if len(body_json) <= 3200:
             bucket_text = (
                 f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
-                f"👥 `users={len(merged_users)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`\n"
+                f"👥 `users={len(merged_users)}` • `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}`\n"
                 f"```json\n{body_json}\n```"
             )
             ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
@@ -1382,7 +1427,7 @@ async def hydrate_cold_store_from_telegram_shards(client: Optional[Client] = Non
 
     all_replies: List[Dict[str, Any]] = []
     all_qa: Dict[str, str] = {}
-    for _topic, shard_ref in shards.items():
+    for shard_ref in shards.values():
         if not isinstance(shard_ref, dict) or not shard_ref.get("msg_id"):
             continue
         peer = shard_ref.get("peer") or _MASTER_INDEX_LOC[0]
@@ -1731,9 +1776,11 @@ async def restore_from_telegram_master_index(client: Optional[Client] = None) ->
 
 
 _DIRTY_TL_BUCKETS: Set[int] = set()
-_LAST_TL_BUCKET_STATE: Dict[str, Tuple[int, str]] = {}
-_TL_RECALL_COOLDOWN: Dict[int, float] = {}
-_TL_RECALL_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+from nexichat.core.cache_utils import BoundedDict as _BoundedDict, LoopLockRegistry as _LoopLockRegistry
+from nexichat.core.self_heal import register_bounded_cache as _reg_cache
+_LAST_TL_BUCKET_STATE: Dict[str, Tuple[int, str]] = _reg_cache(_BoundedDict(max_size=2000))
+_TL_RECALL_COOLDOWN: Dict[int, float] = _reg_cache(_BoundedDict(max_size=2000))
+_TL_RECALL_LOCKS = _LoopLockRegistry(max_per_loop=2000)
 
 
 def mark_timeline_bucket_dirty(bucket_id: int) -> None:
@@ -1742,13 +1789,7 @@ def mark_timeline_bucket_dirty(bucket_id: int) -> None:
 
 
 def _get_tl_recall_lock(bucket_id: int) -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    key = (abs(int(bucket_id)) % 10, id(loop))
-    lock = _TL_RECALL_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _TL_RECALL_LOCKS[key] = lock
-    return lock
+    return _TL_RECALL_LOCKS.get_lock(abs(int(bucket_id)) % 10)
 
 
 async def save_timeline_buckets_to_telegram(
@@ -1788,6 +1829,7 @@ async def save_timeline_buckets_to_telegram(
     existing_tl = dict(_MASTER_INDEX_CACHE.get("tl") or {})
     changed_refs: Dict[str, Dict[str, Any]] = {}
     uploaded_mids: Dict[str, int] = {}
+    pending_clean: List[Tuple[int, str, int, str]] = []
 
     for b_int in target_buckets:
         b_key = str(b_int)
@@ -1817,7 +1859,7 @@ async def save_timeline_buckets_to_telegram(
         gz_bytes = gzip.compress(payload_json.encode("utf-8"))
         caption = (
             f"✦ **#DATABASE #TIMELINE_BUCKET_{b_key}** ✦\n"
-            f"🕒 `14d_turns={len(rows)}` • `{datetime.now().strftime('%Y-%m-%d %H:%M')}`"
+            f"🕒 `14d_turns={len(rows)}` • `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}`"
         )
         sent_ref = None
         hit_floodwait = False
@@ -1845,8 +1887,7 @@ async def save_timeline_buckets_to_telegram(
             break
 
         if sent_ref and sent_ref[1] > 0:
-            _DIRTY_TL_BUCKETS.discard(b_int)
-            _LAST_TL_BUCKET_STATE[b_key] = (sent_ref[1], digest)
+            pending_clean.append((b_int, b_key, sent_ref[1], digest))
             changed_refs[b_key] = {
                 "peer": str(sent_ref[0]),
                 "msg_id": sent_ref[1],
@@ -1857,7 +1898,11 @@ async def save_timeline_buckets_to_telegram(
 
     if changed_refs:
         try:
-            await upsert_master_index(client, timeline_bucket_refs=changed_refs)
+            idx_ref = await upsert_master_index(client, timeline_bucket_refs=changed_refs)
+            if idx_ref is not None:
+                for b_int, b_key, s_mid, digest in pending_clean:
+                    _DIRTY_TL_BUCKETS.discard(b_int)
+                    _LAST_TL_BUCKET_STATE[b_key] = (s_mid, digest)
         except Exception:
             pass
     return uploaded_mids
@@ -1937,10 +1982,9 @@ async def restore_timeline_bucket_from_telegram(
             _HYDRATED_TL_BUCKETS.add(b_int)
         except Exception:
             pass
-        gen_ts = float(parsed.get("gen_ts") or 0.0)
         active_forgets = {
             k: v for k, v in forget_map.items()
-            if v > 0.0 and (gen_ts <= 0.0 or v >= gen_ts)
+            if v > 0.0
         }
         return import_14d_timeline_bucket_rows(rows, forget_ts_map=active_forgets or None)
 
@@ -1979,19 +2023,19 @@ async def upload_memory_snapshot_to_telegram(
     Upload a gzip-compressed JSON knowledge/memory snapshot directly to Telegram DB channel
     so Koyeb RAM can be freed safely without losing learned chats or Q&A, and register in #MASTER_INDEX.
     """
-    if not snapshot_payload:
+    if not snapshot_payload or is_telegram_channel_cooling_down():
         return None
 
     from nexichat import nexichat as main_app
 
     raw_bytes = gzip.compress(json.dumps(snapshot_payload, ensure_ascii=False).encode("utf-8"))
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     caption = redact_secrets(
         f"✦ **#DATABASE #MEMORY_SNAPSHOT** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🏷️ **Label:** {label}\n"
         f"📦 **Items:** `replies={len(snapshot_payload.get('replies', []))}, qa={len(snapshot_payload.get('qa', {}))}, profiles={len(snapshot_payload.get('profiles', []))}`\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -2055,7 +2099,7 @@ async def log_user_to_telegram(client: Optional[Client], user: User):
         f"👤 **Name:** {user.first_name or 'User'}\n"
         f"🆔 **ID:** `{user.id}`\n"
         f"🔗 **Username:** @{user.username or 'No Username'}\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2073,7 +2117,7 @@ async def log_chat_to_telegram(client: Optional[Client], chat: Chat):
         f"👥 **Title:** {chat.title or 'Unknown Chat'}\n"
         f"🆔 **ID:** `{chat.id}`\n"
         f"🔗 **Type:** {chat.type}\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2101,7 +2145,7 @@ async def log_qa_to_telegram(client: Optional[Client], question: str, answer: st
         f"❓ **Question:** {q_safe}\n"
         f"💡 **Answer:** {a_safe}\n"
         f"🧠 **Learned By:** AI Collective Memory\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2121,7 +2165,7 @@ async def log_reply_to_telegram(client: Optional[Client], word: str, reply_type:
         f"💬 **Trigger:** {w_safe}\n"
         f"🔁 **Type:** {reply_type}\n"
         f"📝 **Content:** {c_safe}\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2176,7 +2220,7 @@ def _format_dm_transcript_block(
     header += (
         f"💬 **Transcript:**\n"
         f"{transcript_body}\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     return header
@@ -2369,15 +2413,29 @@ def queue_dm_chat_upload(
         return
 
     key = (bot_id, int(user_id))
-    if len(_DM_UPLOAD_BUFFERS) > 300 and key not in _DM_UPLOAD_BUFFERS:
-        try:
-            oldest = next(iter(_DM_UPLOAD_BUFFERS))
-            try:
-                track_task(flush_dm_chat_upload(oldest), name=f"dm_overflow_{oldest[1]}")
-            except RuntimeError:
-                _DM_UPLOAD_BUFFERS.pop(oldest, None)
-        except Exception:
-            pass
+    while len(_DM_UPLOAD_BUFFERS) > 300 and key not in _DM_UPLOAD_BUFFERS:
+        oldest = next(iter(_DM_UPLOAD_BUFFERS))
+        old_timer = _DM_UPLOAD_TIMERS.pop(oldest, None)
+        if old_timer and not old_timer.done():
+            old_timer.cancel()
+        if is_telegram_channel_cooling_down():
+            _DM_UPLOAD_BUFFERS.pop(oldest, None)
+        else:
+            old_buf = _DM_UPLOAD_BUFFERS.pop(oldest, None)
+            if old_buf and old_buf.get("turns"):
+                try:
+                    track_task(
+                        log_dm_chat_to_telegram(
+                            old_buf.get("client"),
+                            oldest[1],
+                            old_buf.get("user_name") or "Friend",
+                            list(old_buf.get("turns") or []),
+                            bot_id=oldest[0],
+                        ),
+                        name=f"dm_overflow_{oldest[1]}",
+                    )
+                except Exception:
+                    pass
 
     buf = _DM_UPLOAD_BUFFERS.setdefault(
         key,
@@ -2430,7 +2488,7 @@ async def log_sticker_to_telegram(
         f"🔑 **Bot ID:** `{scope_tag}`\n"
         f"🎭 **Mood:** `{clean_mood}`\n"
         f"🎨 **Sticker ID:** `{sticker_file_id}`\n"
-        f"📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"📅 **Date:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text, sticker_file_id=sticker_file_id)
@@ -2501,7 +2559,7 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
     raw_date = (fields.get("date") or "").strip("` ")
     if raw_date:
         try:
-            parsed_ts = datetime.strptime(raw_date[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+            parsed_ts = datetime.strptime(raw_date[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
         except Exception:
             pass
     transcript_raw = fields.get("transcript") or ""
@@ -2693,13 +2751,16 @@ def _known_index_meta_mids() -> set:
         val = int((idx.get(k) or {}).get("msg_id") or 0)
         if val > 0:
             mids.add(val)
-    for group_key in ("shards", "buckets"):
+    for group_key in ("shards", "buckets", "tl"):
         for ref in (idx.get(group_key) or {}).values():
             if isinstance(ref, dict):
                 for fld in ("msg_id", "next_msg_id"):
                     val = int(ref.get(fld) or 0)
                     if val > 0:
                         mids.add(val)
+                for p in (ref.get("pages") or []):
+                    if isinstance(p, int) and p > 0:
+                        mids.add(p)
     return mids
 
 

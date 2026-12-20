@@ -519,18 +519,51 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
     tg_index_line = ""
+    live_detail_block = ""
     try:
         from nexichat.database.telegram_db import get_master_index_summary
-        from nexichat.database.cold_store import count_cold_entries
+        from nexichat.database.cold_store import (
+            count_cold_entries,
+            count_cold_timeline,
+            get_cold_db_path,
+            is_fts5_enabled,
+        )
         idx_info = get_master_index_summary()
         cold_r, cold_q = count_cold_entries()
+        tl_dm, tl_grp, tl_dig = count_cold_timeline()
+        db_path = get_cold_db_path()
+        db_mb = round(os.path.getsize(db_path) / (1024 * 1024), 2) if (db_path != ":memory:" and os.path.exists(db_path)) else 0.0
+        wal_path = f"{db_path}-wal"
+        wal_mb = round(os.path.getsize(wal_path) / (1024 * 1024), 2) if (db_path != ":memory:" and os.path.exists(wal_path)) else 0.0
+        fts_badge = "ON" if is_fts5_enabled() else "OFF"
         if idx_info.get("index_msg_id") or idx_info.get("shards_count") or idx_info.get("buckets_count") or idx_info.get("users_count"):
             tg_index_line = (
                 f"\n• **ᴛᴇʟᴇɢʀᴀᴍ ᴍᴀsᴛᴇʀ ɪɴᴅᴇx:** `#{idx_info.get('index_msg_id', 0)} | "
                 f"{idx_info.get('shards_count', 0)} shards | {idx_info.get('buckets_count', 0)} buckets | {idx_info.get('users_count', 0)} hot users`"
             )
-        if cold_r or cold_q:
-            tg_index_line += f"\n• **ᴅɪsᴋ ᴄᴏʟᴅ sǫʟɪᴛᴇ:** `{cold_r} replies | {cold_q} Q&A` (0 ᴍʙ ʀᴀᴍ)"
+        tg_index_line += (
+            f"\n• **sǫʟɪᴛᴇ ᴄᴏʟᴅ sᴛᴏʀᴇ:** `{cold_r} replies | {cold_q} Q&A | FTS5: {fts_badge}` (`{db_mb} MB` + `{wal_mb} MB WAL`)"
+            f"\n• **14-ᴅᴀʏ ᴛɪᴍᴇʟɪɴᴇ:** `{tl_dm} DM | {tl_grp} Group | {tl_dig} Digests`"
+        )
+    except Exception:
+        pass
+
+    try:
+        from nexichat.database.chatbot import _dm_history_cache, _replies_cache, _user_vivid_memory
+        from nexichat.core.self_heal import get_self_heal_status
+        sh_stat = get_self_heal_status()
+        clones_n = 0
+        try:
+            from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+            clones_n = len(CLONE_CLIENTS) + len(USER_CLONES)
+        except Exception:
+            pass
+        live_detail_block = (
+            f"\n\n🩺 **4. ʟɪᴠᴇ ᴄᴀᴄʜᴇs & sᴇʟғ-ʜᴇᴀʟ ᴛᴇʟᴇᴍᴇᴛʀʏ**\n"
+            f"• **ʀᴀᴍ ᴄᴀᴄʜᴇs:** `{len(_replies_cache)} replies | {len(_dm_history_cache)} DM | {len(_user_vivid_memory)} vivid`\n"
+            f"• **ᴀᴄᴛɪᴠᴇ ᴄʟᴏɴᴇs:** `{clones_n}` | **ʙᴏᴜɴᴅᴇᴅ ᴄᴀᴄʜᴇs:** `{sh_stat['registered_caches']}`\n"
+            f"• **sᴇʟғ-ʜᴇᴀʟ sᴛᴀᴛs:** `{sh_stat['ram_heals']} RAM heals | {sh_stat['entries_trimmed']} trimmed | {sh_stat['circuits_recovered']} API healed | {sh_stat['clones_reconnected']} clones`"
+        )
     except Exception:
         pass
 
@@ -556,7 +589,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 • **ᴄᴀᴄʜᴇ ғɪʟᴇs:** `{cache_files} files` ({cache_mb} MB)
 • **ᴀᴄᴛɪᴠᴇ ᴛʜʀᴇᴀᴅs:** `{thread_count} threads`
 • **ʜᴇᴀʟᴛʜ sᴛᴀᴛᴜs:** {status_text}
-• **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}
+• **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}{live_detail_block}
 
 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 💖"""
 

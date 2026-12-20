@@ -1,3 +1,4 @@
+import time
 import asyncio
 import datetime
 import os
@@ -485,7 +486,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         token = "123456:TEST_BOT_TOKEN_SECRET"
         user_json = json.dumps({"id": 54321, "first_name": "Aarav"})
-        pairs = {"auth_date": "1700000000", "user": user_json}
+        pairs = {"auth_date": str(int(time.time())), "user": user_json}
         data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
         secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
         sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -817,6 +818,8 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._replies_cache.clear()
             cb._qa_cache.clear()
@@ -857,6 +860,8 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(hit["source"], "manual")
 
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -963,6 +968,8 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             cb.tg_archive_db._data.clear()
@@ -1033,6 +1040,8 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertIn("coding", ret_hi.lower())
 
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -1107,6 +1116,8 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._DM_UPLOAD_TIMERS.clear()
             cb._SHARD_FETCH_COOLDOWN.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             cb.tg_archive_db._data.clear()
@@ -1252,6 +1263,8 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._MASTER_INDEX_LOC = (None, 0)
             tg_db._USER_DM_EDIT_STATE.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -1440,6 +1453,8 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._MASTER_INDEX_LOC = (None, 0)
             tg_db._USER_DM_EDIT_STATE.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -2231,6 +2246,8 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_strike_counts.clear()
             ai._dead_models.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Bot-Trap & Prompt-Injection Shield (without touching /ask mode)
@@ -2304,6 +2321,8 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertIn("Gemini Keys Live:", db_card)
 
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
@@ -2333,6 +2352,8 @@ class TestBugfixRegressions(unittest.TestCase):
             chat_flow._group_fight_events.clear()
             chat_flow._group_heated_until.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Non-flirty greeting emojis + Private DM deferral + Userbot non-random group guard
@@ -2463,6 +2484,8 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertNotIn("Anshika", captured_afk["text"])
 
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._model_perf.clear()
             ai._dead_models.clear()
@@ -2491,6 +2514,8 @@ class TestBugfixRegressions(unittest.TestCase):
             chat_flow._group_fight_events.clear()
             chat_flow._group_heated_until.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Edited DM in-flight update + Forwarded post context + Video Note reply
@@ -2540,6 +2565,8 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(ai, "transcribe_voice_via_groq", AsyncMock(return_value="bsdk pagal hai kya")):
                 abuse_out = await ai.generate_voice_note_reply(MagicMock(), voice_msg, "Rahul", user_id=uid)
                 self.assertIn(abuse_out, ai.ABUSE_REFUSALS)
+            self.assertGreater(float(cb._user_vivid_memory[cb._scoped_key(uid, None)].get("angry_until", 0.0)), time.time())
+            await cb.clear_vivid_user_memory(uid)
 
             with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
                  patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"OggS1234")), \
@@ -2597,6 +2624,8 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertIn("TG Snapshot:", panel_txt)
 
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._model_perf.clear()
             chat_flow.chat_turn_coordinator._batches.clear()
@@ -2708,7 +2737,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     venue=None,
                     contact=MagicMock() if field == "contact" else None,
                 )
-                with patch.object(chat_flow, "deliver_video_or_gif_turn", AsyncMock(return_value="ok")) as mock_dv:
+                with patch.dict(chat_flow.TIMING_CONFIG, {"typing_min": 0.01}), patch.object(chat_flow, "deliver_video_or_gif_turn", AsyncMock(return_value="ok")) as mock_dv:
                     self.assertTrue(await chat_flow.handle_misc_media_turn(MagicMock(), m_misc, "", bot_id=0))
                     mock_dv.assert_awaited()
 
@@ -2733,7 +2762,7 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(anon_prof["stage_key"], "new")
 
             cb._user_vivid_memory[cb._scoped_key(uid, None)] = dict(bestie_mem, bot_id=None)
-            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid, "first_name": "Kabir"})}
+            pairs = {"auth_date": str(int(time.time())), "user": json.dumps({"id": uid, "first_name": "Kabir"})}
             data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
             secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
             sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -2830,7 +2859,8 @@ class TestBugfixRegressions(unittest.TestCase):
                     }]
                 }
             }
-            ig_cli.get_inbox_threads.side_effect = [empty_in, burst_in, reel_in, reel_in]
+            _ig_t11_calls = iter([empty_in, burst_in, reel_in])
+            ig_cli.get_inbox_threads.side_effect = lambda *a, **kw: next(_ig_t11_calls, reel_in)
             ig_cli.send_direct_text = MagicMock(return_value={"status": "ok"})
             ig_bot.client = ig_cli
             ig_bot.is_running = True
@@ -2980,6 +3010,8 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: lang & rel_stage reach actual LLM system prompt & get forwarded from generate_conversational_response
@@ -3074,6 +3106,8 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -3345,7 +3379,12 @@ class TestBugfixRegressions(unittest.TestCase):
                     chat_id=grp_cid,
                 )
             self.assertEqual(grp_out, "haan mast match tha aaj ka")
-            self.assertEqual(captured_grp["history"], [])
+            grp_hist_text = " ".join(str(t.get("text", "")) for t in captured_grp["history"])
+            self.assertIn("Aman: aaj cricket match dekha kya", grp_hist_text)
+            self.assertNotIn("secret bank pin", grp_hist_text)
+            self.assertNotIn("9988", grp_hist_text)
+            self.assertNotIn("diary", grp_hist_text)
+            self.assertNotIn("private inside joke", grp_hist_text)
             self.assertNotIn("secret bank pin", captured_grp["vivid"])
             self.assertNotIn("private inside joke", captured_grp["vivid"])
             self.assertIn("Group Context Analysis", captured_grp["vivid"])
@@ -3401,7 +3440,7 @@ class TestBugfixRegressions(unittest.TestCase):
             with patch.dict(cf.TIMING_CONFIG, {"debounce_quiet_s": 0.0, "read_delay_min": 0.01, "read_delay_max": 0.01, "post_read_min": 0.01, "post_read_max": 0.01, "typing_min": 0.02}), \
                  patch.object(cf, "mark_as_read", AsyncMock(side_effect=inject_late_on_mark)) as mock_mark, \
                  patch.object(cf, "maybe_react_dm", AsyncMock(return_value=None)), \
-                 patch.object(cf, "send_natural_chat_reply", AsyncMock(return_value=MagicMock(id=200))), \
+                 patch.object(cf, "deliver_chat_reply", AsyncMock(return_value=MagicMock(id=200))), \
                  patch.object(cf, "maybe_send_spontaneous_sticker", AsyncMock(return_value=False)):
                 await coord.process_text_turn(bot_cli, msg1, "hey kaisi ho", capture_factory, bot_id=0)
 
@@ -3952,6 +3991,8 @@ class TestBugfixRegressions(unittest.TestCase):
             cs.set_cold_db_path(":memory:")
             cs.clear_cold_store()
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             tg_db._MASTER_INDEX_CACHE.clear()
@@ -4300,7 +4341,7 @@ class TestBugfixRegressions(unittest.TestCase):
             # 3. WebApp /api/history sync with Telegram DM + auth guard
             token = "999888:WEBAPP_HIST_TOK"
             self.assertFalse(keepalive._build_webapp_history_payload("", token)["authenticated"])
-            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid_e, "first_name": "Rohan"})}
+            pairs = {"auth_date": str(int(time.time())), "user": json.dumps({"id": uid_e, "first_name": "Rohan"})}
             data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
             secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
             sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -4533,7 +4574,7 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(unauth_code, 401)
             self.assertFalse(unauth_res["cleared"])
 
-            pairs = {"auth_date": "1700000000", "user": json.dumps({"id": uid_t, "first_name": "Aarav"})}
+            pairs = {"auth_date": str(int(time.time())), "user": json.dumps({"id": uid_t, "first_name": "Aarav"})}
             data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
             secret = hmac.new(b"WebAppData", tok.encode("utf-8"), hashlib.sha256).digest()
             sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -5573,25 +5614,13 @@ class TestBugfixRegressions(unittest.TestCase):
                     evt_reply = await ai_mod.generate_conversational_response("hi", "Kiran", user_id=89099)
                 self.assertIn("exam", evt_reply.lower())
 
-                # 4. Mini App /api/tts girl voice endpoint & cleanup
-                self.assertIn("/api/tts", wh.WEBAPP_HTML)
-                fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3")
-                os.close(fd)
-                with open(tmp_mp3, "wb") as f:
-                    f.write(b"ID3_FAKE_MP3_BYTES")
+                # 4. Strict text-only mode: Mini App /api/tts disabled (HTTP 410)
+                self.assertFalse(ka.WEBAPP_TTS_ENABLED)
                 fake_req = MagicMock(headers={}, remote_addr="127.0.0.9")
-                with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=tmp_mp3):
-                    aud, err, code = ka._build_webapp_tts_payload("hii kya haal", "", "tok", req_obj=fake_req)
-                self.assertEqual(code, 200)
-                self.assertIsNone(err)
-                self.assertEqual(aud, b"ID3_FAKE_MP3_BYTES")
-                self.assertFalse(os.path.exists(tmp_mp3))
-
-                with patch("nexichat.modules.helpers.media_gen.generate_voice_file", return_value=None):
-                    aud2, err2, code2 = ka._build_webapp_tts_payload("hii", "", "tok", req_obj=fake_req)
-                self.assertEqual(code2, 503)
-                self.assertIsNone(aud2)
-                self.assertEqual(err2["error"], "tts_unavailable")
+                aud, err, code = ka._build_webapp_tts_payload("hii kya haal", "", "tok", req_obj=fake_req)
+                self.assertEqual(code, 410)
+                self.assertIsNone(aud)
+                self.assertEqual(err["error"], "tts_disabled_text_only")
             finally:
                 cb._business_connections.clear()
                 cb._secretary_modes.clear()
@@ -5599,6 +5628,133 @@ class TestBugfixRegressions(unittest.TestCase):
                 cb._dm_history_cache.clear()
                 await cb.clear_dm_history(89099)
                 await cb.clear_vivid_user_memory(89099)
+
+        self.loop.run_until_complete(run())
+
+    def test_tier26_audit_fixes_db_ai_clones_security_and_history(self):
+        import time
+        from pyrogram.enums import ChatType
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.core.chat_flow as cf
+        import nexichat.core.api_shield as shield
+        import nexichat.modules.chatbot as mod_cb
+        import nexichat.modules.callback as mod_cb_btn
+        import nexichat.mplugin.callback as clone_cb_btn
+        import nexichat.modules.security as mod_sec
+        import nexichat.modules.clone as mod_clone
+        import nexichat.modules.helpers.ai as ai_mod
+
+        async def run():
+            cs.set_cold_db_path(":memory:")
+            cs.clear_cold_store()
+
+            # 1. save_chat_reply keeps RAM + SQLite intact even if Mongo fails; set_db_fallback_enabled keeps 'database'
+            cb._replies_cache.clear()
+            with patch.object(cb.chatai_db, "find_one", AsyncMock(side_effect=RuntimeError("mongo down"))):
+                await cb.save_chat_reply("maggi khaoge kya", "text", "haan bilkul maggi toh favourite hai", source="manual")
+            self.assertTrue(any(r.get("word") == "maggi khaoge kya" for r in cb._replies_cache))
+            self.assertIsNotNone(cs.lookup_cold_reply("maggi khaoge kya", "maggi khaoge kya"))
+
+            with patch.object(cb, "get_chatbot_mode", AsyncMock(return_value="database")), \
+                 patch.object(cb, "set_chatbot_mode", AsyncMock()) as spy_mode:
+                await cb.set_db_fallback_enabled(True)
+                spy_mode.assert_awaited_once_with("database")
+
+            # 2. English 'the' no longer blocks upcoming events & _maybe_fetch_topic_shard doesn't lock cooldown on client=None
+            evts = cb._extract_scheduled_events("tomorrow is the exam for me")
+            self.assertEqual(len(evts), 1)
+            self.assertEqual(evts[0]["type"], "exam")
+            cb._SHARD_FETCH_COOLDOWN.clear()
+            self.assertEqual(await cb._maybe_fetch_topic_shard("chai peelo", client=None), 0)
+            self.assertEqual(cb._SHARD_FETCH_COOLDOWN, {})
+
+            # 3. _tl_norm normalizes SMS Hinglish + get_cold_timeline_user_summary & get_deep_chat_history_brief skip answered questions
+            now_t = time.time()
+            uid = 991122
+            cid = -100991122
+            cs.append_cold_timeline_turn("group", user_id=uid, chat_id=cid, role="user", sender_name="Kabir", text="kl clg me kya hua?", ts=now_t - 30)
+            cs.append_cold_timeline_turn("group", user_id=uid, chat_id=cid, role="anshika", sender_name="Anshika", text="kuch nhi bas lecture tha", ts=now_t - 10)
+            cs.append_cold_timeline_turn("group", user_id=uid + 1, chat_id=cid, role="user", sender_name="Other", text="bhai party kab doge?", ts=now_t - 5)
+            grp_sum = cs.get_cold_timeline_user_summary(user_id=uid, chat_id=cid, include_dm=False)
+            self.assertEqual(grp_sum.get("pending_question"), "")
+            grp_brief = cs.get_deep_chat_history_brief(user_id=uid, chat_id=cid, include_dm=False)
+            self.assertEqual(grp_brief.get("unanswered_questions"), [])
+            # Verify Hinglish shorthand 'kl clg' matched canonical 'kal college'
+            fb = cs.search_cold_timeline_flashbacks({"kal", "college"}, user_id=uid, chat_id=cid, include_dm=False)
+            self.assertTrue(len(fb) >= 1)
+
+            # 4. _put_bucket_entry preserves active grudge (ang > now) & cleans expired ones; _known_index_meta_mids includes tl + pages
+            b_map = {str(uid): {"n": "Test", "i": 5, "ang": now_t + 3600, "aks": 2, "agr": "rude", "psd": now_t + 600}}
+            tg_db._put_bucket_entry(b_map, uid, None, {"n": "Test", "i": 6}, merge=True)
+            self.assertIn("ang", b_map[str(uid)])
+            self.assertIn("psd", b_map[str(uid)])
+            b_map_exp = {str(uid): {"n": "Test", "i": 5, "ang": now_t - 10, "agr": "rude", "psd": now_t - 10}}
+            tg_db._put_bucket_entry(b_map_exp, uid, None, {"n": "Test", "i": 6}, merge=True)
+            self.assertNotIn("ang", b_map_exp[str(uid)])
+            self.assertNotIn("psd", b_map_exp[str(uid)])
+
+            orig_idx = dict(tg_db._MASTER_INDEX_CACHE)
+            tg_db._MASTER_INDEX_CACHE = {"shards": {"general": {"msg_id": 11, "pages": [11, 12]}}, "tl": {"0": {"msg_id": 21}}}
+            mids = tg_db._known_index_meta_mids()
+            self.assertTrue({11, 12, 21}.issubset(mids))
+            tg_db._MASTER_INDEX_CACHE = orig_idx
+
+            # 5. api_shield handles both float & snapshot dict + chat_flow process_media_turn doesn't hold global send lock during prep
+            self.assertEqual(shield.get_quota_routing_policy(15.0)["mode"], "last_20_conservation")
+            self.assertEqual(shield.get_quota_routing_policy({"combined_left_pct": 4.0})["mode"], "critical_5_fallback")
+
+            coord = cf.ChatTurnCoordinator()
+            glock = cf._get_global_send_lock(0)
+            held_in_prep = []
+            async def _prep():
+                held_in_prep.append(glock.locked())
+                return "done"
+            async def _send(val):
+                self.assertEqual(val, "done")
+                self.assertTrue(glock.locked())
+            m_dm = MagicMock(id=55, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
+            with patch.dict(cf.TIMING_CONFIG, {"typing_min": 0.01}):
+                await coord.process_media_turn(MagicMock(), m_dm, _send, bot_id=0, prep_coro_factory=_prep)
+            self.assertEqual(held_in_prep, [False])
+
+            # 6. Callback unhandled message-less continues propagation; Security catches inline button URL & sender_chat link
+            for cb_mod in (mod_cb_btn, clone_cb_btn):
+                q_other = MagicMock(data="game_123", message=None, continue_propagation=MagicMock())
+                await cb_mod.cb_handler(MagicMock(), q_other)
+                q_other.continue_propagation.assert_called_once()
+
+            btn_msg = MagicMock(
+                chat=MagicMock(id=cid, type=ChatType.SUPERGROUP),
+                from_user=None,
+                sender_chat=MagicMock(id=-100777888),
+                via_bot=None,
+                text="check out offer",
+                caption=None,
+                entities=[],
+                caption_entities=[],
+                reply_markup=MagicMock(inline_keyboard=[[MagicMock(url="https://spam.example")]]),
+                delete=AsyncMock(),
+                stop_propagation=MagicMock(side_effect=pyrogram.StopPropagation),
+            )
+            with patch.object(mod_sec, "is_antilink_enabled", AsyncMock(return_value=True)), \
+                 patch.object(mod_sec, "is_antispam_enabled", AsyncMock(return_value=False)), \
+                 patch.object(mod_sec, "is_admin_or_sudo", AsyncMock(return_value=False)), \
+                 patch.object(mod_sec, "safe_send_message", AsyncMock()):
+                with self.assertRaises(pyrogram.StopPropagation):
+                    await mod_sec.auto_security_guard(MagicMock(), btn_msg)
+                btn_msg.delete.assert_awaited_once()
+
+            # 7. _NICK_STOPWORDS & human USER_CLONES NOT blocked from talking + AI feminine Hindi verb fix
+            self.assertIn("kya", mod_cb._NICK_STOPWORDS)
+            self.assertIn("nahi", mod_cb._NICK_STOPWORDS)
+            self.assertEqual(ai_mod.clean_modern_girl_reply("kal karunga pkka"), "kal karungi pkka")
+
+            cs.clear_cold_store()
+            cs.set_cold_db_path(None)
+            cb._replies_cache.clear()
+            cb._SHARD_FETCH_COOLDOWN.clear()
 
         self.loop.run_until_complete(run())
 

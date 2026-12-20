@@ -73,12 +73,15 @@ TIMING_CONFIG: Dict[str, float] = {
     "selective_dm_quote": 1.0,
 }
 
-_active_dm_until: Dict[Any, float] = {}
-_last_chat_activity: Dict[Tuple[Any, Any], float] = {}
-_last_group_reply_ts: Dict[Tuple[Any, Any], float] = {}
-_last_group_reply_uid: Dict[Tuple[Any, Any], Tuple[int, float]] = {}
-_last_group_name_reply_ts: Dict[Tuple[Any, Any], float] = {}
-_last_group_react_ts: Dict[Tuple[Any, Any], float] = {}
+from nexichat.core.cache_utils import BoundedDict as _BoundedDict, LoopLockRegistry as _LoopLockRegistry
+from nexichat.core.self_heal import register_bounded_cache as _reg_cache
+
+_active_dm_until: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=2000))
+_last_chat_activity: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
+_last_group_reply_ts: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
+_last_group_reply_uid: Dict[Tuple[Any, Any], Tuple[int, float]] = _reg_cache(_BoundedDict(max_size=2000))
+_last_group_name_reply_ts: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
+_last_group_react_ts: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
 _last_dm_react_ts: Dict[Tuple[Any, Any], float] = {}
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = {}
 _group_heated_until: Dict[Tuple[Any, Any], float] = {}
@@ -87,10 +90,30 @@ _RE_FIGHT_CUES = re.compile(
     r"\b(?:shut up|bakwas|nikal|pagal|chup|aukat|ladai|fight|marunga|maarunga|maro|block|report|drama|fake|scam|bhaad|bhad|jhooth|jhoot)\b",
     re.IGNORECASE,
 )
-_global_send_locks: Dict[Any, asyncio.Lock] = {}
-_last_global_send_ts: Dict[Any, float] = {}
+_global_send_locks = _LoopLockRegistry(max_per_loop=500)
+_last_global_send_ts: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=500))
 _last_sent_sticker_by_chat: Dict[Tuple[Any, Any], Tuple[str, float]] = {}
 _ask_cooldowns: Dict[Tuple[Any, Any], float] = {}
+
+
+def _cap_dict(d: Dict[Any, Any], cap: int = 500) -> None:
+    if isinstance(d, _BoundedDict):
+        return
+    while len(d) > cap:
+        try:
+            d.pop(next(iter(d)), None)
+        except Exception:
+            break
+
+
+def _get_global_send_lock(bscope: Any) -> asyncio.Lock:
+    if hasattr(_global_send_locks, "get_lock"):
+        return _global_send_locks.get_lock(bscope)
+    lock = _global_send_locks.get(bscope)
+    if lock is None:
+        lock = asyncio.Lock()
+        _global_send_locks[bscope] = lock
+    return lock
 
 
 def mark_dm_active(bot_id: Any = 0, window_s: Optional[float] = None) -> None:
@@ -357,8 +380,10 @@ def should_reply_in_group(
     gkey = (bscope, chat_id)
     if is_reply_to_bot or is_mentioned:
         _last_group_reply_ts[gkey] = now
+        _cap_dict(_last_group_reply_ts, _MAX_TRACKED_CHATS)
         if user_id:
             _last_group_reply_uid[gkey] = (int(user_id), now)
+            _cap_dict(_last_group_reply_uid, _MAX_TRACKED_CHATS)
         return True
     if called_by_name:
         name_cd = float(TIMING_CONFIG.get("group_name_cooldown_s", 12.0))
@@ -366,8 +391,11 @@ def should_reply_in_group(
             return False
         _last_group_name_reply_ts[gkey] = now
         _last_group_reply_ts[gkey] = now
+        _cap_dict(_last_group_name_reply_ts, _MAX_TRACKED_CHATS)
+        _cap_dict(_last_group_reply_ts, _MAX_TRACKED_CHATS)
         if user_id:
             _last_group_reply_uid[gkey] = (int(user_id), now)
+            _cap_dict(_last_group_reply_uid, _MAX_TRACKED_CHATS)
         return True
     cooldown = float(TIMING_CONFIG.get("group_cooldown_s", 60.0))
     if (now - _last_group_reply_ts.get(gkey, 0.0)) < cooldown:
@@ -379,8 +407,10 @@ def should_reply_in_group(
     prob = float(TIMING_CONFIG.get("group_spontaneous_prob", 0.18))
     if prob > 0.0 and random.random() <= prob:
         _last_group_reply_ts[gkey] = now
+        _cap_dict(_last_group_reply_ts, _MAX_TRACKED_CHATS)
         if user_id:
             _last_group_reply_uid[gkey] = (int(user_id), now)
+            _cap_dict(_last_group_reply_uid, _MAX_TRACKED_CHATS)
         return True
     return False
 
@@ -523,6 +553,7 @@ async def _record_dead_ack_memory(
     emoji: str,
     *,
     bot_id: Any = 0,
+    client: Any = None,
 ) -> None:
     """Persist silent dead-ack emoji turn into DM timeline & last_seen without forcing chatter."""
     user_obj = getattr(message, "from_user", None)
@@ -534,8 +565,15 @@ async def _record_dead_ack_memory(
     username = str(getattr(user_obj, "username", None) or "")
     try:
         from nexichat.database.chatbot import save_dm_message, update_vivid_user_memory
-        await save_dm_message(uid, "user", user_text, user_name=uname, bot_id=scope_bid, upload_to_channel=False)
-        await save_dm_message(uid, "assistant", emoji, user_name="Anshika", bot_id=scope_bid, upload_to_channel=False)
+        allow_tg_up = bool(client and not is_userbot_me(getattr(client, "me", None)))
+        await save_dm_message(
+            uid, "user", user_text, user_name=uname, bot_id=scope_bid,
+            client=client if allow_tg_up else None, upload_to_channel=allow_tg_up,
+        )
+        await save_dm_message(
+            uid, "assistant", emoji, user_name="Anshika", bot_id=scope_bid,
+            client=client if allow_tg_up else None, upload_to_channel=allow_tg_up,
+        )
         await update_vivid_user_memory(
             uid,
             "user",
@@ -595,8 +633,8 @@ async def maybe_handle_dead_ack_dm(
         return False
     if not hasattr(client, "send_reaction"):
         return False
-    is_angry, _ = _get_dm_user_boundary_state(message, bot_id=bot_id)
-    if is_angry:
+    is_angry, is_paused = _get_dm_user_boundary_state(message, bot_id=bot_id)
+    if is_angry or is_paused:
         return False
     stripped = (text or "").strip()
     if not stripped or not _DEAD_ACK_RE.match(stripped):
@@ -606,11 +644,13 @@ async def maybe_handle_dead_ack_dm(
 
     # Do not swallow if Anshika's previous message asked an open question
     try:
-        from nexichat.database.chatbot import _dm_history_cache, _scoped_key
+        from nexichat.database.chatbot import _dm_history_cache, _scoped_key, get_dm_history
         uid = getattr(getattr(message, "from_user", None), "id", None)
         if uid:
             scope_bid = bot_id if bot_id else None
             turns = _dm_history_cache.get(_scoped_key(uid, scope_bid)) or []
+            if not turns:
+                turns = await get_dm_history(uid, limit=5, bot_id=scope_bid, client=client)
             for t in reversed(turns):
                 if t.get("role") != "user":
                     prev_txt = str(t.get("text") or "").lower()
@@ -624,16 +664,15 @@ async def maybe_handle_dead_ack_dm(
         return False
     try:
         me = await safe_get_me(client)
-        if not is_userbot_me(me):
-            return False
+        is_ub = is_userbot_me(me)
         if "😂" in stripped:
             emoji = "😂"
         elif "❤️" in stripped or "🫶" in stripped:
             emoji = "❤️"
         else:
-            emoji = random.choice(["👍", "❤️", "👌"])
+            emoji = random.choice(["👍", "❤️", "👌"] if is_ub else ["👍", "❤️"])
         await client.send_reaction(message.chat.id, message.id, emoji)
-        await _record_dead_ack_memory(message, stripped, emoji, bot_id=bot_id)
+        await _record_dead_ack_memory(message, stripped, emoji, bot_id=bot_id, client=client)
         return True
     except Exception:
         return False
@@ -1239,14 +1278,18 @@ class ChatTurnCoordinator:
         self._batches: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
 
     def _get_lock(self, key: Tuple[Any, Any]) -> asyncio.Lock:
+        try:
+            lkey: Any = (key, id(asyncio.get_running_loop()))
+        except RuntimeError:
+            lkey = key
         if len(self._locks) > _MAX_TRACKED_CHATS:
-            idle_keys = [k for k, lk in self._locks.items() if not lk.locked() and k not in self._batches]
+            idle_keys = [k for k, lk in self._locks.items() if not lk.locked()]
             for k in idle_keys[: max(1, len(self._locks) - _MAX_TRACKED_CHATS + 50)]:
                 self._locks.pop(k, None)
-        lock = self._locks.get(key)
+        lock = self._locks.get(lkey)
         if lock is None:
             lock = asyncio.Lock()
-            self._locks[key] = lock
+            self._locks[lkey] = lock
         return lock
 
     def update_pending_dm_edit(
@@ -1332,13 +1375,18 @@ class ChatTurnCoordinator:
                 quiet_s += hold_extra
                 max_wait_s += hold_extra
             while quiet_s > 0:
-                await asyncio.sleep(quiet_s)
+                cur_b = self._batches.get(key)
+                elapsed_burst = (time.monotonic() - cur_b["started_at"]) if cur_b else 0.0
+                if cur_b and elapsed_burst >= max_wait_s:
+                    break
+                sleep_s = quiet_s if elapsed_burst <= 0.0 else min(quiet_s, max(0.05, max_wait_s - elapsed_burst))
+                await asyncio.sleep(sleep_s)
                 current_batch = self._batches.get(key)
                 if not current_batch or current_batch["seq"] != my_seq:
                     # A newer message took over leadership of this DM burst
                     return None
-                if (time.monotonic() - current_batch["started_at"]) >= max_wait_s or current_batch["seq"] == my_seq:
-                    break
+                # Quiet period finished without another message interrupting
+                break
 
         async with lock:
             selective_qid: Optional[int] = None
@@ -1441,10 +1489,7 @@ class ChatTurnCoordinator:
                     typing_s,
                     business_connection_id=get_business_connection_id(latest_msg),
                 )
-            glock = _global_send_locks.get(bscope)
-            if glock is None:
-                glock = asyncio.Lock()
-                _global_send_locks[bscope] = glock
+            glock = _get_global_send_lock(bscope)
             async with glock:
                 gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
                 if gap_s > 0.0:
@@ -1468,6 +1513,7 @@ class ChatTurnCoordinator:
                         pass
                 _last_global_send_ts[bscope] = time.monotonic()
                 _last_chat_activity[key] = _last_global_send_ts[bscope]
+                _cap_dict(_last_chat_activity, _MAX_TRACKED_CHATS)
                 if private_dm:
                     mark_dm_active(bscope)
             await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
@@ -1477,11 +1523,12 @@ class ChatTurnCoordinator:
         self,
         client: Any,
         message: Any,
-        handler_coro_factory: Callable[[], Awaitable[Any]],
+        handler_coro_factory: Callable[..., Awaitable[Any]],
         *,
         bot_id: Any = 0,
+        prep_coro_factory: Optional[Callable[[], Awaitable[Any]]] = None,
     ) -> Any:
-        """Serialize media under per-chat lock + global cross-chat gap & DM focus tracking."""
+        """Run slow prep/API work outside global lock; hold global send lock only for final Telegram send."""
         chat_id = getattr(getattr(message, "chat", None), "id", None)
         if chat_id is None:
             return None
@@ -1491,19 +1538,18 @@ class ChatTurnCoordinator:
         is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
         lock = self._get_lock(key)
         async with lock:
-            glock = _global_send_locks.get(bscope)
-            if glock is None:
-                glock = asyncio.Lock()
-                _global_send_locks[bscope] = glock
+            prep_res = await prep_coro_factory() if prep_coro_factory is not None else None
+            glock = _get_global_send_lock(bscope)
             async with glock:
                 gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
                 if gap_s > 0.0:
                     elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
                     if elapsed < gap_s:
                         await asyncio.sleep(gap_s - elapsed)
-                res = await handler_coro_factory()
+                res = await (handler_coro_factory(prep_res) if prep_coro_factory is not None else handler_coro_factory())
                 _last_global_send_ts[bscope] = time.monotonic()
                 _last_chat_activity[key] = _last_global_send_ts[bscope]
+                _cap_dict(_last_chat_activity, _MAX_TRACKED_CHATS)
                 if private_dm:
                     mark_dm_active(bscope)
                 return res
@@ -1998,7 +2044,7 @@ async def handle_incoming_media_message(
             exclude_file_id=message.sticker.file_id,
         )
 
-        async def _handle_sticker():
+        async def _prep_sticker():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
             try:
                 from nexichat.database.chatbot import record_timeline_event
@@ -2025,6 +2071,10 @@ async def handle_incoming_media_message(
                 )
                 choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
                 await asyncio.sleep(choose_s)
+            return bc_id
+
+        async def _send_sticker(bc_id):
+            if reply_stk:
                 if await deliver_sticker_reply(client, message, reply_stk):
                     return
                 if not bc_id:
@@ -2038,15 +2088,17 @@ async def handle_incoming_media_message(
                         pass
             await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
 
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
+        await chat_turn_coordinator.process_media_turn(
+            client, message, _send_sticker, bot_id=bot_id, prep_coro_factory=_prep_sticker,
+        )
         return True
 
     if getattr(message, "voice", None) or getattr(message, "audio", None):
         from nexichat.modules.helpers.ai import generate_voice_note_reply
 
-        async def _handle_voice():
+        async def _prep_voice():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
-            v_reply = await generate_voice_note_reply(
+            return await generate_voice_note_reply(
                 client,
                 message,
                 user_name,
@@ -2054,17 +2106,21 @@ async def handle_incoming_media_message(
                 bot_id=db_bot_id,
                 chat_id=None if is_private else chat_id,
             )
+
+        async def _send_voice(v_reply):
             await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
 
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
+        await chat_turn_coordinator.process_media_turn(
+            client, message, _send_voice, bot_id=bot_id, prep_coro_factory=_prep_voice,
+        )
         return True
 
     if getattr(message, "photo", None):
         from nexichat.modules.helpers.ai import generate_photo_vision_reply
 
-        async def _handle_photo():
+        async def _prep_photo():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text or "cute")
-            p_reply = await generate_photo_vision_reply(
+            return await generate_photo_vision_reply(
                 client,
                 message,
                 user_name,
@@ -2072,9 +2128,13 @@ async def handle_incoming_media_message(
                 bot_id=db_bot_id,
                 chat_id=None if is_private else chat_id,
             )
+
+        async def _send_photo(p_reply):
             await send_natural_chat_reply(client, message, p_reply, skip_read_wait=True)
 
-        await chat_turn_coordinator.process_media_turn(client, message, _handle_photo, bot_id=bot_id)
+        await chat_turn_coordinator.process_media_turn(
+            client, message, _send_photo, bot_id=bot_id, prep_coro_factory=_prep_photo,
+        )
         return True
 
     if getattr(message, "video", None):

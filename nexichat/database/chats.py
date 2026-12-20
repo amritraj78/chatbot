@@ -23,6 +23,8 @@ Kaise kaam karta hai?
 from nexichat import db
 
 chatsdb = db.chatsdb
+_SEEN_SERVED_CHATS: set = set()
+
 
 async def get_served_chats() -> list:
     try:
@@ -35,8 +37,14 @@ async def get_served_chats() -> list:
 
 
 async def is_served_chat(chat_id: int) -> bool:
+    if (id(chatsdb), chat_id) in _SEEN_SERVED_CHATS:
+        return True
     try:
         chat = await chatsdb.find_one({"chat_id": chat_id})
+        if chat:
+            if len(_SEEN_SERVED_CHATS) > 5000:
+                _SEEN_SERVED_CHATS.clear()
+            _SEEN_SERVED_CHATS.add((id(chatsdb), chat_id))
         return bool(chat)
     except Exception:
         return False
@@ -44,6 +52,9 @@ async def is_served_chat(chat_id: int) -> bool:
 
 async def add_served_chat(chat_id: int, client=None, chat=None):
     if not chat_id:
+        return None
+    db_tok = id(chatsdb)
+    if (db_tok, chat_id) in _SEEN_SERVED_CHATS:
         return None
     try:
         is_served = await is_served_chat(chat_id)
@@ -54,6 +65,9 @@ async def add_served_chat(chat_id: int, client=None, chat=None):
             {"$set": {"chat_id": chat_id}},
             upsert=True,
         )
+        if len(_SEEN_SERVED_CHATS) > 5000:
+            _SEEN_SERVED_CHATS.clear()
+        _SEEN_SERVED_CHATS.add((db_tok, chat_id))
         if client and chat:
             try:
                 from nexichat.database.telegram_db import log_chat_to_telegram
@@ -66,6 +80,7 @@ async def add_served_chat(chat_id: int, client=None, chat=None):
 
 
 async def remove_served_chat(chat_id: int):
+    _SEEN_SERVED_CHATS.discard((id(chatsdb), chat_id))
     try:
         is_served = await is_served_chat(chat_id)
         if not is_served:

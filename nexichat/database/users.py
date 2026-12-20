@@ -23,11 +23,26 @@ Kaise kaam karta hai?
 from nexichat import db
 
 usersdb = db.users
+_SEEN_SERVED_USERS: set = set()
+_SEEN_DM_USERS: set = set()
+
+
+def _cap_seen_set(s: set, cap: int = 5000) -> None:
+    if len(s) > cap:
+        s.clear()
 
 
 async def is_served_user(user_id: int) -> bool:
+    if (id(usersdb), user_id) in _SEEN_SERVED_USERS:
+        return True
     try:
         user = await usersdb.find_one({"user_id": user_id})
+        if user:
+            _cap_seen_set(_SEEN_SERVED_USERS)
+            _SEEN_SERVED_USERS.add((id(usersdb), user_id))
+            if user.get("dm_started") is not False:
+                _cap_seen_set(_SEEN_DM_USERS)
+                _SEEN_DM_USERS.add((id(usersdb), user_id))
         return bool(user)
     except Exception:
         return False
@@ -47,6 +62,9 @@ async def get_served_users(*, dm_only: bool = False) -> list:
 async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool = True):
     if not user_id:
         return None
+    db_tok = id(usersdb)
+    if (not is_dm and (db_tok, user_id) in _SEEN_SERVED_USERS) or (is_dm and (db_tok, user_id) in _SEEN_DM_USERS):
+        return None
     try:
         is_served = await is_served_user(user_id)
         if is_served and not is_dm:
@@ -60,6 +78,11 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
             update_doc,
             upsert=True,
         )
+        _cap_seen_set(_SEEN_SERVED_USERS)
+        _SEEN_SERVED_USERS.add((db_tok, user_id))
+        if is_dm:
+            _cap_seen_set(_SEEN_DM_USERS)
+            _SEEN_DM_USERS.add((db_tok, user_id))
         if not is_served and client and user:
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
@@ -73,6 +96,8 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
 
 async def remove_served_user(user_id: int) -> None:
     """Remove a blocked/deactivated user cleanly from served_users."""
+    _SEEN_SERVED_USERS.discard((id(usersdb), user_id))
+    _SEEN_DM_USERS.discard((id(usersdb), user_id))
     try:
         await usersdb.delete_one({"user_id": user_id})
     except Exception:

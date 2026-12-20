@@ -2,6 +2,7 @@ kurigram[fast]
 pymongo[srv]>=4.6,<5
 motor>=3.4,<4
 requests>=2.31
+httpx>=0.27.0
 urllib3>=2.0
 dnspython>=2.4
 python-dotenv>=1.0

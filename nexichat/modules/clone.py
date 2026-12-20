@@ -30,7 +30,7 @@ from pyrogram.errors import PeerIdInvalid
 from pyrogram.errors.exceptions.bad_request_400 import AccessTokenExpired, AccessTokenInvalid
 from pyrogram.types import BotCommand
 from config import API_HASH, API_ID, OWNER_ID
-from nexichat import nexichat as app, save_clonebot_owner, delete_clone_owner, save_idclonebot_owner
+from nexichat import nexichat as app, SUDOERS, save_clonebot_owner, delete_clone_owner, save_idclonebot_owner
 from nexichat import db as mongodb
 from nexichat.core.tg_compat import escape_code, escape_md, get_msg_arg, safe_edit_text, safe_reply_text, safe_send_message
 from nexichat.database.clonestats import get_served_cusers, get_served_cchats
@@ -163,9 +163,10 @@ async def clone_txt(client, message):
                 await message.delete()
             except Exception:
                 pass
-            return await safe_reply_text(
-                message,
-                "🔒 **Security Alert:** Please send `/clone <bot_token>` ONLY in my Private DM (Inbox) so your token stays secret!"
+            return await safe_send_message(
+                client,
+                message.chat.id,
+                "🔒 **Security Alert:** Please send `/clone <bot_token>` ONLY in my Private DM (Inbox) so your token stays secret!",
             )
 
         mi = await safe_reply_text(message, "Please wait while I check the bot token.")
@@ -275,13 +276,16 @@ async def clone_txt(client, message):
 @app.on_message(filters.command("cloned"))
 async def list_cloned_bots(client, message):
     try:
-        cloned_bots = clonebotdb.find()
+        uid = message.from_user.id if message.from_user else 0
+        is_priv = (uid in SUDOERS or uid == int(OWNER_ID))
+        cloned_bots = clonebotdb.find() if is_priv else clonebotdb.find({"user_id": uid})
         cloned_bots_list = await cloned_bots.to_list(length=None)
         if not cloned_bots_list:
             await safe_reply_text(message, "No bots have been cloned yet.")
             return
         total_clones = len(cloned_bots_list)
-        text = f"**Total Cloned Bots:** {total_clones}\n\n"
+        hdr = "**Total Cloned Bots:**" if is_priv else "**Your Cloned Bots:**"
+        text = f"{hdr} {total_clones}\n\n"
         shown = 0
         for bot in cloned_bots_list[:25]:
             b_name = escape_md(bot.get("name", "Bot"))
@@ -301,7 +305,6 @@ async def list_cloned_bots(client, message):
 @app.on_message(filters.command(["clonestats", "cstats"]) & (filters.user(int(OWNER_ID))))
 async def clone_fleet_stats_cmd(client, message):
     """Owner command: View detailed metrics of all cloned bots in the fleet."""
-    from nexichat.database.clonestats import get_served_cusers, get_served_cchats
     try:
         cloned_bots = clonebotdb.find()
         cloned_bots_list = await cloned_bots.to_list(length=None)
@@ -359,7 +362,19 @@ async def delete_cloned_bot(client, message):
             return
 
         arg = " ".join(message.command[1:]).strip()
-        ok = await safe_reply_text(message, "**Checking the cloned bot...**")
+        deleted_token_msg = False
+        is_priv_del = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
+        if ":" in arg and not is_priv_del:
+            try:
+                await message.delete()
+                deleted_token_msg = True
+            except Exception:
+                pass
+        ok = (
+            await safe_send_message(client, message.chat.id, "**Checking the cloned bot...**")
+            if deleted_token_msg
+            else await safe_reply_text(message, "**Checking the cloned bot...**")
+        )
 
         cloned_bot = await clonebotdb.find_one({"token": arg})
         if not cloned_bot and arg.lstrip("-").isdigit():
@@ -389,6 +404,7 @@ async def delete_cloned_bot(client, message):
             elif bid is not None:
                 await clonebotdb.delete_one({"bot_id": bid})
             CLONES.discard(bid)
+            CLONE_STATS.pop(("bot", bid), None)
             if bid:
                 await delete_clone_owner(bid)
 
@@ -449,13 +465,27 @@ async def id_clone_txt(client, message):
         pass
 
     if getattr(message.chat, "type", None) != ChatType.PRIVATE:
-        return await safe_reply_text(
-            message,
+        return await safe_send_message(
+            client,
+            message.chat.id,
             "🔒 **Security Alert:** Please send `/idclone <session>` ONLY in my Private DM (Inbox), never in a public group!"
         )
 
     mi = await safe_reply_text(message, "⏳ **Validating string session and starting ID Clone...**")
     user_id = message.from_user.id
+
+    # Stop any pre-existing session matching this string before starting to avoid AUTH_KEY_DUPLICATED
+    try:
+        prev_doc = await cloneuserdb.find_one({"session": session_string})
+        if prev_doc and prev_doc.get("user_id") in USER_CLONES:
+            old_pre = USER_CLONES.pop(prev_doc["user_id"], None)
+            if old_pre:
+                try:
+                    await old_pre.stop()
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
     try:
         user_client = Client(
@@ -469,6 +499,12 @@ async def id_clone_txt(client, message):
         )
         await user_client.start()
         me = await user_client.get_me()
+        if not me:
+            try:
+                await user_client.stop()
+            except Exception:
+                pass
+            return await safe_edit_text(mi, "❌ **Failed to fetch Telegram account info for this session.**", fallback_message=message)
 
         if getattr(me, "is_bot", False):
             await user_client.stop()
@@ -574,11 +610,19 @@ async def del_id_clone_txt(client, message):
             if arg.lstrip("-").isdigit():
                 target_uid = int(arg)
             else:
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
                 doc = await cloneuserdb.find_one({"session": arg})
+                if not doc:
+                    uname = arg.lstrip("@").lower()
+                    all_u = await cloneuserdb.find().to_list(length=None)
+                    for urec in all_u:
+                        if str(urec.get("username", "")).lower() == uname:
+                            doc = urec
+                            break
+                else:
+                    try:
+                        await message.delete()
+                    except Exception:
+                        pass
                 if doc:
                     target_uid = doc.get("user_id")
         else:
@@ -601,6 +645,7 @@ async def del_id_clone_txt(client, message):
             except Exception:
                 pass
             USER_CLONES.pop(uid, None)
+        CLONE_STATS.pop(("id", uid), None)
 
         await cloneuserdb.delete_one({"user_id": uid})
         try:
@@ -643,7 +688,7 @@ async def list_id_clones(client, message):
         for c in clones_list:
             uid = c.get("user_id")
             name = escape_md(c.get("name", "Unknown"))
-            uname = f"@{c['username']}" if c.get("username") else "No username"
+            uname = f"@{escape_md(c['username'])}" if c.get("username") else "No username"
             status = "🟢 Live" if (uid in USER_CLONES and getattr(USER_CLONES[uid], "is_connected", False)) else "🔴 Offline"
             stat_badge = get_clone_stat_summary("id", uid)
             stat_part = f" | {stat_badge}" if stat_badge else ""
@@ -884,7 +929,9 @@ async def heal_disconnected_clones(
     (or auto-clean fatally expired/revoked tokens/sessions with an owner alert).
     """
     summary = {"checked": 0, "reconnected": 0, "cleaned": 0}
-    reconn_budget = max(1, int(max_per_cycle))
+    total_budget = max(2, int(max_per_cycle))
+    reconn_budget = max(1, (total_budget + 1) // 2)
+    id_reconn_budget = max(1, total_budget - reconn_budget)
 
     try:
         bots = await clonebotdb.find().to_list(length=None)
@@ -984,9 +1031,9 @@ async def heal_disconnected_clones(
         if existing_uc and getattr(existing_uc, "is_connected", False):
             mark_clone_online("id", uid)
             continue
-        if reconn_budget <= 0:
+        if id_reconn_budget <= 0:
             continue
-        reconn_budget -= 1
+        id_reconn_budget -= 1
         if existing_uc:
             try:
                 await existing_uc.stop()

@@ -29,7 +29,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardBu
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
 from nexichat.core.chat_flow import build_api_usage_markup, build_chatbot_settings_payload
-from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text
+from nexichat.core.tg_compat import escape_md, is_group_chat, safe_edit_text, safe_get_me
 from nexichat.database.chatbot import (
     set_chatbot_enabled,
     is_chatbot_enabled,
@@ -104,11 +104,6 @@ _DEFERRED_ANSWER_QUERIES = {
 @nexichat.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
     data = query.data
-    if not query.message:
-        if data in HANDLED_QUERIES:
-            await _safe_answer(query, "This menu is unavailable here.", show_alert=True)
-        return
-
     if data not in HANDLED_QUERIES:
         if hasattr(query, "continue_propagation"):
             try:
@@ -117,6 +112,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 raise
             except Exception:
                 pass
+        return
+
+    if not query.message:
+        await _safe_answer(query, "This menu is unavailable here.", show_alert=True)
         return
 
     if data not in _DEFERRED_ANSWER_QUERIES:
@@ -143,7 +142,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
             f"• 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns)\n\n"
             f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
         )
-        bot_uname = getattr(client, "username", None) or (client.me.username if getattr(client, "me", None) else None)
+        me = await safe_get_me(client)
+        bot_uname = getattr(client, "username", None) or getattr(me, "username", None)
         await _safe_edit(query, text=back_text, reply_markup=InlineKeyboardMarkup(get_start_buttons(bot_uname)))
     elif data == "ABOUT":
         await _safe_edit(query, text=ABOUT_READ, reply_markup=InlineKeyboardMarkup(ABOUT_BTN))

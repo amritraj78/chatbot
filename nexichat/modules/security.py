@@ -38,6 +38,7 @@ from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
 from nexichat.core.tg_compat import (
     escape_md,
+    is_callback_admin_cached,
     is_chat_admin_cached,
     is_group_chat,
     safe_edit_text,
@@ -54,7 +55,7 @@ from nexichat.database.reactions import (
 
 logger = logging.getLogger(__name__)
 
-LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", re.IGNORECASE)
+LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+|tg://\S+|www\.\S+)", re.IGNORECASE)
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -116,13 +117,10 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
 
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
-        try:
-            member = await client.get_chat_member(chat_id, user_id)
-            if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
-                return await query.answer("❌ Only administrators can modify security shield!", show_alert=True)
-        except Exception:
-            return await query.answer("❌ Verification failed.", show_alert=True)
+    if not await is_callback_admin_cached(
+        client, query, sudoers=SUDOERS, owner_id=OWNER_ID, ttl_s=120.0
+    ):
+        return await query.answer("❌ Only administrators can modify security shield!", show_alert=True)
 
     action = query.data.split("_")[2]
     if action == "antilink":
@@ -200,11 +198,16 @@ async def _delete_later(msg: Message, delay: int = 5) -> None:
 
 
 def _count_mentions(message: Message, raw_text: str) -> int:
-    count = len(re.findall(r"(?<!\S)@[A-Za-z0-9_]{3,}", raw_text))
-    for ent in (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or []):
-        if getattr(ent, "type", None) in (getattr(MessageEntityType, "TEXT_MENTION", "text_mention"),):
-            count += 1
-    return count
+    count = len(re.findall(r"@[A-Za-z0-9_]{3,}", raw_text or ""))
+    mention_t = getattr(MessageEntityType, "MENTION", "mention")
+    tmention_t = getattr(MessageEntityType, "TEXT_MENTION", "text_mention")
+    ents = (getattr(message, "entities", None) or []) if isinstance(getattr(message, "entities", None), list) else []
+    cents = (getattr(message, "caption_entities", None) or []) if isinstance(getattr(message, "caption_entities", None), list) else []
+    ent_mentions = 0
+    for ent in ents + cents:
+        if getattr(ent, "type", None) in (mention_t, tmention_t):
+            ent_mentions += 1
+    return max(count, ent_mentions)
 
 
 def _contains_link(message: Message, raw_text: str) -> bool:
@@ -212,10 +215,20 @@ def _contains_link(message: Message, raw_text: str) -> bool:
         return True
     url_type = getattr(MessageEntityType, "URL", "url")
     text_link_type = getattr(MessageEntityType, "TEXT_LINK", "text_link")
-    for ent in (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or []):
+    ents = (getattr(message, "entities", None) or []) if isinstance(getattr(message, "entities", None), list) else []
+    cents = (getattr(message, "caption_entities", None) or []) if isinstance(getattr(message, "caption_entities", None), list) else []
+    for ent in ents + cents:
         etype = getattr(ent, "type", None)
-        if etype in (url_type, text_link_type) or getattr(ent, "url", None):
+        if etype in (url_type, text_link_type) or isinstance(getattr(ent, "url", None), str):
             return True
+    markup = getattr(message, "reply_markup", None)
+    inline_kb = getattr(markup, "inline_keyboard", None)
+    if isinstance(inline_kb, list):
+        for row in inline_kb:
+            if isinstance(row, list):
+                for btn in row:
+                    if isinstance(getattr(btn, "url", None), str) and btn.url:
+                        return True
     return False
 
 
@@ -229,16 +242,19 @@ async def auto_security_guard(client: Client, message: Message):
     Automatic guard checking incoming messages for unauthorized links and mass spam.
     Runs with high priority (group=1) before AFK, chatbot, and reaction handlers.
     """
-    if not message.from_user:
+    if not message.from_user and not getattr(message, "sender_chat", None):
         return
 
     chat_id = message.chat.id
-    raw_text = message.text or message.caption or ""
+    raw_text = (message.text if isinstance(getattr(message, "text", None), str) else "") or (
+        message.caption if isinstance(getattr(message, "caption", None), str) else ""
+    )
 
     link_enabled = await is_antilink_enabled(chat_id)
     spam_enabled = await is_antispam_enabled(chat_id)
     has_link = link_enabled and _contains_link(message, raw_text)
-    has_spam = spam_enabled and _count_mentions(message, raw_text) >= 5
+    has_via_bot = spam_enabled and getattr(getattr(message, "via_bot", None), "is_bot", None) is True and has_link
+    has_spam = spam_enabled and (_count_mentions(message, raw_text) >= 5 or has_via_bot)
 
     # Fast return without expensive get_chat_member RPC if message is completely clean
     if not has_link and not has_spam:
@@ -250,10 +266,8 @@ async def auto_security_guard(client: Client, message: Message):
 
     # 1. Anti-Link Filter
     if has_link:
-        deleted = False
         try:
             await message.delete()
-            deleted = True
             mention_str = message.from_user.mention if message.from_user else "User"
             warn = await safe_send_message(
                 client,
@@ -265,23 +279,20 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5), name="sec_del_antilink")
         except Exception as e:
             logger.debug(f"Anti-link action notice: {e}")
-        if deleted:
-            try:
-                res = message.stop_propagation()
-                if asyncio.iscoroutine(res):
-                    await res
-            except StopPropagation:
-                raise
-            except Exception:
-                pass
-            return
+        try:
+            res = message.stop_propagation()
+            if asyncio.iscoroutine(res):
+                await res
+        except StopPropagation:
+            raise
+        except Exception:
+            pass
+        return
 
-    # 2. Anti-Spam Filter (mass mentions >= 5)
+    # 2. Anti-Spam Filter (mass mentions >= 5 / via_bot link ad)
     if has_spam:
-        deleted = False
         try:
             await message.delete()
-            deleted = True
             mention_str = message.from_user.mention if message.from_user else "User"
             warn = await safe_send_message(
                 client,
@@ -293,13 +304,12 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5), name="sec_del_antispam")
         except Exception as e:
             logger.debug(f"Anti-spam action notice: {e}")
-        if deleted:
-            try:
-                res = message.stop_propagation()
-                if asyncio.iscoroutine(res):
-                    await res
-            except StopPropagation:
-                raise
-            except Exception:
-                pass
-            return
+        try:
+            res = message.stop_propagation()
+            if asyncio.iscoroutine(res):
+                await res
+        except StopPropagation:
+            raise
+        except Exception:
+            pass
+        return

@@ -836,41 +836,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
     }
 
     async function speakAnshikaReply(rawText) {
-      if (!liveCallActive) return;
-      const spoken = String(rawText || '').split('||').join(', ').replace(/\\p{Extended_Pictographic}/gu, '').trim();
-      if (!spoken) return;
-      try {
-        if (activeTtsAudio) {
-          activeTtsAudio.pause();
-          activeTtsAudio = null;
-        }
-        window.speechSynthesis?.cancel();
-      } catch (_) {}
-      try {
-        const res = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: spoken.slice(0, 220), init_data: tg?.initData || '' })
-        });
-        if (res.ok && liveCallActive) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const audio = new Audio(url);
-          activeTtsAudio = audio;
-          audio.onended = () => {
-            URL.revokeObjectURL(url);
-            if (activeTtsAudio === audio) activeTtsAudio = null;
-            if (liveCallActive && !micListening && !isSending) startMicOnce(true);
-          };
-          audio.onerror = () => {
-            URL.revokeObjectURL(url);
-            _fallbackBrowserSpeak(spoken);
-          };
-          await audio.play();
-          return;
-        }
-      } catch (_) {}
-      _fallbackBrowserSpeak(spoken);
+      // Strictly text-only mode: no /api/tts or robotic browser speech synthesis.
+      return;
     }
 
     function toggleVoiceCall() {

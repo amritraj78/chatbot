@@ -51,6 +51,7 @@ gc.set_threshold(700, 10, 10)
 gc.enable()
 
 SUDOERS = filters.user()
+_BACKGROUND_TASKS: set = set()
 CLONE_OWNERS = {}
 
 # Rotating file handler caps logs to 5MB (max 10MB total on disk forever)
@@ -140,7 +141,7 @@ class InMemoryCursor:
         try:
             return copy.deepcopy(next(self._iter))
         except StopIteration:
-            raise StopAsyncIteration
+            raise StopAsyncIteration from None
 
     async def to_list(self, length=None):
         if isinstance(length, int) and length >= 0:
@@ -446,7 +447,9 @@ def sudo():
             )
             if asyncio.iscoroutine(upd):
                 try:
-                    asyncio.get_running_loop().create_task(upd)
+                    _bg_t = asyncio.get_running_loop().create_task(upd)
+                    _BACKGROUND_TASKS.add(_bg_t)
+                    _bg_t.add_done_callback(_BACKGROUND_TASKS.discard)
                 except RuntimeError:
                     upd.close()
         for x in sudoers:

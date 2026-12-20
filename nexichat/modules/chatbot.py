@@ -567,8 +567,20 @@ async def setname_command(client: Client, message: Message):
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Only personal users can set a nickname.**")
 
-    await save_user_nickname(message.from_user.id, new_name)
-    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(new_name)}** bulaungi! ✨")
+    clean_nick = " ".join(str(new_name).split()).strip()
+    if (
+        len(clean_nick) < 2
+        or len(clean_nick) > 25
+        or is_abusive(clean_nick)
+        or re.search(r"(https?://|t\.me/|telegram\.me|www\.|@)", clean_nick, re.IGNORECASE)
+    ):
+        return await safe_reply_text(
+            message,
+            "❌ **Please enter a clean, short nickname (2-25 characters, without links or inappropriate words).**",
+        )
+
+    await save_user_nickname(message.from_user.id, clean_nick)
+    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(clean_nick)}** bulaungi! ✨")
 
 
 @nexichat.on_message(filters.command(["forget", "newchat", "clearmem"]))
@@ -603,7 +615,9 @@ async def secretary_mode_command(client: Client, message: Message):
 
 _NICK_STOPWORDS = {
     "baby", "babu", "shona", "yaar", "yrr", "later", "soon", "back",
-    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now"
+    "please", "pls", "bro", "dude", "dost", "ji", "friend", "dear", "maybe", "now",
+    "kya", "not", "batao", "bhool", "kaun", "what", "nhi", "nahi", "koi", "pagal",
+    "kaise", "naam", "hai", "hu", "hoon", "ho",
 }
 
 
@@ -637,10 +651,10 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if me and message.from_user.id == me.id:
         return
 
-    # 4. Ignore cloned bots or userbots running on this system
+    # 4. Ignore cloned bots running on this system (do NOT block human USER_CLONES owners)
     try:
-        from nexichat.modules.clone import CLONES, USER_CLONES
-        if message.from_user.id in CLONES or message.from_user.id in USER_CLONES:
+        from nexichat.modules.clone import CLONES
+        if message.from_user.id in CLONES:
             return
     except Exception:
         pass
@@ -668,13 +682,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
     user_id = message.from_user.id
     chat_id = message.chat.id
     current_time = datetime.now()
-
-    # Track served entities & log to Telegram DB
     is_private = (message.chat.type == ChatType.PRIVATE)
-    if is_private:
-        await add_served_user(user_id, client=client, user=message.from_user)
-    else:
-        await add_served_chat(chat_id, client=client, chat=message.chat)
+    bc_id = get_business_connection_id(message)
 
     # Check if chatbot is enabled for this chat before flood / DB lookups
     if not await is_chatbot_enabled(chat_id):
@@ -707,7 +716,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
             _message_counts.pop(flood_key, None)
             warn_text = "arey thoda aaram se bhejo na ek sath itne msg 😅"
             if is_private:
-                await safe_send_message(client, chat_id, warn_text, silent_errors=True)
+                await safe_send_message(client, chat_id, warn_text, business_connection_id=bc_id, silent_errors=True)
             else:
                 await safe_reply_text(
                     message,
@@ -716,6 +725,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     silent_errors=True,
                 )
             return
+
+    # Track served entities & log to Telegram DB (skip Business customer DMs from /gcast usersdb)
+    if is_private:
+        if not bc_id:
+            await add_served_user(user_id, client=client, user=message.from_user)
+    else:
+        await add_served_chat(chat_id, client=client, chat=message.chat)
 
     saved_name = await get_user_nickname(user_id)
     user_name = saved_name or message.from_user.first_name or "Friend"
@@ -727,7 +743,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
     replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
     is_reply_to_bot = bool(replied_u and bot_id and getattr(replied_u, "id", None) == bot_id)
 
-    # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
+    # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate (main bot uses unified scope bot_id=0 / None)
+    main_flow_bot_id = 0
     if not is_private:
         if raw_text.strip():
             track_task(
@@ -737,7 +754,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     raw_text,
                     user_name=user_name,
                     username=getattr(message.from_user, "username", "") or "",
-                    bot_id=bot_id,
+                    bot_id=None,
                     chat_title=getattr(getattr(message, "chat", None), "title", "") or "",
                     reply_to_user_id=getattr(replied_u, "id", None),
                     reply_to_user_name=getattr(replied_u, "first_name", "") or "",
@@ -750,13 +767,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 ),
                 name="passive_group_obs",
             )
-        record_group_fight_signal(bot_id, chat_id, raw_text, is_abusive_fn=is_abusive)
+        record_group_fight_signal(main_flow_bot_id, chat_id, raw_text, is_abusive_fn=is_abusive)
         if replied_u and not getattr(replied_u, "is_bot", False) and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
                 return
         bot_first_name = getattr(me, "first_name", None) or "anshika"
         if not should_reply_in_group(
-            bot_id,
+            main_flow_bot_id,
             chat_id,
             raw_text,
             is_reply_to_bot=is_reply_to_bot,
@@ -765,10 +782,10 @@ async def auto_chatbot_listener(client: Client, message: Message):
             user_id=user_id,
         ):
             if raw_text:
-                track_task(maybe_react_group_silent(client, message, raw_text, bot_id=bot_id), name="grp_silent_react")
+                track_task(maybe_react_group_silent(client, message, raw_text, bot_id=main_flow_bot_id), name="grp_silent_react")
             return
 
-    if should_skip_duplicate_album(message, bot_id=bot_id):
+    if should_skip_duplicate_album(message, bot_id=main_flow_bot_id):
         return
 
     if await handle_incoming_media_message(
@@ -776,7 +793,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         message,
         user_id=user_id,
         user_name=user_name,
-        bot_id=bot_id,
+        bot_id=main_flow_bot_id,
         raw_text=raw_text,
         is_private=is_private,
         log_client=client,
@@ -808,9 +825,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 await save_user_nickname(user_id, extracted)
                 cur_name = extracted.title()
 
-        if is_abusive(merged_text):
-            return get_abuse_refusal()
-
         try:
             quoted_ctx = extract_ephemeral_message_context(latest_msg)
             c_title = getattr(getattr(latest_msg, "chat", None), "title", None) if not is_private else None
@@ -829,7 +843,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 return ""
             final_resp = response_text or "hii kya chal raha hai aaj"
             if not is_private:
-                record_recent_group_message(chat_id, getattr(me, "first_name", None) or "Anshika", final_resp, bot_id=bot_id)
+                record_recent_group_message(chat_id, getattr(me, "first_name", None) or "Anshika", final_resp, bot_id=main_flow_bot_id)
             return final_resp
         except Exception as e:
             logger.error(f"Error generating conversational reply: {e}", exc_info=True)
@@ -840,7 +854,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         message,
         clean_text,
         _build_reply,
-        bot_id=bot_id,
+        bot_id=main_flow_bot_id,
     )
 
 
@@ -852,7 +866,7 @@ async def auto_edited_chatbot_listener(client: Client, message: Message):
     bot_id = getattr(me, "id", 0) or 0
     if me and message.from_user.id == bot_id:
         return
-    await deliver_edited_message_update(client, message, get_msg_text(message), bot_id=bot_id)
+    await deliver_edited_message_update(client, message, get_msg_text(message), bot_id=0)
 
 
 if hasattr(nexichat, "on_edited_message"):

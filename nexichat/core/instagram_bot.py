@@ -393,7 +393,7 @@ class InstagramUserbot:
                 if not self.is_running or not self.client:
                     break
 
-                inbox = await asyncio.to_thread(self.client.get_inbox_threads)
+                inbox = await asyncio.wait_for(asyncio.to_thread(self.client.get_inbox_threads), timeout=15.0)
                 threads = inbox.get("inbox", {}).get("threads", [])
 
                 my_id = str(getattr(self.client, "authenticated_user_id", ""))

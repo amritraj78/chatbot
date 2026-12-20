@@ -384,11 +384,11 @@ def _build_preview_kwargs(func: Any, disable_web_page_preview: bool) -> Dict[str
 def _supports_param(func: Any, param_name: str) -> bool:
     try:
         params = inspect.signature(func).parameters
-        if "kwargs" in params:
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
             return True
         return param_name in params
     except (TypeError, ValueError):
-        return False
+        return True
 
 
 async def safe_reply_text(

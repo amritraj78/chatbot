@@ -126,14 +126,69 @@ def _connect() -> sqlite3.Connection:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    _init_schema(conn)
+    conn = None
+    try:
+        conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        chk = conn.execute("PRAGMA quick_check").fetchone()
+        if not chk or str(chk[0]).lower() != "ok":
+            raise sqlite3.DatabaseError(f"quick_check failed: {chk}")
+        _init_schema(conn)
+    except sqlite3.DatabaseError:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+        corrupt_path = f"{path}.corrupt"
+        try:
+            if os.path.exists(path):
+                os.replace(path, corrupt_path)
+            for suffix in ("-wal", "-shm"):
+                if os.path.exists(path + suffix):
+                    os.remove(path + suffix)
+        except Exception:
+            pass
+        conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        _init_schema(conn)
     _disk_conn = conn
     _disk_conn_path = path
     return conn
+
+
+def checkpoint_and_verify_cold_store() -> bool:
+    """Run WAL checkpoint, incremental vacuum, PRAGMA optimize & FTS5 sync verification."""
+    with _lock:
+        try:
+            conn = _disk_conn or _mem_conn
+            if conn is not None:
+                conn.execute("PRAGMA optimize")
+                if _disk_conn is not None:
+                    _disk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    _disk_conn.execute("PRAGMA incremental_vacuum(200)")
+                if _fts5_enabled:
+                    try:
+                        tl_n = conn.execute("SELECT COUNT(*) FROM cold_timeline").fetchone()[0]
+                        fts_n = conn.execute("SELECT COUNT(*) FROM cold_timeline_fts").fetchone()[0]
+                        if int(tl_n) != int(fts_n):
+                            conn.execute("INSERT INTO cold_timeline_fts(cold_timeline_fts) VALUES ('rebuild')")
+                            conn.commit()
+                    except sqlite3.Error:
+                        pass
+            return True
+        except Exception:
+            return False
 
 
 def consonant_skeleton(text: str) -> str:
@@ -218,6 +273,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_chat_ts ON cold_timeline(scope, chat_id, bot_id, ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_ts ON cold_timeline(ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_norm ON cold_timeline(norm_text)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_tl_dedup ON cold_timeline(scope, user_id, chat_id, bot_id, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_updated ON quarantine_replies(updated_at)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS cold_digests (
@@ -234,6 +291,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_digests_updated ON cold_digests(updated_ts)")
     _init_fts5(conn)
     conn.commit()
 
@@ -812,7 +870,19 @@ def _tl_bot_key(bot_id: Optional[Any]) -> str:
 
 
 def _tl_norm(text: str) -> str:
-    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    raw = str(text or "")
+    try:
+        cb_mod = sys.modules.get("nexichat.database.chatbot")
+        norm_fn = getattr(cb_mod, "normalize_hinglish", None) if cb_mod is not None else None
+        if norm_fn is None and cb_mod is None:
+            from nexichat.database.chatbot import normalize_hinglish as norm_fn
+        if norm_fn is not None:
+            normed = norm_fn(raw)
+            if normed:
+                return " ".join(normed.split())[:260]
+    except Exception:
+        pass
+    clean = re.sub(r"[^\w\s]", " ", raw.lower())
     return " ".join(clean.split())[:260]
 
 
@@ -984,7 +1054,7 @@ def append_cold_timeline_turn(
                         DELETE FROM cold_timeline
                         WHERE scope='dm' AND user_id=? AND bot_id=? AND id NOT IN (
                             SELECT id FROM cold_timeline WHERE scope='dm' AND user_id=? AND bot_id=?
-                            ORDER BY ts DESC, id DESC LIMIT 600
+                            ORDER BY ts DESC, id DESC LIMIT 1200
                         )
                         """,
                         (uid, bkey, uid, bkey),
@@ -995,7 +1065,7 @@ def append_cold_timeline_turn(
                         DELETE FROM cold_timeline
                         WHERE scope='group' AND chat_id=? AND bot_id=? AND id NOT IN (
                             SELECT id FROM cold_timeline WHERE scope='group' AND chat_id=? AND bot_id=?
-                            ORDER BY ts DESC, id DESC LIMIT 750
+                            ORDER BY ts DESC, id DESC LIMIT 1200
                         )
                         """,
                         (cid, bkey, cid, bkey),
@@ -1027,7 +1097,7 @@ def query_cold_timeline(
     bkey = _tl_bot_key(bot_id)
     ref_now = float(now_ts if now_ts is not None else time.time())
     cutoff = ref_now - (max(1, int(days)) * 86400)
-    lim = max(1, min(600, int(limit)))
+    lim = max(1, min(1200, int(limit)))
     dm_min_ts = float(min_ts or 0.0)
 
     with _lock:
@@ -1403,7 +1473,7 @@ def get_cold_timeline_user_summary(
     bot_id: Optional[Any] = None,
     now_ts: Optional[float] = None,
     min_ts: float = 0.0,
-    scan_limit: int = 400,
+    scan_limit: int = 800,
 ) -> Dict[str, Any]:
     """
     Analyze up to 14 days of full user chat history in SQLite (<3ms) to extract:
@@ -1423,10 +1493,17 @@ def get_cold_timeline_user_summary(
         try:
             conn = _connect()
             if not include_dm:
-                if not chat_id:
+                if chat_id and user_id:
+                    scope_sql = "scope='group' AND chat_id=? AND user_id=? AND bot_id=? AND ts >= ?"
+                    params: List[Any] = [int(chat_id), int(user_id), bkey, cutoff]
+                elif chat_id:
+                    scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(chat_id), bkey, cutoff]
+                elif user_id:
+                    scope_sql = "scope='group' AND user_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(user_id), bkey, cutoff]
+                else:
                     return {}
-                scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
-                params: List[Any] = [int(chat_id), bkey, cutoff]
             else:
                 if user_id and chat_id:
                     scope_sql = "bot_id=? AND ts >= ? AND ((scope='dm' AND user_id=?) OR (scope='group' AND chat_id=?))"
@@ -1462,19 +1539,28 @@ def get_cold_timeline_user_summary(
             pending_question = ""
             pending_topic = ""
             oldest_user_highlight = ""
+            saw_bot_reply = False
 
             for idx_r, (role, txt, ntxt, r_ts, dkey, sc) in enumerate(rows):
                 if dkey:
                     days_set.add(str(dkey))
+                if role != "user":
+                    saw_bot_reply = True
                 if role == "user":
                     user_msgs += 1
                     clean_t = str(txt or "").strip()
                     if len(clean_t.split()) >= 4 and (not include_dm or sc == "dm" or not user_id):
                         oldest_user_highlight = clean_t[:85]
-                    if idx_r <= 5 and not pending_question and (
-                        "?" in clean_t
-                        or re.search(r"\b(kya|kaise|kahan|kab|kyun|batao|bata\s+na|yaad\s+hai)\b", str(ntxt or ""))
-                    ) and len(clean_t.split()) >= 3:
+                    if (
+                        not saw_bot_reply
+                        and idx_r <= 5
+                        and not pending_question
+                        and (
+                            "?" in clean_t
+                            or re.search(r"\b(kya|kaise|kahan|kab|kyun|batao|bata\s+na|yaad\s+hai)\b", str(ntxt or ""))
+                        )
+                        and len(clean_t.split()) >= 3
+                    ):
                         pending_question = clean_t[:95]
                     for w in str(ntxt or "").split():
                         if len(w) >= 4 and w not in _TL_STOPWORDS and not w.isdigit():
@@ -1491,6 +1577,114 @@ def get_cold_timeline_user_summary(
                 "pending_topic": pending_topic,
                 "pending_question": pending_question,
                 "oldest_user_highlight": oldest_user_highlight,
+            }
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return {}
+        except Exception:
+            return {}
+        finally:
+            _maybe_close(conn)
+
+
+_DEEP_FACT_RE = re.compile(
+    r"\b(mera naam|my name|main .* hu|mai .* hu|rehta hu|rehti hu|from |college|school|exam|job|office|birthday|bday|pasand|favorite|favourite|hostel|ghar|bhai|behen|sister|brother)\b",
+    re.IGNORECASE,
+)
+
+
+def get_deep_chat_history_brief(
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    include_dm: bool = True,
+    bot_id: Optional[Any] = None,
+    now_ts: Optional[float] = None,
+    min_ts: float = 0.0,
+    scan_limit: int = 800,
+) -> Dict[str, Any]:
+    """Deep full-history scan (<3ms) extracting recurring user facts, early milestones & unanswered questions."""
+    bkey = _tl_bot_key(bot_id)
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_now - TIMELINE_RETENTION_SEC
+    dm_min_ts = float(min_ts or 0.0)
+
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if not include_dm:
+                if chat_id and user_id:
+                    scope_sql = "scope='group' AND chat_id=? AND user_id=? AND bot_id=? AND ts >= ?"
+                    params: List[Any] = [int(chat_id), int(user_id), bkey, cutoff]
+                elif chat_id:
+                    scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(chat_id), bkey, cutoff]
+                elif user_id:
+                    scope_sql = "scope='group' AND user_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(user_id), bkey, cutoff]
+                else:
+                    return {}
+            else:
+                if user_id and chat_id:
+                    scope_sql = "bot_id=? AND ts >= ? AND ((scope='dm' AND user_id=?) OR (scope='group' AND chat_id=?))"
+                    params = [bkey, cutoff, int(user_id), int(chat_id)]
+                elif user_id:
+                    scope_sql = "scope='dm' AND user_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(user_id), bkey, cutoff]
+                elif chat_id:
+                    scope_sql = "scope='group' AND chat_id=? AND bot_id=? AND ts >= ?"
+                    params = [int(chat_id), bkey, cutoff]
+                else:
+                    return {}
+            if dm_min_ts > 0.0 and include_dm:
+                scope_sql = f"({scope_sql}) AND (scope != 'dm' OR ts > ?)"
+                params.append(dm_min_ts)
+
+            rows = conn.execute(
+                f"""
+                SELECT role, text, ts, day_key
+                FROM cold_timeline
+                WHERE {scope_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ?
+                """,
+                [*params, max(50, min(1200, int(scan_limit)))],
+            ).fetchall()
+            if not rows:
+                return {}
+
+            facts: List[str] = []
+            seen_facts: Set[str] = set()
+            unanswered: List[str] = []
+            days_set: Set[str] = set()
+            oldest_user_msgs: List[str] = []
+            saw_bot_reply = False
+
+            for idx_r, (role, txt, r_ts, dkey) in enumerate(rows):
+                if dkey:
+                    days_set.add(str(dkey))
+                if role != "user":
+                    saw_bot_reply = True
+                    continue
+                clean_t = str(txt or "").strip()
+                if len(clean_t.split()) < 3:
+                    continue
+                low_k = clean_t.lower()[:55]
+                if _DEEP_FACT_RE.search(clean_t) and low_k not in seen_facts and len(facts) < 8:
+                    seen_facts.add(low_k)
+                    facts.append(clean_t[:95])
+                if not saw_bot_reply and idx_r <= 8 and ("?" in clean_t) and len(unanswered) < 2:
+                    unanswered.append(clean_t[:95])
+                if idx_r >= max(10, len(rows) - 12) and len(oldest_user_msgs) < 3:
+                    oldest_user_msgs.append(clean_t[:85])
+
+            return {
+                "total_turns_analyzed": len(rows),
+                "active_days": len(days_set),
+                "extracted_facts": facts,
+                "unanswered_questions": unanswered,
+                "early_milestones": list(reversed(oldest_user_msgs)),
             }
         except sqlite3.Error:
             _invalidate_conn(conn)

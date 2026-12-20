@@ -242,6 +242,27 @@ async def anony_boot():
     except Exception as ex:
         LOGGER.error(f"Failed to set bot commands: {ex}")
 
+    _self_heal_wd = None
+    try:
+        from nexichat.core.self_heal import SelfHealWatchdog, heal_disconnected_clones
+        from nexichat.core.api_shield import maybe_send_live_low_api_alert
+        from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+
+        async def _periodic_live_checks():
+            await heal_disconnected_clones(CLONE_CLIENTS)
+            await heal_disconnected_clones(USER_CLONES)
+            await maybe_send_live_low_api_alert(nexichat, live_ping=False)
+
+        _self_heal_wd = SelfHealWatchdog(
+            interval_s=60.0,
+            ram_threshold_mb=380.0,
+            extra_checks=[_periodic_live_checks],
+        )
+        _self_heal_wd.start()
+        LOGGER.info("🩺 10-Pillar SelfHealWatchdog + Live Low-API Owner Alert started.")
+    except Exception as ex:
+        LOGGER.warning(f"SelfHealWatchdog startup notice: {ex}")
+
     LOGGER.info(f"@{nexichat.username} Started.")
     try:
         await idle()
@@ -249,6 +270,16 @@ async def anony_boot():
         LOGGER.info("Shutdown signal received.")
     finally:
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
+        try:
+            if _self_heal_wd is not None:
+                await _self_heal_wd.stop()
+        except Exception:
+            pass
+        try:
+            from nexichat.modules.helpers.ai import close_async_http_clients
+            await close_async_http_clients()
+        except Exception:
+            pass
         try:
             from nexichat.modules.helpers.ai import persist_runtime_state_now
             await asyncio.wait_for(persist_runtime_state_now(), timeout=3.0)
@@ -276,7 +307,7 @@ async def anony_boot():
         try:
             from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
             for clone_dict in (CLONE_CLIENTS, USER_CLONES):
-                for cid, clone_client in list(clone_dict.items()):
+                for clone_client in list(clone_dict.values()):
                     try:
                         if getattr(clone_client, "is_connected", False):
                             await clone_client.stop()

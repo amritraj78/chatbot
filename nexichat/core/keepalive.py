@@ -67,6 +67,13 @@ def _verify_telegram_webapp_user(init_data: str, bot_token: str) -> tuple:
         calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated_hash, received_hash):
             return None, None
+        auth_date_raw = parsed.get("auth_date")
+        if auth_date_raw is not None:
+            try:
+                if abs(time.time() - int(auth_date_raw)) > 86400:
+                    return None, None
+            except (TypeError, ValueError):
+                return None, None
         user_raw = parsed.get("user")
         if user_raw:
             user_obj = json.loads(user_raw)
@@ -214,9 +221,12 @@ def api_chat():
                 finally:
                     new_loop.close()
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 future = executor.submit(_get_reply)
                 reply = future.result(timeout=25)
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         if reply == "":
             resp = jsonify({
@@ -468,13 +478,18 @@ def _synthesize_webapp_tts_bytes(raw_text: str) -> Any:
             pass
 
 
+WEBAPP_TTS_ENABLED = False
+
+
 def _build_webapp_tts_payload(
     raw_text: str,
     init_data: str,
     bot_token: str,
     req_obj: Any = None,
 ) -> Tuple[Optional[bytes], Optional[dict], int]:
-    """Rate-limit, synthesize WebApp girl TTS bytes, clean temp MP3, and return (bytes, err_json, status_code)."""
+    """Strict text-only mode: WebApp /api/tts voice synthesis is disabled (HTTP 410)."""
+    if not WEBAPP_TTS_ENABLED:
+        return None, {"error": "tts_disabled_text_only"}, 410
     verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
     limited, _ = _check_chat_rate_limit(req_obj, verified_uid, limit=25, window_s=60.0)
     if limited:
