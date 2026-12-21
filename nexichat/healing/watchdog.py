@@ -13,6 +13,7 @@
 
 import asyncio
 import gc
+import inspect
 import logging
 import os
 import time
@@ -304,7 +305,7 @@ async def heal_mongodb_connection(mongo_client: Any = None, timeout_s: float = 4
     was_healthy = _MONGO_HEALTHY
     try:
         cmd = cli.admin.command("ping")
-        if asyncio.iscoroutine(cmd):
+        if inspect.isawaitable(cmd):
             await asyncio.wait_for(cmd, timeout=timeout_s)
         _MONGO_HEALTHY = True
         recovered = not was_healthy

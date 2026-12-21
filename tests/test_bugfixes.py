@@ -5765,19 +5765,31 @@ class TestBugfixRegressions(unittest.TestCase):
                 return "idx_ok"
 
         class _FakeAsyncDB:
-            def __init__(self, tag: str, *, used_bytes: int = 0, fail_cmd: bool = False) -> None:
+            def __init__(self, tag: str, *, used_bytes: int = 0, fail_cmd: bool = False, as_future: bool = False) -> None:
                 self.tag = tag
                 self.used_bytes = used_bytes
                 self.fail_cmd = fail_cmd
+                self.as_future = as_future
                 self.cols = {}
 
             def __getitem__(self, name: str):
                 return self.cols.setdefault(name, _FakeAsyncCol())
 
-            async def command(self, name: str):
-                if self.fail_cmd:
-                    raise TimeoutError("dbStats timeout")
-                return {"dataSize": self.used_bytes, "indexSize": 0}
+            def command(self, name: str):
+                if self.as_future:
+                    fut = asyncio.get_running_loop().create_future()
+                    if self.fail_cmd:
+                        fut.set_exception(TimeoutError("dbStats timeout"))
+                    else:
+                        fut.set_result({"dataSize": self.used_bytes, "indexSize": 0})
+                    return fut
+
+                async def _coro():
+                    if self.fail_cmd:
+                        raise TimeoutError("dbStats timeout")
+                    return {"dataSize": self.used_bytes, "indexSize": 0}
+
+                return _coro()
 
         async def run():
             uris = [
@@ -5806,9 +5818,9 @@ class TestBugfixRegressions(unittest.TestCase):
             pool = MongoClusterPool(uris)
             w_router = MongoShardRouter()
             async_shards = {
-                0: _FakeAsyncDB("s0", used_bytes=2 * 1024 * 1024),
-                1: _FakeAsyncDB("s1", fail_cmd=True),
-                2: _FakeAsyncDB("s2", used_bytes=4 * 1024 * 1024),
+                0: _FakeAsyncDB("s0", used_bytes=2 * 1024 * 1024, as_future=True),
+                1: _FakeAsyncDB("s1", fail_cmd=True, as_future=True),
+                2: _FakeAsyncDB("s2", used_bytes=4 * 1024 * 1024, as_future=True),
             }
             w_router.configure(uris, prebuilt_async_dbs=async_shards)
             summary = await w_router.warmup_all_shards(pool=pool, ensure_indexes=True)

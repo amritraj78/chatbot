@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import Any, Dict, List, Optional
 
@@ -182,11 +183,7 @@ class MongoShardRouter:
         else:
             target_pool.record_failure(slot_id, error=error_text or "shard_error")
 
-    def record_shard_io(
-        self, user_id: int, *, is_write: bool = False, ok: bool = True,
-        latency_ms: float = 0.0, used_mb: Optional[float] = None,
-        error_text: str = "", pool: Any = None,
-    ) -> None:
+    def record_shard_io(self, user_id: int, *, is_write: bool = False, ok: bool = True, latency_ms: float = 0.0, used_mb: Optional[float] = None, error_text: str = "", pool: Any = None) -> None:
         """Update failover pool read/write counters & self-healing DB latency metrics."""
         total = max(len(self._uris), len(self._dbs), len(self._async_dbs))
         idx = self.shard_index_for_user(user_id) if total else 0
@@ -204,39 +201,41 @@ class MongoShardRouter:
                 pass
 
     async def warmup_all_shards(self, *, pool: Any = None, ensure_indexes: bool = True) -> Dict[str, Any]:
-        """Concurrently warm all async shards via Motor dbStats, collect MB, and ensure secondary indexes."""
+        """Concurrently warm all async shards via Motor dbStats Future, collect MB, and ensure indexes."""
         total = len(self._uris)
-        self._last_warmup = {"ran": False, "started": True, "total": total, "warmed": 0, "failed": 0}
+        now = time.time()
+        if self._last_warmup.get("ran") and self._last_warmup.get("warmed", 0) > 0 and (now - float(self._last_warmup.get("ts", 0.0))) < 30.0:
+            return {"total": total, "warmed": int(self._last_warmup["warmed"]), "failed": int(self._last_warmup["failed"])}
+        self._last_warmup = {"ran": False, "started": True, "total": total, "warmed": 0, "failed": 0, "ts": now}
+        errors: Dict[str, str] = {}
 
         async def _warm_one(idx: int) -> bool:
             async_db = self._connect_async_shard_lazy(idx)
             if async_db is None:
                 self.mark_shard_failed(idx)
                 self._sync_pool_status(idx, ok=False, error_text="async_connect_failed", pool=pool)
+                errors[f"mongo_{idx + 1}"] = "async_connect_failed"
                 return False
             try:
-                cmd_fn = getattr(async_db, "command", None)
-                if not callable(cmd_fn):
-                    raise RuntimeError("async_db_missing_command")
-                res = cmd_fn("dbStats")
-                stats = await asyncio.wait_for(res, timeout=8.0) if asyncio.iscoroutine(res) else res
+                res = async_db.command("dbStats")
+                stats = await asyncio.wait_for(res, timeout=8.0) if inspect.isawaitable(res) else res
                 used_b = float((stats or {}).get("dataSize", 0.0) or 0.0) + float((stats or {}).get("indexSize", 0.0) or 0.0)
                 used_mb: Optional[float] = round(used_b / (1024.0 * 1024.0), 3)
             except Exception as exc:
+                err_s = f"{type(exc).__name__}: {str(exc)[:45]}"
+                errors[f"mongo_{idx + 1}"] = err_s
                 self._async_dbs.pop(idx, None)
                 self.mark_shard_failed(idx)
-                self._sync_pool_status(idx, ok=False, error_text=type(exc).__name__, pool=pool)
+                self._sync_pool_status(idx, ok=False, error_text=err_s, pool=pool)
                 return False
             if ensure_indexes and idx > 0:
                 await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
             self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
             return True
-
         results = await asyncio.gather(*(_warm_one(i) for i in range(total)), return_exceptions=True)
         warmed = sum(1 for r in results if r is True)
-        res = {"ran": True, "started": True, "total": total, "warmed": warmed, "failed": total - warmed}
-        self._last_warmup = res
-        return {"total": total, "warmed": warmed, "failed": res["failed"]}
+        self._last_warmup = {"ran": True, "started": True, "total": total, "warmed": warmed, "failed": total - warmed, "ts": time.time(), "errors": errors}
+        return {"total": total, "warmed": warmed, "failed": total - warmed}
 
     def get_primary_fallback_db(self) -> Any:
         return self._primary_db
@@ -250,14 +249,12 @@ class MongoShardRouter:
         return list(dbs.values()) or ([self._primary_db] if self._primary_db is not None else [])
 
     def get_snapshot(self) -> Dict[str, Any]:
-        total = max(len(self._uris), len(self._dbs))
         now = time.time()
-        cooling = sum(1 for ts in self._failed_until.values() if ts > now)
         return {
-            "total_shards": total,
+            "total_shards": max(len(self._uris), len(self._dbs)),
             "live_connected_shards": len(self._dbs),
             "live_async_shards": len(self._async_dbs),
-            "cooling_shards": cooling,
+            "cooling_shards": sum(1 for ts in self._failed_until.values() if ts > now),
             "pool_per_shard": self._pool_opts["maxPoolSize"],
             "strategy": "user_id_mod_n_with_zero_loss_fallback",
             "warmup": dict(self._last_warmup),
