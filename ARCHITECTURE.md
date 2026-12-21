@@ -31,7 +31,25 @@ nexichat/
 │   └── user_graph.py              # Slim UserGraph store & 12s async write-behind flusher
 │
 ├── database/
-│   └── nextgen_storage.py         # Tiny backward-compatible facade re-exporting above modules
+│   ├── core/                      # Formal NexiDB v2.0 (tiers, 16 schemas, 9 repositories, sharded router)
+│   ├── cold_schema_ddl.py         # Pure SQLite schema & index DDL catalog
+│   ├── hibiscus_lexicon.py        # Reply quality filters & persona toxicity guards
+│   ├── hinglish_normalizer.py     # Canonical Hinglish normalization & alias expansion
+│   ├── tg_transcript_codec.py     # Telegram Cloud DM transcript codec & parser
+│   ├── api_dashboards.py          # Interactive Markdown API & mode control dashboards
+│   ├── vivid_helpers.py           # Relationship stages, diary cards & scheduled check-ins
+│   └── nextgen_storage.py         # Backward-compatible facade re-exporting storage_engine modules
+│
+├── ai/                            # AI engine facade + micro-modules
+│   ├── persona_prompts.py         # Real-time IST Indian life simulator, festivals & prompt builder
+│   ├── safety_guards.py           # Abuse/harassment grudge boundaries, call-link & privacy guards
+│   ├── knowledge_bank.py          # Curated Hinglish patterns, shayaris, jokes & media reply banks
+│   ├── offline_bank.py            # Offline conversational bank & opener anti-repeat selector
+│   ├── text_sanitizer.py          # Emoji moderation, meta-silence & Devanagari slip sanitizers
+│   ├── reply_cleaner.py           # Clean modern girl reply post-processor & texting quirks
+│   ├── media_vision.py            # Groq Whisper & Gemini Vision multimodal API callers
+│   ├── media_replies.py           # In-memory voice/photo reply handlers
+│   └── voice_policy.py            # Strict Text-Only policy guard (outgoing voice disabled)
 │
 scripts/
 └── safe_check.py                  # One-command pre-deploy safety check

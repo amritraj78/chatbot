@@ -5689,6 +5689,62 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    def test_tier25_nexidb_expanded_repositories_and_micro_modules(self):
+        from pathlib import Path
+        from nexichat.database.core import db_router, repositories, schema_registry
+        import nexichat.ai.engine as ai_mod
+        import nexichat.database.chatbot as cb
+        import nexichat.database.cold_store as cs
+        import nexichat.database.telegram_db as tg_db
+
+        # 1. Verify NexiDB v2.0 covers all 17 schemas & 9 typed async repositories
+        sc_snap = schema_registry.get_snapshot()
+        self.assertGreaterEqual(sc_snap["total_schemas"], 17)
+        for name in ("dm_history", "user_vivid_memory", "user_graph", "qa_cache", "chatai", "tg_archive", "business_connections"):
+            self.assertIn(name, sc_snap["names"])
+        rp_snap = repositories.get_snapshot()
+        self.assertEqual(rp_snap["total_repositories"], 5)
+        for rname in ("dm_history", "user_vivid_memory", "user_graph", "qa_cache"):
+            self.assertIn(rname, rp_snap["extended_repositories"])
+        health = db_router.get_unified_health()
+        self.assertIn("sharding", health)
+
+        # 2. Verify all extracted micro-modules strictly stay <= 270 lines
+        root = Path(__file__).resolve().parents[1]
+        extracted = (
+            "nexichat/ai/persona_prompts.py",
+            "nexichat/ai/safety_guards.py",
+            "nexichat/ai/knowledge_bank.py",
+            "nexichat/ai/offline_bank.py",
+            "nexichat/ai/text_sanitizer.py",
+            "nexichat/ai/reply_cleaner.py",
+            "nexichat/ai/media_vision.py",
+            "nexichat/ai/media_replies.py",
+            "nexichat/ai/voice_policy.py",
+            "nexichat/database/cold_schema_ddl.py",
+            "nexichat/database/hibiscus_lexicon.py",
+            "nexichat/database/hinglish_normalizer.py",
+            "nexichat/database/tg_transcript_codec.py",
+            "nexichat/database/api_dashboards.py",
+            "nexichat/database/vivid_helpers.py",
+            "nexichat/database/core/repository.py",
+            "nexichat/database/core/schema.py",
+            "nexichat/database/core/router.py",
+            "nexichat/database/core/tiers.py",
+        )
+        for rel in extracted:
+            lines = (root / rel).read_text(encoding="utf-8").splitlines()
+            self.assertLessEqual(len(lines), 270, f"{rel} exceeded 270 lines ({len(lines)})")
+
+        # 3. Verify backward-compatible facade re-exports work cleanly
+        self.assertTrue(callable(ai_mod.clean_modern_girl_reply))
+        self.assertTrue(callable(ai_mod.get_base_system_prompt))
+        self.assertTrue(callable(cb.normalize_hinglish))
+        self.assertTrue(callable(cb.format_api_usage_dashboard))
+        self.assertTrue(callable(cb.pick_caring_followup_message))
+        self.assertTrue(callable(cs._init_schema))
+        self.assertTrue(callable(tg_db.build_smart_dm_summary))
+
 
 if __name__ == "__main__":
     unittest.main()

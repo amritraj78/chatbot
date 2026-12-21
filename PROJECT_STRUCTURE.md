@@ -27,8 +27,17 @@ nexichat/
 ├── __init__.py               # Bot startup bootstrap, MongoDB/In-Memory DB init & globals
 ├── __main__.py               # Entry point (python3 -m nexichat)
 │
-├── ai/                       # 🧠 AI Brain, Persona, Chat Flow & Self-Learning
-│   ├── engine.py             # Main AI reply generator (Groq/Gemini/OpenRouter waterfall + persona)
+├── ai/                       # 🧠 AI Brain, Persona, Chat Flow & Micro-Modules
+│   ├── engine.py             # Main AI reply generator (Groq/Gemini/NVIDIA/OpenRouter waterfall)
+│   ├── persona_prompts.py    # Real-time IST Indian life simulator, festivals & system prompt
+│   ├── safety_guards.py      # Abuse/harassment grudge gates, call-link & privacy boundaries
+│   ├── knowledge_bank.py     # Curated Hinglish patterns, shayaris, jokes & media reply banks
+│   ├── offline_bank.py       # Offline natural conversational bank & anti-repeat selectors
+│   ├── text_sanitizer.py     # Emoji moderation, meta-silence & Devanagari slip sanitizers
+│   ├── reply_cleaner.py      # Clean modern girl reply post-processor & texting quirks
+│   ├── media_vision.py       # Groq Whisper voice transcription & Gemini Vision API callers
+│   ├── media_replies.py      # In-memory voice & photo reply handlers
+│   ├── voice_policy.py       # Strict Text-Only policy guard (outgoing voice disabled)
 │   ├── chat_flow.py          # Human-like DM/Group chat pacing, debounce & reply flow
 │   ├── self_learning.py      # Autonomous self-learning, owner style mirroring & feedback loop
 │   └── persona_analyzer.py   # Full chat history & mood/intent/style analyzer

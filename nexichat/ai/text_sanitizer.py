@@ -1,0 +1,172 @@
+"""Emoji moderation, meta-silence filters & duplicate/gender text sanitizers."""
+
+from __future__ import annotations
+
+import random
+import re
+
+EMOJI_PATTERN = re.compile(
+    r"(?:[\U0001F1E6-\U0001F1FF]{2}|"
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u231A-\u23FA\u2B50-\u2B55]"
+    r"(?:[\ufe00-\ufe0f\U0001F3FB-\U0001F3FF])?"
+    r"(?:\u200d[\U0001F300-\U0001FAFF\u2600-\u27BF\u231A-\u23FA\u2B50-\u2B55][\ufe00-\ufe0f\U0001F3FB-\U0001F3FF]?)*)"
+)
+
+_META_SILENCE_RE = re.compile(
+    r"^(?:[\(\[]\s*)?(?:"
+    r"कोई\s*जवाब\s*नहीं|कोई\s*उत्तर\s*नहीं|चुप|खामोश|"
+    r"no\s*reply|no\s*response|stay\s*silent|silent|silence|chup|ignored|seen\s*only|"
+    r"do\s*not\s*reply|don'?t\s*reply|nothing\s*to\s*say"
+    r")(?:\s*[\)\]])?[\s\.!]*$",
+    re.IGNORECASE,
+)
+
+_USER_SILENCE_REQUEST_RE = re.compile(
+    r"\b(?:reply\s*mat\s*kr?na|reply\s*mat\s*karo|chup\s*chap\s*off|offline\s*ho\s*jao?|"
+    r"mat\s*bolo\s*ab|ab\s*reply\s*mat|seen\s*kr?ke\s*so\s*jao|don'?t\s*reply|stop\s*replying)\b",
+    re.IGNORECASE,
+)
+
+_GOODBYE_TURN_RE = re.compile(
+    r"\b(?:good\s*night|goodnight|gn\b|shubh\s*ratri|bye+|byee+|tata|alvida|"
+    r"offline\s*ho\s*rah[ia]|so\s*jaati\s*h[ou]+n?|sone\s*ja\s*rah[ia]|"
+    r"baad\s*mein?\s*(?:milte|baat\s*kar)|take\s*care|tc\b|kal\s*milte)\b",
+    re.IGNORECASE,
+)
+
+_DRY_ACK_AFTER_BYE_RE = re.compile(
+    r"^(?:hm+|hmm+|hmmm+|ok+|okk+|okii+|ha+|haa+|haan+|hn+|hnn+|k|kk|"
+    r"bye+|byee+|good\s*night|goodnight|gn|tc|take\s*care|thk|theek(?:\s*hai)?|"
+    r"ha+\s*bye+|hm+\s*good\s*night|hm+\s*bye+|ok\s*bye+|acha\s*bye+|"
+    r"👍|🙏|❤️|👌|👋|😴|🌙|✨|\s|\.|!)+$",
+    re.IGNORECASE,
+)
+
+_SLEEP_TRAP_RE = re.compile(
+    r"^(?:so\s*g(?:ye|aye|ayi|yi)(?:\s+(?:ho|kya|na)){0,3}\??|so\s*gaye\??|uth\s*gayi\??|"
+    r"jag\s*rahi\s*ho\??|online\s*ho\??|hm+|hmm+|bye+|good\s*night|gn|ok+)[\s\?\.!]*$",
+    re.IGNORECASE,
+)
+
+_BOT_GOODNIGHT_LOCK_RE = re.compile(
+    r"\b(?:good\s*night|goodnight|gn\b|offline\s*ho\s*rah[ia]|so\s*jaati\s*h[ou]+n?|"
+    r"sone\s*ja\s*rah[ia]|sweet\s*dreams|ab\s*so\s*rah[ia])\b",
+    re.IGNORECASE,
+)
+
+_MULTI_WS_RE = re.compile(r"\s+")
+_PUNCT_SPACE_RE = re.compile(r"\s+([?.!,])")
+_WORD_SCAN_RE = re.compile(r"\S+")
+_ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]")
+_ALNUM_INDIC_RE = re.compile(r"[^a-z0-9\u0900-\u097F]")
+
+_DEVANAGARI_SLIP_MAP = {
+    "समझ गया": "samajh gayi",
+    "समझ गई": "samajh gayi",
+    "ठीक है": "theek hai",
+    "ऐसा नहीं कर सकती": "aisa nahi kar sakti",
+    "कोई बात नहीं": "koi baat nahi",
+    "अच्छा ठीक है": "achha theek hai",
+    "हाँ": "haan",
+    "नहीं": "nahi",
+}
+
+_FEMALE_SELF_VERB_RULES = (
+    (re.compile(r"\bsamajh\s+gaya\b", re.IGNORECASE), "samajh gayi"),
+    (re.compile(r"\b(?:main|mai|me)\s+([a-z]+\s+)?kar\s+raha\s+h[ou]+n?\b", re.IGNORECASE), r"main \1kar rahi hu"),
+    (re.compile(r"\b(?:main|mai|me)\s+ja\s+raha\s+h[ou]+n?\b", re.IGNORECASE), "main ja rahi hu"),
+    (re.compile(r"\b(?:main|mai|me)\s+so\s+raha\s+h[ou]+n?\b", re.IGNORECASE), "main so rahi hu"),
+    (re.compile(r"\bkarunga\b", re.IGNORECASE), "karungi"),
+    (re.compile(r"\bbolunga\b", re.IGNORECASE), "bolungi"),
+    (re.compile(r"\bjaunga\b", re.IGNORECASE), "jaungi"),
+    (re.compile(r"\bAashika\b"), "Anshika"),
+    (re.compile(r"\bAnshika\s+(?:Sharma|Bisht|Verma|Singh)\b", re.IGNORECASE), "Anshika"),
+)
+
+
+def moderate_emojis(text: str) -> str:
+    """Keep ~75% plain text and cap remaining messages to 1 single trailing emoji."""
+    if not text:
+        return text
+    emojis = EMOJI_PATTERN.findall(text)
+    if not emojis:
+        return text
+    if random.random() < 0.75:
+        cleaned = EMOJI_PATTERN.sub("", text)
+        cleaned = _MULTI_WS_RE.sub(" ", cleaned).strip()
+        cleaned = _PUNCT_SPACE_RE.sub(r"\1", cleaned)
+        return cleaned or text
+    chosen_emoji = emojis[0]
+    cleaned = EMOJI_PATTERN.sub("", text)
+    cleaned = _MULTI_WS_RE.sub(" ", cleaned).strip()
+    cleaned = _PUNCT_SPACE_RE.sub(r"\1", cleaned)
+    return f"{cleaned} {chosen_emoji}" if cleaned else chosen_emoji
+
+
+def _truncate_preserving_paragraphs(text: str, max_words: int) -> str:
+    """Truncate multi-line answers up to max_words while keeping paragraph breaks intact."""
+    count = 0
+    end_idx = len(text)
+    for m in _WORD_SCAN_RE.finditer(text):
+        count += 1
+        if count == max_words:
+            end_idx = m.end()
+            break
+    return text[:end_idx].strip()
+
+
+def is_meta_silence_reply(text: str) -> bool:
+    """Return True if the model emitted meta-text like '(कोई जवाब नहीं)' or '(no reply)'."""
+    if not text:
+        return False
+    stripped = str(text).strip()
+    return True if not stripped else bool(_META_SILENCE_RE.match(stripped))
+
+
+def _fix_glued_and_duplicate_phrases(text: str) -> str:
+    """Fix glued duplicates like 'tik hai, chill karotheek hai, chill karo' or repeated bubbles."""
+    if not text:
+        return text
+    t = text.strip()
+    n = len(t)
+    if n >= 14:
+        for split_idx in range(max(6, n // 2 - 4), min(n - 5, n // 2 + 5)):
+            left = t[:split_idx].strip(" ,.!|")
+            right = t[split_idx:].strip(" ,.!|")
+            if left and right:
+                l_norm = _ALNUM_ASCII_RE.sub("", left.lower())
+                r_norm = _ALNUM_ASCII_RE.sub("", right.lower())
+                if l_norm and r_norm and (
+                    l_norm == r_norm
+                    or (len(l_norm) >= 8 and (l_norm in r_norm or r_norm in l_norm))
+                    or (len(l_norm) >= 10 and len(r_norm) >= 10 and sum(a == b for a, b in zip(l_norm, r_norm, strict=False)) / max(len(l_norm), len(r_norm)) >= 0.78)
+                ):
+                    return right if len(right) >= len(left) else left
+    if "||" in t:
+        parts = [p.strip() for p in t.split("||") if p.strip()]
+        deduped = []
+        seen_norms = []
+        for p in parts:
+            pn = _ALNUM_INDIC_RE.sub("", p.lower())
+            if pn and any(pn == sn or (len(pn) >= 8 and (pn in sn or sn in pn)) for sn in seen_norms):
+                continue
+            deduped.append(p)
+            seen_norms.append(pn)
+        if deduped:
+            t = " || ".join(deduped)
+    return t
+
+
+def _sanitize_gender_and_script_slips(text: str, *, prefer_roman_hinglish: bool = False) -> str:
+    """Fix male self-reference verbs and accidental Devanagari slips in Roman Hinglish chats."""
+    if not text:
+        return text
+    t = text.strip()
+    if t in _DEVANAGARI_SLIP_MAP:
+        return _DEVANAGARI_SLIP_MAP[t]
+    for dev, rom in _DEVANAGARI_SLIP_MAP.items():
+        if dev in t and prefer_roman_hinglish:
+            t = t.replace(dev, rom)
+    for pat, repl in _FEMALE_SELF_VERB_RULES:
+        t = pat.sub(repl, t)
+    return t

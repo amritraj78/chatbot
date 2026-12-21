@@ -2571,13 +2571,7 @@ async def log_chat_to_telegram(client: Optional[Client], chat: Chat):
     await send_to_telegram_db(client, text)
 
 
-def _sanitize_tg_backup_text(raw: str) -> str:
-    """Prevent '||', stray Markdown '*' / '_' / '`' from corrupting Telegram DB formatting (e.g. **Date:**)."""
-    cleaned = redact_secrets((raw or "").replace("\n", " ").strip())
-    while "||" in cleaned:
-        cleaned = re.sub(r"\s*\|\|\s*", " / ", cleaned)
-    cleaned = cleaned.replace("**", "").replace("__", "").replace("*", "").replace("`", "'").replace("[", "(").replace("]", ")")
-    return cleaned.strip()
+
 
 
 async def log_qa_to_telegram(client: Optional[Client], question: str, answer: str):
@@ -2620,105 +2614,17 @@ async def log_reply_to_telegram(client: Optional[Client], word: str, reply_type:
     await send_to_telegram_db(client, text)
 
 
-_DM_UPLOAD_BUFFERS: Dict[Tuple[Any, int], Dict[str, Any]] = BoundedDict(max_size=500)
-_DM_UPLOAD_TIMERS: Dict[Tuple[Any, int], asyncio.Task] = {}
-
-
-
-_DM_FILLER_SUMMARY_RE = re.compile(
-    r"^[\s.!👍🙏❤️😂😊]*(?:ok+|hm+|ha+n?|hn+|k+|bye+|good\s+night|goodnight|gn|hi+|hey+|hello|theek|thk|achh?a)"
-    r"(?:[\s.!👍🙏❤️😂😊]+(?:ok+|hm+|ha+n?|hn+|k+|bye+|good\s+night|goodnight|gn|hi+|hey+|hello|theek|thk|achh?a))*[\s.!👍🙏❤️😂😊]*$",
-    re.IGNORECASE,
+from nexichat.database.tg_transcript_codec import (
+    _DM_FILLER_SUMMARY_RE,
+    _format_dm_transcript_block,
+    _parse_multiline_fields,
+    _sanitize_tg_backup_text,
+    _strip_header_md,
+    build_smart_dm_summary,
 )
 
-
-def build_smart_dm_summary(
-    turns: List[Dict[str, Any]],
-    *,
-    facts: Optional[List[str]] = None,
-    topics: Optional[List[str]] = None,
-    fallback_summary: str = "",
-) -> str:
-    """Build a crisp, informative 1-line DM session summary instead of copying 'Haan'/'Ok'."""
-    parts: List[str] = []
-    clean_facts = [_sanitize_tg_backup_text(f) for f in (facts or [])[:2] if f and f.lower() != "none"]
-    if clean_facts:
-        parts.append("Facts: " + ", ".join(clean_facts))
-    clean_topics = [t for t in (topics or [])[:3] if t and t.lower() != "general"]
-    if clean_topics:
-        parts.append("Topics: " + ", ".join(clean_topics))
-
-    meaningful_user_lines: List[str] = []
-    for t in reversed(turns or []):
-        if t.get("role") != "user":
-            continue
-        txt = _sanitize_tg_backup_text(str(t.get("text") or ""))
-        if not txt or _DM_FILLER_SUMMARY_RE.match(txt):
-            continue
-        if len(txt.split()) >= 3:
-            meaningful_user_lines.append(txt[:90])
-            break
-    if meaningful_user_lines:
-        parts.append("Talked: " + meaningful_user_lines[0])
-    elif fallback_summary:
-        fb = _sanitize_tg_backup_text(fallback_summary)
-        if fb and not _DM_FILLER_SUMMARY_RE.match(fb):
-            parts.append(fb[:120])
-
-    return " | ".join(parts)[:240]
-
-
-def _format_dm_transcript_block(
-    user_id: int,
-    user_name: str,
-    turns: List[Dict[str, Any]],
-    *,
-    bot_id: Optional[Any] = None,
-    bot_label: str = "Anshika",
-    topics: Optional[List[str]] = None,
-    facts: Optional[List[str]] = None,
-    summary: str = "",
-) -> str:
-    """Format a compact, parseable DM transcript entry for Telegram DB channel backup."""
-    safe_name = _sanitize_tg_backup_text(user_name or "Friend")[:60]
-    bot_id_str = str(bot_id) if bot_id is not None else "main"
-    topics_str = ", ".join(topics[:6]) if topics else "general"
-    facts_str = "; ".join(_sanitize_tg_backup_text(f) for f in (facts or [])[:5]) or "none"
-    summary_str = build_smart_dm_summary(
-        turns, facts=facts, topics=topics, fallback_summary=summary or ""
-    )
-
-    lines = []
-    for turn in turns[-24:]:
-        speaker = "User" if turn.get("role") == "user" else "Anshika"
-        raw_t = _sanitize_tg_backup_text(str(turn.get("text") or ""))[:220]
-        if not raw_t:
-            continue
-        lines.append(f"{speaker}: {raw_t}")
-
-    transcript_body = "\n".join(lines)
-    if len(transcript_body) > 2600:
-        transcript_body = transcript_body[-2600:]
-
-    header = (
-        f"✦ **#DATABASE #DM_CHAT** ✦\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 **Bot:** {bot_label}\n"
-        f"🆔 **BotID:** `{bot_id_str}`\n"
-        f"👤 **User:** {safe_name}\n"
-        f"🆔 **UserID:** `{user_id}`\n"
-        f"🏷️ **Topics:** {topics_str}\n"
-        f"📌 **Facts:** {facts_str}\n"
-    )
-    if summary_str:
-        header += f"🧠 **Summary:** {summary_str}\n"
-    header += (
-        f"💬 **Transcript:**\n"
-        f"{transcript_body}\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━"
-    )
-    return header
+_DM_UPLOAD_BUFFERS: Dict[Tuple[Any, int], Dict[str, Any]] = BoundedDict(max_size=500)
+_DM_UPLOAD_TIMERS: Dict[Tuple[Any, int], asyncio.Task] = {}
 
 
 async def log_dm_chat_to_telegram(
@@ -2991,50 +2897,7 @@ async def log_sticker_to_telegram(
     await send_to_telegram_db(client, text, sticker_file_id=sticker_file_id)
 
 
-def _strip_header_md(val: str) -> str:
-    """Strip only leading closing bold markers left after splitting '**Field:** value'."""
-    s = val.strip()
-    if s.startswith("**"):
-        s = s[2:].strip()
-    return s
 
-
-def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
-    """Parse structured fields (including multiline values) from logged Telegram DB messages."""
-    parsed = {}
-    current_key = None
-    lines = text.split("\n")
-    for line in lines:
-        line_s = line.strip()
-        if line_s.startswith(("━", "✦")):
-            current_key = None
-            continue
-        if current_key == "transcript":
-            meta_prefix = line_s.lstrip("🤖🧠📅*• \t").lower()
-            if meta_prefix.startswith(("date:", "**date:", "learned by:", "bot:")):
-                current_key = None
-            elif line_s:
-                parsed[current_key] = (parsed.get(current_key, "") + "\n" + line_s).strip()
-            continue
-        matched_key = None
-        for fname in field_names:
-            # Matches e.g. '❓ **Question:** foo' or 'Question: foo' or 'Q: foo'
-            m = re.search(rf"(?:^|\*\*|\s){re.escape(fname)}:", line_s, re.IGNORECASE)
-            if m:
-                matched_key = fname.lower()
-                val = _strip_header_md(line_s[m.end():])
-                parsed[matched_key] = val
-                break
-        if matched_key:
-            current_key = matched_key
-        elif current_key and line_s:
-            # Ignore trailing metadata lines only when they appear at line start
-            meta_prefix = line_s.lstrip("🤖🧠📅*• \t").lower()
-            if meta_prefix.startswith(("learned by:", "date:", "bot:")):
-                current_key = None
-            else:
-                parsed[current_key] = (parsed[current_key] + "\n" + line_s).strip()
-    return parsed
 
 
 def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:

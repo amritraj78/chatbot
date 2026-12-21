@@ -41,6 +41,14 @@ class DatabaseTierRouter:
         except Exception:
             pass
 
+        shard_snap: Dict[str, Any] = {}
+        try:
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+
+            shard_snap = mongo_shard_router.get_snapshot() or {}
+        except Exception:
+            shard_snap = {}
+
         overall_grade = db_evo_grade if healthy_count == len(probes) else ("A" if healthy_count >= 2 else "B")
         return {
             "name": "NexiDB 3-Tier Framework",
@@ -50,6 +58,7 @@ class DatabaseTierRouter:
             "tiers": probes,
             "schemas": schema_registry.get_snapshot(),
             "repositories": repositories.get_snapshot(),
+            "sharding": shard_snap,
             "heals_run": self._heals_run,
             "grade": overall_grade,
         }
@@ -82,6 +91,12 @@ def format_db_framework_report() -> str:
     t1_icon = "✅" if t1.get("healthy") else "⚠️"
     t2_icon = "✅" if t2.get("healthy") else "⚠️"
     t3_icon = "✅" if t3.get("healthy") else "⚠️"
+    sh = snap.get("sharding") or {}
+    sh_line = (
+        f"✦ **Mongo Shards:** `{sh.get('live_connected_shards', 1)}/{sh.get('total_shards', 1)}` active (`{sh.get('strategy', 'single')}`)\n"
+        if sh
+        else ""
+    )
     return (
         f"🗄️ **NEXIDB v{snap['version']} — 3-TIER DATABASE FRAMEWORK** 🗄️\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -89,9 +104,10 @@ def format_db_framework_report() -> str:
         f"FloodWait: `{'YES' if t1.get('floodwait_active') else 'NO'}`\n"
         f"✦ **Tier 2 (SQLite Cold):** {t2_icon} FTS5: `{'ON' if t2.get('fts5_enabled') else 'OFF'}`\n"
         f"✦ **Tier 3 (Hot Cache):** {t3_icon} Mode: `{str(t3.get('mode', 'in_memory')).upper()}`\n"
+        f"{sh_line}"
         f"✦ **Schema Catalog:** `{sc['total_schemas']} entities` (`v{sc['version']}`)\n"
         f"✦ **Repositories:** `{rp['total_repositories']}` (`{', '.join(rp['repositories'])}`)\n"
         f"✦ **DB Heals Run:** `{snap['heals_run']}` | Grade: **`{snap['grade']}`**\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💡 _3-Tier Persistence: Telegram Cloud Primary → SQLite FTS5 Cold → Mongo/RAM Hot Cache._"
+        f"💡 _3-Tier Persistence: Telegram Cloud Primary → SQLite FTS5 Cold → Sharded Mongo/RAM Hot Cache._"
     )
