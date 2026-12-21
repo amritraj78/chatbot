@@ -338,36 +338,42 @@ async def ensure_database_indexes():
         from nexichat.database.chats import chatsdb
         from nexichat.database.users import usersdb
 
-        async def _safe_unique_index(col, key_spec):
+        async def _safe_index(col, key_spec, *, unique: bool = False):
             try:
-                await col.create_index(key_spec, unique=True, background=True)
+                await col.create_index(key_spec, unique=unique, background=True)
             except Exception:
-                try:
-                    await col.create_index(key_spec, background=True)
-                except Exception:
-                    pass
+                if unique:
+                    try:
+                        await col.create_index(key_spec, background=True)
+                    except Exception:
+                        pass
 
-        await dm_history_db.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-        await tg_archive_db.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-        await user_vivid_memory_db.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-        await user_nicknames_db.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-        await _safe_unique_index(qa_cache_db, "q")
-        await qa_cache_db.create_index("q_norm", background=True)
-        await chatai_db.create_index("word", background=True)
-        await chatai_db.create_index("word_norm", background=True)
-        await chatai_db.create_index([("word", 1), ("content", 1)], background=True)
-        await chatai_db.create_index([("priority", -1), ("score", -1)], background=True)
-        await chatbot_status_db.create_index("chat_id", background=True)
-        await _safe_unique_index(api_usage_db, "date")
-        await reactionsdb.create_index([("chat_id", 1), ("bot_id", 1)], background=True)
-        await _safe_unique_index(chatsdb, "chat_id")
-        await _safe_unique_index(usersdb, "user_id")
-        if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING") and "unittest" not in sys.modules:
-            from nexichat.storage_engine.shard_router import mongo_shard_router
-            await mongo_shard_router.warmup_all_shards()
+        await _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)])
+        await _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)])
+        await _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)])
+        await _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)])
+        await _safe_index(qa_cache_db, "q", unique=True)
+        await _safe_index(qa_cache_db, "q_norm")
+        await _safe_index(chatai_db, "word")
+        await _safe_index(chatai_db, "word_norm")
+        await _safe_index(chatai_db, [("word", 1), ("content", 1)])
+        await _safe_index(chatai_db, [("priority", -1), ("score", -1)])
+        await _safe_index(chatbot_status_db, "chat_id")
+        await _safe_index(api_usage_db, "date", unique=True)
+        await _safe_index(reactionsdb, [("chat_id", 1), ("bot_id", 1)])
+        await _safe_index(chatsdb, "chat_id", unique=True)
+        await _safe_index(usersdb, "user_id", unique=True)
         logger.info("MongoDB high-performance indexes verified.")
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
+
+    if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING") and "unittest" not in sys.modules:
+        try:
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            warm_res = await mongo_shard_router.warmup_all_shards()
+            logger.info(f"MongoDB multi-shard warmup: {warm_res}")
+        except Exception as we:
+            logger.warning(f"MongoDB multi-shard warmup notice: {we}")
 
 
 _bot_stickers_cache: Dict[int, List[str]] = BoundedDict(max_size=500)

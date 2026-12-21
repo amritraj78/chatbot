@@ -5832,6 +5832,23 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(slot3["reads"], 2)
             self.assertEqual(slot3["writes"], 1)
 
+            # 4. ensure_database_indexes isolates individual IndexOptionsConflict without aborting later indexes
+            from nexichat.database import chatbot as cb
+            calls = []
+
+            async def _boom_idx(*args, **kwargs):
+                raise RuntimeError("IndexOptionsConflict")
+
+            async def _ok_idx(spec, **kwargs):
+                calls.append(spec)
+                return "ok"
+
+            with patch.object(cb.dm_history_db, "create_index", side_effect=_boom_idx):
+                with patch.object(cb.qa_cache_db, "create_index", side_effect=_ok_idx):
+                    await cb.ensure_database_indexes()
+            self.assertIn("q", calls)
+            self.assertIn("q_norm", calls)
+
         asyncio.run(run())
 
 
