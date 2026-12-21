@@ -61,7 +61,7 @@ def _on_tracked_task_done(task: asyncio.Task) -> None:
         return
     if exc is not None:
         tname = task.get_name() if hasattr(task, "get_name") else "bg"
-        logger.debug("Background task %s ended with exception: %s", tname, redact_secrets(exc))
+        logger.warning("Background task %s ended with exception: %s", tname, redact_secrets(exc))
         try:
             from nexichat.healing.command_evolution import record_command_outcome
             record_command_outcome(f"bg:{tname}", ok=False, error=type(exc).__name__)

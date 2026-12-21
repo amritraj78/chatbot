@@ -272,6 +272,8 @@ def get_command_evolution_stats() -> Dict[str, Any]:
             "grade": str(_STATE["grade"]),
             "active_cooldowns": len(_COOLDOWN_UNTIL),
             "tracked_commands": len(_STATE["top_commands"]),
+            "error_patterns": dict(_STATE["error_patterns"]),
+            "top_commands": dict(_STATE["top_commands"]),
             "last_heal_ist": str(_STATE["last_heal_ist"]),
         }
 

@@ -203,35 +203,40 @@ class MongoShardRouter:
             except Exception:
                 pass
 
-    def _probe_shard_sync(self, idx: int) -> tuple:
-        sync_db = self._connect_shard_lazy(idx)
-        if sync_db is None:
-            return (False, None, "connect_failed")
-        try:
-            stats = sync_db.command("dbStats")
-            used_b = float(stats.get("dataSize", 0.0) or 0.0) + float(stats.get("indexSize", 0.0) or 0.0)
-            return (True, round(used_b / (1024.0 * 1024.0), 3), "")
-        except Exception as exc:
-            return (True, None, str(exc)[:100])
-
     async def warmup_all_shards(self, *, pool: Any = None, ensure_indexes: bool = True) -> Dict[str, Any]:
-        """Concurrently warm all shards via thread-probing, collect dbStats MB, and ensure async indexes."""
+        """Concurrently warm all async shards via Motor dbStats, collect MB, and ensure secondary indexes."""
+        total = len(self._uris)
+        self._last_warmup = {"ran": False, "started": True, "total": total, "warmed": 0, "failed": 0}
+
         async def _warm_one(idx: int) -> bool:
-            ok, used_mb, err = await asyncio.to_thread(self._probe_shard_sync, idx)
-            if not ok:
-                self.mark_shard_failed(idx)
-                self._sync_pool_status(idx, ok=False, error_text=err, pool=pool)
-                return False
             async_db = self._connect_async_shard_lazy(idx)
-            if ensure_indexes and idx > 0 and async_db is not None:
-                await asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True)
+            if async_db is None:
+                self.mark_shard_failed(idx)
+                self._sync_pool_status(idx, ok=False, error_text="async_connect_failed", pool=pool)
+                return False
+            try:
+                cmd_fn = getattr(async_db, "command", None)
+                if not callable(cmd_fn):
+                    raise RuntimeError("async_db_missing_command")
+                res = cmd_fn("dbStats")
+                stats = await asyncio.wait_for(res, timeout=8.0) if asyncio.iscoroutine(res) else res
+                used_b = float((stats or {}).get("dataSize", 0.0) or 0.0) + float((stats or {}).get("indexSize", 0.0) or 0.0)
+                used_mb: Optional[float] = round(used_b / (1024.0 * 1024.0), 3)
+            except Exception as exc:
+                self._async_dbs.pop(idx, None)
+                self.mark_shard_failed(idx)
+                self._sync_pool_status(idx, ok=False, error_text=type(exc).__name__, pool=pool)
+                return False
+            if ensure_indexes and idx > 0:
+                await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
             self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
             return True
-        results = await asyncio.gather(*(_warm_one(i) for i in range(len(self._uris))), return_exceptions=True)
+
+        results = await asyncio.gather(*(_warm_one(i) for i in range(total)), return_exceptions=True)
         warmed = sum(1 for r in results if r is True)
-        res = {"ran": True, "total": len(self._uris), "warmed": warmed, "failed": len(self._uris) - warmed}
+        res = {"ran": True, "started": True, "total": total, "warmed": warmed, "failed": total - warmed}
         self._last_warmup = res
-        return {"total": res["total"], "warmed": warmed, "failed": res["failed"]}
+        return {"total": total, "warmed": warmed, "failed": res["failed"]}
 
     def get_primary_fallback_db(self) -> Any:
         return self._primary_db

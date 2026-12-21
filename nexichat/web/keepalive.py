@@ -859,6 +859,8 @@ def _build_health_payload() -> dict:
             "api_runtime_grade": snap.get("api_runtime_grade", "A+"),
             "memory_grade": snap.get("memory_grade", "A+"),
             "command_grade": snap.get("command_grade", "A+"),
+            "command_errors": (snap.get("command") or {}).get("error_patterns", {}),
+            "command_calls": (snap.get("command") or {}).get("top_commands", {}),
             "persona_quality_pct": per_st.get("quality_score_pct", 100.0),
             "persona_bias": per_st.get("adaptive_brevity_bias", "balanced"),
             "persona_temp_delta": per_st.get("adaptive_temp_delta", 0.0),

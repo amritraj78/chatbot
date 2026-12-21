@@ -5765,18 +5765,18 @@ class TestBugfixRegressions(unittest.TestCase):
                 return "idx_ok"
 
         class _FakeAsyncDB:
-            def __init__(self, tag: str) -> None:
+            def __init__(self, tag: str, *, used_bytes: int = 0, fail_cmd: bool = False) -> None:
                 self.tag = tag
+                self.used_bytes = used_bytes
+                self.fail_cmd = fail_cmd
                 self.cols = {}
 
             def __getitem__(self, name: str):
                 return self.cols.setdefault(name, _FakeAsyncCol())
 
-        class _FakeSyncDB:
-            def __init__(self, used_bytes: int) -> None:
-                self.used_bytes = used_bytes
-
-            def command(self, name: str):
+            async def command(self, name: str):
+                if self.fail_cmd:
+                    raise TimeoutError("dbStats timeout")
                 return {"dataSize": self.used_bytes, "indexSize": 0}
 
         async def run():
@@ -5802,17 +5802,21 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(len(fake_motor_dbs), 1)
             self.assertIn("c2.mongodb.net", shard_a.tag)
 
-            # 2. warmup_all_shards probes via thread, creates secondary indexes, and updates pool MB & failures
+            # 2. warmup_all_shards probes natively via Motor async dbStats, indexes secondary shards, & updates pool
             pool = MongoClusterPool(uris)
             w_router = MongoShardRouter()
-            async_shards = {i: _FakeAsyncDB(f"s{i}") for i in range(3)}
-            sync_shards = {0: _FakeSyncDB(2 * 1024 * 1024), 1: None, 2: _FakeSyncDB(4 * 1024 * 1024)}
+            async_shards = {
+                0: _FakeAsyncDB("s0", used_bytes=2 * 1024 * 1024),
+                1: _FakeAsyncDB("s1", fail_cmd=True),
+                2: _FakeAsyncDB("s2", used_bytes=4 * 1024 * 1024),
+            }
             w_router.configure(uris, prebuilt_async_dbs=async_shards)
-            with patch.object(w_router, "_connect_shard_lazy", side_effect=lambda idx: sync_shards.get(idx)):
-                summary = await w_router.warmup_all_shards(pool=pool, ensure_indexes=True)
+            summary = await w_router.warmup_all_shards(pool=pool, ensure_indexes=True)
             self.assertEqual(summary, {"total": 3, "warmed": 2, "failed": 1})
+            self.assertTrue(w_router.get_snapshot()["warmup"]["started"])
             self.assertTrue(w_router.get_snapshot()["warmup"]["ran"])
             self.assertEqual(w_router.get_snapshot()["warmup"]["warmed"], 2)
+            self.assertEqual(w_router.get_snapshot()["live_async_shards"], 2)
             self.assertEqual(len(async_shards[2]["dm_history"].indexes), 1)
             self.assertEqual(len(async_shards[0]["dm_history"].indexes), 0)
             snap = pool.get_snapshot()
