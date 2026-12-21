@@ -86,7 +86,7 @@ tg_archive_db = db.tg_archive
 
 def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_write: bool = True) -> Any:
     """Return user_id % N async MongoDB shard collection when multi-cluster routing is active."""
-    if not user_id or getattr(db, "is_in_memory", False):
+    if not user_id or getattr(db, "is_in_memory", None) is True:
         return default_col
     try:
         if default_col is not db[coll_name]:
@@ -367,7 +367,7 @@ async def ensure_database_indexes():
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
 
-    if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING"):
+    if getattr(db, "is_in_memory", None) is not True and not os.getenv("TESTING"):
         try:
             from nexichat.storage_engine.shard_router import mongo_shard_router
             warm_res = await mongo_shard_router.warmup_all_shards()
@@ -4824,7 +4824,7 @@ async def ping_mongodb_health() -> Tuple[Any, int]:
     except Exception:
         mongo_cli = None
 
-    if getattr(db, "is_in_memory", False):
+    if getattr(db, "is_in_memory", None) is True:
         return "in_memory", 0
 
     try:
@@ -4843,7 +4843,7 @@ async def ping_mongodb_health() -> Tuple[Any, int]:
         logger.debug(f"Async MongoDB ping failed cleanly, trying sync fallback: {e}")
 
     for sync_target in (mongo_cli.admin if getattr(mongo_cli, "admin", None) is not None else None, mongodb):
-        if sync_target is not None and not getattr(sync_target, "is_in_memory", False) and hasattr(sync_target, "command"):
+        if sync_target is not None and getattr(sync_target, "is_in_memory", None) is not True and hasattr(sync_target, "command"):
             try:
                 t0 = time.perf_counter()
                 await asyncio.wait_for(asyncio.to_thread(sync_target.command, "ping"), timeout=4.5)

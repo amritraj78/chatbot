@@ -527,7 +527,7 @@ def sudo():
     try:
         sudoersdb = mongodb.sudoers
         res = sudoersdb.find_one({"sudo": "sudo"})
-        if not res and mongo is not None and not getattr(mongo, "is_in_memory", False):
+        if not res and mongo is not None and getattr(mongo, "is_in_memory", None) is not True:
             # Migrate legacy VIP.sudoers doc into unified Anonymous DB once if present
             try:
                 legacy_res = mongo.VIP.sudoers.find_one({"sudo": "sudo"})

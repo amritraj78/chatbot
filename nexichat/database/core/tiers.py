@@ -111,7 +111,7 @@ class MongoRamHotTierAdapter(BaseTierAdapter):
         try:
             from nexichat import mongodb
 
-            mode = "in_memory" if getattr(mongodb, "is_in_memory", True) else "atlas"
+            mode = "in_memory" if (mongodb is None or getattr(mongodb, "is_in_memory", None) is True) else "atlas"
         except Exception:
             mode = "in_memory"
         return {

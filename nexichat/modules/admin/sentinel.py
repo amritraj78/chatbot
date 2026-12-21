@@ -651,7 +651,7 @@ async def get_mongodb_stats() -> Dict[str, Any]:
                 stats = await asyncio.wait_for(stats_coro, timeout=3.5) if hasattr(stats_coro, "__await__") else stats_coro
             except Exception:
                 stats = None
-        if stats is None and not getattr(mongodb, "is_in_memory", False) and hasattr(mongodb, "command"):
+        if stats is None and mongodb is not None and getattr(mongodb, "is_in_memory", None) is not True and hasattr(mongodb, "command"):
             try:
                 stats = await asyncio.wait_for(asyncio.to_thread(mongodb.command, "dbstats"), timeout=3.5)
             except Exception:

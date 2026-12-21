@@ -5857,6 +5857,72 @@ class TestBugfixRegressions(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_tier27_motor_collection_is_in_memory_never_calls_bool(self):
+        """Regression guard: real Motor/PyMongo objects raise NotImplementedError on bool(); ensure is_in_memory checks use identity (`is True`)."""
+        import os
+        from unittest.mock import AsyncMock, patch
+        import nexichat as nx_pkg
+        from nexichat.database import chatbot as cb
+        from nexichat.database.core.tiers import MongoRamHotTierAdapter
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+
+        class _StrictMotorCollection:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __bool__(self) -> bool:
+                raise NotImplementedError("Collection objects do not implement truth value testing or bool()")
+
+            async def create_index(self, *args, **kwargs):
+                return "ok"
+
+        class _StrictMotorDB:
+            def __init__(self) -> None:
+                self._cols = {}
+
+            def __bool__(self) -> bool:
+                raise NotImplementedError("Database objects do not implement truth value testing or bool()")
+
+            def __getitem__(self, name: str):
+                return self._cols.setdefault(name, _StrictMotorCollection(name))
+
+            def __getattr__(self, name: str):
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
+                return self[name]
+
+            async def command(self, name: str):
+                return {"ok": 1, "dataSize": 1024, "indexSize": 0}
+
+        strict_db = _StrictMotorDB()
+        strict_shard = _StrictMotorDB()
+
+        async def run():
+            with patch.object(cb, "db", strict_db), patch.object(nx_pkg, "db", strict_db), patch.object(nx_pkg, "mongodb", strict_db):
+                # 1. Tier adapter reports atlas cleanly instead of falling back to in_memory
+                self.assertEqual(MongoRamHotTierAdapter().probe_health()["mode"], "atlas")
+
+                # 2. ping_mongodb_health completes against Motor DB without bool() NotImplementedError
+                ok, ping_ms = await cb.ping_mongodb_health()
+                self.assertTrue(ok)
+                self.assertGreaterEqual(ping_ms, 0)
+
+                # 3. _get_user_shard_col routes to user's shard instead of catching NotImplementedError
+                with patch("nexichat.get_async_mongo_shard_db", return_value=strict_shard):
+                    with patch.object(mongo_shard_router, "record_shard_io") as rec_io:
+                        col = cb._get_user_shard_col("dm_history", strict_db["dm_history"], 777, is_write=True)
+                self.assertIs(col, strict_shard["dm_history"])
+                rec_io.assert_called_once()
+
+                # 4. ensure_database_indexes executes warmup_all_shards even when db.is_in_memory is a strict Collection
+                env_no_testing = {k: v for k, v in os.environ.items() if k != "TESTING"}
+                with patch.dict(os.environ, env_no_testing, clear=True):
+                    with patch.object(mongo_shard_router, "warmup_all_shards", AsyncMock(return_value={"total": 8, "warmed": 8, "failed": 0})) as warm_mock:
+                        await cb.ensure_database_indexes()
+                warm_mock.assert_awaited_once()
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
