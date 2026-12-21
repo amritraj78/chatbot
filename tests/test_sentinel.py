@@ -29,7 +29,7 @@ class TestSentinel(unittest.TestCase):
 
 
     def test_disk_stats(self):
-        from nexichat.modules.sentinel import get_disk_stats
+        from nexichat.modules.admin.sentinel import get_disk_stats
         stats = get_disk_stats()
         self.assertIn("total_gb", stats)
         self.assertIn("used_gb", stats)
@@ -38,7 +38,7 @@ class TestSentinel(unittest.TestCase):
         self.assertGreaterEqual(stats["percent"], 0.0)
 
     def test_ram_stats(self):
-        from nexichat.modules.sentinel import get_ram_stats
+        from nexichat.modules.admin.sentinel import get_ram_stats
         stats = get_ram_stats()
         self.assertIn("total_mb", stats)
         self.assertIn("used_mb", stats)
@@ -46,7 +46,7 @@ class TestSentinel(unittest.TestCase):
         self.assertGreaterEqual(stats["percent"], 0.0)
 
     def test_cache_cleaning(self):
-        from nexichat.modules.sentinel import clean_cache, CACHE_DIR
+        from nexichat.modules.admin.sentinel import clean_cache, CACHE_DIR
         test_file = os.path.join(CACHE_DIR, "temp_test_sentinel.tmp")
         with open(test_file, "w") as f:
             f.write("temporary data for testing")
@@ -56,10 +56,10 @@ class TestSentinel(unittest.TestCase):
         self.assertGreaterEqual(deleted, 1)
         self.assertFalse(os.path.exists(test_file))
 
-    @patch("nexichat.modules.sentinel.clean_cache", return_value=(5, 12.5))
-    @patch("nexichat.modules.sentinel.get_disk_stats")
+    @patch("nexichat.modules.admin.sentinel.clean_cache", return_value=(5, 12.5))
+    @patch("nexichat.modules.admin.sentinel.get_disk_stats")
     def test_check_and_alert_storage_triggers_alert(self, mock_disk, mock_clean):
-        from nexichat.modules import sentinel
+        from nexichat.modules.admin import sentinel
         sentinel._last_auto_clean_report_time = 0.0
         mock_disk.return_value = {
             "total_gb": 10.0,

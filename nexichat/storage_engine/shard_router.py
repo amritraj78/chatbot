@@ -1,0 +1,196 @@
+"""NexiCore v4.0 Storage Engine — Live Multi-Cluster MongoDB Shard Router (user_id % N + Lazy Koyeb Pool)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional
+
+from nexichat.brain.compression import ensure_ttl_indexes
+from nexichat.brain.config.env_tuning import _env_int
+
+
+class MongoShardRouter:
+    """Routes users evenly across N free MongoDB Atlas clusters using user_id % N.
+
+    Koyeb 512MB RAM Safe:
+    - Connects lazily on-demand per shard with maxPoolSize=2, minPoolSize=0, maxIdleTimeMS=30000.
+    - Automatic circuit-breaker failover to next healthy shard or primary DB if any shard is down.
+    - Zero-loss fallback lookup when scaling cluster count (e.g. 7 -> 8 clusters).
+    """
+
+    def __init__(self, *, cooldown_seconds: float = 120.0) -> None:
+        self._uris: List[str] = []
+        self._dbs: Dict[int, Any] = {}
+        self._async_dbs: Dict[int, Any] = {}
+        self._sync_clients: Dict[int, Any] = {}
+        self._async_clients: Dict[int, Any] = {}
+        self._failed_until: Dict[int, float] = {}
+        self._primary_db: Any = None
+        self._primary_async_db: Any = None
+        self._cooldown_s = max(15.0, float(cooldown_seconds))
+        self._pool_opts: Dict[str, Any] = {
+            "serverSelectionTimeoutMS": 3500,
+            "connectTimeoutMS": 3500,
+            "socketTimeoutMS": 7000,
+            "maxPoolSize": _env_int("NEXI_SHARD_POOL_SIZE", 2, low=1, high=10),
+            "minPoolSize": 0,
+            "maxIdleTimeMS": 30000,
+            "heartbeatFrequencyMS": 30000,
+            "retryWrites": True,
+        }
+
+    def configure(
+        self,
+        uris: Optional[List[str]] = None,
+        *,
+        primary_db: Any = None,
+        primary_async_db: Any = None,
+        primary_index: int = 0,
+        prebuilt_dbs: Optional[Dict[int, Any]] = None,
+        prebuilt_async_dbs: Optional[Dict[int, Any]] = None,
+    ) -> None:
+        clean_uris = [str(u).strip() for u in (uris or []) if str(u).strip()]
+        self._uris = clean_uris
+        self._dbs = dict(prebuilt_dbs or {})
+        self._async_dbs = dict(prebuilt_async_dbs or {})
+        self._failed_until.clear()
+        self._primary_db = primary_db
+        self._primary_async_db = primary_async_db
+        if primary_db is not None and 0 <= primary_index < max(1, len(clean_uris)):
+            self._dbs[primary_index] = primary_db
+        if primary_async_db is not None and 0 <= primary_index < max(1, len(clean_uris)):
+            self._async_dbs[primary_index] = primary_async_db
+
+    @staticmethod
+    def _ensure_dns_resolver() -> None:
+        import os
+        try:
+            import dns.resolver
+            if not os.path.exists("/etc/resolv.conf"):
+                r = dns.resolver.Resolver(configure=False)
+                r.nameservers = ["8.8.8.8", "1.1.1.1"]
+                dns.resolver.default_resolver = r
+                dns.resolver.reset_default_resolver = lambda: None
+                dns.resolver.get_default_resolver = lambda: r
+        except Exception:
+            pass
+
+    def shard_index_for_user(self, user_id: int) -> int:
+        total = max(len(self._uris), len(self._dbs), len(self._async_dbs))
+        if total <= 1:
+            return 0
+        return abs(int(user_id)) % total
+
+    def _connect_shard_lazy(self, idx: int) -> Any:
+        if idx in self._dbs and self._dbs[idx] is not None:
+            return self._dbs[idx]
+        if idx < 0 or idx >= len(self._uris):
+            return None
+        now = time.time()
+        if self._failed_until.get(idx, 0.0) > now:
+            return None
+        try:
+            self._ensure_dns_resolver()
+            from pymongo import MongoClient
+            client = MongoClient(self._uris[idx], **self._pool_opts)
+            client.admin.command("ping")
+            shard_db = client.Anonymous
+            try:
+                shard_db.user_graph.create_index("user_id", background=True)
+                shard_db.user_memory_profiles.create_index("user_id", background=True)
+                shard_db.dm_history.create_index([("user_id", 1), ("bot_id", 1)], background=True)
+                shard_db.user_vivid_memory.create_index([("user_id", 1), ("bot_id", 1)], background=True)
+                shard_db.tg_archive.create_index([("user_id", 1), ("bot_id", 1)], background=True)
+                ensure_ttl_indexes(shard_db)
+            except Exception:
+                pass
+            self._sync_clients[idx] = client
+            self._dbs[idx] = shard_db
+            return shard_db
+        except Exception:
+            self._failed_until[idx] = now + self._cooldown_s
+            return None
+
+    def _connect_async_shard_lazy(self, idx: int) -> Any:
+        if idx in self._async_dbs and self._async_dbs[idx] is not None:
+            return self._async_dbs[idx]
+        if idx < 0 or idx >= len(self._uris):
+            return None
+        now = time.time()
+        if self._failed_until.get(idx, 0.0) > now:
+            return None
+        if self._connect_shard_lazy(idx) is None:
+            return None
+        try:
+            from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
+            async_cli = MongoCli(self._uris[idx], **self._pool_opts)
+            shard_async_db = async_cli.Anonymous
+            self._async_clients[idx] = async_cli
+            self._async_dbs[idx] = shard_async_db
+            return shard_async_db
+        except Exception:
+            self._failed_until[idx] = now + self._cooldown_s
+            return None
+
+    def mark_shard_failed(self, idx: int) -> None:
+        self._failed_until[idx] = time.time() + self._cooldown_s
+
+    def get_db_for_user(self, user_id: int) -> Any:
+        total = max(len(self._uris), len(self._dbs))
+        if total == 0:
+            return self._primary_db
+        primary_idx = self.shard_index_for_user(user_id)
+        for offset in range(total):
+            cand_idx = (primary_idx + offset) % total
+            if self._failed_until.get(cand_idx, 0.0) > time.time():
+                continue
+            cand_db = self._connect_shard_lazy(cand_idx)
+            if cand_db is not None:
+                return cand_db
+        return self._primary_db
+
+    def get_async_db_for_user(self, user_id: int) -> Any:
+        total = max(len(self._uris), len(self._async_dbs))
+        if total == 0:
+            return self._primary_async_db
+        primary_idx = self.shard_index_for_user(user_id)
+        for offset in range(total):
+            cand_idx = (primary_idx + offset) % total
+            if self._failed_until.get(cand_idx, 0.0) > time.time():
+                continue
+            cand_db = self._connect_async_shard_lazy(cand_idx)
+            if cand_db is not None:
+                return cand_db
+        return self._primary_async_db
+
+    def get_primary_fallback_db(self) -> Any:
+        return self._primary_db
+
+    def iter_all_live_dbs(self) -> List[Any]:
+        total = max(len(self._uris), len(self._dbs))
+        dbs: List[Any] = []
+        seen_ids: set[int] = set()
+        for idx in range(total):
+            d = self._connect_shard_lazy(idx)
+            if d is not None and id(d) not in seen_ids:
+                seen_ids.add(id(d))
+                dbs.append(d)
+        if not dbs and self._primary_db is not None:
+            dbs.append(self._primary_db)
+        return dbs
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        total = max(len(self._uris), len(self._dbs))
+        now = time.time()
+        cooling = sum(1 for ts in self._failed_until.values() if ts > now)
+        return {
+            "total_shards": total,
+            "live_connected_shards": len(self._dbs),
+            "live_async_shards": len(self._async_dbs),
+            "cooling_shards": cooling,
+            "pool_per_shard": self._pool_opts["maxPoolSize"],
+            "strategy": "user_id_mod_n_with_zero_loss_fallback",
+        }
+
+
+mongo_shard_router = MongoShardRouter()

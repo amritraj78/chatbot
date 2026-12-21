@@ -19,7 +19,7 @@ from nexichat.database.chatbot import (
     save_sticker,
     get_random_sticker
 )
-from nexichat.modules.helpers.ai import (
+from nexichat.ai.engine import (
     calculate_love,
     get_random_shayari,
     get_random_joke,
@@ -140,7 +140,7 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
             await clear_vivid_user_memory(bestie_uid)
 
     async def test_conversational_ai_telugu(self):
-        from nexichat.modules.helpers.ai import detect_language
+        from nexichat.ai.engine import detect_language
         lang1 = detect_language("బాగున్నారా?")
         self.assertEqual(lang1, "telugu")
         lang2 = detect_language("ela unnav?")
@@ -235,9 +235,9 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertTrue("Google Gemini AI" in dashboard or "ɢᴏᴏɢʟᴇ ɢᴇᴍɪɴɪ ᴀɪ" in dashboard)
 
 
-    @patch("nexichat.modules.helpers.media_gen._media_session.get")
+    @patch("nexichat.utils.media_gen._media_session.get")
     def test_hinglish_to_hindi_transliteration(self, mock_get):
-        from nexichat.modules.helpers.media_gen import hinglish_to_hindi
+        from nexichat.utils.media_gen import hinglish_to_hindi
         # Already Hindi
         self.assertEqual(hinglish_to_hindi("नमस्ते"), "नमस्ते")
         # Mock transliteration response
@@ -266,10 +266,10 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         # Should talk like an independent real girl
         self.assertTrue(any(k in resp_owner.lower() for k in ["owner", "malik", "ghulam", "boss", "real ladki"]))
 
-    @patch("nexichat.modules.helpers.media_gen._media_session.get")
-    @patch("nexichat.modules.helpers.media_gen._media_session.post")
+    @patch("nexichat.utils.media_gen._media_session.get")
+    @patch("nexichat.utils.media_gen._media_session.post")
     def test_polly_aditi_voice_generation(self, mock_post, mock_get):
-        from nexichat.modules.helpers.media_gen import generate_voice_file
+        from nexichat.utils.media_gen import generate_voice_file
         mock_post_resp = MagicMock()
         mock_post_resp.status_code = 200
         mock_post_resp.json.return_value = {"success": True, "speak_url": "https://streamlabs.com/polly/audio.mp3"}
@@ -369,7 +369,7 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(hist), 0)
 
     def test_moderate_emojis(self):
-        from nexichat.modules.helpers.ai import moderate_emojis, EMOJI_PATTERN
+        from nexichat.ai.engine import moderate_emojis, EMOJI_PATTERN
         text_with_emojis = "Arey kya hua yrr? Aise udaas mat ho na! 🥺❤️🌸"
         
         # Test 100 runs to verify 75-80% plain text distribution
@@ -395,7 +395,7 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("\ufe0f", res_heart.replace("❤️", ""))
 
     def test_clean_modern_girl_reply_brevity_and_emojis(self):
-        from nexichat.modules.helpers.ai import clean_modern_girl_reply
+        from nexichat.ai.engine import clean_modern_girl_reply
         # Test Priya intercept
         ans = clean_modern_girl_reply("Mera naam Priya hai aur main aapki sahayata karungi 🌸✨")
         self.assertNotIn("Priya", ans)

@@ -71,6 +71,9 @@ logging.basicConfig(
 )
 
 logging.getLogger("pyrogram").setLevel(logging.ERROR)
+
+from nexichat.utils.secret_guard import install_log_secret_redactor
+install_log_secret_redactor()
 LOGGER = logging.getLogger(__name__)
 boot = time.time()
 
@@ -379,31 +382,106 @@ class InMemoryDatabase:
         return getattr(self, name)
 
 import os
+from nexichat.utils.tg_compat import safe_env_int
 import sys
 
-if config.MONGO_URL and "unittest" not in sys.modules and not os.getenv("TESTING"):
+def _collect_mongo_candidate_uris() -> list[str]:
+    uris: list[str] = []
+    seen: set[str] = set()
+    if config.MONGO_URL:
+        for part in str(config.MONGO_URL).split(","):
+            u = part.strip()
+            if u and u not in seen:
+                seen.add(u)
+                uris.append(u)
     try:
-        try:
-            import dns.resolver
-            if not os.path.exists("/etc/resolv.conf"):
-                r = dns.resolver.Resolver(configure=False)
-                r.nameservers = ["8.8.8.8", "1.1.1.1"]
-                dns.resolver.default_resolver = r
-                dns.resolver.reset_default_resolver = lambda: None
-                dns.resolver.get_default_resolver = lambda: r
-        except Exception:
-            pass
+        from nexichat.framework.storage_failover import MongoClusterPool
+        for u in MongoClusterPool.discover_env_uris():
+            if u and u not in seen:
+                seen.add(u)
+                uris.append(u)
+    except Exception:
+        pass
+    return uris
 
+
+_mongo_candidate_uris = _collect_mongo_candidate_uris()
+
+if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TESTING"):
+    try:
+        import dns.resolver
+        if not os.path.exists("/etc/resolv.conf"):
+            r = dns.resolver.Resolver(configure=False)
+            r.nameservers = ["8.8.8.8", "1.1.1.1"]
+            dns.resolver.default_resolver = r
+            dns.resolver.reset_default_resolver = lambda: None
+            dns.resolver.get_default_resolver = lambda: r
+    except Exception:
+        pass
+
+    _connected_mongo = False
+    try:
         from pymongo import MongoClient
         from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
-        mongo = MongoClient(config.MONGO_URL, serverSelectionTimeoutMS=4000)
-        mongo.admin.command("ping")
-        _mongo_async = MongoCli(config.MONGO_URL, serverSelectionTimeoutMS=4000)
-        db = _mongo_async.Anonymous
-        mongodb = mongo.Anonymous
-        LOGGER.info("Connected to MongoDB Atlas (unified DB: Anonymous).")
+        _koyeb_mongo_opts = {
+            "serverSelectionTimeoutMS": 4000,
+            "connectTimeoutMS": 4000,
+            "socketTimeoutMS": 8000,
+            "maxPoolSize": 5,
+            "minPoolSize": 0,
+            "maxIdleTimeMS": 45000,
+            "heartbeatFrequencyMS": 30000,
+            "retryWrites": True,
+        }
+        for _idx, _uri in enumerate(_mongo_candidate_uris, start=1):
+            try:
+                _cand_sync = MongoClient(_uri, **_koyeb_mongo_opts)
+                _cand_sync.admin.command("ping")
+                _used_mb = 0.0
+                try:
+                    _stats = _cand_sync.Anonymous.command("dbStats")
+                    _used_mb = float(_stats.get("dataSize", 0) + _stats.get("indexSize", 0)) / (1024 * 1024)
+                except Exception:
+                    _used_mb = 0.0
+                if _used_mb >= 460.0 and _idx < len(_mongo_candidate_uris):
+                    LOGGER.warning(
+                        f"MongoDB cluster #{_idx}/{len(_mongo_candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — switching to next cluster..."
+                    )
+                    _cand_sync.close()
+                    continue
+                mongo = _cand_sync
+                _mongo_async = MongoCli(_uri, **_koyeb_mongo_opts)
+                db = _mongo_async.Anonymous
+                mongodb = mongo.Anonymous
+                # Ensure lightweight server-side indexes so Atlas does fast indexed lookups (0 Koyeb CPU)
+                try:
+                    mongodb.users.create_index("user_id", background=True)
+                    mongodb.chats.create_index("chat_id", background=True)
+                    mongodb.user_memory_profiles.create_index("user_id", background=True)
+                    mongodb.user_graph.create_index("user_id", background=True)
+                    from nexichat.database.nextgen_storage import ensure_ttl_indexes, mongo_shard_router
+                    ensure_ttl_indexes(mongodb)
+                    mongo_shard_router.configure(
+                        _mongo_candidate_uris,
+                        primary_db=mongodb,
+                        primary_async_db=db,
+                        primary_index=_idx - 1,
+                    )
+                except Exception:
+                    pass
+                _connected_mongo = True
+                LOGGER.info(
+                    f"Connected to MongoDB Atlas cluster #{_idx}/{len(_mongo_candidate_uris)} "
+                    f"(unified DB: Anonymous, used={_used_mb:.1f}MB, pool<=5 Koyeb-tuned)."
+                )
+                break
+            except Exception as _ce:
+                LOGGER.warning(f"MongoDB cluster #{_idx}/{len(_mongo_candidate_uris)} failed: {_ce}")
     except Exception as e:
-        LOGGER.warning(f"MongoDB connection failed: {e}. Falling back to in-memory store.")
+        LOGGER.warning(f"MongoDB driver initialization failed: {e}")
+
+    if not _connected_mongo:
+        LOGGER.warning("All configured MongoDB clusters failed. Falling back to in-memory store.")
         db = InMemoryDatabase()
         mongodb = db
         mongo = db
@@ -412,6 +490,30 @@ else:
     db = InMemoryDatabase()
     mongodb = db
     mongo = db
+
+def get_mongo_shard_db(user_id: int):
+    """Return the live MongoDB shard assigned to user_id (user_id % N) with automatic healthy failover."""
+    try:
+        from nexichat.database.nextgen_storage import mongo_shard_router
+        shard = mongo_shard_router.get_db_for_user(user_id)
+        if shard is not None:
+            return shard
+    except Exception:
+        pass
+    return mongodb
+
+
+def get_async_mongo_shard_db(user_id: int):
+    """Return the async Motor DB shard assigned to user_id (user_id % N) with primary fallback."""
+    try:
+        from nexichat.database.nextgen_storage import mongo_shard_router
+        shard = mongo_shard_router.get_async_db_for_user(user_id)
+        if shard is not None:
+            return shard
+    except Exception:
+        pass
+    return db
+
 
 OWNER = config.OWNER_ID
 _boot_ = time.time()
@@ -447,9 +549,17 @@ def sudo():
             )
             if asyncio.iscoroutine(upd):
                 try:
+                    def _harvest_init_task(t):
+                        _BACKGROUND_TASKS.discard(t)
+                        if not t.cancelled():
+                            try:
+                                t.exception()
+                            except Exception:
+                                pass
+
                     _bg_t = asyncio.get_running_loop().create_task(upd)
                     _BACKGROUND_TASKS.add(_bg_t)
-                    _bg_t.add_done_callback(_BACKGROUND_TASKS.discard)
+                    _bg_t.add_done_callback(_harvest_init_task)
                 except RuntimeError:
                     upd.close()
         for x in sudoers:
@@ -518,7 +628,7 @@ class VIPClient(Client):
             bot_token=config.BOT_TOKEN,
             in_memory=True,
             parse_mode=ParseMode.DEFAULT,
-            workers=8,
+            workers=safe_env_int("PYROGRAM_WORKERS", 4, low=2, high=16),
             sleep_threshold=60,
         )
 

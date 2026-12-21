@@ -54,6 +54,8 @@ async def get_served_users(*, dm_only: bool = False) -> list:
         filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
         async for user in usersdb.find(filt):
             users_list.append(user)
+            if len(users_list) >= 10000:
+                break
         return users_list
     except Exception:
         return []

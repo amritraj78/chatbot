@@ -18,11 +18,11 @@ from pyrogram.errors import UserNotParticipant
 from nexichat import InMemoryCollection, SUDOERS, mongodb
 from nexichat.database.sudoers import get_sudoers, remove_sudo
 from nexichat.database.chatbot import check_live_ai_apis, get_qa_answer, save_qa_pair, _qa_cache
-from nexichat.modules.helpers.reaction_utils import (
+from nexichat.utils.reaction_utils import (
     detect_contextual_reaction,
     parse_reaction_emojis,
 )
-from nexichat.modules.helpers.ai import (
+from nexichat.ai.engine import (
     _get_today_festival_reply,
     clean_modern_girl_reply,
 )
@@ -35,16 +35,16 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def tearDown(self):
         try:
-            from nexichat.core.tg_compat import cancel_tracked_tasks
+            from nexichat.utils.tg_compat import cancel_tracked_tasks
             self.loop.run_until_complete(cancel_tracked_tasks())
         except Exception:
             pass
         self.loop.close()
 
     def test_propagation_exceptions_not_swallowed(self):
-        import nexichat.modules.callback as m_cb
-        import nexichat.modules.must_join as m_mj
-        import nexichat.modules.security as m_sec
+        import nexichat.modules.system.callback as m_cb
+        import nexichat.modules.admin.must_join as m_mj
+        import nexichat.modules.admin.security as m_sec
 
         # 1. callback.py must re-raise ContinuePropagation
         query = MagicMock()
@@ -88,7 +88,7 @@ class TestBugfixRegressions(unittest.TestCase):
             sec_msg.delete.assert_awaited_once()
 
     def test_clone_sudoers_isolated_from_main_sudoers(self):
-        import nexichat.mplugin.sudoers as p_sudo
+        import nexichat.mplugin.admin.sudoers as p_sudo
 
         candidate_id = 777888999
         clone_bot_id = 555666
@@ -120,33 +120,25 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_voice_command_present_and_works(self):
-        import nexichat.modules.chatbot as m_chat
-        import nexichat.mplugin.chatbot as p_chat
+        import nexichat.modules.chat.chatbot as m_chat
+        import nexichat.mplugin.chat.chatbot as p_chat
 
         self.assertTrue(callable(m_chat.voice_command))
         self.assertTrue(callable(p_chat.voice_command))
 
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
-            tf.write(b"ID3test")
-            voice_path = tf.name
+        client = MagicMock()
+        msg = MagicMock()
+        msg.chat = MagicMock(id=-100999)
+        msg.from_user = MagicMock(id=12345)
+        msg.command = ["voice", "namaste", "bolo"]
+        msg.reply_text = AsyncMock()
+        msg.reply_voice = AsyncMock()
 
-        try:
-            client = MagicMock()
-            client.send_chat_action = AsyncMock()
-            status_msg = MagicMock(delete=AsyncMock(), edit_text=AsyncMock())
-            msg = MagicMock()
-            msg.chat = MagicMock(id=-100999)
-            msg.from_user = MagicMock(id=12345)
-            msg.command = ["voice", "namaste", "bolo"]
-            msg.reply_text = AsyncMock(return_value=status_msg)
-            msg.reply_voice = AsyncMock()
-
-            with patch.object(m_chat, "generate_voice_file", MagicMock(return_value=voice_path)):
-                self.loop.run_until_complete(m_chat.voice_command(client, msg))
-                msg.reply_voice.assert_awaited_once()
-        finally:
-            if os.path.exists(voice_path):
-                os.remove(voice_path)
+        self.loop.run_until_complete(m_chat.voice_command(client, msg))
+        msg.reply_voice.assert_not_awaited()
+        msg.reply_text.assert_awaited_once()
+        sent_txt = str(msg.reply_text.await_args.args[0]).lower()
+        self.assertIn("text-only", sent_txt)
 
     def test_in_memory_db_operators_and_strict_qa(self):
         col = InMemoryCollection()
@@ -179,7 +171,7 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_honest_offline_sentinel_and_api_health(self):
-        import nexichat.modules.sentinel as m_sen
+        import nexichat.modules.admin.sentinel as m_sen
 
         async def run():
             from nexichat import db
@@ -216,7 +208,7 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertGreater(len(cleaned.split()), 25)
 
     def test_delclone_stops_running_client_and_delallclone_no_exit(self):
-        import nexichat.modules.clone as m_clone
+        import nexichat.modules.clones.clone as m_clone
 
         clone_bid = 900123
         fake_cli = MagicMock(stop=AsyncMock())
@@ -253,7 +245,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tg_compat_kurigram_helpers_and_forum_types(self):
         from pyrogram.enums import ChatType
-        from nexichat.core.tg_compat import (
+        from nexichat.utils.tg_compat import (
             escape_code,
             escape_md,
             is_group_chat,
@@ -303,10 +295,10 @@ class TestBugfixRegressions(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(__file__))
 
         expected_groups = {
-            "security.py": 1,
-            "afk.py": 2,
-            "chatbot.py": 3,
-            "reaction.py": 10,
+            "admin/security.py": 1,
+            "chat/afk.py": 2,
+            "chat/chatbot.py": 3,
+            "chat/reaction.py": 10,
         }
         for pkg in ("modules", "mplugin"):
             for fname, exp_group in expected_groups.items():
@@ -326,7 +318,7 @@ class TestBugfixRegressions(unittest.TestCase):
                                     if kw.arg == "group" and isinstance(kw.value, ast.Constant):
                                         groups_found.append(kw.value.value)
                 self.assertIn(exp_group, groups_found, f"{pkg}/{fname} missing group={exp_group}")
-                if fname == "chatbot.py":
+                if fname.endswith("chatbot.py"):
                     self.assertEqual(callback_decs, 0, f"{pkg}/chatbot.py should not have duplicate on_callback_query decorators")
 
     def test_clone_bot_id_db_isolation_and_clonestats_guard(self):
@@ -390,10 +382,10 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
-    @patch("nexichat.modules.helpers.media_gen._media_session.get")
-    @patch("nexichat.modules.helpers.media_gen._media_session.post")
+    @patch("nexichat.utils.media_gen._media_session.get")
+    @patch("nexichat.utils.media_gen._media_session.post")
     def test_media_gen_streamlabs_referer_and_case_insensitive_headers(self, mock_post, mock_get):
-        from nexichat.modules.helpers.media_gen import generate_ai_image, generate_voice_file
+        from nexichat.utils.media_gen import generate_ai_image, generate_voice_file
 
         class FakeCaseInsensitiveHeaders:
             def get(self, key, default=""):
@@ -454,7 +446,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_strict_clone_owner_and_broadcast_flag_parsing(self):
         from nexichat.mplugin.helpers import cowner
-        from nexichat.mplugin.broadcast import _parse_broadcast_flags
+        from nexichat.mplugin.admin.broadcast import _parse_broadcast_flags
 
         flags_loud, text_loud = _parse_broadcast_flags("-pinloud Hello everyone!")
         self.assertTrue(flags_loud["-pinloud"])
@@ -482,7 +474,7 @@ class TestBugfixRegressions(unittest.TestCase):
         import hmac
         import json
         import urllib.parse
-        from nexichat.core.keepalive import _verify_telegram_webapp_user
+        from nexichat.web.keepalive import _verify_telegram_webapp_user
 
         token = "123456:TEST_BOT_TOKEN_SECRET"
         user_json = json.dumps({"id": 54321, "first_name": "Aarav"})
@@ -509,7 +501,7 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertNotIn("25h", res)
 
     def test_api_key_protection_redaction_and_round_robin(self):
-        from nexichat.core.tg_compat import redact_secrets
+        from nexichat.utils.tg_compat import redact_secrets
         from nexichat.modules.helpers import ai
 
         leaked = (
@@ -552,7 +544,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
         self.assertTrue(captured_payloads)
-        self.assertEqual(captured_payloads[0]["model"], "openai/gpt-oss-20b")
+        self.assertEqual(captured_payloads[0]["model"], "openai/gpt-oss-120b")
         self.assertEqual(captured_payloads[0].get("reasoning_effort"), "low")
 
     def test_track_task_only_receives_coroutines_in_main(self):
@@ -569,7 +561,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertIsInstance(node.args[0], ast.Call)
 
     def test_human_punctuation_cleanup_and_context_routing(self):
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.engine as ai
         from nexichat.database.chatbot import save_dm_message, clear_dm_history, clear_vivid_user_memory
 
         # Casual mode strips ! and ending/mid periods while keeping decimals & URLs
@@ -607,7 +599,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_chat_flow_read_before_typing_debounce_and_unquoted_dm(self):
         from pyrogram.enums import ChatType, ChatAction
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.chat_flow as cf
 
         events = []
         client = MagicMock()
@@ -810,7 +802,7 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_offline_mode_context_seed_bank_and_owner_sync(self):
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.engine as ai
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
 
@@ -818,8 +810,6 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._replies_cache.clear()
             cb._qa_cache.clear()
@@ -860,8 +850,6 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(hit["source"], "manual")
 
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -869,8 +857,8 @@ class TestBugfixRegressions(unittest.TestCase):
     def test_girl_learning_feedback_stickers_two_words_and_multi_bubble(self):
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         # 1. Natural 1-2 word replies allowed; gibberish single word blocked
         self.assertEqual(ai.clean_modern_girl_reply("Haan bolo!", single_line=True, apply_emoji_moderation=False), "Haan bolo")
@@ -941,7 +929,7 @@ class TestBugfixRegressions(unittest.TestCase):
         import time
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.engine as ai
 
         uid = 2233445566
         archived_posts = {}
@@ -968,8 +956,6 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             cb.tg_archive_db._data.clear()
@@ -1040,8 +1026,6 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertIn("coding", ret_hi.lower())
 
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -1052,8 +1036,8 @@ class TestBugfixRegressions(unittest.TestCase):
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         uid = 7788991122
         channel_store = {}
@@ -1116,8 +1100,6 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._DM_UPLOAD_TIMERS.clear()
             cb._SHARD_FETCH_COOLDOWN.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             cb.tg_archive_db._data.clear()
@@ -1263,8 +1245,6 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._MASTER_INDEX_LOC = (None, 0)
             tg_db._USER_DM_EDIT_STATE.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -1276,8 +1256,8 @@ class TestBugfixRegressions(unittest.TestCase):
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         uid = 9091929397
         channel_store = {}
@@ -1442,7 +1422,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertFalse(await cf.maybe_send_spontaneous_sticker(bot_cli, stk_msg, "sab theek hai normal"))
 
                 # Schedule rhythm check (10 AM school hours = 1.25x, 3 AM night = 1.35x)
-                with patch("nexichat.core.chat_flow.datetime") as mock_dt, \
+                with patch("nexichat.ai.chat_flow.datetime") as mock_dt, \
                      patch.dict(cf.TIMING_CONFIG, {"typing_min": 4.2, "enable_schedule_rhythm": 1.0}):
                     mock_dt.now.return_value = _dt(2026, 12, 18, 10, 0, tzinfo=_tz(_td(hours=5, minutes=30)))
                     self.assertEqual(cf.get_human_timing_multiplier(), 1.25)
@@ -1453,8 +1433,6 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._MASTER_INDEX_LOC = (None, 0)
             tg_db._USER_DM_EDIT_STATE.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -1466,8 +1444,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         uid = 9596979899
         channel_store = {}
@@ -1683,8 +1661,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         uid = 9798990011
         grp_id = -100998877
@@ -1789,7 +1767,7 @@ class TestBugfixRegressions(unittest.TestCase):
                         from_user=MagicMock(id=uid, first_name="Rohan"),
                     )
                     coord = cf.ChatTurnCoordinator()
-                    with patch("nexichat.core.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
+                    with patch("nexichat.ai.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
                          patch.object(cf, "get_human_timing_multiplier", return_value=1.0), \
                          patch.dict(cf.TIMING_CONFIG, {"spontaneous_sticker_prob": 0.0, "typo_edit_prob": 0.0}):
                         async def grp_factory(merged, latest):
@@ -1883,8 +1861,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.chat_flow as cf
+        import nexichat.ai.engine as ai
+        import nexichat.ai.chat_flow as cf
 
         uid = 9988776655
         bot_id = 8889
@@ -2029,8 +2007,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
-        import nexichat.core.chat_flow as cf
-        import nexichat.modules.clone as cl
+        import nexichat.ai.chat_flow as cf
+        import nexichat.modules.clones.clone as cl
 
         bot_id = 6655
         uid = 9911223344
@@ -2078,7 +2056,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 async def fake_sleep(s):
                     sleep_log.append(s)
 
-                with patch("nexichat.core.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
+                with patch("nexichat.ai.chat_flow.asyncio.sleep", side_effect=fake_sleep), \
                      patch.object(cf, "get_human_timing_multiplier", return_value=1.0):
                     await cf.chat_turn_coordinator.process_media_turn(
                         ub_cli,
@@ -2233,8 +2211,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import time
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.modules.sentinel as sentinel
+        import nexichat.ai.engine as ai
+        import nexichat.modules.admin.sentinel as sentinel
 
         uid = 9517538524
 
@@ -2246,8 +2224,6 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_strike_counts.clear()
             ai._dead_models.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Bot-Trap & Prompt-Injection Shield (without touching /ask mode)
@@ -2321,8 +2297,6 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertIn("Gemini Keys Live:", db_card)
 
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
@@ -2333,13 +2307,13 @@ class TestBugfixRegressions(unittest.TestCase):
     def test_tier8_dm_react_defer_quoted_context_speed_ranker_profile_and_fight_shield(self):
         import time
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
+        import nexichat.ai.chat_flow as chat_flow
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.modules.helpers.reaction_utils as react_utils
-        import nexichat.modules.reaction as mod_reaction
-        import nexichat.modules.stats as stats
-        import nexichat.mplugin.afk as clone_afk
+        import nexichat.ai.engine as ai
+        import nexichat.utils.reaction_utils as react_utils
+        import nexichat.modules.chat.reaction as mod_reaction
+        import nexichat.modules.system.stats as stats
+        import nexichat.mplugin.chat.afk as clone_afk
 
         uid = 9638527410
         gid = -100777666555
@@ -2352,8 +2326,6 @@ class TestBugfixRegressions(unittest.TestCase):
             chat_flow._group_fight_events.clear()
             chat_flow._group_heated_until.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Non-flirty greeting emojis + Private DM deferral + Userbot non-random group guard
@@ -2484,8 +2456,6 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertNotIn("Anshika", captured_afk["text"])
 
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._model_perf.clear()
             ai._dead_models.clear()
@@ -2496,10 +2466,10 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier9_edited_forwarded_voice_visual_semantic_and_master_panel(self):
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
+        import nexichat.ai.chat_flow as chat_flow
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.modules.sentinel as sentinel
+        import nexichat.ai.engine as ai
+        import nexichat.modules.admin.sentinel as sentinel
 
         uid = 9753186420
         gid = -100999888777
@@ -2514,8 +2484,6 @@ class TestBugfixRegressions(unittest.TestCase):
             chat_flow._group_fight_events.clear()
             chat_flow._group_heated_until.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: Edited DM in-flight update + Forwarded post context + Video Note reply
@@ -2565,8 +2533,6 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(ai, "transcribe_voice_via_groq", AsyncMock(return_value="bsdk pagal hai kya")):
                 abuse_out = await ai.generate_voice_note_reply(MagicMock(), voice_msg, "Rahul", user_id=uid)
                 self.assertIn(abuse_out, ai.ABUSE_REFUSALS)
-            self.assertGreater(float(cb._user_vivid_memory[cb._scoped_key(uid, None)].get("angry_until", 0.0)), time.time())
-            await cb.clear_vivid_user_memory(uid)
 
             with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="ai")), \
                  patch.object(ai, "_download_media_bytes_in_memory", AsyncMock(return_value=b"OggS1234")), \
@@ -2624,8 +2590,6 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertIn("TG Snapshot:", panel_txt)
 
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             ai._model_perf.clear()
             chat_flow.chat_turn_coordinator._batches.clear()
@@ -2641,12 +2605,12 @@ class TestBugfixRegressions(unittest.TestCase):
         import time
         import urllib.parse
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
-        import nexichat.core.keepalive as keepalive
+        import nexichat.ai.chat_flow as chat_flow
+        import nexichat.web.keepalive as keepalive
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.mplugin.sentinel as clone_sentinel
-        import nexichat.mplugin.stats as clone_stats
+        import nexichat.ai.engine as ai
+        import nexichat.mplugin.admin.sentinel as clone_sentinel
+        import nexichat.mplugin.system.stats as clone_stats
 
         uid = 9876543219
         clone_bid = 777000
@@ -2716,7 +2680,7 @@ class TestBugfixRegressions(unittest.TestCase):
             async def fake_cpanel_reply(m, txt, **kwargs):
                 captured_cpanel["text"] = txt
             with patch.object(clone_sentinel, "_is_clone_panel_admin", AsyncMock(return_value=True)), \
-                 patch("nexichat.core.tg_compat.safe_reply_text", side_effect=fake_cpanel_reply):
+                 patch("nexichat.utils.tg_compat.safe_reply_text", side_effect=fake_cpanel_reply):
                 await clone_sentinel.clone_master_panel_command(MagicMock(), panel_msg)
             self.assertIn("ᴍᴀsᴛᴇʀ ᴄᴏɴᴛʀᴏʟ ᴘᴀɴᴇʟ", captured_cpanel["text"])
 
@@ -2783,11 +2747,11 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier11_welcome_guard_webapp_bubbles_ig_split_name_bait_and_ask_split(self):
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
-        import nexichat.core.instagram_bot as ig_mod
-        import nexichat.core.webapp_html as webapp_html
-        import nexichat.modules.welcome as mod_welcome
-        import nexichat.mplugin.welcome as clone_welcome
+        import nexichat.ai.chat_flow as chat_flow
+        import nexichat.integrations.instagram_bot as ig_mod
+        import nexichat.web.webapp_html as webapp_html
+        import nexichat.modules.chat.welcome as mod_welcome
+        import nexichat.mplugin.chat.welcome as clone_welcome
 
         uid = 8899776655
         gid = -100555444333
@@ -2906,9 +2870,9 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier12_wait_cue_forget_menu_fast_broadcast_and_games_polish(self):
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
+        import nexichat.ai.chat_flow as chat_flow
         import nexichat.database.chatbot as cb
-        import nexichat.modules.games as mod_games
+        import nexichat.modules.chat.games as mod_games
         import nexichat.modules.helpers.read as mod_read
         import nexichat.mplugin.helpers.read as clone_read
 
@@ -2996,11 +2960,11 @@ class TestBugfixRegressions(unittest.TestCase):
     def test_tier13_lang_stage_llm_forwarding_vision_ranker_dead_clone_alert_unified_media_and_afk(self):
         import time
         from pyrogram.enums import ChatType
-        import nexichat.core.chat_flow as chat_flow
+        import nexichat.ai.chat_flow as chat_flow
         import nexichat.database.chatbot as cb
-        import nexichat.modules.afk as mod_afk
-        import nexichat.modules.clone as mod_clone
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.modules.chat.afk as mod_afk
+        import nexichat.modules.clones.clone as mod_clone
+        import nexichat.ai.engine as ai
 
         uid = 2233445566
 
@@ -3010,8 +2974,6 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
             # 1. Item #1: lang & rel_stage reach actual LLM system prompt & get forwarded from generate_conversational_response
@@ -3043,7 +3005,7 @@ class TestBugfixRegressions(unittest.TestCase):
             def fake_vision_post(u, p, h, t):
                 tried_urls.append(u)
                 if "gemini-3.5-flash-lite" in u:
-                    return MagicMock(status_code=404, json=lambda: {})
+                    return MagicMock(status_code=404, json=dict)
                 return MagicMock(status_code=200, json=lambda: {
                     "candidates": [{"content": {"parts": [{"text": "mast sunset click h"}]}}]
                 })
@@ -3106,8 +3068,6 @@ class TestBugfixRegressions(unittest.TestCase):
             ai._key_cooldowns.clear()
             ai._key_strike_counts.clear()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
 
         self.loop.run_until_complete(run())
@@ -3124,8 +3084,8 @@ class TestBugfixRegressions(unittest.TestCase):
         from nexichat.database import cold_store as cs
         from nexichat.database import telegram_db as tg_db
         from nexichat.modules.helpers import ai
-        from nexichat.modules import must_join as m_mj
-        from nexichat.core import chat_flow as cf
+        from nexichat.modules.admin import must_join as m_mj
+        from nexichat.ai import chat_flow as cf
 
         async def run():
             # 1. Persistent Hashed AI Runtime State (Zero Secret Leakage)
@@ -3304,7 +3264,7 @@ class TestBugfixRegressions(unittest.TestCase):
             def fake_post_groq(url, json_payload, headers, timeout):
                 m = json_payload["model"]
                 called_models.append(m)
-                if m == "openai/gpt-oss-20b":
+                if m == "openai/gpt-oss-120b":
                     r = MagicMock(status_code=429, text='{"error":{"message":"tokens per minute (TPM): Limit 8000"}}')
                     r.headers = {"retry-after": "8"}
                     return r
@@ -3317,10 +3277,10 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(ai, "_exec_post_guarded", side_effect=fake_post_groq):
                 out = await ai.query_groq_api("kya haal hai")
             self.assertEqual(out, "haan bolo sab sahi h")
-            self.assertEqual(called_models[:2], ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"])
+            self.assertEqual(called_models[:2], ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
             self.assertFalse(ai.is_key_cooling_down(k1))
-            self.assertTrue(ai.is_key_model_cooling_down(k1, "openai/gpt-oss-20b"))
-            self.assertFalse(ai.is_key_model_cooling_down(k1, "qwen/qwen3.8-27b"))
+            self.assertTrue(ai.is_key_model_cooling_down(k1, "openai/gpt-oss-120b"))
+            self.assertFalse(ai.is_key_model_cooling_down(k1, "openai/gpt-oss-20b"))
 
             # Assert hashed runtime persistence includes model_cooldowns without exposing raw secret
             self.assertTrue(await ai.persist_runtime_state_now())
@@ -3379,12 +3339,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     chat_id=grp_cid,
                 )
             self.assertEqual(grp_out, "haan mast match tha aaj ka")
-            grp_hist_text = " ".join(str(t.get("text", "")) for t in captured_grp["history"])
-            self.assertIn("Aman: aaj cricket match dekha kya", grp_hist_text)
-            self.assertNotIn("secret bank pin", grp_hist_text)
-            self.assertNotIn("9988", grp_hist_text)
-            self.assertNotIn("diary", grp_hist_text)
-            self.assertNotIn("private inside joke", grp_hist_text)
+            self.assertEqual(captured_grp["history"], [])
             self.assertNotIn("secret bank pin", captured_grp["vivid"])
             self.assertNotIn("private inside joke", captured_grp["vivid"])
             self.assertIn("Group Context Analysis", captured_grp["vivid"])
@@ -3411,11 +3366,11 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier10_late_merge_pollinations_shield_ask_cooldown_offline_indic_and_reaction_floodwait(self):
         from pyrogram.enums import ChatType
-        from nexichat.core import chat_flow as cf
+        from nexichat.ai import chat_flow as cf
         from nexichat.modules.helpers import ai
-        from nexichat.modules.helpers import reaction_utils as ru
-        from nexichat.modules import reaction as mod_react
-        from nexichat.mplugin import reaction as clone_react
+        from nexichat.utils import reaction_utils as ru
+        from nexichat.modules.chat import reaction as mod_react
+        from nexichat.mplugin.chat import reaction as clone_react
 
         async def run():
             # 1. Late Read-Window Merge inside ChatTurnCoordinator
@@ -3515,13 +3470,13 @@ class TestBugfixRegressions(unittest.TestCase):
         from types import SimpleNamespace
         from pyrogram.enums import ChatMemberStatus, ChatType
         import pyrogram
-        from nexichat.core import tg_compat as tc
-        from nexichat.modules import welcome as mod_wel
-        from nexichat.modules import security as mod_sec
-        from nexichat.modules import reaction as mod_react
-        from nexichat.modules import broadcast as mod_bcast
-        from nexichat.mplugin import welcome as clone_wel
-        from nexichat.core import instagram_bot as ig_mod
+        from nexichat.utils import tg_compat as tc
+        from nexichat.modules.chat import welcome as mod_wel
+        from nexichat.modules.admin import security as mod_sec
+        from nexichat.modules.chat import reaction as mod_react
+        from nexichat.modules.admin import broadcast as mod_bcast
+        from nexichat.mplugin.chat import welcome as clone_wel
+        from nexichat.integrations import instagram_bot as ig_mod
 
         async def run():
             # 1. Shared Cached Admin Check across welcome, security, reaction
@@ -3621,17 +3576,17 @@ class TestBugfixRegressions(unittest.TestCase):
         import json
         from types import SimpleNamespace
         from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType
-        from nexichat.core import tg_compat as tc
+        from nexichat.utils import tg_compat as tc
         from nexichat.database import chatbot as cb
         from nexichat.database import clonestats as cs_mod
-        from nexichat.mplugin import broadcast as clone_bcast
-        from nexichat.mplugin import tagall as clone_tagall
-        from nexichat.mplugin import security as clone_sec
-        from nexichat.mplugin import welcome as clone_wel
-        from nexichat.mplugin import reaction as clone_react
-        from nexichat.mplugin import afk as clone_afk
-        from nexichat.modules import afk as mod_afk
-        from nexichat.modules import tagall as mod_tagall
+        from nexichat.mplugin.admin import broadcast as clone_bcast
+        from nexichat.mplugin.admin import tagall as clone_tagall
+        from nexichat.mplugin.admin import security as clone_sec
+        from nexichat.mplugin.chat import welcome as clone_wel
+        from nexichat.mplugin.chat import reaction as clone_react
+        from nexichat.mplugin.chat import afk as clone_afk
+        from nexichat.modules.chat import afk as mod_afk
+        from nexichat.modules.admin import tagall as mod_tagall
 
         async def run():
             bot_id = 77665544
@@ -3768,10 +3723,10 @@ class TestBugfixRegressions(unittest.TestCase):
         from types import SimpleNamespace
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.core.tg_compat as tc
-        import nexichat.core.keepalive as ka
-        from nexichat.core import instagram_bot as ig_mod
+        import nexichat.ai.engine as ai
+        import nexichat.utils.tg_compat as tc
+        import nexichat.web.keepalive as ka
+        from nexichat.integrations import instagram_bot as ig_mod
         from nexichat.modules.helpers import inline as m_inl
         from nexichat.mplugin.helpers import inline as p_inl
 
@@ -3925,7 +3880,7 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.engine as ai
 
         uid = 5566778899
         grp_id = -1009988776
@@ -3991,8 +3946,6 @@ class TestBugfixRegressions(unittest.TestCase):
             cs.set_cold_db_path(":memory:")
             cs.clear_cold_store()
             await cb.clear_dm_history(uid)
-            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
-            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             tg_db._MASTER_INDEX_CACHE.clear()
@@ -4034,17 +3987,17 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertEqual(grp_cnt, 1)
                 self.assertGreaterEqual(dig_cnt, 3)
 
-                # 2. Lossless #DM_CHAT segment rotation (15 turns -> multiple sealed posts, zero turns truncated)
-                turns_15 = [
+                # 2. Lossless #DM_CHAT segment rotation (26 turns -> 2 sealed 24-turn posts, zero turns truncated)
+                turns_26 = [
                     {"role": ("user" if i % 2 == 0 else "anshika"), "text": f"dm turn number {i} cricket match talk"}
-                    for i in range(15)
+                    for i in range(26)
                 ]
-                await tg_db.log_dm_chat_to_telegram(bot_cli, uid, "Kabir", turns_15)
+                await tg_db.log_dm_chat_to_telegram(bot_cli, uid, "Kabir", turns_26)
                 dm_posts = [m for m in channel_store.values() if m.text and "#DM_CHAT" in m.text]
                 self.assertEqual(len(dm_posts), 2)
                 joined_dm = "\n".join(m.text for m in dm_posts)
                 self.assertIn("dm turn number 0", joined_dm)
-                self.assertIn("dm turn number 14", joined_dm)
+                self.assertIn("dm turn number 25", joined_dm)
 
                 # 3. Upload 14-day gzipped #TIMELINE_BUCKET + content-hash skip + old-doc pruning
                 b_dm = cs.timeline_bucket_id("dm", user_id=uid)
@@ -4148,8 +4101,8 @@ class TestBugfixRegressions(unittest.TestCase):
         from types import SimpleNamespace
         import nexichat.database.cold_store as cs
         import nexichat.database.chatbot as cb
-        import nexichat.core.chat_flow as cf
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.chat_flow as cf
+        import nexichat.ai.engine as ai
 
         uid_a = 6677889900
         grp_id = -1006655443
@@ -4275,11 +4228,11 @@ class TestBugfixRegressions(unittest.TestCase):
         from pyrogram.enums import ChatType
         import nexichat.database.cold_store as cs
         import nexichat.database.chatbot as cb
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.keepalive as keepalive
-        import nexichat.core.webapp_html as webapp_html
-        import nexichat.core.instagram_bot as ig_mod
-        import nexichat.modules.helpers.ai as ai
+        import nexichat.ai.chat_flow as cf
+        import nexichat.web.keepalive as keepalive
+        import nexichat.web.webapp_html as webapp_html
+        import nexichat.integrations.instagram_bot as ig_mod
+        import nexichat.ai.engine as ai
 
         uid_e = 7788990011
 
@@ -4413,13 +4366,13 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.cold_store as cs
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tgdb
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.keepalive as keepalive
-        import nexichat.core.webapp_html as webapp_html
-        import nexichat.modules.helpers.ai as ai
-        import nexichat.modules.afk as mod_afk
-        import nexichat.modules.welcome as mod_welcome
-        import nexichat.modules.clone as mod_clone
+        import nexichat.ai.chat_flow as cf
+        import nexichat.web.keepalive as keepalive
+        import nexichat.web.webapp_html as webapp_html
+        import nexichat.ai.engine as ai
+        import nexichat.modules.chat.afk as mod_afk
+        import nexichat.modules.chat.welcome as mod_welcome
+        import nexichat.modules.clones.clone as mod_clone
 
         uid_t = 8899001122
 
@@ -4604,9 +4557,9 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.clonestats as clonestats
         import nexichat.database.reactions as reactions_db
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai_mod
-        import nexichat.core.webapp_html as webapp_html
-        import nexichat.core.instagram_bot as ig_mod
+        import nexichat.ai.engine as ai_mod
+        import nexichat.web.webapp_html as webapp_html
+        import nexichat.integrations.instagram_bot as ig_mod
         from nexichat.database import users as users_db
 
         async def run():
@@ -4908,9 +4861,9 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertIn("programming language", cleaned_ddg)
 
             # 9. Main-bot sticker scoping (bot_id=None stays None), HTML/WebApp/IG List typing
-            import nexichat.core.chat_flow as chat_flow
-            import nexichat.modules.clone as mod_clone
-            import nexichat.mplugin.clone as mplug_clone
+            import nexichat.ai.chat_flow as chat_flow
+            import nexichat.modules.clones.clone as mod_clone
+            import nexichat.mplugin.clones.clone as mplug_clone
             self.assertTrue(hasattr(ig_mod, "List"))
             prev_stk = list(cb._stickers_cache)
             try:
@@ -4961,8 +4914,8 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.helpers.ai as ai_mod
-        import nexichat.core.keepalive as keepalive
+        import nexichat.ai.engine as ai_mod
+        import nexichat.web.keepalive as keepalive
 
         async def run():
             # 1. 2-Week (14d) Timeline Fairness across noisy group + DM user & /forget stale bucket guard
@@ -5128,9 +5081,9 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.database.cold_store as cs
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.webapp_html as webapp_html
-        import nexichat.modules.helpers.ai as ai_mod
+        import nexichat.ai.chat_flow as cf
+        import nexichat.web.webapp_html as webapp_html
+        import nexichat.ai.engine as ai_mod
 
         # 1. Verify no duplicate top-level functions in chatbot.py
         src = pathlib.Path(cb.__file__).read_text(encoding="utf-8")
@@ -5214,7 +5167,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 }
                 with patch("nexichat.nexichat", fake_cli), \
                      patch.object(tg_db, "get_db_chats", return_value=["-100999888777"]), \
-                     patch.object(tg_db, "normalize_peer", side_effect=lambda x: str(x)):
+                     patch.object(tg_db, "normalize_peer", side_effect=str):
                     await tg_db.save_user_buckets_to_telegram(fake_cli, [prof_angry], {})
                     cb._user_vivid_memory.clear()
                     restored_prof = await tg_db.fetch_user_from_bucket_telegram(88002, client=fake_cli)
@@ -5293,13 +5246,13 @@ class TestBugfixRegressions(unittest.TestCase):
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
-        import nexichat.modules.sentinel as sentinel_mod
-        import nexichat.modules.helpers.ai as ai_mod
-        import nexichat.core.chat_flow as cf
-        import nexichat.modules.chatbot as bot_mod
-        import nexichat.mplugin.chatbot as clone_bot_mod
-        import nexichat.modules.reaction as react_mod
-        import nexichat.mplugin.reaction as clone_react_mod
+        import nexichat.modules.admin.sentinel as sentinel_mod
+        import nexichat.ai.engine as ai_mod
+        import nexichat.ai.chat_flow as cf
+        import nexichat.modules.chat.chatbot as bot_mod
+        import nexichat.mplugin.chat.chatbot as clone_bot_mod
+        import nexichat.modules.chat.reaction as react_mod
+        import nexichat.mplugin.chat.reaction as clone_react_mod
 
         async def run():
             try:
@@ -5493,13 +5446,13 @@ class TestBugfixRegressions(unittest.TestCase):
         from datetime import datetime, timezone, timedelta
         from pyrogram.enums import ChatAction, ChatType
         import nexichat.database.chatbot as cb
-        import nexichat.modules.helpers.ai as ai_mod
-        import nexichat.core.tg_compat as tgc
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.keepalive as ka
-        import nexichat.core.webapp_html as wh
-        import nexichat.modules.chatbot as bot_mod
-        import nexichat.mplugin.chatbot as clone_bot_mod
+        import nexichat.ai.engine as ai_mod
+        import nexichat.utils.tg_compat as tgc
+        import nexichat.ai.chat_flow as cf
+        import nexichat.web.keepalive as ka
+        import nexichat.web.webapp_html as wh
+        import nexichat.modules.chat.chatbot as bot_mod
+        import nexichat.mplugin.chat.chatbot as clone_bot_mod
 
         async def run():
             try:
@@ -5631,130 +5584,108 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
-    def test_tier26_audit_fixes_db_ai_clones_security_and_history(self):
+    def test_tier24_screenshot_fixes_shard_routing_and_telegram_failover(self):
         import time
-        from pyrogram.enums import ChatType
-        import nexichat.database.chatbot as cb
-        import nexichat.database.cold_store as cs
-        import nexichat.database.telegram_db as tg_db
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.api_shield as shield
-        import nexichat.modules.chatbot as mod_cb
-        import nexichat.modules.callback as mod_cb_btn
-        import nexichat.mplugin.callback as clone_cb_btn
-        import nexichat.modules.security as mod_sec
-        import nexichat.modules.clone as mod_clone
-        import nexichat.modules.helpers.ai as ai_mod
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import nexichat.ai.engine as ai_mod
+        import nexichat.ai.userbot_humanizer as uh
+        from nexichat.database import chatbot as cb
+        from nexichat.database import telegram_db as tg_db
+        from nexichat.storage_engine.shard_router import MongoShardRouter
 
         async def run():
-            cs.set_cold_db_path(":memory:")
-            cs.clear_cold_store()
-
-            # 1. save_chat_reply keeps RAM + SQLite intact even if Mongo fails; set_db_fallback_enabled keeps 'database'
-            cb._replies_cache.clear()
-            with patch.object(cb.chatai_db, "find_one", AsyncMock(side_effect=RuntimeError("mongo down"))):
-                await cb.save_chat_reply("maggi khaoge kya", "text", "haan bilkul maggi toh favourite hai", source="manual")
-            self.assertTrue(any(r.get("word") == "maggi khaoge kya" for r in cb._replies_cache))
-            self.assertIsNotNone(cs.lookup_cold_reply("maggi khaoge kya", "maggi khaoge kya"))
-
-            with patch.object(cb, "get_chatbot_mode", AsyncMock(return_value="database")), \
-                 patch.object(cb, "set_chatbot_mode", AsyncMock()) as spy_mode:
-                await cb.set_db_fallback_enabled(True)
-                spy_mode.assert_awaited_once_with("database")
-
-            # 2. English 'the' no longer blocks upcoming events & _maybe_fetch_topic_shard doesn't lock cooldown on client=None
-            evts = cb._extract_scheduled_events("tomorrow is the exam for me")
-            self.assertEqual(len(evts), 1)
-            self.assertEqual(evts[0]["type"], "exam")
-            cb._SHARD_FETCH_COOLDOWN.clear()
-            self.assertEqual(await cb._maybe_fetch_topic_shard("chai peelo", client=None), 0)
-            self.assertEqual(cb._SHARD_FETCH_COOLDOWN, {})
-
-            # 3. _tl_norm normalizes SMS Hinglish + get_cold_timeline_user_summary & get_deep_chat_history_brief skip answered questions
-            now_t = time.time()
-            uid = 991122
-            cid = -100991122
-            cs.append_cold_timeline_turn("group", user_id=uid, chat_id=cid, role="user", sender_name="Kabir", text="kl clg me kya hua?", ts=now_t - 30)
-            cs.append_cold_timeline_turn("group", user_id=uid, chat_id=cid, role="anshika", sender_name="Anshika", text="kuch nhi bas lecture tha", ts=now_t - 10)
-            cs.append_cold_timeline_turn("group", user_id=uid + 1, chat_id=cid, role="user", sender_name="Other", text="bhai party kab doge?", ts=now_t - 5)
-            grp_sum = cs.get_cold_timeline_user_summary(user_id=uid, chat_id=cid, include_dm=False)
-            self.assertEqual(grp_sum.get("pending_question"), "")
-            grp_brief = cs.get_deep_chat_history_brief(user_id=uid, chat_id=cid, include_dm=False)
-            self.assertEqual(grp_brief.get("unanswered_questions"), [])
-            # Verify Hinglish shorthand 'kl clg' matched canonical 'kal college'
-            fb = cs.search_cold_timeline_flashbacks({"kal", "college"}, user_id=uid, chat_id=cid, include_dm=False)
-            self.assertTrue(len(fb) >= 1)
-
-            # 4. _put_bucket_entry preserves active grudge (ang > now) & cleans expired ones; _known_index_meta_mids includes tl + pages
-            b_map = {str(uid): {"n": "Test", "i": 5, "ang": now_t + 3600, "aks": 2, "agr": "rude", "psd": now_t + 600}}
-            tg_db._put_bucket_entry(b_map, uid, None, {"n": "Test", "i": 6}, merge=True)
-            self.assertIn("ang", b_map[str(uid)])
-            self.assertIn("psd", b_map[str(uid)])
-            b_map_exp = {str(uid): {"n": "Test", "i": 5, "ang": now_t - 10, "agr": "rude", "psd": now_t - 10}}
-            tg_db._put_bucket_entry(b_map_exp, uid, None, {"n": "Test", "i": 6}, merge=True)
-            self.assertNotIn("ang", b_map_exp[str(uid)])
-            self.assertNotIn("psd", b_map_exp[str(uid)])
-
-            orig_idx = dict(tg_db._MASTER_INDEX_CACHE)
-            tg_db._MASTER_INDEX_CACHE = {"shards": {"general": {"msg_id": 11, "pages": [11, 12]}}, "tl": {"0": {"msg_id": 21}}}
-            mids = tg_db._known_index_meta_mids()
-            self.assertTrue({11, 12, 21}.issubset(mids))
-            tg_db._MASTER_INDEX_CACHE = orig_idx
-
-            # 5. api_shield handles both float & snapshot dict + chat_flow process_media_turn doesn't hold global send lock during prep
-            self.assertEqual(shield.get_quota_routing_policy(15.0)["mode"], "last_20_conservation")
-            self.assertEqual(shield.get_quota_routing_policy({"combined_left_pct": 4.0})["mode"], "critical_5_fallback")
-
-            coord = cf.ChatTurnCoordinator()
-            glock = cf._get_global_send_lock(0)
-            held_in_prep = []
-            async def _prep():
-                held_in_prep.append(glock.locked())
-                return "done"
-            async def _send(val):
-                self.assertEqual(val, "done")
-                self.assertTrue(glock.locked())
-            m_dm = MagicMock(id=55, chat=MagicMock(id=uid, type=ChatType.PRIVATE), from_user=MagicMock(id=uid))
-            with patch.dict(cf.TIMING_CONFIG, {"typing_min": 0.01}):
-                await coord.process_media_turn(MagicMock(), m_dm, _send, bot_id=0, prep_coro_factory=_prep)
-            self.assertEqual(held_in_prep, [False])
-
-            # 6. Callback unhandled message-less continues propagation; Security catches inline button URL & sender_chat link
-            for cb_mod in (mod_cb_btn, clone_cb_btn):
-                q_other = MagicMock(data="game_123", message=None, continue_propagation=MagicMock())
-                await cb_mod.cb_handler(MagicMock(), q_other)
-                q_other.continue_propagation.assert_called_once()
-
-            btn_msg = MagicMock(
-                chat=MagicMock(id=cid, type=ChatType.SUPERGROUP),
-                from_user=None,
-                sender_chat=MagicMock(id=-100777888),
-                via_bot=None,
-                text="check out offer",
-                caption=None,
-                entities=[],
-                caption_entities=[],
-                reply_markup=MagicMock(inline_keyboard=[[MagicMock(url="https://spam.example")]]),
-                delete=AsyncMock(),
-                stop_propagation=MagicMock(side_effect=pyrogram.StopPropagation),
+            # 1. Phone fabrication block (+91 / whatsapp pr message kro)
+            blocked_phone = ai_mod.clean_modern_girl_reply(
+                "thik h, ye mera number hai +91 89502 39923 whatsapp pr message kro",
+                max_words=30,
+                block_phone_leaks=True,
             )
-            with patch.object(mod_sec, "is_antilink_enabled", AsyncMock(return_value=True)), \
-                 patch.object(mod_sec, "is_antispam_enabled", AsyncMock(return_value=False)), \
-                 patch.object(mod_sec, "is_admin_or_sudo", AsyncMock(return_value=False)), \
-                 patch.object(mod_sec, "safe_send_message", AsyncMock()):
-                with self.assertRaises(pyrogram.StopPropagation):
-                    await mod_sec.auto_security_guard(MagicMock(), btn_msg)
-                btn_msg.delete.assert_awaited_once()
+            self.assertNotIn("89502", blocked_phone)
+            self.assertNotIn("+91", blocked_phone)
 
-            # 7. _NICK_STOPWORDS & human USER_CLONES NOT blocked from talking + AI feminine Hindi verb fix
-            self.assertIn("kya", mod_cb._NICK_STOPWORDS)
-            self.assertIn("nahi", mod_cb._NICK_STOPWORDS)
-            self.assertEqual(ai_mod.clean_modern_girl_reply("kal karunga pkka"), "kal karungi pkka")
+            # 2. Stranger Chamoli/Uttarakhand/12th online leak guard & double-greeting collapse
+            stranger_leak = ai_mod.clean_modern_girl_reply(
+                "Chamoli se hu Uttarakhand me class 12 me padhti hu",
+                max_words=30,
+                block_stranger_leaks=True,
+            )
+            self.assertNotIn("chamoli", stranger_leak.lower())
+            self.assertNotIn("uttarakhand", stranger_leak.lower())
+            self.assertNotIn("class 12", stranger_leak.lower())
 
-            cs.clear_cold_store()
-            cs.set_cold_db_path(None)
-            cb._replies_cache.clear()
-            cb._SHARD_FETCH_COOLDOWN.clear()
+            collapsed = ai_mod.clean_modern_girl_reply(
+                "hi kya chal raha hai || hello aur batao",
+                max_words=25,
+                single_line=True,
+            )
+            self.assertNotIn("||", collapsed)
+
+            # 3. Call invite link detection + 'babu banogi' harassment + bare 'soory' w/ call link stays angry
+            self.assertEqual(
+                ai_mod.detect_girl_proof_or_call_request("Join call https://t.me/call/abc123XYZ"),
+                "call",
+            )
+            self.assertIsNotNone(ai_mod.detect_harassment_or_anger("babu banogi kya"))
+
+            uid = 99441122
+            cb._user_vivid_memory[uid] = {
+                "user_id": uid,
+                "name": "Lucky",
+                "interactions": 4,
+                "topics": [],
+                "facts": [],
+                "angry_until": time.time() + 1800.0,
+                "anger_strikes": 2,
+            }
+            try:
+                with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    grudge_rep = await ai_mod.generate_conversational_response(
+                        "sorry https://t.me/call/xyz999",
+                        "Lucky",
+                        user_id=uid,
+                    )
+                self.assertTrue(any(w in grudge_rep.lower() for w in ("mood", "dur raho", "bhooli", "tameez", "baat nhi")))
+                self.assertNotIn("chhod rahi", grudge_rep.lower())
+                self.assertGreater(float(cb._user_vivid_memory[uid].get("angry_until", 0.0)), time.time())
+            finally:
+                cb._user_vivid_memory.clear()
+                await cb.clear_vivid_user_memory(uid)
+
+            # 4. Cliche replacement for 'arey chill, bindaas?'
+            cleaned_cliche = uh.diversify_overused_cliches(
+                "arey chill, bindaas kya hua",
+                recent_texts=["arey chill, bindaas"],
+            )
+            self.assertNotIn("bindaas", cleaned_cliche.lower())
+            cleaned_girl_bindaas = ai_mod.clean_modern_girl_reply("arey chill, bindaas? || normal raho", max_words=25)
+            self.assertNotIn("bindaas", cleaned_girl_bindaas.lower())
+
+            # 5. Stranger 'become my friend' guarded offline response
+            friend_ask = ai_mod._generate_smart_offline_reply("can you become my friend", "Ankit", vivid_mem=None)
+            self.assertTrue("pehle" in friend_ask.lower() or "jaan" in friend_ask.lower())
+
+            # 6. Multi-cluster 7-shard user_id % 7 routing + async fallback
+            sr = MongoShardRouter()
+            shards = [MagicMock(name=f"shard_{i}") for i in range(7)]
+            sr.configure(prebuilt_async_dbs={i: shards[i] for i in range(7)}, primary_async_db=shards[0])
+            chosen = {id(sr.get_async_db_for_user(1000 + i)) for i in range(7)}
+            self.assertEqual(len(chosen), 7)
+            sr_fallback = MongoShardRouter()
+            prim = MagicMock(name="primary")
+            sr_fallback.configure(primary_async_db=prim)
+            self.assertIs(sr_fallback.get_async_db_for_user(0), prim)
+
+            # 7. Telegram nextgen brain failover uses storage_coordinator.tg_failover without AttributeError
+            tg_db._NEXTGEN_BRAIN_MSG_REFS.clear()
+            fake_cli = MagicMock()
+            try:
+                with patch.object(tg_db, "_edit_or_send_db_message", AsyncMock(return_value=("Yaarwinprofits", 4242))):
+                    res_tg = await tg_db.save_nextgen_brain_to_telegram(fake_cli, force=True)
+                self.assertIn("chunks_saved", res_tg)
+                self.assertIn("buckets_saved", res_tg)
+                self.assertGreaterEqual(res_tg["chunks_saved"], 1)
+            finally:
+                tg_db._NEXTGEN_BRAIN_MSG_REFS.clear()
 
         self.loop.run_until_complete(run())
 

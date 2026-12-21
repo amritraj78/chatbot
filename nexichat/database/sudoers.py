@@ -77,7 +77,7 @@ async def remove_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
             sudoersdb.update_one,
             _sudo_query(bot_id),
             {"$pull": {"sudoers": user_id}},
-            upsert=True,
+            upsert=False,
         )
         return True
     except Exception:

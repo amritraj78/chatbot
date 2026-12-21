@@ -1,3 +1,4 @@
+from typing import Optional
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -20,7 +21,7 @@ from pyrogram.types import InlineKeyboardButton
 
 from config import SUPPORT_GRP, UPDATE_CHNL, OWNER_USERNAME
 from nexichat import nexichat
-from nexichat.core.tg_compat import clean_handle
+from nexichat.utils.tg_compat import clean_handle
 
 _OWNER_HANDLE = clean_handle(OWNER_USERNAME, "Villanns")
 _SUPPORT_HANDLE = clean_handle(SUPPORT_GRP, "amrit_feel")
@@ -32,7 +33,7 @@ START_BOT = [
     ],
 ]
 
-def get_start_buttons(bot_username: str = None):
+def get_start_buttons(bot_username: Optional[str] = None):
     uname = clean_handle(bot_username, "") or clean_handle(getattr(nexichat, "username", None), "anishikabot")
     return [
         [

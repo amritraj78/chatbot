@@ -35,3 +35,14 @@ clone_db_backup_*.json
 Thumbs.db
 .idea/
 .vscode/
+
+# Databases & private keys
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+secrets.*

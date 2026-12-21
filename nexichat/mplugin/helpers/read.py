@@ -17,7 +17,7 @@ Is file ka kya kaam hai?
 
 from config import OWNER_USERNAME, SUPPORT_GRP, UPDATE_CHNL
 from nexichat import nexichat
-from nexichat.core.tg_compat import clean_handle
+from nexichat.utils.tg_compat import clean_handle
 
 _OWNER_HANDLE = clean_handle(OWNER_USERNAME, "Villanns")
 _SUPPORT_HANDLE = clean_handle(SUPPORT_GRP, "amrit_feel")
@@ -45,7 +45,7 @@ START = """🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**
 
 ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"""
 
-HELP_READ = f"""🌸 **ʜᴇʟᴘ & ᴄᴏᴍᴍᴀɴᴅs**
+HELP_READ = """🌸 **ʜᴇʟᴘ & ᴄᴏᴍᴍᴀɴᴅs**
 ᴠ2.0
 
 ᴄʟɪᴄᴋ ᴏɴ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ᴇxᴘʟᴏʀᴇ ᴀʟʟ ғᴇᴀᴛᴜʀᴇs:

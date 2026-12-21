@@ -11,7 +11,7 @@ except ImportError:
     import mock_helper
     mock_helper.setup_mocks()
 
-from nexichat.core.instagram_bot import (
+from nexichat.integrations.instagram_bot import (
     InstagramChatbotClient,
     InstagramUserbot,
     start_instagram_bot,
@@ -103,7 +103,7 @@ class TestInstagramBot(unittest.TestCase):
         self.assertEqual(loaded["cookie"], "session_id=123")
         self.assertEqual(loaded["uuid"], "test-uuid")
 
-    @patch("nexichat.core.instagram_bot.InstagramChatbotClient")
+    @patch("nexichat.integrations.instagram_bot.InstagramChatbotClient")
     def test_login_with_cached_settings(self, mock_client_cls):
         userbot = InstagramUserbot(
             username="test_user",
@@ -123,9 +123,9 @@ class TestInstagramBot(unittest.TestCase):
             "test_user", "test_password", settings={"cookie": "test_cookie", "uuid": "u123"}
         )
 
-    @patch("nexichat.core.instagram_bot.InstagramChatbotClient")
+    @patch("nexichat.integrations.instagram_bot.InstagramChatbotClient")
     def test_login_fallback_on_expired_cached_session(self, mock_client_cls):
-        from nexichat.core.instagram_bot import ClientCookieExpiredError
+        from nexichat.integrations.instagram_bot import ClientCookieExpiredError
 
         userbot = InstagramUserbot(
             username="test_user",
@@ -146,7 +146,7 @@ class TestInstagramBot(unittest.TestCase):
         self.assertTrue(success)
         self.assertEqual(mock_client_cls.call_count, 2)
 
-    @patch("nexichat.core.instagram_bot.generate_conversational_response", new_callable=AsyncMock)
+    @patch("nexichat.integrations.instagram_bot.generate_conversational_response", new_callable=AsyncMock)
     def test_worker_loop_replies_to_dm(self, mock_ai_response):
         mock_ai_response.return_value = "Sweet AI reply!"
 
@@ -255,7 +255,7 @@ class TestInstagramBot(unittest.TestCase):
         self.loop.run_until_complete(run_test())
         mock_client.send_direct_text.assert_not_called()
 
-    @patch("nexichat.core.instagram_bot.config")
+    @patch("nexichat.integrations.instagram_bot.config")
     def test_start_instagram_bot_when_disabled(self, mock_config):
         mock_config.INSTAGRAM_BOT_ENABLED = False
 

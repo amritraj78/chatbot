@@ -39,7 +39,8 @@ async def is_reactions_enabled(chat_id: int, bot_id: Optional[int] = None) -> bo
         chat = await reactionsdb.find_one(_chat_query(chat_id, bot_id))
         if not chat:
             return True
-        return chat.get("enabled", True)
+        val = chat.get("enabled", True)
+        return True if val is None else bool(val)
     except Exception as e:
         logger.debug(f"is_reactions_enabled error: {e}")
         return True
@@ -102,7 +103,8 @@ async def is_welcome_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool
         doc = await welcome_db.find_one(_chat_query(chat_id, bot_id))
         if not doc:
             return True
-        return doc.get("enabled", True)
+        val = doc.get("enabled", True)
+        return True if val is None else bool(val)
     except Exception as e:
         logger.debug(f"is_welcome_enabled error: {e}")
         return True
@@ -111,13 +113,45 @@ async def is_welcome_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool
 async def set_welcome_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
     """Enable or disable welcome messages for a chat."""
     try:
+        mode = "on" if enabled else "off"
         await welcome_db.update_one(
             _chat_query(chat_id, bot_id),
-            {"$set": {"enabled": enabled}},
+            {"$set": {"enabled": bool(enabled), "mode": mode}},
             upsert=True,
         )
     except Exception as e:
         logger.warning(f"set_welcome_enabled failed for {chat_id}: {e}")
+
+
+async def get_welcome_mode(chat_id: int, bot_id: Optional[int] = None) -> str:
+    """Return welcome mode: 'auto' (default), 'on', or 'off'."""
+    try:
+        doc = await welcome_db.find_one(_chat_query(chat_id, bot_id))
+        if not doc:
+            return "auto"
+        mode = str(doc.get("mode") or "").strip().lower()
+        if mode in ("auto", "on", "off"):
+            return mode
+        val = doc.get("enabled", True)
+        return "auto" if (val is None or bool(val)) else "off"
+    except Exception as e:
+        logger.debug(f"get_welcome_mode error: {e}")
+        return "auto"
+
+
+async def set_welcome_mode(chat_id: int, mode: str, bot_id: Optional[int] = None):
+    """Set welcome mode to 'auto', 'on', or 'off'."""
+    norm = str(mode or "auto").strip().lower()
+    if norm not in ("auto", "on", "off"):
+        norm = "auto"
+    try:
+        await welcome_db.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"enabled": norm != "off", "mode": norm}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_welcome_mode failed for {chat_id}: {e}")
 
 
 security_db = db.security_status
@@ -129,7 +163,8 @@ async def is_antilink_enabled(chat_id: int, bot_id: Optional[int] = None) -> boo
         doc = await security_db.find_one(_chat_query(chat_id, bot_id))
         if not doc:
             return False
-        return doc.get("antilink", False)
+        val = doc.get("antilink", False)
+        return False if val is None else bool(val)
     except Exception as e:
         logger.debug(f"is_antilink_enabled error: {e}")
         return False
@@ -153,7 +188,8 @@ async def is_antispam_enabled(chat_id: int, bot_id: Optional[int] = None) -> boo
         doc = await security_db.find_one(_chat_query(chat_id, bot_id))
         if not doc:
             return True
-        return doc.get("antispam", True)
+        val = doc.get("antispam", True)
+        return True if val is None else bool(val)
     except Exception as e:
         logger.debug(f"is_antispam_enabled error: {e}")
         return True
@@ -169,3 +205,28 @@ async def set_antispam_enabled(chat_id: int, enabled: bool, bot_id: Optional[int
         )
     except Exception as e:
         logger.warning(f"set_antispam_enabled failed for {chat_id}: {e}")
+
+
+async def is_antiscam_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
+    """Check if AI Anti-Scam & Toxic Raid Shield is enabled for a group (defaults to True)."""
+    try:
+        doc = await security_db.find_one(_chat_query(chat_id, bot_id))
+        if not doc:
+            return True
+        val = doc.get("antiscam", True)
+        return True if val is None else bool(val)
+    except Exception as e:
+        logger.debug(f"is_antiscam_enabled error: {e}")
+        return True
+
+
+async def set_antiscam_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
+    """Enable or disable AI Anti-Scam & Toxic Raid Shield for a group."""
+    try:
+        await security_db.update_one(
+            _chat_query(chat_id, bot_id),
+            {"$set": {"antiscam": bool(enabled)}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"set_antiscam_enabled failed for {chat_id}: {e}")

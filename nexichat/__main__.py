@@ -25,6 +25,7 @@ Execution Flow:
 """
 
 import os
+from nexichat.utils.tg_compat import safe_env_int
 import asyncio
 try:
     _loop = asyncio.get_event_loop()
@@ -42,20 +43,36 @@ import config
 from config import OWNER_ID
 from nexichat import LOGGER, nexichat, load_clone_owners
 from nexichat.modules import ALL_MODULES
-from nexichat.modules.clone import restart_bots, restart_user_clones
-from nexichat.core import (
-    validate_environment,
+from nexichat.modules.clones.clone import restart_bots, restart_user_clones
+from nexichat.healing import (
     explain_telegram_login_error,
     find_available_port,
-    start_flask_server,
-    run_koyeb_keepalive,
-    log_startup_banner,
-    set_main_event_loop,
+    validate_environment,
 )
-from nexichat.core.tg_compat import track_task, cancel_tracked_tasks
+from nexichat.utils import log_startup_banner
+from nexichat.web import (
+    run_koyeb_keepalive,
+    set_main_event_loop,
+    start_flask_server,
+)
+from nexichat.utils.tg_compat import track_task, cancel_tracked_tasks
+
+
+def _global_asyncio_exception_handler(loop, context):
+    """Prevent unhandled background asyncio Task/Future exceptions from destabilizing the 24/7 bot."""
+    exc = context.get("exception")
+    msg = context.get("message", "Unhandled asyncio error")
+    if exc is not None:
+        LOGGER.debug("Asyncio global guard caught (%s): %s", type(exc).__name__, msg)
+    else:
+        LOGGER.debug("Asyncio global guard notice: %s", msg)
 
 
 async def anony_boot():
+    try:
+        asyncio.get_running_loop().set_exception_handler(_global_asyncio_exception_handler)
+    except Exception:
+        pass
     LOGGER.info("═══════════════════════════════════════════════")
     LOGGER.info("🚀 Starting VIP Reaction & AI Chatbot Engine...")
     LOGGER.info("═══════════════════════════════════════════════")
@@ -86,7 +103,7 @@ async def anony_boot():
     try:
         await nexichat.start()
         db_mode = "MongoDB Atlas" if config.MONGO_URL else "In-Memory RAM Engine + Telegram Cloud DB"
-        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=8)
+        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=safe_env_int("PYROGRAM_WORKERS", 4, low=2, high=16))
 
         try:
             await nexichat.send_message(
@@ -126,14 +143,20 @@ async def anony_boot():
             restore_from_telegram_master_index,
         )
 
-        # Tier 1: Hydrate Telegram Master Index + Buckets + Shards FIRST before Mongo/Koyeb caches
+        # Tier 1: Zero-wait boot if local SQLite already has warm data; otherwise fast 5s cloud hydration
         try:
-            await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=10.0)
+            from nexichat.database.cold_store import get_cold_store_stats
+            _cs_stats = get_cold_store_stats()
+            _is_warm = int(_cs_stats.get("replies", 0) or 0) > 0 or int(_cs_stats.get("timeline", 0) or 0) > 0
+            if _is_warm:
+                track_task(restore_from_telegram_master_index(nexichat), name="tg_cloud_warm_sync")
+            else:
+                await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=5.0)
         except Exception as ex:
             LOGGER.debug(f"Telegram Cloud Master Index startup notice: {ex}")
 
         try:
-            from nexichat.modules.helpers.ai import load_runtime_state_from_db
+            from nexichat.ai.engine import load_runtime_state_from_db
             await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
         except Exception as ex:
             LOGGER.debug(f"AI runtime state restore notice: {ex}")
@@ -145,7 +168,7 @@ async def anony_boot():
         async def _initial_tg_sync():
             await asyncio.sleep(2)
             try:
-                from nexichat.modules.clone import USER_CLONES
+                from nexichat.modules.clones.clone import USER_CLONES
                 if not await sync_using_owner_userbot(USER_CLONES):
                     await sync_database_from_telegram(nexichat)
             except Exception:
@@ -164,14 +187,22 @@ async def anony_boot():
 
     # 6. Storage & RAM Sentinel Monitor (Alerts owner if storage >= 90% and auto-cleans cache)
     try:
-        from nexichat.modules.sentinel import sentinel_monitor_loop
+        from nexichat.modules.admin.sentinel import sentinel_monitor_loop
         track_task(sentinel_monitor_loop(nexichat), name="sentinel_monitor")
+        from nexichat.ai.proactive_checkin import proactive_checkin_loop
+        track_task(proactive_checkin_loop(nexichat, interval_seconds=900), name="proactive_checkin_loop")
+        from nexichat.ai.self_evolution import auto_evolution_background_loop
+        track_task(auto_evolution_background_loop(interval_seconds=1800), name="auto_evolution_loop")
+        from nexichat.healing.nightly_quota_distiller import nightly_quota_distiller_loop
+        track_task(nightly_quota_distiller_loop(interval_seconds=900), name="nightly_quota_distiller")
+        from nexichat.database.nextgen_storage import user_graph_flush_loop
+        track_task(user_graph_flush_loop(interval_seconds=12), name="user_graph_write_behind_flush")
     except Exception as ex:
         LOGGER.warning(f"Storage sentinel monitor startup notice: {ex}")
 
     # 7. Start Instagram AI Userbot (if configured and enabled)
     try:
-        from nexichat.core.instagram_bot import start_instagram_bot
+        from nexichat.integrations.instagram_bot import start_instagram_bot
         track_task(start_instagram_bot(), name="instagram_userbot")
     except Exception as ex:
         LOGGER.warning(f"Instagram userbot startup notice: {ex}")
@@ -205,13 +236,17 @@ async def anony_boot():
                 BotCommand("quote", "Generate quote card 📜"),
                 BotCommand("shayri", "Sweet Hindi shayari"),
                 BotCommand("joke", "Funny joke generator"),
-                BotCommand("voice", "Girl voice note generator"),
                 BotCommand("draw", "Free AI image generator"),
                 BotCommand("welcome", "Group welcome card toggle"),
                 BotCommand("profile", "View your VIP profile card"),
                 BotCommand("security", "Group shield & antilink protection 🛡️"),
                 BotCommand("antilink", "Toggle group anti-link security"),
                 BotCommand("antispam", "Toggle group flood protector"),
+                BotCommand("antiscam", "Toggle AI crypto/job/raid scam shield 🛡️"),
+                BotCommand("evolve", "Self-learning & self-healing panel"),
+                BotCommand("framework", "Modular Plugin & Auto-Evolution Framework 🧩"),
+        BotCommand("dbhealth", "Live Telegram DB & realism health"),
+        BotCommand("checkin", "Toggle proactive DM follow-up check-ins 🔔"),
                 BotCommand("mode", "Control AI reply source (Owner)"),
                 BotCommand("api", "Check AI API health & quota (Owner)"),
                 BotCommand("storage", "Koyeb RAM & Disk sentinel (Owner)"),
@@ -244,22 +279,38 @@ async def anony_boot():
 
     _self_heal_wd = None
     try:
-        from nexichat.core.self_heal import SelfHealWatchdog, heal_disconnected_clones
-        from nexichat.core.api_shield import maybe_send_live_low_api_alert
-        from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+        from nexichat.healing.watchdog import SelfHealWatchdog, heal_disconnected_clones, heal_telegram_db_channel
+        from nexichat.healing.api_shield import maybe_send_live_low_api_alert
+        from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
 
         async def _periodic_live_checks():
             await heal_disconnected_clones(CLONE_CLIENTS)
             await heal_disconnected_clones(USER_CLONES)
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
+            try:
+                from nexichat.ai.self_learning import run_self_learning_maintenance
+                await asyncio.to_thread(run_self_learning_maintenance)
+                await heal_telegram_db_channel(nexichat)
+            except Exception:
+                pass
 
         _self_heal_wd = SelfHealWatchdog(
-            interval_s=60.0,
+            interval_s=180.0,
             ram_threshold_mb=380.0,
             extra_checks=[_periodic_live_checks],
         )
+        try:
+            from nexichat.framework import bootstrap_framework
+            fw_snap = bootstrap_framework()
+            LOGGER.info(
+                "🧩 NexiCore Framework bootstrapped (%d plugins discovered, %d middleware layers).",
+                fw_snap["plugins"]["total_plugins"],
+                len(fw_snap["middleware"]),
+            )
+        except Exception as fw_ex:
+            LOGGER.debug(f"NexiCore framework bootstrap notice: {fw_ex}")
         _self_heal_wd.start()
-        LOGGER.info("🩺 10-Pillar SelfHealWatchdog + Live Low-API Owner Alert started.")
+        LOGGER.info("🩺 12-Pillar SelfHealWatchdog (CPU-tuned 180s/9m) + Live Low-API Owner Alert started.")
     except Exception as ex:
         LOGGER.warning(f"SelfHealWatchdog startup notice: {ex}")
 
@@ -276,18 +327,26 @@ async def anony_boot():
         except Exception:
             pass
         try:
-            from nexichat.modules.helpers.ai import close_async_http_clients
+            from nexichat.ai.engine import close_async_http_clients
             await close_async_http_clients()
+            from nexichat.ai.live_grounding import close_grounding_http_client
+            await close_grounding_http_client()
         except Exception:
             pass
         try:
-            from nexichat.modules.helpers.ai import persist_runtime_state_now
+            from nexichat.ai.engine import persist_runtime_state_now
             await asyncio.wait_for(persist_runtime_state_now(), timeout=3.0)
         except Exception as e:
             LOGGER.debug(f"AI runtime state flush notice: {e}")
         try:
             from nexichat.database.telegram_db import flush_all_dm_chat_uploads
             await asyncio.wait_for(flush_all_dm_chat_uploads(nexichat), timeout=5.0)
+            from nexichat.database.telegram_db import (
+                flush_master_index_if_dirty,
+                save_self_learning_vault_to_telegram,
+            )
+            await asyncio.wait_for(save_self_learning_vault_to_telegram(nexichat, force=False), timeout=4.0)
+            await asyncio.wait_for(flush_master_index_if_dirty(nexichat, force=False), timeout=4.0)
         except Exception as e:
             LOGGER.debug(f"DM upload flush notice: {e}")
         try:
@@ -295,17 +354,22 @@ async def anony_boot():
         except Exception as e:
             LOGGER.debug(f"Background task cancellation notice: {e}")
         try:
+            from nexichat.storage_engine.user_graph import user_graph_store
+            await asyncio.wait_for(user_graph_store.flush_dirty_async(max_batch=500), timeout=3.0)
+        except Exception:
+            pass
+        try:
             from nexichat.database.cold_store import close_cold_store
             close_cold_store()
         except Exception:
             pass
         try:
-            from nexichat.core.instagram_bot import stop_instagram_bot
+            from nexichat.integrations.instagram_bot import stop_instagram_bot
             await stop_instagram_bot()
         except Exception as e:
             LOGGER.debug(f"Instagram stop notice: {e}")
         try:
-            from nexichat.modules.clone import CLONE_CLIENTS, USER_CLONES
+            from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
             for clone_dict in (CLONE_CLIENTS, USER_CLONES):
                 for clone_client in list(clone_dict.values()):
                     try:

@@ -41,10 +41,10 @@ class TestNewFeatures(unittest.TestCase):
         status = self.loop.run_until_complete(reactions.is_welcome_enabled(-1001234))
         self.assertTrue(status)
 
-    @patch("nexichat.modules.helpers.media_gen._media_session.get")
-    @patch("nexichat.modules.helpers.media_gen._media_session.post")
+    @patch("nexichat.utils.media_gen._media_session.get")
+    @patch("nexichat.utils.media_gen._media_session.post")
     def test_generate_voice_file(self, mock_post, mock_get):
-        from nexichat.modules.helpers.media_gen import generate_voice_file
+        from nexichat.utils.media_gen import generate_voice_file
         # Mock Polly post failing over or succeeding
         mock_post_resp = MagicMock()
         mock_post_resp.status_code = 200
@@ -63,9 +63,9 @@ class TestNewFeatures(unittest.TestCase):
         if os.path.exists(filepath):
             os.remove(filepath)
 
-    @patch("nexichat.modules.helpers.media_gen._media_session.get")
+    @patch("nexichat.utils.media_gen._media_session.get")
     def test_generate_ai_image(self, mock_get):
-        from nexichat.modules.helpers.media_gen import generate_ai_image
+        from nexichat.utils.media_gen import generate_ai_image
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.content = b"a" * 3000
@@ -79,7 +79,7 @@ class TestNewFeatures(unittest.TestCase):
             os.remove(filepath)
 
     def test_games_commands(self):
-        from nexichat.modules import games
+        from nexichat.modules.chat import games
         mock_msg = MagicMock()
         mock_msg.reply_text = AsyncMock()
 

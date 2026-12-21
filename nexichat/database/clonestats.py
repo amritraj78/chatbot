@@ -83,7 +83,7 @@ async def get_served_cusers(bot_id, *, dm_only: bool = False) -> list:
     try:
         usersdb = get_bot_users_collection(bot_id)
         filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
-        return await usersdb.find(filt).to_list(length=None)
+        return await usersdb.find(filt).to_list(length=10000)
     except Exception:
         return []
 
@@ -128,7 +128,7 @@ async def get_served_cchats(bot_id) -> list:
         return []
     try:
         chatsdb = get_bot_chats_collection(bot_id)
-        return await chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=None)
+        return await chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=10000)
     except Exception:
         return []
 

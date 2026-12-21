@@ -76,7 +76,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def tearDown(self):
         try:
-            from nexichat.core.tg_compat import cancel_tracked_tasks
+            from nexichat.utils.tg_compat import cancel_tracked_tasks
             self.loop.run_until_complete(cancel_tracked_tasks())
         except Exception:
             pass
@@ -127,8 +127,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def test_callback_navigation_handlers(self):
         """Test all navigation callback queries in callback.py."""
-        from nexichat.modules import callback as m_cb
-        from nexichat.mplugin import callback as p_cb
+        from nexichat.modules.system import callback as m_cb
+        from nexichat.mplugin.system import callback as p_cb
 
         nav_callbacks = [
             "HELP",
@@ -170,8 +170,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def test_security_buttons_callback(self):
         """Test anti-link and anti-spam toggle buttons in security.py."""
-        from nexichat.modules import security as m_sec
-        from nexichat.mplugin import security as p_sec
+        from nexichat.modules.admin import security as m_sec
+        from nexichat.mplugin.admin import security as p_sec
 
         for action in ["sec_toggle_antilink", "sec_toggle_antispam"]:
             query = MagicMock(spec=CallbackQuery)
@@ -185,18 +185,18 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             member.status = ChatMemberStatus.ADMINISTRATOR
             self.client.get_chat_member = AsyncMock(return_value=member)
 
-            with patch("nexichat.modules.security.is_antilink_enabled", AsyncMock(return_value=False)), \
-                 patch("nexichat.modules.security.set_antilink_enabled", AsyncMock()), \
-                 patch("nexichat.modules.security.is_antispam_enabled", AsyncMock(return_value=False)), \
-                 patch("nexichat.modules.security.set_antispam_enabled", AsyncMock()):
+            with patch("nexichat.modules.admin.security.is_antilink_enabled", AsyncMock(return_value=False)), \
+                 patch("nexichat.modules.admin.security.set_antilink_enabled", AsyncMock()), \
+                 patch("nexichat.modules.admin.security.is_antispam_enabled", AsyncMock(return_value=False)), \
+                 patch("nexichat.modules.admin.security.set_antispam_enabled", AsyncMock()):
                 self.loop.run_until_complete(m_sec.security_callback_handler(self.client, query))
                 query.answer.assert_called()
 
             # Test mplugin
-            with patch("nexichat.mplugin.security.is_antilink_enabled", AsyncMock(return_value=False)), \
-                 patch("nexichat.mplugin.security.set_antilink_enabled", AsyncMock()), \
-                 patch("nexichat.mplugin.security.is_antispam_enabled", AsyncMock(return_value=False)), \
-                 patch("nexichat.mplugin.security.set_antispam_enabled", AsyncMock()):
+            with patch("nexichat.mplugin.admin.security.is_antilink_enabled", AsyncMock(return_value=False)), \
+                 patch("nexichat.mplugin.admin.security.set_antilink_enabled", AsyncMock()), \
+                 patch("nexichat.mplugin.admin.security.is_antispam_enabled", AsyncMock(return_value=False)), \
+                 patch("nexichat.mplugin.admin.security.set_antispam_enabled", AsyncMock()):
                 query_p = MagicMock(spec=CallbackQuery)
                 query_p.data = action
                 query_p.from_user = self.user
@@ -207,8 +207,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def test_chatbot_toggle_and_api_buttons(self):
         """Test chatbot enable/disable and api usage refresh buttons."""
-        from nexichat.modules import chatbot as m_chat
-        from nexichat.mplugin import chatbot as p_chat
+        from nexichat.modules.chat import chatbot as m_chat
+        from nexichat.mplugin.chat import chatbot as p_chat
 
         for action in ["cb_enable_chatbot", "cb_disable_chatbot"]:
             query = MagicMock(spec=CallbackQuery)
@@ -221,8 +221,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             member.status = ChatMemberStatus.ADMINISTRATOR
             self.client.get_chat_member = AsyncMock(return_value=member)
 
-            with patch("nexichat.modules.chatbot.set_chatbot_enabled", AsyncMock()), \
-                 patch("nexichat.modules.chatbot.is_chatbot_enabled", AsyncMock(return_value=True)):
+            with patch("nexichat.modules.chat.chatbot.set_chatbot_enabled", AsyncMock()), \
+                 patch("nexichat.modules.chat.chatbot.is_chatbot_enabled", AsyncMock(return_value=True)):
                 self.loop.run_until_complete(m_chat.chatbot_callback_handler(self.client, query))
                 query.answer.assert_called()
 
@@ -233,14 +233,14 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         query_api.message = self.message
         query_api.answer = AsyncMock()
 
-        with patch("nexichat.modules.chatbot.OWNER_ID", str(self.user.id)), \
-             patch("nexichat.modules.chatbot.format_api_usage_dashboard", AsyncMock(return_value="API Dashboard")):
+        with patch("nexichat.modules.chat.chatbot.OWNER_ID", str(self.user.id)), \
+             patch("nexichat.modules.chat.chatbot.format_api_usage_dashboard", AsyncMock(return_value="API Dashboard")):
             self.loop.run_until_complete(m_chat.api_usage_callback_handler(self.client, query_api))
             query_api.answer.assert_called()
 
     def test_games_proposal_buttons(self):
         """Test accept and reject buttons for proposals."""
-        from nexichat.modules import games as m_games
+        from nexichat.modules.chat import games as m_games
 
         proposer_id = 111222
         target_id = self.user.id
@@ -257,7 +257,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def test_sentinel_diagnostic_buttons(self):
         """Test Sentinel diagnostic & cache cleaner buttons."""
-        from nexichat.modules import sentinel as m_sentinel
+        from nexichat.modules.admin import sentinel as m_sentinel
 
         for act in ["sentinel_clean_cache", "sentinel_refresh", "sentinel_info_clean"]:
             query = MagicMock(spec=CallbackQuery)
@@ -266,17 +266,25 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             query.message = self.message
             query.answer = AsyncMock()
 
-            with patch("nexichat.modules.sentinel.OWNER_ID", str(self.user.id)), \
-                 patch("nexichat.modules.sentinel.clean_cache", return_value=(2, 0.5)), \
-                 patch("nexichat.modules.sentinel.get_disk_stats", return_value={"total_gb": 100.0, "used_gb": 50.0, "free_gb": 50.0, "percent": 50.0}), \
-                 patch("nexichat.modules.sentinel.get_ram_stats", return_value={"total_mb": 512.0, "used_mb": 200.0, "free_mb": 312.0, "percent": 39.0}), \
-                 patch("nexichat.modules.sentinel.get_cache_size", return_value=(0, 0.0)):
+            with patch("nexichat.modules.admin.sentinel.OWNER_ID", str(self.user.id)), \
+                 patch("nexichat.modules.admin.sentinel.clean_cache", return_value=(2, 0.5)), \
+                 patch("nexichat.modules.admin.sentinel.get_disk_stats", return_value={"total_gb": 100.0, "used_gb": 50.0, "free_gb": 50.0, "percent": 50.0}), \
+                 patch("nexichat.modules.admin.sentinel.get_ram_stats", return_value={"total_mb": 512.0, "used_mb": 200.0, "free_mb": 312.0, "percent": 39.0}), \
+                 patch("nexichat.modules.admin.sentinel.get_cache_size", return_value=(0, 0.0)):
                 self.loop.run_until_complete(m_sentinel.sentinel_callback_handler(self.client, query))
                 query.answer.assert_called()
 
     def test_essential_commands_execution(self):
         """Test that all primary user commands execute without exception."""
-        from nexichat.modules import start, ping, stats, security, reaction, games, welcome, afk, tagall
+        from nexichat.modules.system import start
+        from nexichat.modules.system import ping
+        from nexichat.modules.system import stats
+        from nexichat.modules.admin import security
+        from nexichat.modules.chat import reaction
+        from nexichat.modules.chat import games
+        from nexichat.modules.chat import welcome
+        from nexichat.modules.chat import afk
+        from nexichat.modules.admin import tagall
 
         # /start
         self.loop.run_until_complete(start.start_message(self.client, self.message))
@@ -308,23 +316,23 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         # /reactions
         self.message.reply_text.reset_mock()
         self.message.command = ["reactions"]
-        with patch("nexichat.modules.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
-             patch("nexichat.modules.reaction.get_chat_emojis", AsyncMock(return_value=["👍", "❤️"])):
+        with patch("nexichat.modules.chat.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
+             patch("nexichat.modules.chat.reaction.get_chat_emojis", AsyncMock(return_value=["👍", "❤️"])):
             self.loop.run_until_complete(reaction.reaction_status_toggle(self.client, self.message))
             self.message.reply_text.assert_called()
 
         # /security
         self.message.reply_text.reset_mock()
         self.message.command = ["security"]
-        with patch("nexichat.modules.security.is_antilink_enabled", AsyncMock(return_value=False)), \
-             patch("nexichat.modules.security.is_antispam_enabled", AsyncMock(return_value=False)):
+        with patch("nexichat.modules.admin.security.is_antilink_enabled", AsyncMock(return_value=False)), \
+             patch("nexichat.modules.admin.security.is_antispam_enabled", AsyncMock(return_value=False)):
             self.loop.run_until_complete(security.security_status_cmd(self.client, self.message))
             self.message.reply_text.assert_called()
 
         # /welcome
         self.message.reply_text.reset_mock()
         self.message.command = ["welcome"]
-        with patch("nexichat.modules.welcome.is_welcome_enabled", AsyncMock(return_value=True)):
+        with patch("nexichat.modules.chat.welcome.is_welcome_enabled", AsyncMock(return_value=True)):
             self.loop.run_until_complete(welcome.welcome_toggle_cmd(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -345,12 +353,16 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
     def test_extended_commands_execution(self):
         """Test extended commands: chatbot, ai, love, shayri, joke, draw, setname, afk, tagall, clone, storage."""
-        from nexichat.modules import chatbot, afk, tagall, clone, sentinel
+        from nexichat.modules.chat import chatbot
+        from nexichat.modules.chat import afk
+        from nexichat.modules.admin import tagall
+        from nexichat.modules.clones import clone
+        from nexichat.modules.admin import sentinel
 
         # /chatbot
         self.message.reply_text.reset_mock()
         self.message.command = ["chatbot"]
-        with patch("nexichat.modules.chatbot.is_chatbot_enabled", AsyncMock(return_value=True)):
+        with patch("nexichat.modules.chat.chatbot.is_chatbot_enabled", AsyncMock(return_value=True)):
             self.loop.run_until_complete(chatbot.chatbot_toggle_cmd(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -360,7 +372,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.message.reply_text = AsyncMock(return_value=status_msg)
         self.message.text = "/ask hello anshika"
         self.message.command = ["ask", "hello", "anshika"]
-        with patch("nexichat.modules.chatbot.generate_conversational_response", AsyncMock(return_value="Hii baby! 🌸")):
+        with patch("nexichat.modules.chat.chatbot.generate_conversational_response", AsyncMock(return_value="Hii baby! 🌸")):
             self.loop.run_until_complete(chatbot.ask_ai_command(self.client, self.message))
             status_msg.edit_text.assert_called()
 
@@ -385,7 +397,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.message.reply_text.reset_mock()
         self.message.text = "/setname Shona"
         self.message.command = ["setname", "Shona"]
-        with patch("nexichat.modules.chatbot.save_user_nickname", AsyncMock()):
+        with patch("nexichat.modules.chat.chatbot.save_user_nickname", AsyncMock()):
             self.loop.run_until_complete(chatbot.setname_command(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -393,7 +405,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.message.reply_text.reset_mock()
         self.message.text = "/afk studying for class 12"
         self.message.command = ["afk", "studying", "for", "class", "12"]
-        with patch("nexichat.modules.afk.set_user_afk", AsyncMock()):
+        with patch("nexichat.modules.chat.afk.set_user_afk", AsyncMock()):
             self.loop.run_until_complete(afk.afk_command(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -404,20 +416,20 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         member = MagicMock()
         member.status = ChatMemberStatus.ADMINISTRATOR
         self.client.get_chat_member = AsyncMock(return_value=member)
-        with patch("nexichat.modules.tagall.ACTIVE_TAGALL", {}):
+        with patch("nexichat.modules.admin.tagall.ACTIVE_TAGALL", {}):
             self.loop.run_until_complete(tagall.tagall_command(self.client, self.message))
             self.message.reply_text.assert_called()
 
         # /cancel tagall
         self.message.reply_text.reset_mock()
         self.message.command = ["cancel"]
-        with patch("nexichat.modules.tagall.ACTIVE_TAGALL", {}):
+        with patch("nexichat.modules.admin.tagall.ACTIVE_TAGALL", {}):
             self.loop.run_until_complete(tagall.cancel_tagall_command(self.client, self.message))
             self.message.reply_text.assert_called()
 
         # /cloned
         self.message.reply_text.reset_mock()
-        with patch("nexichat.modules.clone.cloneownerdb") as mock_db:
+        with patch("nexichat.modules.clones.clone.cloneownerdb") as mock_db:
             mock_cursor = MagicMock()
             mock_cursor.to_list = AsyncMock(return_value=[])
             mock_db.find.return_value = mock_cursor
@@ -426,7 +438,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
         # /idclones
         self.message.reply_text.reset_mock()
-        with patch("nexichat.modules.clone.cloneuserdb") as mock_db:
+        with patch("nexichat.modules.clones.clone.cloneuserdb") as mock_db:
             mock_cursor = MagicMock()
             mock_cursor.to_list = AsyncMock(return_value=[])
             mock_db.find.return_value = mock_cursor
@@ -435,10 +447,10 @@ class TestAllCommandsAndButtons(unittest.TestCase):
 
         # /storage
         self.message.reply_text.reset_mock()
-        with patch("nexichat.modules.sentinel.OWNER_ID", str(self.user.id)), \
-             patch("nexichat.modules.sentinel.get_disk_stats", return_value={"total_gb": 100.0, "used_gb": 50.0, "free_gb": 50.0, "percent": 50.0}), \
-             patch("nexichat.modules.sentinel.get_ram_stats", return_value={"total_mb": 512.0, "used_mb": 200.0, "free_mb": 312.0, "percent": 39.0}), \
-             patch("nexichat.modules.sentinel.get_cache_size", return_value=(0, 0.0)):
+        with patch("nexichat.modules.admin.sentinel.OWNER_ID", str(self.user.id)), \
+             patch("nexichat.modules.admin.sentinel.get_disk_stats", return_value={"total_gb": 100.0, "used_gb": 50.0, "free_gb": 50.0, "percent": 50.0}), \
+             patch("nexichat.modules.admin.sentinel.get_ram_stats", return_value={"total_mb": 512.0, "used_mb": 200.0, "free_mb": 312.0, "percent": 39.0}), \
+             patch("nexichat.modules.admin.sentinel.get_cache_size", return_value=(0, 0.0)):
             self.loop.run_until_complete(sentinel.storage_command(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -446,11 +458,11 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         """Verify the audited fixes across the codebase."""
         from nexichat.modules.helpers.inline import get_start_buttons as m_get_btn
         from nexichat.mplugin.helpers.inline import get_start_buttons as p_get_btn
-        from nexichat.modules import callback as m_cb
-        from nexichat.mplugin import callback as p_cb
-        from nexichat.mplugin import invite as p_invite
-        from nexichat.modules import security as m_sec
-        from nexichat.mplugin import security as p_sec
+        from nexichat.modules.system import callback as m_cb
+        from nexichat.mplugin.system import callback as p_cb
+        from nexichat.mplugin.admin import invite as p_invite
+        from nexichat.modules.admin import security as m_sec
+        from nexichat.mplugin.admin import security as p_sec
         import config
 
         # 1. Dynamic start buttons
@@ -491,7 +503,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         ))
         self.message.command = ["link", "-100123"]
         self.message.reply = AsyncMock()
-        with patch("nexichat.mplugin.invite.is_owner", AsyncMock(return_value=True)):
+        with patch("nexichat.mplugin.admin.invite.is_owner", AsyncMock(return_value=True)):
             self.loop.run_until_complete(p_invite.link_command_handler(self.client, self.message))
         self.client.send_document.assert_called()
 
@@ -503,7 +515,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         msg_with_link.chat = self.chat
         msg_with_link.from_user = self.user
         msg_with_link.delete = AsyncMock()
-        with patch("nexichat.modules.security.is_antilink_enabled", AsyncMock(return_value=True)):
+        with patch("nexichat.modules.admin.security.is_antilink_enabled", AsyncMock(return_value=True)):
             self.loop.run_until_complete(m_sec.auto_security_guard(self.client, msg_with_link))
             msg_with_link.delete.assert_called()
             self.client.send_message.assert_called()
@@ -512,23 +524,23 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.assertIsInstance(config.OWNER_ID, int)
 
     def test_deep_audit_fixes(self):
-        import nexichat.mplugin.stats as p_stats
-        import nexichat.modules.callback as m_cb
-        import nexichat.mplugin.callback as p_cb
-        import nexichat.modules.games as m_games
-        import nexichat.mplugin.games as p_games
-        import nexichat.modules.speedtest as m_spt
-        import nexichat.mplugin.speedtest as p_spt
-        import nexichat.modules.ping as m_ping
-        import nexichat.mplugin.ping as p_ping
-        import nexichat.modules.broadcast as m_bcast
-        import nexichat.mplugin.broadcast as p_bcast
+        import nexichat.mplugin.system.stats as p_stats
+        import nexichat.modules.system.callback as m_cb
+        import nexichat.mplugin.system.callback as p_cb
+        import nexichat.modules.chat.games as m_games
+        import nexichat.mplugin.chat.games as p_games
+        import nexichat.modules.system.speedtest as m_spt
+        import nexichat.mplugin.system.speedtest as p_spt
+        import nexichat.modules.system.ping as m_ping
+        import nexichat.mplugin.system.ping as p_ping
+        import nexichat.modules.admin.broadcast as m_bcast
+        import nexichat.mplugin.admin.broadcast as p_bcast
         import nexichat.database.telegram_db as tg_db
 
         # 1. mplugin stats call with bot_id
         self.message.reply_text = AsyncMock()
-        with patch("nexichat.mplugin.stats.get_served_cusers", AsyncMock(return_value=[{"user_id": 123}])), \
-             patch("nexichat.mplugin.stats.get_served_cchats", AsyncMock(return_value=[{"chat_id": 456}])):
+        with patch("nexichat.mplugin.system.stats.get_served_cusers", AsyncMock(return_value=[{"user_id": 123}])), \
+             patch("nexichat.mplugin.system.stats.get_served_cchats", AsyncMock(return_value=[{"chat_id": 456}])):
             self.loop.run_until_complete(p_stats.stats(self.client, self.message))
             self.message.reply_text.assert_called()
 
@@ -548,14 +560,14 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         q_acc.answer.assert_called()
 
         # 4. Speedtest single share link and photo error fallback
-        with patch("nexichat.modules.speedtest.run_speedtest", return_value={"share": "http://img.png", "client": {"isp": "Jio", "country": "IN"}, "server": {"name": "Delhi", "country": "India", "cc": "IN", "sponsor": "Airtel", "latency": 15}, "ping": 10}):
+        with patch("nexichat.modules.system.speedtest.run_speedtest", return_value={"share": "http://img.png", "client": {"isp": "Jio", "country": "IN"}, "server": {"name": "Delhi", "country": "India", "cc": "IN", "sponsor": "Airtel", "latency": 15}, "ping": 10}):
             self.message.reply_photo = AsyncMock(side_effect=Exception("CDN Timeout"))
             self.message.reply_text = AsyncMock(return_value=MagicMock(delete=AsyncMock(), edit_text=AsyncMock()))
             self.loop.run_until_complete(m_spt.speedtest_function(self.client, self.message))
             self.message.reply_text.assert_called()
 
         # 5. Ping photo error fallback to text
-        with patch("nexichat.modules.ping.bot_sys_stats", AsyncMock(return_value=("1d", "Online", "30%", "20%"))):
+        with patch("nexichat.modules.system.ping.bot_sys_stats", AsyncMock(return_value=("1d", "Online", "30%", "20%"))):
             self.message.reply_photo = AsyncMock(side_effect=Exception("CDN Blocked"))
             resp_m = MagicMock(edit_text=AsyncMock())
             self.message.reply_text = AsyncMock(return_value=resp_m)

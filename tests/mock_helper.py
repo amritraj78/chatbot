@@ -152,7 +152,7 @@ def setup_mocks():
             text = ""
             callback_data = None
             url = None
-            inline_keyboard = []
+            inline_keyboard = ()
 
             def __init__(self, *args, **kwargs):
                 self.text = ""

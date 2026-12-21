@@ -1,0 +1,328 @@
+"""Userbot Conversational Humanizer, Anti-Repetition, Cliché Diversity & Slang/Mood Guard.
+
+Directly eliminates real-world Telegram DM userbot glitches:
+1. Indian Hinglish slang/typo normalization ('sanp' -> 'snapchat', 'kkrh' -> 'kya kar rahi ho', etc.).
+2. Playful hook interceptor (e.g. pure 'knock knock' openers get playful replies instead of dry 'achha').
+3. Anti-AI-leak DM post-processing (strips ChatGPT-style '1. 2. 3.' numbered lists & condenses 5-6 line essay walls).
+4. Cliché diversity rotator (prevents 'rajma chawal' / 'maska mat lagao' / 'insta ya snap nhi deti' from repeating across chats).
+5. Per-chat bounded LRU anti-repetition guard (blocks repeating the same line 3-4x in a row).
+6. Apology-aware angry-loop auto-cooler & pre-send stale-angry suppressor.
+7. Self-learning telemetry exposed to /ubevolve.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import threading
+import time
+from collections import OrderedDict, deque
+from typing import Any, Deque, Dict, Iterable, Optional, Tuple
+
+_LOCK = threading.RLock()
+_MAX_TRACKED_CHATS = 500
+_HISTORY_PER_CHAT = 12
+
+# (bot_id, chat_id) -> deque of (ts, normalized_text, raw_text, is_angry)
+_RECENT_REPLIES: "OrderedDict[Tuple[Any, Any], Deque[Tuple[float, str, str, bool]]]" = OrderedDict()
+# Track last used index per cliché group so rotations always stay fresh
+_CLICHE_CURSOR: Dict[str, int] = {}
+
+_STATS: Dict[str, int] = {
+    "slang_normalized": 0,
+    "lists_flattened": 0,
+    "walls_condensed": 0,
+    "cliches_diversified": 0,
+    "playful_hooks": 0,
+    "duplicates_rewritten": 0,
+    "angry_loops_cooled": 0,
+    "stale_angry_dropped": 0,
+    "read_sync_healed": 0,
+}
+
+_ANGRY_RE = re.compile(
+    r"(?i)\b(maafi\s+mango|niklo\s+yahan\s+se|sharam\s+nahi|sharam\s+nhi|gandi\s+soch|"
+    r"badtameezi|block\s+kar\s+dungi|mood\s+off\s+hai|baat\s+mat\s+karo|dur\s+raho)\b"
+)
+_APOLOGY_RE = re.compile(
+    r"(?i)\b(sorry|sry|soory|maaf|maafi|galti\s+ho\s+gayi|galti\s+maani|solly)\b"
+)
+_EXPLAIN_REQ_RE = re.compile(
+    r"(?i)\b(explain|code|python|formula|essay|steps|points|list|details|syllabus|chapter|story|shayari|poem)\b"
+)
+_NUMBERED_LIST_LINE_RE = re.compile(r"^\s*(?:\d+[\.\)]\s+|[-•*]\s+)")
+_KNOCK_KNOCK_RE = re.compile(r"(?i)^\s*knock[\s\-]+knock[!?.…\s👀✊🚪😄😜😊]*$")
+
+_KNOCK_KNOCK_REPLIES = (
+    "who's there? 😄",
+    "kaun hai bhai? 👀",
+    "who's there, batao batao 😄",
+    "darwaza khula hai, kaun hai? 👀",
+)
+
+_FRESH_SOFT_VARIATIONS = (
+    "theek hai yaar, ab chhodo us baat ko, aage badhte hain",
+    "chalo koi baat nahi, ab normal baat karte hain",
+    "samajh gayi yaar, ab chill karo",
+    "haan theek hai, ab us topic ko yahin chhodte hain",
+)
+
+_FRESH_ANGRY_COOLDOWN_VARIATIONS = (
+    "chalo theek hai, gussa thanda ho gaya ab normal baat karte hain",
+    "theek hai maaf kiya, ab aage se dhyan rakhna bas",
+    "haan samajh gayi, ab us baat ko chhodo aur chill karo",
+)
+
+# Cliché pattern -> (group_key, fresh Hinglish rotations)
+_CLICHE_RULES: Tuple[Tuple[re.Pattern[str], str, Tuple[str, ...]], ...] = (
+    (
+        re.compile(r"(?i)\brajma\s+chawal\b"),
+        "food",
+        ("aloo paratha aur dahi", "dal chawal aur achar", "paneer roti", "maggi aur chai", "chole chawal"),
+    ),
+    (
+        re.compile(r"(?i)\bzyada\s+maska\s+mat\s+lagao\b"),
+        "maska",
+        ("itni tareef bhi mat karo ab", "bas bas zyada makkhan mat lagao", "hehe chup raho ab itna bhi nahi"),
+    ),
+    (
+        re.compile(r"(?i)\babhi\s+insta\s+ya\s+snap\s+nhi\s+deti\b"),
+        "socials",
+        (
+            "abhi socials nahi share karti",
+            "pehle yahin ache se jaan lete hain socials baad me",
+            "abhi telegram pe hi baat kar lete hain",
+        ),
+    ),
+    (
+        re.compile(r"(?i)\barey\s+chill[, ]+bindaas\b"),
+        "chill_cliche",
+        ("theek hai normal baat karo", "han bolo kya baat hai", "koi baat nahi"),
+    ),
+    (
+        re.compile(r"(?i)\bbindaas\b"),
+        "bindaas",
+        ("aaram se", "khul ke", "normal hokar"),
+    ),
+)
+
+
+def _norm_tokens(text: str) -> set[str]:
+    clean = re.sub(r"[^a-z0-9\u0900-\u097F\s]", " ", (text or "").lower())
+    return {w for w in clean.split() if len(w) >= 2}
+
+
+def _jaccard_similarity(a: str, b: str) -> float:
+    ta, tb = _norm_tokens(a), _norm_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    return inter / union if union else 0.0
+
+
+def normalize_hinglish_chat_input(text: str) -> str:
+    """Fix common Indian Telegram DM typos/slang so AI never misinterprets intent."""
+    if not text or not isinstance(text, str):
+        return text or ""
+
+    out = text
+    changed = False
+
+    replacements = (
+        (
+            r"(?i)\bsanp(?=\s+(?:chalati|chalaati|id|i['’]?d|hai|h\b|pe|par|de|do|dedo|username|user))",
+            "snapchat",
+        ),
+        (r"(?i)\b(?:kkrh|kkh)\b", "kya kar rahi ho"),
+        (r"(?i)\b(?:so+ry+|sry+)\b", "sorry"),
+        (r"(?i)\b(?:wbu|hbu)\b", "what about you"),
+        (r"(?i)\bclg\b", "college"),
+        (r"(?i)\bschl\b", "school"),
+        (r"(?i)\bfrnd\b", "friend"),
+        (r"(?i)\bidk\b", "mujhe nahi pata"),
+    )
+    for pat, repl in replacements:
+        new_out = re.sub(pat, repl, out)
+        if new_out != out:
+            out = new_out
+            changed = True
+
+    if changed:
+        with _LOCK:
+            _STATS["slang_normalized"] += 1
+    return out
+
+
+def maybe_get_playful_hook_reply(text: str) -> Optional[str]:
+    """Catch playful DM openers like 'Knock knock' so the bot never kills the joke."""
+    if not text or not isinstance(text, str):
+        return None
+    if _KNOCK_KNOCK_RE.match(text.strip()):
+        with _LOCK:
+            _STATS["playful_hooks"] += 1
+        return random.choice(_KNOCK_KNOCK_REPLIES)
+    return None
+
+
+def flatten_ai_lists_in_dm(reply_text: str, *, user_text: str = "") -> str:
+    """Convert ChatGPT-style numbered/bullet lists in casual DM into natural human text."""
+    if not reply_text or not isinstance(reply_text, str):
+        return reply_text or ""
+    if _EXPLAIN_REQ_RE.search(user_text or ""):
+        return reply_text
+
+    lines = [ln.strip() for ln in reply_text.splitlines() if ln.strip()]
+    list_lines = [ln for ln in lines if _NUMBERED_LIST_LINE_RE.match(ln)]
+    if len(list_lines) >= 2:
+        cleaned = [_NUMBERED_LIST_LINE_RE.sub("", ln).strip().rstrip(".") for ln in lines]
+        cleaned = [c for c in cleaned if c]
+        if len(cleaned) >= 2:
+            joined = ", ".join(cleaned[:-1]) + " aur " + cleaned[-1]
+            with _LOCK:
+                _STATS["lists_flattened"] += 1
+            return joined
+    return reply_text
+
+
+def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: int = 240) -> str:
+    """Trim 5-6 line AI essay walls in casual DM to crisp 1-2 natural sentences."""
+    if not reply_text or not isinstance(reply_text, str):
+        return reply_text or ""
+    if "||" in reply_text or _EXPLAIN_REQ_RE.search(user_text or ""):
+        return reply_text
+    if len(reply_text) <= max_chars:
+        return reply_text
+
+    # Split cleanly into sentences while keeping punctuation
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", reply_text.strip()) if s.strip()]
+    if len(sentences) >= 2:
+        condensed = sentences[0]
+        if len(condensed) + 1 + len(sentences[1]) <= max_chars + 40:
+            condensed = f"{condensed} {sentences[1]}"
+        if len(condensed) < len(reply_text):
+            with _LOCK:
+                _STATS["walls_condensed"] += 1
+            return condensed
+
+    # Fallback: trim cleanly at last comma/space near max_chars
+    cut = reply_text[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
+    if cut and len(cut) >= 40:
+        with _LOCK:
+            _STATS["walls_condensed"] += 1
+        return cut
+    return reply_text
+
+
+def diversify_overused_cliches(reply_text: str, *, recent_texts: Iterable[str] = ()) -> str:
+    """Rotate overused canned clichés when already seen recently so chats stay varied."""
+    if not reply_text or not isinstance(reply_text, str):
+        return reply_text or ""
+
+    out = reply_text
+    recent_joined = " ".join(recent_texts).lower()
+    for pat, group_key, alts in _CLICHE_RULES:
+        if pat.search(out):
+            with _LOCK:
+                seen_count = _CLICHE_CURSOR.get(group_key, 0)
+                should_rotate = (seen_count > 0) or bool(pat.search(recent_joined))
+                _CLICHE_CURSOR[group_key] = seen_count + 1
+            if should_rotate and alts:
+                replacement = alts[seen_count % len(alts)]
+                out = pat.sub(replacement, out, count=1)
+                with _LOCK:
+                    _STATS["cliches_diversified"] += 1
+    return out
+
+
+def should_drop_stale_angry_for_pending_apology(reply_text: str, pending_texts: Iterable[str]) -> bool:
+    """If an angry reply is about to send while a fresh apology burst is already waiting, drop the stale scolding."""
+    if not reply_text or not _ANGRY_RE.search(reply_text):
+        return False
+    combined_pending = " ".join(str(t or "") for t in pending_texts)
+    if combined_pending and _APOLOGY_RE.search(combined_pending):
+        with _LOCK:
+            _STATS["stale_angry_dropped"] += 1
+        return True
+    return False
+
+
+def humanize_dm_reply(
+    reply_text: str,
+    *,
+    bot_id: Any = 0,
+    chat_id: Any = 0,
+    user_text: str = "",
+    is_private: bool = True,
+) -> str:
+    """Post-process private DM reply: strip AI lists, condense essay walls, rotate clichés, block duplicate & angry loops."""
+    if not reply_text or not isinstance(reply_text, str) or not is_private:
+        return reply_text or ""
+
+    text = flatten_ai_lists_in_dm(reply_text, user_text=user_text).strip()
+    text = condense_long_dm_wall(text, user_text=user_text).strip()
+    if not text:
+        return reply_text
+
+    key = (bot_id or 0, chat_id or 0)
+    is_angry_now = bool(_ANGRY_RE.search(text))
+    user_apologized = bool(_APOLOGY_RE.search(user_text or ""))
+
+    with _LOCK:
+        hist = _RECENT_REPLIES.get(key)
+        if hist is None:
+            hist = deque(maxlen=_HISTORY_PER_CHAT)
+            _RECENT_REPLIES[key] = hist
+        else:
+            _RECENT_REPLIES.move_to_end(key)
+        while len(_RECENT_REPLIES) > _MAX_TRACKED_CHATS:
+            _RECENT_REPLIES.popitem(last=False)
+
+        recent_list = list(hist)
+
+    text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
+
+    # 1. Cool infinite angry loop if user apologized and bot already scolded >= 2 times recently
+    recent_angry_cnt = sum(1 for _, _, _, ang in recent_list[-4:] if ang)
+    if is_angry_now and user_apologized and recent_angry_cnt >= 2:
+        text = random.choice(_FRESH_ANGRY_COOLDOWN_VARIATIONS)
+        is_angry_now = False
+        with _LOCK:
+            _STATS["angry_loops_cooled"] += 1
+
+    # 2. Anti-repetition check against last 12 replies in this chat
+    norm_now = " ".join(text.lower().split())
+    is_dup = False
+    for _, prev_norm, _, _ in recent_list:
+        if norm_now == prev_norm or (len(norm_now) >= 18 and _jaccard_similarity(norm_now, prev_norm) >= 0.72):
+            is_dup = True
+            break
+
+    if is_dup:
+        pool = _FRESH_ANGRY_COOLDOWN_VARIATIONS if (is_angry_now or user_apologized) else _FRESH_SOFT_VARIATIONS
+        candidates = [c for c in pool if c.lower() not in {p[1] for p in recent_list[-4:]}]
+        text = random.choice(candidates or list(pool))
+        norm_now = " ".join(text.lower().split())
+        with _LOCK:
+            _STATS["duplicates_rewritten"] += 1
+
+    with _LOCK:
+        _RECENT_REPLIES[key].append((time.time(), norm_now, text[:180], is_angry_now))
+
+    return text
+
+
+def record_read_sync_heal() -> None:
+    with _LOCK:
+        _STATS["read_sync_healed"] += 1
+
+
+def get_userbot_humanizer_stats() -> Dict[str, int]:
+    with _LOCK:
+        return dict(_STATS)
+
+
+def clear_chat_humanizer_history(bot_id: Any = 0, chat_id: Any = 0) -> None:
+    with _LOCK:
+        _RECENT_REPLIES.pop((bot_id or 0, chat_id or 0), None)
+        _CLICHE_CURSOR.clear()

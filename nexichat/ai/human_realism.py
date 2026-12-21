@@ -1,0 +1,370 @@
+"""
+Human-Realism Engine for Anshika AI Chatbot.
+Provides:
+1. User Gender Detection & Pronoun Guard (fixes male users being addressed with 'chahegi'/'karti ho').
+2. Recent-Reply Anti-Repeat & Natural Boundary Escalation Rotator (stops 3x identical angry/refusal/bye loops).
+3. Real-Time IST Time-of-Day Reality Anchor (stops 'itni raat' at 7:30 PM & 'naha dho ke' at 5:05 AM).
+4. Owner Manual-Takeover Continuity & Auto-Pause (prevents bot from contradicting manual owner replies).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+# ==============================================================================
+# 1. USER GENDER DETECTION & PRONOUN GUARD
+# ==============================================================================
+_MALE_SELF_RE = re.compile(
+    r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladka|larka|boy|guy|mard|male)\b|"
+    r"\b(?:kar\s+raha\s+hu|ja\s+raha\s+hu|dekh\s+raha\s+hu|bol\s+raha\s+hu|so\s+raha\s+hu|"
+    r"padh\s+raha\s+hu|kha\s+raha\s+hu|aa\s+raha\s+hu|rehta\s+hu|karta\s+hu|gaya\s+hu|"
+    r"ladki\s+nhi\s+hu|ladki\s+nahi\s+hu|manunga|karunga|bolunga|jaunga)\b",
+    re.IGNORECASE,
+)
+
+_FEMALE_SELF_RE = re.compile(
+    r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladki|larki|girl|female)\b|"
+    r"\b(?:kar\s+rahi\s+hu|ja\s+rahi\s+hu|dekh\s+rahi\s+hu|bol\s+rahi\s+hu|so\s+rahi\s+hu|"
+    r"padh\s+rahi\s+hu|kha\s+rahi\s+hu|rehti\s+hu|karti\s+hu|gayi\s+hu|manungi|karungi)\b",
+    re.IGNORECASE,
+)
+
+_COMMON_MALE_NAMES = {
+    "pritam", "abhay", "arjun", "garv", "yash", "ankit", "rocky", "sahil", "mukesh",
+    "adidev", "shashwat", "rohit", "rahul", "aman", "raj", "amrit", "amit", "sumit",
+    "ankur", "ayush", "harsh", "aryan", "kabir", "rohan", "vikas", "vivek", "deepak",
+    "gaurav", "saurabh", "mayank", "nitin", "mohit", "sachin", "vishal", "akash",
+    "abhishek", "aditya", "pranav", "krishna", "shiva", "shivam", "kunal", "varun",
+    "tarun", "nikhil", "manish", "pankaj", "suraj", "ravi", "sunny", "prince", "dev",
+    "kartik", "piyush", "tushar", "utkarsh", "arpit", "anurag", "himanshu", "siddharth",
+}
+
+_COMMON_FEMALE_NAMES = {
+    "priya", "neha", "megha", "pooja", "puja", "sneha", "ananya", "riya", "kavya",
+    "shreya", "divya", "anjali", "sakshi", "nikita", "simran", "komal", "muskan",
+    "khushi", "aarti", "arti", "nisha", "palak", "tanvi", "shruti", "aditi", "kriti",
+    "ishita", "mansi", "ritika", "sonali", "swati", "kajal", "payal", "jyoti", "radha",
+    "meera", "sanya", "tanya", "vaishnavi", "nandini", "garima", "bhavna", "chahat",
+}
+
+
+def detect_user_gender(
+    user_text: str = "",
+    user_name: str = "",
+    existing_gender: Optional[str] = None,
+) -> Optional[str]:
+    """Detect user gender ('male' | 'female' | None) from explicit self-statements or first name."""
+    txt = (user_text or "").strip()
+    if txt:
+        if _MALE_SELF_RE.search(txt):
+            return "male"
+        if _FEMALE_SELF_RE.search(txt):
+            return "female"
+    if existing_gender in ("male", "female"):
+        return existing_gender
+    first_tok = re.sub(r"[^a-z]", "", ((user_name or "").strip().split()[:1] or [""])[0].lower())
+    if first_tok in _COMMON_MALE_NAMES:
+        return "male"
+    if first_tok in _COMMON_FEMALE_NAMES:
+        return "female"
+    return None
+
+
+def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
+    """
+    Prevent addressing a confirmed male user with female-directed Hindi verbs
+    (e.g. 'sunana chahegi tu?' -> 'sunana chahoge?', 'kya kar rahi ho' -> 'kya kar rahe ho').
+    """
+    if not reply or user_gender != "male":
+        return reply
+    t = reply
+    replacements = (
+        (r"\bchahegi\b", "chahoge"),
+        (r"\bkarogi\b", "karoge"),
+        (r"\bbologi\b", "bologe"),
+        (r"\bjaogi\b", "jaoge"),
+        (r"\bsunogi\b", "sunoge"),
+        (r"\bdekhogi\b", "dekhoge"),
+        (r"\bkhaogi\b", "khaoge"),
+        (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
+        (r"\bkar\s+rahi\s+ho\b", "kar rahe ho"),
+        (r"\bja\s+rahi\s+ho\b", "ja rahe ho"),
+        (r"\bbol\s+rahi\s+ho\b", "bol rahe ho"),
+        (r"\bdekh\s+rahi\s+ho\b", "dekh rahe ho"),
+        (r"\bsoch\s+rahi\s+ho\b", "soch rahe ho"),
+        (r"\bkarti\s+ho\b", "karte ho"),
+        (r"\brehti\s+ho\b", "rehte ho"),
+        (r"\bpadhti\s+ho\b", "padhte ho"),
+        (r"\bpagal\s+ladki\b", "pagal ladke"),
+    )
+    for pat, rep in replacements:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+    return t
+
+
+# ==============================================================================
+# 2. REAL-TIME IST TIME-OF-DAY REALITY ANCHOR
+# ==============================================================================
+def build_ist_time_reality_hint(now_dt: Optional[datetime] = None) -> str:
+    """Build a crisp IST clock + natural activity constraint so Anshika never makes time-of-day slips."""
+    dt = now_dt.astimezone(_IST_TZ) if now_dt else datetime.now(_IST_TZ)
+    hour = dt.hour
+    minute = dt.minute
+    time_label = dt.strftime("%I:%M %p IST").lstrip("0")
+    day_name = dt.strftime("%A")
+
+    if 4 <= hour < 6 or (hour == 6 and minute < 30):
+        slot = "early morning (abhi subah-subah hai — neend bhari aankhein, NEVER say 'naha dho ke gaane sun rahi hu' this early)"
+    elif (hour == 6 and minute >= 30) or (7 <= hour < 12):
+        slot = "morning (breakfast / fresh subah ka time)"
+    elif 12 <= hour < 16:
+        slot = "afternoon (dopahar / lunch / thoda aaram)"
+    elif 16 <= hour < 20 or (hour == 20 and minute < 30):
+        slot = "evening (shaam ka time — NEVER call 6-8 PM 'itni raat ko'!)"
+    elif (hour == 20 and minute >= 30) or (21 <= hour < 23):
+        slot = "night (dinner / family time / casual chat)"
+    else:
+        slot = "late night (kaafi raat ho gayi hai, neend aa rahi hogi)"
+
+    return f"[Real IST Clock: {day_name}, {time_label} — {slot}. Keep activities realistic (cooking takes 20+ mins, not 2 mins).]"
+
+
+# ==============================================================================
+# 3. ANTI-REPEAT ANGRY / REFUSAL / GOODBYE ROTATOR
+# ==============================================================================
+_ANGRY_REPLY_RE = re.compile(
+    r"\b(?:tameez\s+se\s+baat|block\s+kar\s+dungi|dimaag\s+kharab|bakwas\s+mat|"
+    r"gandi\s+baat|ghatiya\s+baat|limit\s+me\s+raho)\b",
+    re.IGNORECASE,
+)
+
+_PHOTO_REFUSAL_RE = re.compile(
+    r"\b(?:ghar\s+pe\s+(?:sab|mummy|papa)|unknown\s+logon\s+ko|pics?\s+nhi\s+bhej|photo\s+nhi\s+bhej|"
+    r"pics?\s+nahi\s+bhej|photo\s+nahi\s+bhej|call\s+nhi\s+kar)\b",
+    re.IGNORECASE,
+)
+
+_GOODBYE_REPLY_RE = re.compile(
+    r"\b(?:bye+|good\s*night|goodnight|baad\s+mein?\s+(?:milte|baat)|take\s+care)\b",
+    re.IGNORECASE,
+)
+
+_ANGRY_ESCALATION_VARIANTS = [
+    "tameez se baat karo na, aisi baatein bilkul pasand nhi mujhe",
+    "ek baar pyar se samjhaya na, ab dobara mat bolna warna baat band",
+    "bas ab rehne do, mood poora kharab kar diya tumne",
+    "",  # Stage 4: true cold silence after 3 warnings
+]
+
+_REFUSAL_ROTATIONS = [
+    "bola na yaar, is topic ko chhodo aur normal baat karte hain",
+    "kitni baar bolu, main comfortable nhi hu isme please samjho",
+    "rehne do na, baar baar wahi baat kyu kheench rahe ho",
+    "bas karo yaar, ab aur nhi bolungi is baare me",
+]
+
+
+def _reply_token_similarity(a: str, b: str) -> float:
+    ta = set(re.findall(r"[a-z0-9\u0900-\u097f]+", (a or "").lower()))
+    tb = set(re.findall(r"[a-z0-9\u0900-\u097f]+", (b or "").lower()))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(len(ta), len(tb))
+
+
+def deduplicate_recent_bot_reply(
+    candidate: str,
+    recent_bot_replies: Optional[List[str]] = None,
+) -> str:
+    """
+    Prevent sending the exact same angry warning, photo refusal, or goodbye line 2-3 times in a row.
+    - Duplicate goodbye -> '' (true silence).
+    - Repeated anger warning -> natural human escalation (calm -> firm -> cold -> silent).
+    - Repeated photo/call refusal -> natural varied wording.
+    """
+    cand = (candidate or "").strip()
+    if not cand or not recent_bot_replies:
+        return cand
+
+    recent_tail = [r.strip() for r in recent_bot_replies[-3:] if r and r.strip()]
+    if not recent_tail:
+        return cand
+
+    max_sim = max(_reply_token_similarity(cand, prev) for prev in recent_tail)
+    is_near_dup = max_sim >= 0.72
+
+    if _GOODBYE_REPLY_RE.search(cand) and any(_GOODBYE_REPLY_RE.search(prev) for prev in recent_tail[-2:]):
+        if is_near_dup or len(cand.split()) <= 8:
+            return ""
+
+    if _ANGRY_REPLY_RE.search(cand):
+        prior_angry_count = sum(1 for prev in recent_tail if _ANGRY_REPLY_RE.search(prev))
+        if prior_angry_count >= 1 and (is_near_dup or prior_angry_count >= 2):
+            idx = min(prior_angry_count, len(_ANGRY_ESCALATION_VARIANTS) - 1)
+            picked = _ANGRY_ESCALATION_VARIANTS[idx]
+            if picked and any(_reply_token_similarity(picked, prev) >= 0.72 for prev in recent_tail):
+                return ""
+            return picked
+
+    if _PHOTO_REFUSAL_RE.search(cand):
+        prior_refusals = sum(1 for prev in recent_tail if _PHOTO_REFUSAL_RE.search(prev))
+        if prior_refusals >= 1 and is_near_dup:
+            for alt in _REFUSAL_ROTATIONS:
+                if all(_reply_token_similarity(alt, prev) < 0.65 for prev in recent_tail):
+                    return alt
+
+    return cand
+
+
+# ==============================================================================
+# 4. OWNER MANUAL-TAKEOVER AUTO-PAUSE & CONTINUITY BRIDGE
+# ==============================================================================
+# Tracks (bot_id, user_id) -> pause_until_ts when the account owner manually sends a DM reply.
+_OWNER_TAKEOVER_UNTIL: Dict[Tuple[Any, int], float] = {}
+_OWNER_TAKEOVER_CONTEXT: Dict[Tuple[Any, int], Tuple[str, float]] = {}
+_BOT_SENT_SIGS: Dict[Tuple[Any, int], List[Tuple[str, float]]] = {}
+
+
+def mark_bot_sent_dm(
+    bot_id: Any,
+    user_id: int,
+    text: str,
+    *,
+    now_ts: Optional[float] = None,
+) -> None:
+    """Record a text signature sent by the bot itself so outgoing observer distinguishes manual owner messages."""
+    if not user_id or not text:
+        return
+    now = float(now_ts if now_ts is not None else time.time())
+    key = (bot_id or "main", int(user_id))
+    sig = re.sub(r"\s+", " ", text.strip().lower())[:120]
+    buf = _BOT_SENT_SIGS.setdefault(key, [])
+    buf.append((sig, now))
+    # Prune entries older than 120s and keep bounded
+    buf[:] = [(s, ts) for s, ts in buf if (now - ts) <= 120.0][-12:]
+    if len(_BOT_SENT_SIGS) > 512:
+        try:
+            _BOT_SENT_SIGS.pop(next(iter(_BOT_SENT_SIGS)), None)
+        except Exception:
+            pass
+
+
+def is_bot_sent_dm(
+    bot_id: Any,
+    user_id: int,
+    text: str,
+    *,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Return True if this outgoing DM message matches one recently sent by the bot itself."""
+    if not user_id or not text:
+        return False
+    now = float(now_ts if now_ts is not None else time.time())
+    key = (bot_id or "main", int(user_id))
+    sig = re.sub(r"\s+", " ", text.strip().lower())[:120]
+    buf = _BOT_SENT_SIGS.get(key) or []
+    return any(s == sig and (now - ts) <= 120.0 for s, ts in buf)
+
+
+def get_owner_manual_pause_seconds() -> float:
+    """Return configured temporary auto-pause window (seconds) when Owner manually replies."""
+    from nexichat.utils.tg_compat import safe_env_int
+    return float(safe_env_int("OWNER_MANUAL_PAUSE_SECONDS", 180, low=30, high=1800))
+
+
+def record_owner_manual_takeover(
+    bot_id: Any,
+    user_id: int,
+    *,
+    pause_sec: Optional[float] = None,
+    owner_text: str = "",
+    now_ts: Optional[float] = None,
+) -> float:
+    """Temporarily pause AI auto-reply in THIS user's DM while the owner is manually chatting."""
+    if not user_id:
+        return 0.0
+    now = float(now_ts if now_ts is not None else time.time())
+    eff_pause = max(30.0, float(pause_sec if pause_sec is not None else get_owner_manual_pause_seconds()))
+    key = (bot_id or "main", int(user_id))
+    until = now + eff_pause
+    _OWNER_TAKEOVER_UNTIL[key] = until
+    clean_ot = str(owner_text or "").strip()[:300]
+    if clean_ot:
+        _OWNER_TAKEOVER_CONTEXT[key] = (clean_ot, now)
+    if len(_OWNER_TAKEOVER_UNTIL) > 512:
+        try:
+            evicted = next(iter(_OWNER_TAKEOVER_UNTIL))
+            _OWNER_TAKEOVER_UNTIL.pop(evicted, None)
+            _OWNER_TAKEOVER_CONTEXT.pop(evicted, None)
+        except Exception:
+            pass
+    if len(_OWNER_TAKEOVER_CONTEXT) > 512:
+        try:
+            _OWNER_TAKEOVER_CONTEXT.pop(next(iter(_OWNER_TAKEOVER_CONTEXT)), None)
+        except Exception:
+            pass
+    return until
+
+
+def is_owner_takeover_active(
+    bot_id: Any,
+    user_id: int,
+    *,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Return True if the owner manually replied in this DM recently and auto-reply should stay paused."""
+    if not user_id:
+        return False
+    now = float(now_ts if now_ts is not None else time.time())
+    key = (bot_id or "main", int(user_id))
+    until = _OWNER_TAKEOVER_UNTIL.get(key, 0.0)
+    if until > now:
+        return True
+    if key in _OWNER_TAKEOVER_UNTIL:
+        _OWNER_TAKEOVER_UNTIL.pop(key, None)
+    return False
+
+
+def get_owner_takeover_remaining_sec(
+    bot_id: Any,
+    user_id: int,
+    *,
+    now_ts: Optional[float] = None,
+) -> float:
+    """Return remaining seconds of Owner manual pause window (0.0 if expired/inactive)."""
+    if not user_id:
+        return 0.0
+    now = float(now_ts if now_ts is not None else time.time())
+    until = _OWNER_TAKEOVER_UNTIL.get((bot_id or "main", int(user_id)), 0.0)
+    return max(0.0, round(until - now, 1))
+
+
+def get_last_owner_manual_message(bot_id: Any, user_id: int) -> str:
+    """Return the most recent manual message sent by the Owner in this DM for context continuity."""
+    if not user_id:
+        return ""
+    entry = _OWNER_TAKEOVER_CONTEXT.get((bot_id or "main", int(user_id)))
+    return str(entry[0]) if entry else ""
+
+
+def clear_owner_takeover(bot_id: Any, user_id: int) -> None:
+    if not user_id:
+        return
+    key = (bot_id or "main", int(user_id))
+    _OWNER_TAKEOVER_UNTIL.pop(key, None)
+    _OWNER_TAKEOVER_CONTEXT.pop(key, None)
+
+
+def get_human_realism_stats() -> Dict[str, int]:
+    """Return live counts of active owner takeovers for /dbhealth diagnostics."""
+    now = time.time()
+    active_takeovers = sum(1 for ts in _OWNER_TAKEOVER_UNTIL.values() if ts > now)
+    return {
+        "active_owner_takeovers": active_takeovers,
+        "tracked_bot_dm_sigs": len(_BOT_SENT_SIGS),
+    }

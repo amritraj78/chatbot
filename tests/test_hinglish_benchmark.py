@@ -33,7 +33,7 @@ class TestHinglishBenchmarkAndWorldNo1Upgrades(unittest.TestCase):
 
     def tearDown(self):
         try:
-            from nexichat.core.tg_compat import cancel_tracked_tasks
+            from nexichat.utils.tg_compat import cancel_tracked_tasks
             self.loop.run_until_complete(cancel_tracked_tasks())
         except Exception:
             pass
@@ -44,11 +44,11 @@ class TestHinglishBenchmarkAndWorldNo1Upgrades(unittest.TestCase):
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
-        import nexichat.modules.helpers.ai as ai_mod
-        import nexichat.core.chat_flow as cf
-        import nexichat.core.keepalive as ka
-        import nexichat.core.webapp_html as wh
-        import nexichat.modules.chatbot as bot_mod
+        import nexichat.ai.engine as ai_mod
+        import nexichat.ai.chat_flow as cf
+        import nexichat.web.keepalive as ka
+        import nexichat.web.webapp_html as wh
+        import nexichat.modules.chat.chatbot as bot_mod
 
         async def run():
             cs.set_cold_db_path(":memory:")

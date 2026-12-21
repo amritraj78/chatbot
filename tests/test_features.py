@@ -97,20 +97,20 @@ class TestReactionFeatures(unittest.TestCase):
 
     def test_all_modules_list(self):
         from nexichat.modules import ALL_MODULES
-        self.assertIn("reaction", ALL_MODULES)
+        self.assertIn("chat.reaction", ALL_MODULES)
         self.assertNotIn("~reaction", ALL_MODULES)
-        self.assertIn("start", ALL_MODULES)
-        self.assertIn("ping", ALL_MODULES)
-        self.assertIn("clone", ALL_MODULES)
-        self.assertIn("afk", ALL_MODULES)
-        self.assertIn("tagall", ALL_MODULES)
-        self.assertIn("chatbot", ALL_MODULES)
-        self.assertIn("games", ALL_MODULES)
-        self.assertIn("welcome", ALL_MODULES)
-        self.assertIn("sentinel", ALL_MODULES)
+        self.assertIn("system.start", ALL_MODULES)
+        self.assertIn("system.ping", ALL_MODULES)
+        self.assertIn("clones.clone", ALL_MODULES)
+        self.assertIn("chat.afk", ALL_MODULES)
+        self.assertIn("admin.tagall", ALL_MODULES)
+        self.assertIn("chat.chatbot", ALL_MODULES)
+        self.assertIn("chat.games", ALL_MODULES)
+        self.assertIn("chat.welcome", ALL_MODULES)
+        self.assertIn("admin.sentinel", ALL_MODULES)
 
     def test_auto_react_ignores_commands(self):
-        from nexichat.modules import reaction
+        from nexichat.modules.chat import reaction
         mock_client = MagicMock()
         mock_msg = MagicMock()
         mock_msg.text = "/start"
@@ -118,12 +118,12 @@ class TestReactionFeatures(unittest.TestCase):
         mock_msg.react = AsyncMock()
 
         # Should ignore /start and NOT react
-        with patch("nexichat.modules.reaction.send_bot_reaction", AsyncMock()) as mock_react:
+        with patch("nexichat.modules.chat.reaction.send_bot_reaction", AsyncMock()) as mock_react:
             self.loop.run_until_complete(reaction.auto_react_handler(mock_client, mock_msg))
             mock_react.assert_not_called()
 
     def test_auto_react_reacts_to_normal_message(self):
-        from nexichat.modules import reaction
+        from nexichat.modules.chat import reaction
         mock_client = MagicMock()
         mock_client.bot_token = "test_token"
         mock_msg = MagicMock()
@@ -137,15 +137,15 @@ class TestReactionFeatures(unittest.TestCase):
         mock_msg.from_user = MagicMock()
         mock_msg.from_user.id = 123456
 
-        with patch("nexichat.modules.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
-             patch("nexichat.modules.reaction.get_chat_emojis", AsyncMock(return_value=["🔥"])), \
-             patch("nexichat.modules.reaction.add_served_chat", AsyncMock()), \
-             patch("nexichat.modules.reaction.send_bot_reaction", AsyncMock()) as mock_react:
+        with patch("nexichat.modules.chat.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
+             patch("nexichat.modules.chat.reaction.get_chat_emojis", AsyncMock(return_value=["🔥"])), \
+             patch("nexichat.modules.chat.reaction.add_served_chat", AsyncMock()), \
+             patch("nexichat.modules.chat.reaction.send_bot_reaction", AsyncMock()) as mock_react:
             self.loop.run_until_complete(reaction.auto_react_handler(mock_client, mock_msg))
             mock_react.assert_called_once_with("test_token", -100999, 555, "🔥")
 
     def test_auto_react_contextual_reaction(self):
-        from nexichat.modules import reaction
+        from nexichat.modules.chat import reaction
         mock_client = MagicMock()
         mock_client.bot_token = "test_token"
         mock_msg = MagicMock()
@@ -159,16 +159,16 @@ class TestReactionFeatures(unittest.TestCase):
         mock_msg.from_user = MagicMock()
         mock_msg.from_user.id = 123456
 
-        with patch("nexichat.modules.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
-             patch("nexichat.modules.reaction.add_served_chat", AsyncMock()), \
-             patch("nexichat.modules.reaction.send_bot_reaction", AsyncMock()) as mock_react:
+        with patch("nexichat.modules.chat.reaction.is_reactions_enabled", AsyncMock(return_value=True)), \
+             patch("nexichat.modules.chat.reaction.add_served_chat", AsyncMock()), \
+             patch("nexichat.modules.chat.reaction.send_bot_reaction", AsyncMock()) as mock_react:
             self.loop.run_until_complete(reaction.auto_react_handler(mock_client, mock_msg))
             mock_react.assert_called_once()
             args = mock_react.call_args[0]
             self.assertIn(args[3], ["😂", "🤣", "😁", "😆"])
 
     def test_dice_game_command(self):
-        from nexichat.modules import games
+        from nexichat.modules.chat import games
         mock_client = MagicMock()
         mock_msg = MagicMock()
         mock_msg.chat.id = -100123
@@ -196,7 +196,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertIn("Anshika", mock_status.edit_text.call_args[0][0])
 
     def test_animated_dice_emoji_match(self):
-        from nexichat.modules import games
+        from nexichat.modules.chat import games
         mock_client = MagicMock()
         mock_msg = MagicMock()
         mock_msg.chat.id = -100123
@@ -222,7 +222,7 @@ class TestReactionFeatures(unittest.TestCase):
 
     def test_afk_system_and_formatting(self):
         from nexichat.database.chatbot import set_user_afk, get_user_afk, remove_user_afk
-        from nexichat.modules.afk import format_duration
+        from nexichat.modules.chat.afk import format_duration
         
         # Test duration formatting
         self.assertEqual(format_duration(45), "45 seconds")
@@ -247,8 +247,8 @@ class TestReactionFeatures(unittest.TestCase):
         import random
         chat_id = -100999
         today_str = "2026-11-05"
-        seed1 = int(hashlib.md5(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
-        seed2 = int(hashlib.md5(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
+        seed1 = int(hashlib.sha256(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
+        seed2 = int(hashlib.sha256(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
         self.assertEqual(seed1, seed2)
         
         rng1 = random.Random(seed1)
@@ -256,7 +256,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertEqual(rng1.randint(1, 100), rng2.randint(1, 100))
 
     def test_propose_validation(self):
-        from nexichat.modules.games import propose_callback_handler
+        from nexichat.modules.chat.games import propose_callback_handler
         mock_client = MagicMock()
         mock_query = MagicMock()
         mock_query.data = "prop_acc_111_222"
@@ -268,7 +268,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertIn("ye proposal aapke liye nahi hai", mock_query.answer.call_args[0][0])
 
     def test_ai_waterfall_fast_response(self):
-        from nexichat.modules.helpers.ai import generate_conversational_response
+        from nexichat.ai.engine import generate_conversational_response
         res = self.loop.run_until_complete(
             generate_conversational_response("explain how to make purple colour", "TestUser", is_question_mode=True)
         )
@@ -385,7 +385,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertEqual(len(get_user_context(uid)), 0)
 
     def test_language_detection(self):
-        from nexichat.modules.helpers.ai import detect_language
+        from nexichat.ai.engine import detect_language
         self.assertEqual(detect_language("नमस्ते आप कैसे हैं?"), "hindi")
         self.assertEqual(detect_language("Hello friend how are you"), "english")
         self.assertEqual(detect_language("kaise ho bhai sab badhiya?"), "hinglish")
@@ -419,7 +419,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertNotIn(uid, sudoers_after)
 
     def test_diagnostics_health_report(self):
-        from nexichat.core.diagnostics import get_system_health_report
+        from nexichat.healing.diagnostics import get_system_health_report
         rep = get_system_health_report()
         self.assertEqual(rep["status"], "healthy")
         self.assertIn("ram_mb", rep)
@@ -428,7 +428,7 @@ class TestReactionFeatures(unittest.TestCase):
 
 
     def test_runtime_error_reporting_rate_limit(self):
-        from nexichat.core.diagnostics import report_exception_to_owner
+        from nexichat.healing.diagnostics import report_exception_to_owner
         mock_client = MagicMock()
         mock_client.send_message = AsyncMock(return_value=True)
         # First alert should succeed
@@ -449,7 +449,7 @@ class TestReactionFeatures(unittest.TestCase):
 
 
     def test_id_clone_database_and_operations(self):
-        from nexichat.modules.clone import cloneuserdb
+        from nexichat.modules.clones.clone import cloneuserdb
         uid = 123456789
         dummy_session = "1BVtsOMQBu7...dummy_session..."
         details = {
@@ -474,7 +474,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertIsNone(after_del)
 
     def test_id_clone_empty_guidance(self):
-        from nexichat.modules.clone import id_clone_txt
+        from nexichat.modules.clones.clone import id_clone_txt
         mock_msg = MagicMock()
         mock_msg.command = ["idclone"]
         mock_msg.reply_to_message = None
@@ -489,7 +489,7 @@ class TestReactionFeatures(unittest.TestCase):
     def test_generate_session_script_valid(self):
         import os
         import py_compile
-        script_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "generate_session.py")
+        script_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts", "generate_session.py")
         self.assertTrue(os.path.exists(script_path), "generate_session.py must exist")
         # Ensure it compiles cleanly with zero syntax errors
         py_compile.compile(script_path, doraise=True)

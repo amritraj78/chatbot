@@ -9,13 +9,13 @@ except ImportError:
     import mock_helper
     mock_helper.setup_mocks()
 
-from nexichat.core.diagnostics import (
+from nexichat.healing.diagnostics import (
     validate_environment,
     explain_telegram_login_error,
     is_port_available,
     find_available_port,
 )
-from nexichat.core.banner import get_startup_banner
+from nexichat.utils.banner import get_startup_banner
 
 
 class TestCoreArchitecture(unittest.TestCase):

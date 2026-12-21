@@ -31,7 +31,7 @@ def is_admins(func: Callable) -> Callable:
     return non_admin
 
 
-
 from .read import *
 from .inline import *
-from . import media_gen, ai, fonts
+from nexichat.ai import engine as ai  # noqa: F401
+from nexichat.utils import fonts as fonts, media_gen as media_gen

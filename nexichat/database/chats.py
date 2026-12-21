@@ -31,7 +31,7 @@ async def get_served_chats() -> list:
         chats = chatsdb.find({"chat_id": {"$lt": 0}})
         if not chats:
             return []
-        return list(await chats.to_list(length=None))
+        return list(await chats.to_list(length=10000))
     except Exception:
         return []
 
