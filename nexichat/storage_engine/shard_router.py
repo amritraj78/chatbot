@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Dict, List, Optional
 
@@ -119,8 +120,7 @@ class MongoShardRouter:
         now = time.time()
         if self._failed_until.get(idx, 0.0) > now:
             return None
-        if self._connect_shard_lazy(idx) is None:
-            return None
+        self._ensure_dns_resolver()
         try:
             from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
             async_cli = MongoCli(self._uris[idx], **self._pool_opts)
@@ -162,6 +162,75 @@ class MongoShardRouter:
             if cand_db is not None:
                 return cand_db
         return self._primary_async_db
+
+    def _is_real_uri(self, idx: int) -> bool:
+        return 0 <= idx < len(self._uris) and "example.net" not in (self._uris[idx] or "")
+
+    def _sync_pool_status(
+        self, idx: int, *, ok: bool = True, is_write: bool = False,
+        used_mb: Optional[float] = None, error_text: str = "", pool: Any = None,
+    ) -> None:
+        if pool is None and not self._is_real_uri(idx):
+            return
+        try:
+            from nexichat.framework.storage_failover import storage_coordinator
+            target_pool = pool if pool is not None else storage_coordinator.mongo_pool
+        except Exception:
+            return
+        slot_id = f"mongo_{idx + 1}"
+        if ok:
+            target_pool.record_success(slot_id, is_write=is_write, used_mb=used_mb)
+        else:
+            target_pool.record_failure(slot_id, error=error_text or "shard_error")
+
+    def record_shard_io(
+        self, user_id: int, *, is_write: bool = False, ok: bool = True,
+        latency_ms: float = 0.0, used_mb: Optional[float] = None,
+        error_text: str = "", pool: Any = None,
+    ) -> None:
+        """Update failover pool read/write counters & self-healing DB latency metrics."""
+        total = max(len(self._uris), len(self._dbs), len(self._async_dbs))
+        idx = self.shard_index_for_user(user_id) if total else 0
+        if ok and total:
+            now = time.time()
+            idx = next(((idx + o) % total for o in range(total) if self._failed_until.get((idx + o) % total, 0.0) <= now), idx)
+        self._sync_pool_status(idx, ok=ok, is_write=is_write, used_mb=used_mb, error_text=error_text, pool=pool)
+        if not ok:
+            self.mark_shard_failed(idx)
+        if (latency_ms > 0.0 or not ok) and (pool is not None or self._is_real_uri(idx)):
+            try:
+                from nexichat.healing.db_evolution import record_db_operation
+                record_db_operation(latency_ms or 1.0, ok=ok, error_text=error_text)
+            except Exception:
+                pass
+
+    def _probe_shard_sync(self, idx: int) -> tuple:
+        sync_db = self._connect_shard_lazy(idx)
+        if sync_db is None:
+            return (False, None, "connect_failed")
+        try:
+            stats = sync_db.command("dbStats")
+            used_b = float(stats.get("dataSize", 0.0) or 0.0) + float(stats.get("indexSize", 0.0) or 0.0)
+            return (True, round(used_b / (1024.0 * 1024.0), 3), "")
+        except Exception as exc:
+            return (True, None, str(exc)[:100])
+
+    async def warmup_all_shards(self, *, pool: Any = None, ensure_indexes: bool = True) -> Dict[str, Any]:
+        """Non-blockingly warm all shards, collect dbStats MB, and ensure secondary shard indexes."""
+        warmed, failed = 0, 0
+        for idx in range(len(self._uris)):
+            ok, used_mb, err = await asyncio.to_thread(self._probe_shard_sync, idx)
+            if not ok:
+                self.mark_shard_failed(idx)
+                self._sync_pool_status(idx, ok=False, error_text=err, pool=pool)
+                failed += 1
+                continue
+            async_db = self._connect_async_shard_lazy(idx)
+            if ensure_indexes and idx > 0 and async_db is not None:
+                await asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True)
+            self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
+            warmed += 1
+        return {"total": len(self._uris), "warmed": warmed, "failed": failed}
 
     def get_primary_fallback_db(self) -> Any:
         return self._primary_db

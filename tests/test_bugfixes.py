@@ -5745,6 +5745,95 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertTrue(callable(cs._init_schema))
         self.assertTrue(callable(tg_db.build_smart_dm_summary))
 
+    def test_tier26_nonblocking_async_sharding_warmup_and_pool_telemetry(self):
+        """Verify async shard routing never blocks event loop, warmup populates pool MB/indexes, and failures failover."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from nexichat.framework.storage_failover import MongoClusterPool
+        from nexichat.storage_engine.shard_router import MongoShardRouter
+
+        root = Path(__file__).resolve().parents[1]
+        sr_lines = (root / "nexichat" / "storage_engine" / "shard_router.py").read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(sr_lines), 270, f"shard_router.py exceeded 270 lines ({len(sr_lines)})")
+
+        class _FakeAsyncCol:
+            def __init__(self) -> None:
+                self.indexes = []
+
+            async def create_index(self, spec, background=False):
+                self.indexes.append((spec, background))
+                return "idx_ok"
+
+        class _FakeAsyncDB:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.cols = {}
+
+            def __getitem__(self, name: str):
+                return self.cols.setdefault(name, _FakeAsyncCol())
+
+        class _FakeSyncDB:
+            def __init__(self, used_bytes: int) -> None:
+                self.used_bytes = used_bytes
+
+            def command(self, name: str):
+                return {"dataSize": self.used_bytes, "indexSize": 0}
+
+        async def run():
+            uris = [
+                "mongodb+srv://u:p@c1.mongodb.net/",
+                "mongodb+srv://u:p@c2.mongodb.net/",
+                "mongodb+srv://u:p@c3.mongodb.net/",
+            ]
+            # 1. _connect_async_shard_lazy must NEVER invoke blocking _connect_shard_lazy
+            router = MongoShardRouter()
+            router.configure(uris, primary_async_db=_FakeAsyncDB("primary"))
+            fake_motor_dbs = []
+
+            class _FakeMotorClient:
+                def __init__(self, uri, **kwargs):
+                    self.Anonymous = _FakeAsyncDB(uri)
+                    fake_motor_dbs.append(self.Anonymous)
+
+            with patch.object(router, "_connect_shard_lazy", side_effect=AssertionError("blocking sync ping in async path")):
+                with patch("motor.motor_asyncio.AsyncIOMotorClient", _FakeMotorClient):
+                    shard_a = router.get_async_db_for_user(4)  # 4 % 3 == 1
+            self.assertIsNotNone(shard_a)
+            self.assertEqual(len(fake_motor_dbs), 1)
+            self.assertIn("c2.mongodb.net", shard_a.tag)
+
+            # 2. warmup_all_shards probes via thread, creates secondary indexes, and updates pool MB & failures
+            pool = MongoClusterPool(uris)
+            w_router = MongoShardRouter()
+            async_shards = {i: _FakeAsyncDB(f"s{i}") for i in range(3)}
+            sync_shards = {0: _FakeSyncDB(2 * 1024 * 1024), 1: None, 2: _FakeSyncDB(4 * 1024 * 1024)}
+            w_router.configure(uris, prebuilt_async_dbs=async_shards)
+            with patch.object(w_router, "_connect_shard_lazy", side_effect=lambda idx: sync_shards.get(idx)):
+                summary = await w_router.warmup_all_shards(pool=pool, ensure_indexes=True)
+            self.assertEqual(summary, {"total": 3, "warmed": 2, "failed": 1})
+            self.assertEqual(len(async_shards[2]["dm_history"].indexes), 1)
+            self.assertEqual(len(async_shards[0]["dm_history"].indexes), 0)
+            snap = pool.get_snapshot()
+            self.assertEqual(snap["total_clusters"], 3)
+            self.assertEqual(snap["healthy_clusters"], 2)
+            self.assertAlmostEqual(snap["used_mb"], 6.0, places=2)
+
+            # 3. record_shard_io increments reads/writes and fails over when shard fails
+            w_router.record_shard_io(3, is_write=True, pool=pool)  # slot 0 (mongo_1) write
+            w_router.record_shard_io(5, is_write=False, pool=pool)  # slot 2 (mongo_3) read
+            w_router.record_shard_io(3, ok=False, error_text="timeout", pool=pool)
+            w_router.record_shard_io(3, is_write=True, pool=pool)  # failover skips cooling 0&1 -> mongo_3 write
+            snap2 = pool.get_snapshot()
+            slot1 = next(s for s in snap2["slots"] if s["id"] == "mongo_1")
+            slot3 = next(s for s in snap2["slots"] if s["id"] == "mongo_3")
+            self.assertEqual(slot1["reads"], 1)
+            self.assertEqual(slot1["writes"], 1)
+            self.assertEqual(slot1["failures"], 1)
+            self.assertEqual(slot3["reads"], 2)
+            self.assertEqual(slot3["writes"], 1)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

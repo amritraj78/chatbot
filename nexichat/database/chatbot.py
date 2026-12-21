@@ -84,7 +84,7 @@ dm_history_db = db.dm_history
 tg_archive_db = db.tg_archive
 
 
-def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any) -> Any:
+def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_write: bool = True) -> Any:
     """Return user_id % N async MongoDB shard collection when multi-cluster routing is active."""
     if not user_id or getattr(db, "is_in_memory", False):
         return default_col
@@ -95,8 +95,11 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any) -> Any:
         return default_col
     try:
         from nexichat import get_async_mongo_shard_db
-        shard_db = get_async_mongo_shard_db(int(user_id))
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        uid_int = int(user_id)
+        shard_db = get_async_mongo_shard_db(uid_int)
         if shard_db is not None:
+            mongo_shard_router.record_shard_io(uid_int, is_write=is_write)
             return shard_db[coll_name]
     except Exception:
         pass
@@ -105,7 +108,7 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any) -> Any:
 
 def _iter_user_shard_read_cols(coll_name: str, default_col: Any, user_id: Any) -> List[Any]:
     """Return [sharded_col, primary_col] (deduped) for zero-loss multi-cluster reads/deletes."""
-    primary = _get_user_shard_col(coll_name, default_col, user_id)
+    primary = _get_user_shard_col(coll_name, default_col, user_id, is_write=False)
     if primary is default_col:
         return [default_col]
     return [primary, default_col]
@@ -359,6 +362,9 @@ async def ensure_database_indexes():
         await reactionsdb.create_index([("chat_id", 1), ("bot_id", 1)], background=True)
         await _safe_unique_index(chatsdb, "chat_id")
         await _safe_unique_index(usersdb, "user_id")
+        if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING") and "unittest" not in sys.modules:
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            await mongo_shard_router.warmup_all_shards()
         logger.info("MongoDB high-performance indexes verified.")
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
