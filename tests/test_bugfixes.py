@@ -5811,6 +5811,8 @@ class TestBugfixRegressions(unittest.TestCase):
             with patch.object(w_router, "_connect_shard_lazy", side_effect=lambda idx: sync_shards.get(idx)):
                 summary = await w_router.warmup_all_shards(pool=pool, ensure_indexes=True)
             self.assertEqual(summary, {"total": 3, "warmed": 2, "failed": 1})
+            self.assertTrue(w_router.get_snapshot()["warmup"]["ran"])
+            self.assertEqual(w_router.get_snapshot()["warmup"]["warmed"], 2)
             self.assertEqual(len(async_shards[2]["dm_history"].indexes), 1)
             self.assertEqual(len(async_shards[0]["dm_history"].indexes), 0)
             snap = pool.get_snapshot()

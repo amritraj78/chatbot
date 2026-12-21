@@ -163,6 +163,10 @@ async def anony_boot():
 
         # Tier 2 & 3: Ensure MongoDB indexes & fill Koyeb micro-cache AFTER Telegram Priority #1
         track_task(ensure_database_indexes(), name="db_indexes")
+        from nexichat import db as _main_db
+        if not getattr(_main_db, "is_in_memory", False) and not os.getenv("TESTING"):
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            track_task(mongo_shard_router.warmup_all_shards(), name="shard_warmup")
         track_task(load_replies_cache(client=nexichat), name="db_cache_preload")
 
         async def _initial_tg_sync():

@@ -467,6 +467,7 @@ if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TE
                         primary_async_db=db,
                         primary_index=_idx - 1,
                     )
+                    mongo_shard_router._sync_pool_status(_idx - 1, ok=True, used_mb=round(_used_mb, 3))
                 except Exception:
                     pass
                 _connected_mongo = True

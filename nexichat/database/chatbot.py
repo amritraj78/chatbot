@@ -340,11 +340,11 @@ async def ensure_database_indexes():
 
         async def _safe_index(col, key_spec, *, unique: bool = False):
             try:
-                await col.create_index(key_spec, unique=unique, background=True)
+                await asyncio.wait_for(col.create_index(key_spec, unique=unique, background=True), timeout=5.0)
             except Exception:
                 if unique:
                     try:
-                        await col.create_index(key_spec, background=True)
+                        await asyncio.wait_for(col.create_index(key_spec, background=True), timeout=5.0)
                     except Exception:
                         pass
 
@@ -367,7 +367,7 @@ async def ensure_database_indexes():
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
 
-    if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING") and "unittest" not in sys.modules:
+    if not getattr(db, "is_in_memory", False) and not os.getenv("TESTING"):
         try:
             from nexichat.storage_engine.shard_router import mongo_shard_router
             warm_res = await mongo_shard_router.warmup_all_shards()

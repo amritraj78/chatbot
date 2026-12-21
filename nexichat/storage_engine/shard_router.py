@@ -28,6 +28,7 @@ class MongoShardRouter:
         self._failed_until: Dict[int, float] = {}
         self._primary_db: Any = None
         self._primary_async_db: Any = None
+        self._last_warmup: Dict[str, Any] = {"ran": False, "total": 0, "warmed": 0, "failed": 0}
         self._cooldown_s = max(15.0, float(cooldown_seconds))
         self._pool_opts: Dict[str, Any] = {
             "serverSelectionTimeoutMS": 3500,
@@ -55,6 +56,7 @@ class MongoShardRouter:
         self._dbs = dict(prebuilt_dbs or {})
         self._async_dbs = dict(prebuilt_async_dbs or {})
         self._failed_until.clear()
+        self._last_warmup = {"ran": False, "total": len(clean_uris), "warmed": 0, "failed": 0}
         self._primary_db = primary_db
         self._primary_async_db = primary_async_db
         if primary_db is not None and 0 <= primary_index < max(1, len(clean_uris)):
@@ -166,10 +168,7 @@ class MongoShardRouter:
     def _is_real_uri(self, idx: int) -> bool:
         return 0 <= idx < len(self._uris) and "example.net" not in (self._uris[idx] or "")
 
-    def _sync_pool_status(
-        self, idx: int, *, ok: bool = True, is_write: bool = False,
-        used_mb: Optional[float] = None, error_text: str = "", pool: Any = None,
-    ) -> None:
+    def _sync_pool_status(self, idx: int, *, ok: bool = True, is_write: bool = False, used_mb: Optional[float] = None, error_text: str = "", pool: Any = None) -> None:
         if pool is None and not self._is_real_uri(idx):
             return
         try:
@@ -216,37 +215,34 @@ class MongoShardRouter:
             return (True, None, str(exc)[:100])
 
     async def warmup_all_shards(self, *, pool: Any = None, ensure_indexes: bool = True) -> Dict[str, Any]:
-        """Non-blockingly warm all shards, collect dbStats MB, and ensure secondary shard indexes."""
-        warmed, failed = 0, 0
-        for idx in range(len(self._uris)):
+        """Concurrently warm all shards via thread-probing, collect dbStats MB, and ensure async indexes."""
+        async def _warm_one(idx: int) -> bool:
             ok, used_mb, err = await asyncio.to_thread(self._probe_shard_sync, idx)
             if not ok:
                 self.mark_shard_failed(idx)
                 self._sync_pool_status(idx, ok=False, error_text=err, pool=pool)
-                failed += 1
-                continue
+                return False
             async_db = self._connect_async_shard_lazy(idx)
             if ensure_indexes and idx > 0 and async_db is not None:
                 await asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True)
             self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
-            warmed += 1
-        return {"total": len(self._uris), "warmed": warmed, "failed": failed}
+            return True
+        results = await asyncio.gather(*(_warm_one(i) for i in range(len(self._uris))), return_exceptions=True)
+        warmed = sum(1 for r in results if r is True)
+        res = {"ran": True, "total": len(self._uris), "warmed": warmed, "failed": len(self._uris) - warmed}
+        self._last_warmup = res
+        return {"total": res["total"], "warmed": warmed, "failed": res["failed"]}
 
     def get_primary_fallback_db(self) -> Any:
         return self._primary_db
 
     def iter_all_live_dbs(self) -> List[Any]:
-        total = max(len(self._uris), len(self._dbs))
-        dbs: List[Any] = []
-        seen_ids: set[int] = set()
-        for idx in range(total):
+        dbs: Dict[int, Any] = {}
+        for idx in range(max(len(self._uris), len(self._dbs))):
             d = self._connect_shard_lazy(idx)
-            if d is not None and id(d) not in seen_ids:
-                seen_ids.add(id(d))
-                dbs.append(d)
-        if not dbs and self._primary_db is not None:
-            dbs.append(self._primary_db)
-        return dbs
+            if d is not None:
+                dbs.setdefault(id(d), d)
+        return list(dbs.values()) or ([self._primary_db] if self._primary_db is not None else [])
 
     def get_snapshot(self) -> Dict[str, Any]:
         total = max(len(self._uris), len(self._dbs))
@@ -259,6 +255,7 @@ class MongoShardRouter:
             "cooling_shards": cooling,
             "pool_per_shard": self._pool_opts["maxPoolSize"],
             "strategy": "user_id_mod_n_with_zero_loss_fallback",
+            "warmup": dict(self._last_warmup),
         }
 
 
