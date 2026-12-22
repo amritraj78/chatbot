@@ -6,23 +6,30 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 
 
+_SC_TRANS = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
+
+
+def _sc(text: object) -> str:
+    """Render display labels uniformly in small-caps Unicode (ʟᴀsᴛ aesthetic)."""
+    return str(text or "").lower().translate(_SC_TRANS)
+
+
 def _build_live_shield_and_surplus_block(max_left_pct: float) -> str:
     """Format live API Survival Shield, Self-Heal circuit recovery, and Surplus Quota utilization block."""
     try:
         from nexichat.healing.api_shield import evaluate_surplus_quota, get_api_shield_stats
         from nexichat.healing.watchdog import get_self_heal_status
 
-        sh = get_api_shield_stats()
-        he = get_self_heal_status()
+        sh, he = get_api_shield_stats(), get_self_heal_status()
         sur = evaluate_surplus_quota(max_left_pct)
-        sur_badge = f"🟢 ʀᴇᴀᴅʏ (`{sur['budget_jobs']}` jobs/hr)" if sur["allowed"] else f"🟡 sᴛᴀɴᴅʙʏ (`{sur['reason']}`)"
+        sur_badge = f"🟢 {_sc('ready')} (`{sur['budget_jobs']}` {_sc('jobs/hr')})" if sur["allowed"] else f"🟡 {_sc('standby')} (`{_sc(sur['reason'])}`)"
         return (
-            f"\n\n🛡️ **ᴀᴘɪ sᴜʀᴠɪᴠᴀʟ sʜɪᴇʟᴅ & sᴜᴘʟᴜs ǫᴜᴏᴛᴀ:**\n"
-            f"  • Zero-Token Saves: `{sh['zero_token_saves']}` | Compact Prompts: `{sh['compact_prompts_used']}`\n"
-            f"  • Spam Throttles: `{sh['budget_throttles']}` | Self-Healed Circuits: `{he['circuits_recovered']}`\n"
-            f"  • Surplus Utilization: {sur_badge}\n"
-            f"  • Surplus Done: `{sh['surplus_jobs_completed']}` (`{sh['surplus_offline_enriched']}` offline brain • `{sh['surplus_digests_built']}` digests)"
-        ).replace("sᴜᴘʟᴜs", "sᴜʀᴘʟᴜs")
+            f"\n\n🛡️ **{_sc('api survival shield & surplus quota')}:**\n"
+            f"  • {_sc('zero-token saves')}: `{sh['zero_token_saves']}` | {_sc('compact prompts')}: `{sh['compact_prompts_used']}`\n"
+            f"  • {_sc('spam throttles')}: `{sh['budget_throttles']}` | {_sc('self-healed circuits')}: `{he['circuits_recovered']}`\n"
+            f"  • {_sc('surplus utilization')}: {sur_badge}\n"
+            f"  • {_sc('surplus done')}: `{sh['surplus_jobs_completed']}` (`{sh['surplus_offline_enriched']}` {_sc('offline brain')} • `{sh['surplus_digests_built']}` {_sc('digests')})"
+        )
     except Exception:
         return ""
 
@@ -59,55 +66,72 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     cf_accounts = getattr(_cb, "_get_cloudflare_account_pairs", lambda: [])()
     cf_account_count = len(cf_accounts)
 
-    gemini_status = gemini_info.get("status", "🟢 ᴏɴʟɪɴᴇ")
-    gemini_pool = f"🟢 {gemini_info.get('active', gemini_key_count)} / {gemini_key_count} Keys Online" if gemini_key_count > 0 else "⚪ ɴᴏ ᴋᴇʏs"
+    gemini_status = gemini_info.get("status", f"🟢 {_sc('online')}")
+    gemini_pool = f"🟢 {gemini_info.get('active', gemini_key_count)} / {gemini_key_count} {_sc('keys online')}" if gemini_key_count > 0 else f"⚪ {_sc('no keys')}"
 
-    groq_status = groq_info.get("status", "🟢 ᴏɴʟɪɴᴇ")
-    groq_pool = f"🟢 {groq_info.get('active', groq_key_count)} / {groq_key_count} Keys Online" if groq_key_count > 0 else "⚪ ɴᴏ ᴋᴇʏs"
+    groq_status = groq_info.get("status", f"🟢 {_sc('online')}")
+    groq_pool = f"🟢 {groq_info.get('active', groq_key_count)} / {groq_key_count} {_sc('keys online')}" if groq_key_count > 0 else f"⚪ {_sc('no keys')}"
+
+    nv_count = int(stats.get("nvidia_keys", 0) or (1 if getattr(config, "NVIDIA_API_KEY", None) else 0))
+    nv_calls = int(stats.get("nvidia_calls", 0) or 0)
+    nv_quota = int(stats.get("nvidia_quota", 0) or 0)
+    nv_used_pct = float(stats.get("nvidia_used_pct", 0.0) or 0.0)
+    nv_left_pct = float(stats.get("nvidia_left_pct", 100.0) or 0.0)
+    nv_status = nvidia_info.get("status", f"🟢 {_sc('online')}" if nv_count > 0 else f"⚪ {_sc('standby')}")
+    nv_pool = f"🟢 {nvidia_info.get('active', nv_count)} / {nv_count} {_sc('keys online')}" if nv_count > 0 else f"⚪ {_sc('no keys')}"
 
     if cf_account_count <= 0:
         cf_issue = getattr(_cb, "_get_cloudflare_config_issue", lambda: "CONFIGURATION MISSING")()
-        cf_status = "⚪ CONFIGURATION MISSING"
-        cf_pool = f"⚪ Not Configured (`{cf_issue}`)" if cf_issue else "⚪ ɴᴏ ᴀᴄᴄᴏᴜɴᴛs"
+        cf_status = f"⚪ {_sc('configuration missing')}"
+        cf_pool = f"⚪ {_sc('not configured')} (`{cf_issue}`)" if cf_issue else f"⚪ {_sc('no accounts')}"
     elif cf_info:
-        cf_status = cf_info.get("status", "⏳ NOT TESTED")
+        cf_status = cf_info.get("status", f"⏳ {_sc('not tested')}")
         cf_act = int(cf_info.get("active", 0) or 0)
         pool_icon = "🟢" if cf_act > 0 else "🔴"
-        cf_pool = f"{pool_icon} {cf_act} / {cf_account_count} Accounts Online"
+        cf_pool = f"{pool_icon} {cf_act} / {cf_account_count} {_sc('accounts online')}"
     else:
-        cf_status = "⏳ NOT TESTED"
-        cf_pool = f"⏳ {cf_account_count} Account(s) Configured (Tap Refresh to test)"
+        cf_status = f"⏳ {_sc('not tested')}"
+        cf_pool = f"⏳ {cf_account_count} {_sc('accounts configured')}"
 
     cf_model_name = str(stats.get("cloudflare_model") or getattr(config, "CLOUDFLARE_AI_MODEL", None) or "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
     cf_ok_calls = int(stats.get("cloudflare_calls", 0) or 0)
+    cf_quota = int(stats.get("cloudflare_quota", 0) or 0)
+    cf_used_pct = float(stats.get("cloudflare_used_pct", 0.0) or 0.0)
+    cf_left_pct = float(stats.get("cloudflare_left_pct", 100.0) or 0.0)
     cf_err_calls = int(stats.get("cloudflare_failed_calls", 0) or 0)
     cf_last_ts = float(stats.get("cloudflare_last_success_ts", 0.0) or 0.0)
-    cf_last_ok_str = f"`{datetime.fromtimestamp(cf_last_ts, IST).strftime('%I:%M:%S %p')} ɪsᴛ`" if cf_last_ts > 0 else "`N/A`"
+    cf_last_ok_str = f"`{datetime.fromtimestamp(cf_last_ts, IST).strftime('%I:%M:%S %p')} {_sc('ist')}`" if cf_last_ts > 0 else f"`{_sc('n/a')}`"
     cf_last_err_raw = str(stats.get("cloudflare_last_error", "") or "").strip()
-    cf_last_err_str = f"`{cf_last_err_raw[:80]}`" if cf_last_err_raw else "`N/A`"
+    cf_last_err_str = f"`{cf_last_err_raw[:80]}`" if cf_last_err_raw else f"`{_sc('n/a')}`"
     cf_tokens_val = int(stats.get("cloudflare_tokens", 0) or 0)
-    cf_tokens_str = f"`{cf_tokens_val}` tokens" if (stats.get("cloudflare_has_token_data") and cf_tokens_val > 0) else "`N/A`"
+    cf_neurons_val = float(stats.get("cloudflare_neurons", 0.0) or 0.0)
+    cf_tokens_str = f"`{cf_tokens_val}` {_sc('tokens')}" if (stats.get("cloudflare_has_token_data") and cf_tokens_val > 0) else f"`{_sc('n/a')}`"
+    cf_neurons_str = f"`{cf_neurons_val:.1f}/{stats.get('cloudflare_neurons_quota', 0)}`" if cf_neurons_val > 0 else f"`0/{stats.get('cloudflare_neurons_quota', 0)}`"
 
     groq_left = stats["groq_left_pct"]
     gemini_left = stats["gemini_left_pct"]
-    if gemini_key_count > 0 and (groq_key_count == 0 or gemini_left >= groq_left):
-        active_priority = f"Google Gemini AI ({gemini_left}% left)"
-    elif groq_key_count > 0:
-        active_priority = f"Groq AI Engine ({groq_left}% left)"
-    elif getattr(config, "NVIDIA_API_KEY", None):
-        active_priority = "NVIDIA NIM AI Engine"
-    elif cf_account_count > 0:
-        active_priority = f"Cloudflare Workers AI ({cf_account_count} Accounts)"
+    pool_candidates = []
+    if gemini_key_count > 0:
+        pool_candidates.append((gemini_left, f"{_sc('google gemini ai')} ({gemini_left}% {_sc('left')})"))
+    if groq_key_count > 0:
+        pool_candidates.append((groq_left, f"{_sc('groq ai engine')} ({groq_left}% {_sc('left')})"))
+    if nv_count > 0:
+        pool_candidates.append((nv_left_pct, f"{_sc('nvidia nim ai')} ({nv_left_pct}% {_sc('left')})"))
+    if cf_account_count > 0:
+        pool_candidates.append((cf_left_pct, f"{_sc('cloudflare workers ai')} ({cf_left_pct}% {_sc('left')})"))
+    if pool_candidates:
+        pool_candidates.sort(key=lambda x: x[0], reverse=True)
+        active_priority = f"{pool_candidates[0][1]} • {_sc('all apis balanced')}"
     else:
-        active_priority = "Free Pollinations Waterfall"
+        active_priority = _sc("free pollinations waterfall")
 
-    mongo_status = mongo_info.get("status", "🔴 ᴏғғʟɪɴᴇ")
+    mongo_status = mongo_info.get("status", f"🔴 {_sc('offline')}")
     try:
         from nexichat import nexichat
 
-        tg_status = "🟢 ᴏɴʟɪɴᴇ (>1000ɢʙ)" if getattr(nexichat, "is_connected", False) else "🟡 sᴛᴀɴᴅʙʏ"
+        tg_status = f"🟢 {_sc('online')} (>1000ɢʙ)" if getattr(nexichat, "is_connected", False) else f"🟡 {_sc('standby')}"
     except Exception:
-        tg_status = "🟡 sᴛᴀɴᴅʙʏ"
+        tg_status = f"🟡 {_sc('standby')}"
 
     slot_health = {}
     try:
@@ -117,70 +141,90 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     except Exception:
         slot_health = {}
 
-    gem_slots_line = f"\n  • Model Slots Ready: `{slot_health['gemini_ready_slots']} / {slot_health['gemini_total_slots']}`" if slot_health.get("gemini_total_slots") else ""
+    gem_slots_line = f"\n  • {_sc('model slots ready')}: `{slot_health['gemini_ready_slots']} / {slot_health['gemini_total_slots']}`" if slot_health.get("gemini_total_slots") else ""
     groq_slots_line = ""
     if slot_health.get("groq_total_slots"):
-        groq_hint = f" (min req rem: `{int(slot_health['groq_min_req_rem'])}`)" if slot_health.get("groq_min_req_rem") is not None else ""
-        groq_slots_line = f"\n  • Model Slots Ready: `{slot_health['groq_ready_slots']} / {slot_health['groq_total_slots']}`{groq_hint}"
+        groq_hint = f" ({_sc('min req rem')}: `{int(slot_health['groq_min_req_rem'])}`)" if slot_health.get("groq_min_req_rem") is not None else ""
+        groq_slots_line = f"\n  • {_sc('model slots ready')}: `{slot_health['groq_ready_slots']} / {slot_health['groq_total_slots']}`{groq_hint}"
 
     per_key = _cb.get_per_key_usage_breakdown()
     per_key_sections: List[str] = []
-    for prov_k, title_lbl in (("gemini", "Gemini Keys"), ("groq", "Groq Keys"), ("nvidia", "NVIDIA Keys"), ("cloudflare", "Cloudflare Accounts")):
+    for prov_k, title_lbl in (
+        ("gemini", _sc("gemini keys")),
+        ("groq", _sc("groq keys")),
+        ("nvidia", _sc("nvidia keys")),
+        ("cloudflare", _sc("cloudflare accounts")),
+    ):
         items = per_key.get(prov_k) or []
         if not items:
             continue
         lines = [f"🔑 **{title_lbl}:**"]
         for it in items[:12]:
             st_em = "❄️" if it["cooling"] else ("⚠️" if it["used_pct"] >= 80.0 else "🟢")
-            if prov_k == "cloudflare":
-                lines.append(f"  {st_em} `#{it['index']} {it.get('account_mask', it['mask'])}`: `{it['used']}` calls today")
-            else:
-                lines.append(f"  {st_em} `#{it['index']} {it['mask']}`: `{it['used']}/{it['limit']}` (`{it['remaining']}` left • `{it['used_pct']}%`)")
+            lbl = it.get("account_mask", it["mask"]) if prov_k == "cloudflare" else it["mask"]
+            lines.append(f"  {st_em} `#{it['index']} {lbl}`: `{it['used']}/{it['limit']}` (`{it['remaining']}` {_sc('left')} • `{it['used_pct']}%`)")
         if len(items) > 12:
-            lines.append(f"  _...and {len(items) - 12} more keys_")
+            lines.append(f"  _...{_sc('and')} {len(items) - 12} {_sc('more keys')}_")
         per_key_sections.append("\n".join(lines))
     per_key_block = ("\n\n" + "\n".join(per_key_sections)) if per_key_sections else ""
 
+    tot_q = int(stats.get("total_daily_quota", 0) or 0)
+    tot_rem = int(stats.get("total_remaining_quota", 0) or 0)
+    tot_left_p = float(stats.get("total_left_pct", 100.0) or 0.0)
+    tot_pool_line = (
+        f"🔋 **{_sc('total daily quota pool')}:** `{tot_rem} / {tot_q}` {_sc('left')} (`{tot_left_p}%` {_sc('left')})\n"
+        if tot_q > 0 else ""
+    )
+
+    _wf_default = f"🔴 {_sc('offline')}"
+    _wf_status = waterfall_info.get("status", _wf_default)
+    _cf_list_trim = _sc("list trimmed cleanly for telegram limit")
+
     text_out = (
-        f"📊 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ & ʜᴇᴀʟᴛʜ**\n\n"
-        f"👑 **ᴄʀᴇᴀᴛᴏʀ:** ᴀᴍʀɪᴛ ʀᴀᴊ (@Villanns)\n"
-        f"📅 **ᴅᴀᴛᴇ (ᴜᴛᴄ):** `{stats['date']}`\n"
-        f"⚙️ **ᴀᴄᴛɪᴠᴇ ᴍᴏᴅᴇ:** {mode_display}\n"
-        f"🔄 **sᴍᴀʀᴛ ᴘʀɪᴏʀɪᴛʏ:** 🟢 {active_priority}\n"
-        f"⏱️ **ʟᴀsᴛ ᴄʜᴇᴄᴋᴇᴅ:** `{now_ist}` ɪsᴛ (ʟɪᴠᴇ)\n\n"
-        f"✦ **ɢᴏᴏɢʟᴇ ɢᴇᴍɪɴɪ ᴀɪ:** (ᴍᴜʟᴛɪ-ᴋᴇʏ ʙᴀʟᴀɴᴄᴇᴅ)\n"
-        f"  • Live Status: {gemini_status}\n"
-        f"  • Active Pool: {gemini_pool}{gem_slots_line}\n"
-        f"  • Used Today: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` requests (`{max(0, stats['gemini_quota'] - stats['gemini_calls'])}` left)\n"
-        f"  • Quota: `{stats['gemini_used_pct']}%` used  |  `{stats['gemini_left_pct']}%` left\n\n"
-        f"✦ **ɢʀᴏǫ ᴀɪ ᴇɴɢɪɴᴇ:** (ʟʟᴀᴍᴀ / ǫᴡᴇɴ ʟᴘᴜ ⚡)\n"
-        f"  • Live Status: {groq_status}\n"
-        f"  • Active Pool: {groq_pool}{groq_slots_line}\n"
-        f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests (`{max(0, stats['groq_quota'] - stats['groq_calls'])}` left)\n"
-        f"  • Quota: `{stats['groq_used_pct']}%` used  |  `{stats['groq_left_pct']}%` left\n\n"
-        f"✦ **ɴᴠɪᴅɪᴀ ɴɪᴍ ᴀɪ:** {nvidia_info.get('status', '⚪ sᴛᴀɴᴅʙʏ')} (`{stats['nvidia_calls']}` requests)\n"
-        f"✦ **ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴡᴏʀᴋᴇʀs ᴀɪ (CLOUDFLARE WORKERS AI):**\n"
-        f"  • Live Status: {cf_status}\n"
-        f"  • Active Pool: {cf_pool}\n"
-        f"  • Model: `{cf_model_name}`\n"
-        f"  • Requests: `{cf_ok_calls}` success | `{cf_err_calls}` failed\n"
-        f"  • Last Success: {cf_last_ok_str} | Last Error: {cf_last_err_str}\n"
-        f"  • Token Usage: {cf_tokens_str}\n"
-        f"✦ **ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ ᴀɪ:** {waterfall_info.get('status', '🔴 ᴏғғʟɪɴᴇ')} (`{stats['waterfall_calls']}` requests)\n"
-        f"✦ **ᴛᴏᴛᴀʟ ᴀɪ ǫᴜᴇʀɪᴇs:** `{stats['total_calls']}` requests\n\n"
-        f"✦ **ᴇxᴛʀᴀ ᴘʀᴏᴠɪᴅᴇʀ ᴘᴏᴏʟs:**\n"
-        f"  • Cerebras Keys: `{len([k for k in getattr(config, 'CEREBRAS_API_KEYS', []) if k])}` | "
-        f"Mistral Keys: `{len([k for k in getattr(config, 'MISTRAL_API_KEYS', []) if k])}` | "
-        f"OpenRouter Keys: `{len([k for k in getattr(config, 'OPENROUTER_API_KEYS', []) if k])}`\n\n"
-        f"✦ **ᴅᴀᴛᴀʙᴀsᴇ ғᴀʟʟʙᴀᴄᴋ sᴛᴀᴛᴜs:**\n"
-        f"  • MongoDB Atlas: {mongo_status}\n"
-        f"  • Telegram Cloud: {tg_status}\n"
-        f"  • DB Fallback Triggers: `{stats['db_fallback_calls']}`"
+        f"📊 **{_sc('live ai api usage & health')}**\n\n"
+        f"👑 **{_sc('creator')}:** {_sc('amrit raj')} (@Villanns)\n"
+        f"📅 **{_sc('date (utc)')}:** `{stats['date']}`\n"
+        f"⚙️ **{_sc('active mode')}:** {mode_display}\n"
+        f"🔄 **{_sc('smart priority')}:** 🟢 {active_priority}\n"
+        f"{tot_pool_line}"
+        f"⏱️ **{_sc('last checked')}:** `{now_ist}` {_sc('ist (live)')}\n\n"
+        f"✦ **{_sc('google gemini ai')}:** ({_sc('multi-key balanced')})\n"
+        f"  • {_sc('live status')}: {gemini_status}\n"
+        f"  • {_sc('active pool')}: {gemini_pool}{gem_slots_line}\n"
+        f"  • {_sc('used today')}: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` {_sc('requests')} (`{max(0, stats['gemini_quota'] - stats['gemini_calls'])}` {_sc('left')})\n"
+        f"  • {_sc('quota')}: `{stats['gemini_used_pct']}%` {_sc('used')}  |  `{stats['gemini_left_pct']}%` {_sc('left')}\n\n"
+        f"✦ **{_sc('groq ai engine')}:** ({_sc('llama / qwen lpu')} ⚡)\n"
+        f"  • {_sc('live status')}: {groq_status}\n"
+        f"  • {_sc('active pool')}: {groq_pool}{groq_slots_line}\n"
+        f"  • {_sc('used today')}: `{stats['groq_calls']}` / `{stats['groq_quota']}` {_sc('requests')} (`{max(0, stats['groq_quota'] - stats['groq_calls'])}` {_sc('left')})\n"
+        f"  • {_sc('quota')}: `{stats['groq_used_pct']}%` {_sc('used')}  |  `{stats['groq_left_pct']}%` {_sc('left')}\n\n"
+        f"✦ **{_sc('nvidia nim ai')}:**\n"
+        f"  • {_sc('live status')}: {nv_status} | {_sc('pool')}: {nv_pool}\n"
+        f"  • {_sc('used today')}: `{nv_calls}` / `{nv_quota}` {_sc('requests')} (`{max(0, nv_quota - nv_calls)}` {_sc('left')})\n"
+        f"  • {_sc('quota')}: `{nv_used_pct}%` {_sc('used')}  |  `{nv_left_pct}%` {_sc('left')}\n\n"
+        f"✦ **{_sc('cloudflare workers ai')}:**\n"
+        f"  • {_sc('live status')}: {cf_status}\n"
+        f"  • {_sc('active pool')}: {cf_pool}\n"
+        f"  • {_sc('model')}: `{cf_model_name}`\n"
+        f"  • {_sc('used today')}: `{cf_ok_calls}` / `{cf_quota}` {_sc('requests')} (`{cf_err_calls}` {_sc('failed')})\n"
+        f"  • {_sc('quota')}: `{cf_used_pct}%` {_sc('used')}  |  `{cf_left_pct}%` {_sc('left')} | {_sc('neurons')}: {cf_neurons_str}\n"
+        f"  • {_sc('last success')}: {cf_last_ok_str} | {_sc('last error')}: {cf_last_err_str}\n"
+        f"  • {_sc('token usage')}: {cf_tokens_str}\n\n"
+        f"✦ **{_sc('free waterfall ai')}:** {_wf_status} (`{stats['waterfall_calls']}` {_sc('requests')})\n"
+        f"✦ **{_sc('total ai queries')}:** `{stats['total_calls']}` {_sc('requests')}\n\n"
+        f"✦ **{_sc('extra provider pools')}:**\n"
+        f"  • {_sc('cerebras keys')}: `{len([k for k in getattr(config, 'CEREBRAS_API_KEYS', []) if k])}` (`{stats.get('cerebras_calls', 0)}` {_sc('req')}) | "
+        f"{_sc('mistral keys')}: `{len([k for k in getattr(config, 'MISTRAL_API_KEYS', []) if k])}` (`{stats.get('mistral_calls', 0)}` {_sc('req')}) | "
+        f"{_sc('openrouter keys')}: `{len([k for k in getattr(config, 'OPENROUTER_API_KEYS', []) if k])}` (`{stats.get('openrouter_calls', 0)}` {_sc('req')})\n\n"
+        f"✦ **{_sc('database fallback status')}:**\n"
+        f"  • {_sc('mongodb atlas')}: {mongo_status}\n"
+        f"  • {_sc('telegram cloud')}: {tg_status}\n"
+        f"  • {_sc('db fallback triggers')}: `{stats['db_fallback_calls']}`"
         f"{_build_live_shield_and_surplus_block(max(stats['gemini_left_pct'], stats['groq_left_pct']))}"
         f"{per_key_block}"
     )
     if len(text_out) > 3950:
-        text_out = text_out[:3900].rstrip() + "\n_...(list trimmed cleanly for Telegram limit)_"
+        text_out = text_out[:3900].rstrip() + f"\n_...({_cf_list_trim})_"
     return text_out
 
 
@@ -190,9 +234,7 @@ async def format_mode_dashboard():
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
     mode = await _cb.get_chatbot_mode()
-    auto_check = " ✅" if mode == "auto" else ""
-    db_check = " ✅" if mode == "database" else ""
-    api_check = " ✅" if mode == "api" else ""
+    auto_check, db_check, api_check = (" ✅" if mode == "auto" else ""), (" ✅" if mode == "database" else ""), (" ✅" if mode == "api" else "")
 
     btn = InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🤖 ᴀᴜᴛᴏ ᴍᴏᴅᴇ (ᴀᴘɪ + ᴅʙ){auto_check}", callback_data="cb_mode_auto")],
@@ -202,7 +244,7 @@ async def format_mode_dashboard():
     ])
 
     mode_descriptions = {
-        "auto": "🟢 **ᴀᴜᴛᴏ ᴍᴏᴅᴇ (ʀᴇᴄᴏᴍᴍᴇɴᴅᴇᴅ)**: ʟɪᴠᴇ ᴀɪ ᴀᴘɪs (ɢʀᴏǫ -> ɢᴇᴍɪɴɪ -> ɴᴠɪᴅɪᴀ ɴɪᴍ -> ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ) ᴜsᴇᴅ ғɪʀsᴛ. ᴡʜᴇɴ ᴀᴘɪ ǫᴜᴏᴛᴀs ʜɪᴛ ʟɪᴍɪᴛ, ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ sᴡɪᴛᴄʜᴇs ᴛᴏ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ & ᴍᴏɴɢᴏᴅʙ ᴅᴀᴛᴀʙᴀsᴇ!",
+        "auto": "🟢 **ᴀᴜᴛᴏ ᴍᴏᴅᴇ (ʀᴇᴄᴏᴍᴍᴇɴᴅᴇᴅ)**: ʟɪᴠᴇ ᴀɪ ᴀᴘɪs (ɢᴇᴍɪɴɪ / ɢʀᴏǫ / ɴᴠɪᴅɪᴀ / ᴄʟᴏᴜᴅғʟᴀʀᴇ -> ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ) ǫᴜᴏᴛᴀ-ʙᴀʟᴀɴᴄᴇᴅ ᴜsᴇᴅ ғɪʀsᴛ. ᴡʜᴇɴ ᴀᴘɪ ǫᴜᴏᴛᴀs ʜɪᴛ ʟɪᴍɪᴛ, ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ sᴡɪᴛᴄʜᴇs ᴛᴏ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ & ᴍᴏɴɢᴏᴅʙ ᴅᴀᴛᴀʙᴀsᴇ!",
         "database": "🗄️ **ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ ᴍᴏᴅᴇ**: ᴢᴇʀᴏ ᴀᴘɪ ᴄʀᴇᴅɪᴛ ᴜsᴀɢᴇ. sᴛʀɪᴄᴛʟʏ sᴇᴀʀᴄʜᴇs ᴀɴᴅ ʀᴇᴘʟɪᴇs ғʀᴏᴍ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ ᴄʜᴀɴɴᴇʟ ᴀɴᴅ ᴍᴏɴɢᴏᴅʙ ᴅᴀᴛᴀʙᴀsᴇ!",
         "api": "⚡ **sᴛʀɪᴄᴛ ᴀᴘɪ ᴏɴʟʏ ᴍᴏᴅᴇ**: sᴛʀɪᴄᴛʟʏ ʀᴇᴘʟɪᴇs ғʀᴏᴍ ʟɪᴠᴇ ᴀɪ ᴀᴘɪs. ɴᴇᴠᴇʀ ᴜsᴇs ᴅᴀᴛᴀʙᴀsᴇ ғᴀʟʟʙᴀᴄᴋ.",
     }

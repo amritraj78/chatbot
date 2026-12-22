@@ -4265,9 +4265,14 @@ async def mark_caring_followup_sent(
 # ==============================================================================
 # API USAGE & DAILY QUOTA DASHBOARD (CREATOR METRICS)
 # ==============================================================================
-GROQ_DAILY_QUOTA = 1000      # 1,000 requests/day per key
-GEMINI_DAILY_QUOTA = 1500    # 1,500 requests/day per key
-NVIDIA_DAILY_QUOTA = 1000    # 1,000 requests/day tracked quota
+GROQ_DAILY_QUOTA = 1000         # 1,000 requests/day per key
+GEMINI_DAILY_QUOTA = 1500       # 1,500 requests/day per key
+NVIDIA_DAILY_QUOTA = 1000       # 1,000 requests/day per key
+CLOUDFLARE_DAILY_QUOTA = 500    # 500 requests/day budget per account (10,000 Neurons/day)
+CLOUDFLARE_DAILY_NEURONS = 10000
+CEREBRAS_DAILY_QUOTA = 1000
+MISTRAL_DAILY_QUOTA = 1000
+OPENROUTER_DAILY_QUOTA = 200
 MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
 KEY_ALERT_THRESHOLDS = (80, 95)
 
@@ -4349,6 +4354,15 @@ def _get_provider_keys(provider: str) -> List[str]:
     elif prov == "nvidia":
         raw_items.extend(getattr(config, "NVIDIA_API_KEYS", []) or [])
         raw_items.append(getattr(config, "NVIDIA_API_KEY", None))
+    elif prov == "cerebras":
+        raw_items.extend(getattr(config, "CEREBRAS_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "CEREBRAS_API_KEY", None))
+    elif prov == "mistral":
+        raw_items.extend(getattr(config, "MISTRAL_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "MISTRAL_API_KEY", None))
+    elif prov == "openrouter":
+        raw_items.extend(getattr(config, "OPENROUTER_API_KEYS", []) or [])
+        raw_items.append(getattr(config, "OPENROUTER_API_KEY", None))
     elif prov in ("cloudflare", "cloudflare_ai"):
         raw_items.extend(tok for _, tok in _get_cloudflare_account_pairs())
     seen: List[str] = []
@@ -4384,10 +4398,14 @@ async def _ensure_daily_usage_loaded() -> str:
             "cloudflare_calls": 0,
             "cloudflare_failed_calls": 0,
             "cloudflare_tokens": 0,
+            "cloudflare_neurons": 0.0,
             "cloudflare_has_token_data": False,
             "cloudflare_last_success_ts": 0.0,
             "cloudflare_last_error": "",
             "cloudflare_last_model": "",
+            "cerebras_calls": 0,
+            "mistral_calls": 0,
+            "openrouter_calls": 0,
             "waterfall_calls": 0,
             "db_fallback_calls": 0,
             "total_calls": 0,
@@ -4404,10 +4422,14 @@ async def _ensure_daily_usage_loaded() -> str:
                     "cloudflare_calls": doc.get("cloudflare_calls", 0),
                     "cloudflare_failed_calls": doc.get("cloudflare_failed_calls", 0),
                     "cloudflare_tokens": doc.get("cloudflare_tokens", 0),
+                    "cloudflare_neurons": float(doc.get("cloudflare_neurons", 0.0) or 0.0),
                     "cloudflare_has_token_data": bool(doc.get("cloudflare_has_token_data", False)),
                     "cloudflare_last_success_ts": float(doc.get("cloudflare_last_success_ts", 0.0) or 0.0),
                     "cloudflare_last_error": str(doc.get("cloudflare_last_error", "") or ""),
                     "cloudflare_last_model": str(doc.get("cloudflare_last_model", "") or ""),
+                    "cerebras_calls": doc.get("cerebras_calls", 0),
+                    "mistral_calls": doc.get("mistral_calls", 0),
+                    "openrouter_calls": doc.get("openrouter_calls", 0),
                     "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
                     "db_fallback_calls": doc.get("db_fallback_calls", 0),
                     "total_calls": doc.get("total_calls", 0),
@@ -4450,6 +4472,7 @@ async def track_api_call(
     api_key: Optional[str] = None,
     *,
     tokens: Optional[int] = None,
+    neurons: Optional[float] = None,
     model: Optional[str] = None,
     error: Optional[str] = None,
 ):
@@ -4472,6 +4495,15 @@ async def track_api_call(
     elif "cloudflare" in provider_lower:
         prov_norm = "cloudflare"
         field = "cloudflare_calls" if success else "cloudflare_failed_calls"
+    elif "cerebras" in provider_lower:
+        field = "cerebras_calls"
+        prov_norm = "cerebras"
+    elif "mistral" in provider_lower:
+        field = "mistral_calls"
+        prov_norm = "mistral"
+    elif "openrouter" in provider_lower:
+        field = "openrouter_calls"
+        prov_norm = "openrouter"
     elif "waterfall" in provider_lower:
         field = "waterfall_calls"
         prov_norm = "waterfall"
@@ -4503,10 +4535,12 @@ async def track_api_call(
         if isinstance(tokens, int) and tokens > 0:
             _daily_api_usage["cloudflare_tokens"] = int(_daily_api_usage.get("cloudflare_tokens", 0) or 0) + tokens
             _daily_api_usage["cloudflare_has_token_data"] = True
+        if isinstance(neurons, (int, float)) and neurons > 0:
+            _daily_api_usage["cloudflare_neurons"] = round(float(_daily_api_usage.get("cloudflare_neurons", 0.0) or 0.0) + float(neurons), 3)
 
     key_calls = _daily_api_usage.setdefault("key_calls", {})
     safe_k_uid = ""
-    if api_key and prov_norm in ("groq", "gemini", "nvidia", "cloudflare"):
+    if api_key and prov_norm in ("groq", "gemini", "nvidia", "cloudflare", "cerebras", "mistral", "openrouter"):
         k_uid = get_key_usage_id(prov_norm, api_key)
         safe_k_uid = k_uid.replace(".", "_")
         key_calls[safe_k_uid] = int(key_calls.get(safe_k_uid, 0)) + 1
@@ -4517,6 +4551,8 @@ async def track_api_call(
             inc_doc[f"key_calls.{safe_k_uid}"] = 1
         if prov_norm == "cloudflare" and isinstance(tokens, int) and tokens > 0:
             inc_doc["cloudflare_tokens"] = tokens
+        if prov_norm == "cloudflare" and isinstance(neurons, (int, float)) and neurons > 0:
+            inc_doc["cloudflare_neurons"] = float(neurons)
         update_doc: Dict[str, Any] = {"$inc": inc_doc}
         if prov_norm == "cloudflare":
             set_doc: Dict[str, Any] = {
@@ -4582,6 +4618,9 @@ def get_per_key_usage_breakdown() -> Dict[str, List[Dict[str, Any]]]:
     for idx, (acct_id, raw_tok) in enumerate(_get_cloudflare_account_pairs(), start=1):
         k_uid = get_key_usage_id("cloudflare", raw_tok)
         used = int(key_calls.get(k_uid, 0) or 0)
+        cf_left = max(0, CLOUDFLARE_DAILY_QUOTA - used)
+        cf_used_pct = round(min((used / float(CLOUDFLARE_DAILY_QUOTA)) * 100.0, 100.0), 1)
+        cf_left_pct = round(max(100.0 - cf_used_pct, 0.0), 1)
         cf_entries.append({
             "index": idx,
             "provider": "cloudflare",
@@ -4590,10 +4629,10 @@ def get_per_key_usage_breakdown() -> Dict[str, List[Dict[str, Any]]]:
             "key_uid": k_uid,
             "mask": mask_api_key(raw_tok),
             "used": used,
-            "limit": None,
-            "remaining": None,
-            "used_pct": 0.0,
-            "left_pct": 100.0,
+            "limit": CLOUDFLARE_DAILY_QUOTA,
+            "remaining": cf_left,
+            "used_pct": cf_used_pct,
+            "left_pct": cf_left_pct,
             "cooling": bool(is_key_cooling_down(raw_tok)),
         })
     out["cloudflare"] = cf_entries
@@ -4872,9 +4911,13 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     cloudflare_calls = _daily_api_usage.get("cloudflare_calls", 0)
     cloudflare_failed_calls = _daily_api_usage.get("cloudflare_failed_calls", 0)
     cloudflare_tokens = _daily_api_usage.get("cloudflare_tokens", 0)
+    cloudflare_neurons = round(float(_daily_api_usage.get("cloudflare_neurons", 0.0) or 0.0), 2)
     cloudflare_has_token_data = bool(_daily_api_usage.get("cloudflare_has_token_data", False))
     cloudflare_last_success_ts = float(_daily_api_usage.get("cloudflare_last_success_ts", 0.0) or 0.0)
     cloudflare_last_error = str(_daily_api_usage.get("cloudflare_last_error", "") or "")
+    cerebras_calls = _daily_api_usage.get("cerebras_calls", 0)
+    mistral_calls = _daily_api_usage.get("mistral_calls", 0)
+    openrouter_calls = _daily_api_usage.get("openrouter_calls", 0)
     waterfall_calls = _daily_api_usage.get("waterfall_calls", 0)
     db_fallback_calls = _daily_api_usage.get("db_fallback_calls", 0)
     total_calls = _daily_api_usage.get("total_calls", 0)
@@ -4882,10 +4925,18 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     import config
     cf_pairs = _get_cloudflare_account_pairs()
     cf_model = str(_daily_api_usage.get("cloudflare_last_model") or getattr(config, "CLOUDFLARE_AI_MODEL", None) or "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
-    groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
-    gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
-    groq_quota = max(len([k for k in groq_keys if k]) * GROQ_DAILY_QUOTA, GROQ_DAILY_QUOTA)
-    gemini_quota = max(len([k for k in gemini_keys if k]) * GEMINI_DAILY_QUOTA, GEMINI_DAILY_QUOTA)
+    groq_keys = [k for k in (getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])) if k]
+    gemini_keys = [k for k in (getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])) if k]
+    nvidia_keys = [k for k in _get_provider_keys("nvidia") if k]
+    cerebras_keys = [k for k in _get_provider_keys("cerebras") if k]
+    mistral_keys = [k for k in _get_provider_keys("mistral") if k]
+    openrouter_keys = [k for k in _get_provider_keys("openrouter") if k]
+
+    groq_quota = max(len(groq_keys) * GROQ_DAILY_QUOTA, GROQ_DAILY_QUOTA)
+    gemini_quota = max(len(gemini_keys) * GEMINI_DAILY_QUOTA, GEMINI_DAILY_QUOTA)
+    nvidia_quota = len(nvidia_keys) * NVIDIA_DAILY_QUOTA
+    cf_quota = len(cf_pairs) * CLOUDFLARE_DAILY_QUOTA
+    cf_neurons_quota = len(cf_pairs) * CLOUDFLARE_DAILY_NEURONS
 
     groq_used_pct = round(min((groq_calls / groq_quota) * 100, 100.0), 1)
     groq_left_pct = round(max(100.0 - groq_used_pct, 0.0), 1)
@@ -4893,8 +4944,43 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     gemini_used_pct = round(min((gemini_calls / gemini_quota) * 100, 100.0), 1)
     gemini_left_pct = round(max(100.0 - gemini_used_pct, 0.0), 1)
 
-    is_limit_reached = (groq_used_pct >= 100.0 and gemini_used_pct >= 100.0)
-    status_label = "🔴 LIMIT REACHED (DB Fallback Active)" if is_limit_reached else "🟢 STANDBY (Live APIs Online)"
+    nvidia_used_pct = round(min((nvidia_calls / nvidia_quota) * 100, 100.0), 1) if nvidia_quota > 0 else 0.0
+    nvidia_left_pct = round(max(100.0 - nvidia_used_pct, 0.0), 1) if nvidia_quota > 0 else 0.0
+
+    cf_used_pct = round(min((cloudflare_calls / cf_quota) * 100, 100.0), 1) if cf_quota > 0 else 0.0
+    cf_left_pct = round(max(100.0 - cf_used_pct, 0.0), 1) if cf_quota > 0 else 0.0
+
+    total_daily_quota = (
+        (len(gemini_keys) * GEMINI_DAILY_QUOTA)
+        + (len(groq_keys) * GROQ_DAILY_QUOTA)
+        + nvidia_quota
+        + cf_quota
+        + (len(cerebras_keys) * CEREBRAS_DAILY_QUOTA)
+        + (len(mistral_keys) * MISTRAL_DAILY_QUOTA)
+        + (len(openrouter_keys) * OPENROUTER_DAILY_QUOTA)
+    )
+    pool_calls_tracked = (
+        gemini_calls + groq_calls + nvidia_calls + cloudflare_calls
+        + cerebras_calls + mistral_calls + openrouter_calls
+    )
+    if total_daily_quota > 0:
+        total_used_pct = round(min((pool_calls_tracked / total_daily_quota) * 100, 100.0), 1)
+        total_left_pct = round(max(100.0 - total_used_pct, 0.0), 1)
+        total_remaining_quota = max(0, total_daily_quota - pool_calls_tracked)
+    else:
+        total_used_pct, total_left_pct, total_remaining_quota = 0.0, 100.0, 0
+
+    configured_exhausted = []
+    if groq_keys:
+        configured_exhausted.append(groq_used_pct >= 100.0)
+    if gemini_keys:
+        configured_exhausted.append(gemini_used_pct >= 100.0)
+    if nvidia_keys:
+        configured_exhausted.append(nvidia_used_pct >= 100.0)
+    if cf_pairs:
+        configured_exhausted.append(cf_used_pct >= 100.0)
+    is_limit_reached = bool(configured_exhausted) and all(configured_exhausted)
+    status_label = "🔴 ʟɪᴍɪᴛ ʀᴇᴀᴄʜᴇᴅ (ᴅʙ ғᴀʟʟʙᴀᴄᴋ ᴀᴄᴛɪᴠᴇ)" if is_limit_reached else "🟢 sᴛᴀɴᴅʙʏ (ʟɪᴠᴇ ᴀᴘɪs ᴏɴʟɪɴᴇ)"
 
     return {
         "date": today,
@@ -4907,17 +4993,33 @@ async def get_api_usage_stats() -> Dict[str, Any]:
         "gemini_used_pct": gemini_used_pct,
         "gemini_left_pct": gemini_left_pct,
         "nvidia_calls": nvidia_calls,
+        "nvidia_keys": len(nvidia_keys),
+        "nvidia_quota": nvidia_quota,
+        "nvidia_used_pct": nvidia_used_pct,
+        "nvidia_left_pct": nvidia_left_pct,
         "cloudflare_calls": cloudflare_calls,
+        "cloudflare_quota": cf_quota,
+        "cloudflare_used_pct": cf_used_pct,
+        "cloudflare_left_pct": cf_left_pct,
         "cloudflare_failed_calls": cloudflare_failed_calls,
         "cloudflare_tokens": cloudflare_tokens,
+        "cloudflare_neurons": cloudflare_neurons,
+        "cloudflare_neurons_quota": cf_neurons_quota,
         "cloudflare_has_token_data": cloudflare_has_token_data,
         "cloudflare_last_success_ts": cloudflare_last_success_ts,
         "cloudflare_last_error": cloudflare_last_error,
         "cloudflare_model": cf_model,
         "cloudflare_accounts": len(cf_pairs),
+        "cerebras_calls": cerebras_calls,
+        "mistral_calls": mistral_calls,
+        "openrouter_calls": openrouter_calls,
         "waterfall_calls": waterfall_calls,
         "db_fallback_calls": db_fallback_calls,
         "total_calls": total_calls,
+        "total_daily_quota": total_daily_quota,
+        "total_remaining_quota": total_remaining_quota,
+        "total_used_pct": total_used_pct,
+        "total_left_pct": total_left_pct,
         "status": status_label
     }
 
@@ -5197,6 +5299,9 @@ async def check_live_ai_apis() -> Dict[str, Any]:
             "status": f"🟢 ᴏɴʟɪɴᴇ ({gemini_avg_ms}ms)" if gemini_active > 0 else ("⚪ ɴᴏ ᴋᴇʏs" if not gemini_keys else "🔴 ᴏғғʟɪɴᴇ")
         },
         "nvidia": {
+            "total": len(nvidia_keys),
+            "active": nvidia_active,
+            "avg_ms": nvidia_avg_ms,
             "status": f"🟢 ᴏɴʟɪɴᴇ ({nvidia_avg_ms}ms)" if nvidia_active > 0 else ("⚪ sᴛᴀɴᴅʙʏ" if not nvidia_keys else "🔴 ᴏғғʟɪɴᴇ")
         },
         "cloudflare": cf_payload,

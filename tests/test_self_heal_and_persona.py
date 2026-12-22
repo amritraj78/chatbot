@@ -244,9 +244,9 @@ class TestSelfHealAndPersona(unittest.TestCase):
 
         # Live /api dashboard includes extra pools, API Survival Shield & Surplus Quota
         api_txt = asyncio.run(format_api_usage_dashboard(live_check=False))
-        self.assertIn("Cerebras Keys", api_txt)
-        self.assertIn("Zero-Token Saves", api_txt)
-        self.assertIn("Surplus Utilization", api_txt)
+        self.assertIn("ᴄᴇʀᴇʙʀᴀs ᴋᴇʏs", api_txt)
+        self.assertIn("ᴢᴇʀᴏ-ᴛᴏᴋᴇɴ sᴀᴠᴇs", api_txt)
+        self.assertIn("sᴜʀᴘʟᴜs ᴜᴛɪʟɪᴢᴀᴛɪᴏɴ", api_txt)
 
         # Live /storage dashboard includes SQLite MB/FTS5, 14-day timeline, RAM caches & Self-Heal stats
         storage_txt = asyncio.run(format_storage_text(client=None))

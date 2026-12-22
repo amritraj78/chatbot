@@ -47,15 +47,25 @@ logger = logging.getLogger(__name__)
 
 
 def _format_owner_api_usage(st: dict) -> str:
-    """Format compact live AI quota block for Owner/Sudo /stats output."""
-    cf_calls = int(st.get("cloudflare_calls", 0) or 0)
+    """Format compact live AI quota block for Owner/Sudo /stats output in small-caps font."""
+    nv_q = int(st.get("nvidia_quota", 0) or 0)
+    nv_line = (
+        f"• **ɴᴠɪᴅɪᴀ ᴀɪ:** `{st.get('nvidia_calls', 0)}`/`{nv_q}` (`{st.get('nvidia_used_pct', 0.0)}%` ᴜsᴇᴅ | `{st.get('nvidia_left_pct', 100.0)}%` ʟᴇғᴛ)\n"
+        if nv_q > 0 else ""
+    )
     cf_accts = int(st.get("cloudflare_accounts", 0) or 0)
-    cf_line = f"• **ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴀɪ:** `{cf_calls}` reqs ({cf_accts} accts)\n" if (cf_accts or cf_calls) else ""
+    cf_q = int(st.get("cloudflare_quota", 0) or 0)
+    cf_line = (
+        f"• **ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴀɪ:** `{st.get('cloudflare_calls', 0)}`/`{cf_q}` (`{st.get('cloudflare_used_pct', 0.0)}%` ᴜsᴇᴅ | `{st.get('cloudflare_left_pct', 100.0)}%` ʟᴇғᴛ)\n"
+        if (cf_accts or st.get("cloudflare_calls")) else ""
+    )
+    tot_q = int(st.get("total_daily_quota", 0) or 0)
+    pool_line = f"• **ᴛᴏᴛᴀʟ ᴅᴀɪʟʏ ǫᴜᴏᴛᴀ:** `{tot_q}` (`{st.get('total_left_pct', 100.0)}%` ʟᴇғᴛ)\n" if tot_q > 0 else ""
     return (
         f"\n\n📊 **ᴠɪᴘ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ**\n"
         f"• **ɢʀᴏǫ ᴀɪ:** `{st['groq_calls']}`/`{st['groq_quota']}` ({st['groq_used_pct']}% ᴜsᴇᴅ | {st['groq_left_pct']}% ʟᴇғᴛ)\n"
         f"• **ɢᴇᴍɪɴɪ ᴀɪ:** `{st['gemini_calls']}`/`{st['gemini_quota']}` ({st['gemini_used_pct']}% ᴜsᴇᴅ | {st['gemini_left_pct']}% ʟᴇғᴛ)\n"
-        f"{cf_line}"
+        f"{nv_line}{cf_line}{pool_line}"
         f"• **ᴛᴏᴛᴀʟ ǫᴜᴇʀɪᴇs:** `{st['total_calls']}` | **ᴅʙ ғᴀʟʟʙᴀᴄᴋ:** `{st['db_fallback_calls']}`"
     )
 

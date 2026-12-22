@@ -3351,7 +3351,7 @@ class TestBugfixRegressions(unittest.TestCase):
             with patch.object(ai.config, "GROQ_API_KEYS", [k1]), \
                  patch.object(ai.config, "GEMINI_API_KEYS", ["gem_slot_1"]):
                 dash = await cb.format_api_usage_dashboard(live_check=False)
-            self.assertIn("Model Slots Ready:", dash)
+            self.assertIn("ᴍᴏᴅᴇʟ sʟᴏᴛs ʀᴇᴀᴅʏ:", dash)
 
             await cb.clear_dm_history(priv_uid)
             await cb.clear_vivid_user_memory(priv_uid)
@@ -3752,7 +3752,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertEqual(mock_key_alert.call_args.args[1], 80)
 
                 dash = await cb.format_api_usage_dashboard(live_check=False)
-                self.assertIn("Groq Keys:", dash)
+                self.assertIn("ɢʀᴏǫ ᴋᴇʏs:", dash)
                 self.assertIn("800/1000", dash)
                 self.assertIn("200", dash)
 
@@ -6285,11 +6285,11 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertEqual(stats["cloudflare_tokens"], 31)
                 self.assertNotIn("cfut_oktoken123456789", stats["cloudflare_last_error"])
 
-                # 3. Dashboard before ping shows NOT TESTED (never fake ONLINE), zero raw secrets
+                # 3. Dashboard before ping shows ɴᴏᴛ ᴛᴇsᴛᴇᴅ (never fake ᴏɴʟɪɴᴇ), zero raw secrets
                 with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_ok", "cfut_oktoken123456789")]):
                     dash_untested = await cb.format_api_usage_dashboard(live_check=False)
-                self.assertIn("CLOUDFLARE WORKERS AI", dash_untested)
-                self.assertIn("NOT TESTED", dash_untested)
+                self.assertIn("ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴡᴏʀᴋᴇʀs ᴀɪ", dash_untested)
+                self.assertIn("ɴᴏᴛ ᴛᴇsᴛᴇᴅ", dash_untested)
                 self.assertIn("31", dash_untested)
                 self.assertNotIn("cfut_oktoken123456789", dash_untested)
 
@@ -6314,14 +6314,40 @@ class TestBugfixRegressions(unittest.TestCase):
                     with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_ok", "cfut_oktoken123456789")]), \
                          patch("nexichat.database.chatbot._ping_waterfall", MagicMock(return_value=(True, 10))):
                         dash_live = await cb.format_api_usage_dashboard(live_check=True)
-                self.assertIn("1 / 1 Accounts Online", dash_live)
-                self.assertNotIn("CONFIGURATION MISSING", dash_live)
+                self.assertIn("1 / 1 ᴀᴄᴄᴏᴜɴᴛs ᴏɴʟɪɴᴇ", dash_live)
+                self.assertNotIn("ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ ᴍɪssɪɴɢ", dash_live)
 
-                # Missing config displays CONFIGURATION MISSING cleanly
+                # Missing config displays ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ ᴍɪssɪɴɢ cleanly
                 cb._cf_live_health_cache.clear()
                 with patch.object(cb, "_get_cloudflare_account_pairs", return_value=[]):
                     dash_missing = await cb.format_api_usage_dashboard(live_check=False)
-                self.assertIn("CONFIGURATION MISSING", dash_missing)
+                self.assertIn("ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ ᴍɪssɪɴɢ", dash_missing)
+
+                # 5. All-provider quota balancing uses NVIDIA & Cloudflare when Gemini/Groq already have usage
+                cb._daily_api_usage.update({
+                    "gemini_calls": 300,
+                    "groq_calls": 200,
+                    "nvidia_calls": 0,
+                    "cloudflare_calls": 0,
+                })
+                picked_prov = []
+                with patch.object(config, "GEMINI_API_KEYS", ["gem_k1"]), \
+                     patch.object(config, "GROQ_API_KEYS", ["groq_k1"]), \
+                     patch.object(config, "NVIDIA_API_KEY", "nvapi_k1"), \
+                     patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_ok", "cfut_oktoken123456789")]), \
+                     patch.object(ai_mod, "query_nvidia_api", MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result="sab mast hai ji"))), \
+                     patch.object(ai_mod, "query_gemini_api", MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result="gem reply"))), \
+                     patch.object(ai_mod, "query_groq_api", MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result="groq reply"))), \
+                     patch.object(ai_mod, "query_cloudflare_api", MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result="cf reply"))):
+                    res_bal = await ai_mod._resolve_live_ai_provider_reply(
+                        user_text="kaise ho", cleaned="kaise ho", user_name="Amrit",
+                        user_context=[], vivid_context="", client=None,
+                        is_question_mode=False, rate_limit_tracker={}, lang="hinglish",
+                        rel_stage="new", reply_word_cap=20, allow_multiline=False,
+                        is_userbot=False, quoted_context=None,
+                    )
+                self.assertEqual(res_bal, "sab mast hai ji")
+                self.assertEqual(cb._daily_api_usage["nvidia_calls"], 1)
 
             asyncio.run(run())
         finally:

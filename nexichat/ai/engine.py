@@ -2354,6 +2354,7 @@ async def query_cloudflare_api(
                                 pass
                             usage_obj = result_obj.get("usage") or body.get("usage") or {}
                             usage_tokens = None
+                            usage_neurons = None
                             if isinstance(usage_obj, dict):
                                 tot_t = usage_obj.get("total_tokens")
                                 if isinstance(tot_t, int) and tot_t > 0:
@@ -2362,11 +2363,16 @@ async def query_cloudflare_api(
                                     cand_t = usage_obj["prompt_tokens"] + usage_obj["completion_tokens"]
                                     if cand_t > 0:
                                         usage_tokens = cand_t
+                                nr = usage_obj.get("neurons")
+                                if isinstance(nr, (int, float)) and nr > 0:
+                                    usage_neurons = float(nr)
                             if rate_limit_tracker is not None:
                                 rate_limit_tracker["used_key"] = api_key
                                 rate_limit_tracker["used_model"] = model
                                 if usage_tokens is not None:
                                     rate_limit_tracker["usage_tokens"] = usage_tokens
+                                if usage_neurons is not None:
+                                    rate_limit_tracker["usage_neurons"] = usage_neurons
                             return cleaned
                     last_err = "Empty or filtered Cloudflare reply"
                 elif resp.status_code in (401, 402, 403):
@@ -2926,28 +2932,49 @@ async def _resolve_live_ai_provider_reply(
     is_userbot: bool,
     quoted_context: Optional[str],
 ) -> Optional[str]:
-    """Query Groq/Gemini -> NVIDIA -> Pollinations in quota order and persist verified learned replies."""
+    """Balance requests across ALL configured AI providers (Gemini, Groq, NVIDIA, Cloudflare, Extras) by remaining daily quota %, then Pollinations."""
     try:
         stats = await get_api_usage_stats()
-        groq_left = stats.get("groq_left_pct", 0.0)
-        gemini_left = stats.get("gemini_left_pct", 0.0)
     except Exception:
-        groq_left, gemini_left = 50.0, 50.0
+        stats = {}
+    groq_used = float(stats.get("groq_used_pct", 50.0) or 0.0)
+    gemini_used = float(stats.get("gemini_used_pct", 50.0) or 0.0)
+    nvidia_used = float(stats.get("nvidia_used_pct", 0.0) or 0.0)
+    cf_used = float(stats.get("cloudflare_used_pct", 0.0) or 0.0)
 
     groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
     gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
+    nvidia_keys = [k for k in (getattr(config, "NVIDIA_API_KEYS", []) or ([getattr(config, "NVIDIA_API_KEY", None)] if getattr(config, "NVIDIA_API_KEY", None) else [])) if k]
+    cf_pairs = [(a, t) for a, t in (getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None) or []) if a and t]
+
     has_groq = any(bool(k) for k in groq_keys)
     has_gemini = any(bool(k) for k in gemini_keys)
+    has_nvidia = any(not is_key_cooling_down(k) for k in nvidia_keys)
+    has_cf = any(not is_key_cooling_down(t) for _, t in cf_pairs)
     groq_avail = has_groq and any(k and not is_key_model_cooling_down(k, m) for k in groq_keys for m in DEFAULT_GROQ_MODELS)
     gemini_avail = has_gemini and any(k and not is_key_model_cooling_down(k, m) for k in gemini_keys for m, _ in DEFAULT_GEMINI_MODELS)
 
-    smart_order = ["gemini", "groq"] if (gemini_avail and (not groq_avail or gemini_left >= groq_left)) else (["groq", "gemini"] if groq_avail else ["gemini", "groq"])
-
-    async def _accept(prov_name: str, ai_raw: Optional[str], *, track_key: Any = None, tokens: Optional[int] = None, model: Optional[str] = None) -> Optional[str]:
+    async def _accept(
+        prov_name: str,
+        ai_raw: Optional[str],
+        *,
+        track_key: Any = None,
+        tokens: Optional[int] = None,
+        neurons: Optional[float] = None,
+        model: Optional[str] = None,
+    ) -> Optional[str]:
         if not ai_raw:
             return None
         reset_auto_api_circuit()
-        await track_api_call(prov_name, success=True, client=client, api_key=track_key, tokens=tokens, model=model)
+        await track_api_call(
+            prov_name,
+            success=True,
+            client=client,
+            api_key=track_key,
+            tokens=tokens,
+            neurons=neurons,
+            model=model,
+        )
         try:
             from nexichat.healing.persona_evolution import record_reply_quality_signal
             record_reply_quality_signal(user_text, ai_raw)
@@ -2972,39 +2999,63 @@ async def _resolve_live_ai_provider_reply(
         "max_words": reply_word_cap,
         "single_line": not allow_multiline,
     }
-    for prov in smart_order:
-        if prov == "gemini" and has_gemini:
+
+    # Build quota-balanced execution plan across ALL configured active providers.
+    # Tie-breaker prefers fast low-latency engines first, then fills least-used daily quota %.
+    ranked_providers: List[Tuple[float, int, str]] = []
+    if has_gemini:
+        ranked_providers.append((gemini_used if gemini_avail else 999.0, 0, "gemini"))
+    if has_groq:
+        ranked_providers.append((groq_used if groq_avail else 999.0, 1, "groq"))
+    if has_nvidia:
+        ranked_providers.append((nvidia_used, 2, "nvidia"))
+    if has_cf:
+        ranked_providers.append((cf_used, 3, "cloudflare_ai"))
+    for extra_idx, (pname, attr_name, _, _) in enumerate(_EXTRA_OPENAI_PROVIDERS, start=4):
+        pkeys = [k for k in (getattr(config, attr_name, None) or []) if k and not is_key_cooling_down(k)]
+        if pkeys:
+            pcalls = int(stats.get(f"{pname}_calls", 0) or 0)
+            pquota = max(len(pkeys) * 500, 1)
+            ranked_providers.append((round(min((pcalls / pquota) * 100.0, 100.0), 1), extra_idx, pname))
+    ranked_providers.sort(key=lambda item: (item[0], item[1]))
+
+    extra_map = {pname: (attr_name, url_str, model_tuple) for pname, attr_name, url_str, model_tuple in _EXTRA_OPENAI_PROVIDERS}
+
+    for _, _, prov in ranked_providers:
+        rate_limit_tracker.pop("used_key", None)
+        rate_limit_tracker.pop("used_model", None)
+        rate_limit_tracker.pop("usage_tokens", None)
+        rate_limit_tracker.pop("usage_neurons", None)
+        if prov == "gemini":
             ans = await _accept("gemini", await query_gemini_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
             if ans:
                 return ans
-        elif prov == "groq" and has_groq:
+        elif prov == "groq":
             ans = await _accept("groq", await query_groq_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
             if ans:
                 return ans
-
-    if getattr(config, "NVIDIA_API_KEY", None):
-        ans = await _accept("nvidia", await query_nvidia_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
-        if ans:
-            return ans
-
-    if getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None):
-        ans = await _accept(
-            "cloudflare_ai",
-            await query_cloudflare_api(user_text, **common_kw),
-            track_key=rate_limit_tracker.get("used_key"),
-            tokens=rate_limit_tracker.get("usage_tokens"),
-            model=rate_limit_tracker.get("used_model"),
-        )
-        if ans:
-            return ans
-
-    for pname, attr_name, url_str, model_tuple in _EXTRA_OPENAI_PROVIDERS:
-        pkeys = list(getattr(config, attr_name, None) or [])
-        if pkeys:
+        elif prov == "nvidia":
+            ans = await _accept("nvidia", await query_nvidia_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+            if ans:
+                return ans
+        elif prov == "cloudflare_ai":
             ans = await _accept(
-                pname,
+                "cloudflare_ai",
+                await query_cloudflare_api(user_text, **common_kw),
+                track_key=rate_limit_tracker.get("used_key"),
+                tokens=rate_limit_tracker.get("usage_tokens"),
+                neurons=rate_limit_tracker.get("usage_neurons"),
+                model=rate_limit_tracker.get("used_model"),
+            )
+            if ans:
+                return ans
+        elif prov in extra_map:
+            attr_name, url_str, model_tuple = extra_map[prov]
+            pkeys = list(getattr(config, attr_name, None) or [])
+            ans = await _accept(
+                prov,
                 await _query_openai_compat_provider(
-                    provider_name=pname,
+                    provider_name=prov,
                     endpoint_url=url_str,
                     api_keys=pkeys,
                     models=list(model_tuple),
