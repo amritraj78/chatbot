@@ -406,8 +406,8 @@ def _collect_mongo_candidate_uris() -> list[str]:
 
 
 _KOYEB_MONGO_OPTS = {
-    "serverSelectionTimeoutMS": 9000,
-    "connectTimeoutMS": 7500,
+    "serverSelectionTimeoutMS": 11000,
+    "connectTimeoutMS": 9500,
     "socketTimeoutMS": 12000,
     "maxPoolSize": 4,
     "minPoolSize": 0,
@@ -482,7 +482,8 @@ def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, moto
     results = []
     if not custom_cls and len(candidate_uris) > 1:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        workers = min(8, len(candidate_uris))
+        # Cap concurrent TLS+SRV handshakes at 4 so Koyeb 0.1 vCPU doesn't thrash on boot.
+        workers = min(4, len(candidate_uris))
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(_try_one, _idx, _uri) for _idx, _uri in enumerate(candidate_uris, start=1)]
             try:
@@ -573,7 +574,7 @@ async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, m
     uris = list(candidate_uris if candidate_uris is not None else _mongo_candidate_uris)
     if not uris:
         return False
-    res = await asyncio.to_thread(_probe_primary_mongo_sync, uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=18.0)
+    res = await asyncio.to_thread(_probe_primary_mongo_sync, uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=22.0)
     if res is None:
         return False
     _idx, _sync_cli, _async_cli, _new_db, _new_mdb, _used_mb = res
@@ -599,7 +600,7 @@ if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TE
 
     _connected_mongo = False
     try:
-        _probe_res = _probe_primary_mongo_sync(_mongo_candidate_uris, opts=_KOYEB_MONGO_OPTS, budget_s=22.0)
+        _probe_res = _probe_primary_mongo_sync(_mongo_candidate_uris, opts=_KOYEB_MONGO_OPTS, budget_s=24.0)
         if _probe_res is not None:
             _idx, mongo, _mongo_async, db, mongodb, _used_mb = _probe_res
             _setup_primary_mongo_indexes_and_shards(mongodb, db, _mongo_candidate_uris, _idx - 1, _used_mb)

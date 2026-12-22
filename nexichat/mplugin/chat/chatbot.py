@@ -528,11 +528,16 @@ async def draw_command(client: Client, message: Message):
             except Exception:
                 pass
     except Exception as e:
-        logger.error(f"Failed to send drawn photo: {e}")
-        if status_msg:
-            await safe_edit_text(status_msg, "❌ Photo upload nahi ho saki ji!", fallback_message=message)
+        if "CHAT_SEND_PHOTOS_FORBIDDEN" in str(e) or "CHAT_RESTRICTED" in str(e):
+            logger.info(f"Skipping drawn photo upload (chat media restricted): {e}")
+            err_msg = "⚠️ Is chat me photos send karna allowed nahi hai ji!"
         else:
-            await safe_reply_text(message, "❌ Photo upload nahi ho saki ji!")
+            logger.error(f"Failed to send drawn photo: {e}")
+            err_msg = "❌ Photo upload nahi ho saki ji!"
+        if status_msg:
+            await safe_edit_text(status_msg, err_msg, fallback_message=message)
+        else:
+            await safe_reply_text(message, err_msg)
     finally:
         if img_path and await asyncio.to_thread(os.path.exists, img_path):
             try:

@@ -166,7 +166,7 @@ async def anony_boot():
             import nexichat as _nx_mod
             if getattr(_nx_mod.db, "is_in_memory", None) is True and not os.getenv("TESTING"):
                 try:
-                    await asyncio.wait_for(_nx_mod.retry_primary_mongo_boot(), timeout=20.0)
+                    await asyncio.wait_for(_nx_mod.retry_primary_mongo_boot(), timeout=24.0)
                 except Exception as _re:
                     LOGGER.debug(f"Background Mongo boot recovery notice: {_re}")
             await ensure_database_indexes()
@@ -304,10 +304,16 @@ async def anony_boot():
             m_heal = await heal_mongodb_connection()
             if m_heal.get("recovered"):
                 try:
-                    await ensure_database_indexes()
-                    await purge_low_quality_db_entries()
-                except Exception:
-                    pass
+                    from nexichat.database.chatbot import (
+                        ensure_database_indexes as _ensure_idx,
+                        purge_low_quality_db_entries as _purge_low,
+                    )
+                    from nexichat.storage_engine.shard_router import mongo_shard_router as _msr
+                    await _ensure_idx()
+                    await _msr.warmup_all_shards()
+                    await _purge_low()
+                except Exception as _rec_err:
+                    LOGGER.debug(f"Post-recovery Mongo maintenance notice: {_rec_err}")
             await heal_disconnected_clones(CLONE_CLIENTS)
             await heal_disconnected_clones(USER_CLONES)
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
