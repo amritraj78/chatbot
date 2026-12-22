@@ -6021,10 +6021,11 @@ class TestBugfixRegressions(unittest.TestCase):
 
             self.assertIsNotNone(ai_mod.detect_harassment_or_anger("Yrr ban jao girlfriend"))
 
-            # 5. Primary Mongo index conflict must NEVER abort multi-cluster shard router configuration
+            # 5. Primary Mongo index conflict must NEVER abort multi-cluster shard router configuration & failed probe closes cleanly
             import nexichat as nx_pkg
             from nexichat.storage_engine.shard_router import mongo_shard_router as _live_sr
             _prev_uris, _prev_dbs, _prev_adbs, _prev_warm = list(_live_sr._uris), dict(_live_sr._dbs), dict(_live_sr._async_dbs), dict(_live_sr._last_warmup)
+            _prev_db, _prev_mdb, _prev_mongo = nx_pkg.db, nx_pkg.mongodb, nx_pkg.mongo
             try:
                 _bad_col = MagicMock()
                 _bad_col.create_index.side_effect = RuntimeError("IndexOptionsConflict: user_id_1")
@@ -6034,7 +6035,31 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertEqual(_live_sr.get_snapshot()["total_shards"], 8)
                 self.assertEqual(_live_sr.get_snapshot()["live_async_shards"], 1)
                 self.assertGreaterEqual(_good_col.create_index.call_count, 2)
+
+                _closed = []
+                def _bad_mongo_cls(uri, **kw):
+                    c = MagicMock()
+                    c.admin.command.side_effect = TimeoutError("4s timeout")
+                    c.close.side_effect = lambda: _closed.append(uri)
+                    return c
+                self.assertIsNone(nx_pkg._probe_primary_mongo_sync(["mongodb+srv://u:p@a.mongodb.net/", "mongodb+srv://u:p@b.mongodb.net/"], mongo_cls=_bad_mongo_cls, motor_cls=MagicMock()))
+                self.assertEqual(len(_closed), 2)
+
+                def _good_mongo_cls(uri, **kw):
+                    c = MagicMock()
+                    c.admin.command.return_value = {"ok": 1}
+                    c.Anonymous.command.return_value = {"dataSize": 5 * 1024 * 1024, "indexSize": 1024 * 1024}
+                    return c
+                def _good_motor_cls(uri, **kw):
+                    m = MagicMock()
+                    m.Anonymous = MagicMock()
+                    return m
+                nx_pkg.db = nx_pkg.InMemoryDatabase()
+                ok_rec = await nx_pkg.retry_primary_mongo_boot([f"mongodb+srv://u:p@c{i}.mongodb.net/" for i in range(8)], mongo_cls=_good_mongo_cls, motor_cls=_good_motor_cls)
+                self.assertTrue(ok_rec)
+                self.assertIsNot(nx_pkg.db.is_in_memory, True)
             finally:
+                nx_pkg._rebind_live_mongo_handles(_prev_db, _prev_mdb, _prev_mongo)
                 _live_sr._uris, _live_sr._dbs, _live_sr._async_dbs, _live_sr._last_warmup = _prev_uris, _prev_dbs, _prev_adbs, _prev_warm
 
         asyncio.run(run())

@@ -161,12 +161,20 @@ async def anony_boot():
         except Exception as ex:
             LOGGER.debug(f"AI runtime state restore notice: {ex}")
 
-        # Tier 2 & 3: Ensure MongoDB indexes & fill Koyeb micro-cache AFTER Telegram Priority #1
-        track_task(ensure_database_indexes(), name="db_indexes")
-        from nexichat import db as _main_db
-        if getattr(_main_db, "is_in_memory", None) is not True and not os.getenv("TESTING"):
-            from nexichat.storage_engine.shard_router import mongo_shard_router
-            track_task(mongo_shard_router.warmup_all_shards(), name="shard_warmup")
+        # Tier 2 & 3: Recover live MongoDB if cold-boot timed out, then ensure indexes & warm 8 shards
+        async def _boot_mongo_and_shards():
+            import nexichat as _nx_mod
+            if getattr(_nx_mod.db, "is_in_memory", None) is True and not os.getenv("TESTING"):
+                try:
+                    await asyncio.wait_for(_nx_mod.retry_primary_mongo_boot(), timeout=20.0)
+                except Exception as _re:
+                    LOGGER.debug(f"Background Mongo boot recovery notice: {_re}")
+            await ensure_database_indexes()
+            if getattr(_nx_mod.db, "is_in_memory", None) is not True and not os.getenv("TESTING"):
+                from nexichat.storage_engine.shard_router import mongo_shard_router
+                await mongo_shard_router.warmup_all_shards()
+
+        track_task(_boot_mongo_and_shards(), name="db_indexes_and_shard_warmup")
         track_task(load_replies_cache(client=nexichat), name="db_cache_preload")
 
         async def _initial_tg_sync():

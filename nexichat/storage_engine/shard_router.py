@@ -32,9 +32,9 @@ class MongoShardRouter:
         self._last_warmup: Dict[str, Any] = {"ran": False, "total": 0, "warmed": 0, "failed": 0}
         self._cooldown_s = max(15.0, float(cooldown_seconds))
         self._pool_opts: Dict[str, Any] = {
-            "serverSelectionTimeoutMS": 3500,
-            "connectTimeoutMS": 3500,
-            "socketTimeoutMS": 7000,
+            "serverSelectionTimeoutMS": 8000,
+            "connectTimeoutMS": 7000,
+            "socketTimeoutMS": 10000,
             "maxPoolSize": _env_int("NEXI_SHARD_POOL_SIZE", 2, low=1, high=10),
             "minPoolSize": 0,
             "maxIdleTimeMS": 30000,
@@ -208,30 +208,32 @@ class MongoShardRouter:
             return {"total": total, "warmed": int(self._last_warmup["warmed"]), "failed": int(self._last_warmup["failed"])}
         self._last_warmup = {"ran": False, "started": True, "total": total, "warmed": 0, "failed": 0, "ts": now}
         errors: Dict[str, str] = {}
+        sem = asyncio.Semaphore(4)
 
         async def _warm_one(idx: int) -> bool:
-            async_db = self._connect_async_shard_lazy(idx)
-            if async_db is None:
-                self.mark_shard_failed(idx)
-                self._sync_pool_status(idx, ok=False, error_text="async_connect_failed", pool=pool)
-                errors[f"mongo_{idx + 1}"] = "async_connect_failed"
-                return False
-            try:
-                res = async_db.command("dbStats")
-                stats = await asyncio.wait_for(res, timeout=8.0) if inspect.isawaitable(res) else res
-                used_b = float((stats or {}).get("dataSize", 0.0) or 0.0) + float((stats or {}).get("indexSize", 0.0) or 0.0)
-                used_mb: Optional[float] = round(used_b / (1024.0 * 1024.0), 3)
-            except Exception as exc:
-                err_s = f"{type(exc).__name__}: {str(exc)[:45]}"
-                errors[f"mongo_{idx + 1}"] = err_s
-                self._async_dbs.pop(idx, None)
-                self.mark_shard_failed(idx)
-                self._sync_pool_status(idx, ok=False, error_text=err_s, pool=pool)
-                return False
-            if ensure_indexes and idx > 0:
-                await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
-            self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
-            return True
+            async with sem:
+                async_db = self._connect_async_shard_lazy(idx)
+                if async_db is None:
+                    self.mark_shard_failed(idx)
+                    self._sync_pool_status(idx, ok=False, error_text="async_connect_failed", pool=pool)
+                    errors[f"mongo_{idx + 1}"] = "async_connect_failed"
+                    return False
+                try:
+                    res = async_db.command("dbStats")
+                    stats = await asyncio.wait_for(res, timeout=10.0) if inspect.isawaitable(res) else res
+                    used_b = float((stats or {}).get("dataSize", 0.0) or 0.0) + float((stats or {}).get("indexSize", 0.0) or 0.0)
+                    used_mb: Optional[float] = round(used_b / (1024.0 * 1024.0), 3)
+                except Exception as exc:
+                    err_s = f"{type(exc).__name__}: {str(exc)[:45]}"
+                    errors[f"mongo_{idx + 1}"] = err_s
+                    self._async_dbs.pop(idx, None)
+                    self.mark_shard_failed(idx)
+                    self._sync_pool_status(idx, ok=False, error_text=err_s, pool=pool)
+                    return False
+                if ensure_indexes and idx > 0:
+                    await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
+                self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
+                return True
         results = await asyncio.gather(*(_warm_one(i) for i in range(total)), return_exceptions=True)
         warmed = sum(1 for r in results if r is True)
         self._last_warmup = {"ran": True, "started": True, "total": total, "warmed": warmed, "failed": total - warmed, "ts": time.time(), "errors": errors}

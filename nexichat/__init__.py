@@ -405,10 +405,22 @@ def _collect_mongo_candidate_uris() -> list[str]:
     return uris
 
 
+_KOYEB_MONGO_OPTS = {
+    "serverSelectionTimeoutMS": 9000,
+    "connectTimeoutMS": 7500,
+    "socketTimeoutMS": 12000,
+    "maxPoolSize": 4,
+    "minPoolSize": 0,
+    "maxIdleTimeMS": 45000,
+    "heartbeatFrequencyMS": 30000,
+    "retryWrites": True,
+}
+
+
 def _setup_primary_mongo_indexes_and_shards(mongodb, async_db, candidate_uris, primary_index: int, used_mb: float) -> None:
     """Configure multi-cluster shard router cleanly and isolate legacy index conflicts per collection."""
     try:
-        from nexichat.database.nextgen_storage import mongo_shard_router
+        from nexichat.storage_engine.shard_router import mongo_shard_router
         mongo_shard_router.configure(
             candidate_uris,
             primary_db=mongodb,
@@ -430,10 +442,104 @@ def _setup_primary_mongo_indexes_and_shards(mongodb, async_db, candidate_uris, p
             except Exception:
                 pass
     try:
-        from nexichat.database.nextgen_storage import ensure_ttl_indexes
+        from nexichat.brain.compression import ensure_ttl_indexes
         ensure_ttl_indexes(mongodb)
     except Exception:
         pass
+
+
+def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, motor_cls=None, opts: dict | None = None, budget_s: float = 22.0):
+    """Connect to the first healthy MongoDB cluster under 460MB without leaking failed clients."""
+    if not candidate_uris:
+        return None
+    if mongo_cls is None:
+        from pymongo import MongoClient as mongo_cls
+    if motor_cls is None:
+        from motor.motor_asyncio import AsyncIOMotorClient as motor_cls
+    pool_opts = dict(opts or _KOYEB_MONGO_OPTS)
+    started_at = time.monotonic()
+    for _idx, _uri in enumerate(candidate_uris, start=1):
+        if _idx > 1 and (time.monotonic() - started_at) >= budget_s:
+            LOGGER.warning(f"MongoDB boot probe budget ({budget_s:.0f}s) reached at cluster #{_idx}/{len(candidate_uris)}; background recovery will retry.")
+            break
+        _cand_sync = None
+        try:
+            _cand_sync = mongo_cls(_uri, **pool_opts)
+            _cand_sync.admin.command("ping")
+            _used_mb = 0.0
+            try:
+                _stats = _cand_sync.Anonymous.command("dbStats")
+                _used_mb = float(_stats.get("dataSize", 0) + _stats.get("indexSize", 0)) / (1024 * 1024)
+            except Exception:
+                _used_mb = 0.0
+            if _used_mb >= 460.0 and _idx < len(candidate_uris):
+                LOGGER.warning(
+                    f"MongoDB cluster #{_idx}/{len(candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — switching to next cluster..."
+                )
+                try:
+                    _cand_sync.close()
+                except Exception:
+                    pass
+                continue
+            _async_cli = motor_cls(_uri, **pool_opts)
+            return (_idx, _cand_sync, _async_cli, _async_cli.Anonymous, _cand_sync.Anonymous, _used_mb)
+        except Exception as _ce:
+            if _cand_sync is not None:
+                try:
+                    _cand_sync.close()
+                except Exception:
+                    pass
+            LOGGER.warning(f"MongoDB cluster #{_idx}/{len(candidate_uris)} failed: {_ce}")
+    return None
+
+
+def _rebind_live_mongo_handles(new_db, new_mongodb, new_mongo) -> None:
+    """Promote InMemory fallback globals and cached collection handles to a newly connected MongoDB instance."""
+    global db, mongodb, mongo
+    db, mongodb, mongo = new_db, new_mongodb, new_mongo
+    try:
+        from nexichat.database import chatbot as _cb, chats as _ch, clonestats as _cs, reactions as _rx, sudoers as _su, users as _us
+        _ch.chatsdb = new_db.chats
+        _us.usersdb = new_db.users
+        _rx.reactionsdb = new_db.reactions
+        _su.sudoersdb = new_mongodb.sudoers
+        _cs.mongodb = new_db
+        _cs.cloneownerdb = new_db.clone_owners
+        _cs.clonebotdb = new_db.clonebotdb
+        _cb.db = new_db
+        for _attr, _col_name in (
+            ("chatai_db", "chatai"),
+            ("qa_cache_db", "qa_cache"),
+            ("chatbot_status_db", "chatbot_status"),
+            ("stickers_db", "stickers"),
+            ("afk_db", "afk"),
+            ("dm_history_db", "dm_history"),
+            ("tg_archive_db", "tg_archive"),
+            ("user_vivid_memory_db", "user_vivid_memory"),
+            ("user_nicknames_db", "user_nicknames"),
+            ("api_usage_db", "api_usage"),
+        ):
+            if hasattr(_cb, _attr):
+                setattr(_cb, _attr, new_db[_col_name])
+    except Exception:
+        pass
+
+
+async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, mongo_cls=None, motor_cls=None) -> bool:
+    """Recover live MongoDB + shard router in background if cold-boot timed out into InMemoryDatabase."""
+    if getattr(db, "is_in_memory", None) is not True:
+        return True
+    uris = list(candidate_uris if candidate_uris is not None else _mongo_candidate_uris)
+    if not uris:
+        return False
+    res = await asyncio.to_thread(_probe_primary_mongo_sync, uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=18.0)
+    if res is None:
+        return False
+    _idx, _sync_cli, _async_cli, _new_db, _new_mdb, _used_mb = res
+    _rebind_live_mongo_handles(_new_db, _new_mdb, _sync_cli)
+    _setup_primary_mongo_indexes_and_shards(_new_mdb, _new_db, uris, _idx - 1, _used_mb)
+    LOGGER.info(f"Background recovery connected to MongoDB Atlas cluster #{_idx}/{len(uris)} (used={_used_mb:.1f}MB).")
+    return True
 
 
 _mongo_candidate_uris = _collect_mongo_candidate_uris()
@@ -452,53 +558,25 @@ if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TE
 
     _connected_mongo = False
     try:
-        from pymongo import MongoClient
-        from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
-        _koyeb_mongo_opts = {
-            "serverSelectionTimeoutMS": 4000,
-            "connectTimeoutMS": 4000,
-            "socketTimeoutMS": 8000,
-            "maxPoolSize": 5,
-            "minPoolSize": 0,
-            "maxIdleTimeMS": 45000,
-            "heartbeatFrequencyMS": 30000,
-            "retryWrites": True,
-        }
-        for _idx, _uri in enumerate(_mongo_candidate_uris, start=1):
-            try:
-                _cand_sync = MongoClient(_uri, **_koyeb_mongo_opts)
-                _cand_sync.admin.command("ping")
-                _used_mb = 0.0
-                try:
-                    _stats = _cand_sync.Anonymous.command("dbStats")
-                    _used_mb = float(_stats.get("dataSize", 0) + _stats.get("indexSize", 0)) / (1024 * 1024)
-                except Exception:
-                    _used_mb = 0.0
-                if _used_mb >= 460.0 and _idx < len(_mongo_candidate_uris):
-                    LOGGER.warning(
-                        f"MongoDB cluster #{_idx}/{len(_mongo_candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — switching to next cluster..."
-                    )
-                    _cand_sync.close()
-                    continue
-                mongo = _cand_sync
-                _mongo_async = MongoCli(_uri, **_koyeb_mongo_opts)
-                db = _mongo_async.Anonymous
-                mongodb = mongo.Anonymous
-                # Configure multi-cluster shard router first and ensure lightweight server-side indexes safely
-                _setup_primary_mongo_indexes_and_shards(mongodb, db, _mongo_candidate_uris, _idx - 1, _used_mb)
-                _connected_mongo = True
-                LOGGER.info(
-                    f"Connected to MongoDB Atlas cluster #{_idx}/{len(_mongo_candidate_uris)} "
-                    f"(unified DB: Anonymous, used={_used_mb:.1f}MB, pool<=5 Koyeb-tuned)."
-                )
-                break
-            except Exception as _ce:
-                LOGGER.warning(f"MongoDB cluster #{_idx}/{len(_mongo_candidate_uris)} failed: {_ce}")
+        _probe_res = _probe_primary_mongo_sync(_mongo_candidate_uris, opts=_KOYEB_MONGO_OPTS, budget_s=22.0)
+        if _probe_res is not None:
+            _idx, mongo, _mongo_async, db, mongodb, _used_mb = _probe_res
+            _setup_primary_mongo_indexes_and_shards(mongodb, db, _mongo_candidate_uris, _idx - 1, _used_mb)
+            _connected_mongo = True
+            LOGGER.info(
+                f"Connected to MongoDB Atlas cluster #{_idx}/{len(_mongo_candidate_uris)} "
+                f"(unified DB: Anonymous, used={_used_mb:.1f}MB, pool<=4 Koyeb-tuned)."
+            )
     except Exception as e:
         LOGGER.warning(f"MongoDB driver initialization failed: {e}")
 
     if not _connected_mongo:
-        LOGGER.warning("All configured MongoDB clusters failed. Falling back to in-memory store.")
+        LOGGER.warning("All configured MongoDB clusters failed at boot. Falling back to in-memory store (background recovery armed).")
+        try:
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            mongo_shard_router.configure(_mongo_candidate_uris)
+        except Exception:
+            pass
         db = InMemoryDatabase()
         mongodb = db
         mongo = db
