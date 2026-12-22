@@ -1929,10 +1929,12 @@ async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[A
     if not uid:
         await safe_reply_text(message, "❌ **Sirf personal users hi apni chat memory reset kar sakte hain.**", quote=True)
         return
+    from nexichat.ai.memory_manager import memory_manager
     from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
     from nexichat.storage_engine.user_graph import user_graph_store
     await clear_dm_history(uid, bot_id=bot_id)
     await clear_vivid_user_memory(uid, bot_id=bot_id)
+    await asyncio.to_thread(memory_manager.delete_user_local_memory, uid, bot_id=bot_id)
     user_graph_store.clear_user(uid)
     await safe_reply_text(
         message,
@@ -2019,6 +2021,75 @@ async def handle_inspect_command(
         return
     report = await format_user_inspect_report(target_uid, bot_id=bot_id, client=client)
     await safe_reply_text(message, report, quote=True)
+
+
+async def handle_memory_status_command(
+    client: Any,
+    message: Any,
+    *,
+    bot_id: Optional[Any] = None,
+) -> None:
+    """User-facing /memory_status command showing stored 14-day memory stats, comfort boundaries & delete controls."""
+    uid = message.from_user.id if getattr(message, "from_user", None) else None
+    if not uid:
+        await safe_reply_text(message, "❌ **Only personal users have stored DM memory.**", quote=True)
+        return
+    from nexichat.ai.relationship_engine import get_relationship_profile
+    from nexichat.database.cold_store import (
+        get_cold_14d_digests,
+        get_emotional_context_db,
+        get_user_comfort_boundaries_db,
+        query_timeline_turns_with_ids,
+    )
+
+    rel_prof = await asyncio.to_thread(get_relationship_profile, uid, bot_id=bot_id)
+    tl_rows = await asyncio.to_thread(query_timeline_turns_with_ids, "dm", user_id=uid, bot_id=bot_id, days=14, limit=500)
+    digests = await asyncio.to_thread(get_cold_14d_digests, user_id=uid, include_dm=True, bot_id=bot_id)
+    boundaries = await asyncio.to_thread(get_user_comfort_boundaries_db, uid, bot_id=bot_id)
+    emo = await asyncio.to_thread(get_emotional_context_db, uid, bot_id=bot_id)
+
+    opted_out = [t for t, b in boundaries.items() if b.get("opt_out") or b.get("comfort_state") == "uncomfortable"]
+    emo_lbl = f"{emo.get('detected_emotion', 'neutral')} ({float(emo.get('confidence', 0.5)):.2f})" if emo else "neutral"
+    text = (
+        f"🧠 **ʏᴏᴜʀ 14-ᴅᴀʏ ᴍᴇᴍᴏʀʏ sᴛᴀᴛᴜs**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 **ʀᴇʟᴀᴛɪᴏɴsʜɪᴘ:** `{rel_prof.level}` (`{rel_prof.consistency_days}` active days)\n"
+        f"💬 **14ᴅ ᴛᴜʀɴs sᴀᴠᴇᴅ:** `{len(tl_rows)}` | **ᴅᴀɪʟʏ sᴜᴍᴍᴀʀɪᴇs:** `{len(digests)}`\n"
+        f"💭 **ʟᴀsᴛ ᴇᴍᴏᴛɪᴏɴ:** `{escape_code(emo_lbl)}`\n"
+        f"🛡️ **ᴛᴏᴘɪᴄ ʙᴏᴜɴᴅᴀʀɪᴇs:** `{', '.join(opted_out) if opted_out else 'none'}`\n"
+        f"⏳ **ʀᴇᴛᴇɴᴛɪᴏɴ:** Auto rolling 14 days (isolated per user)\n"
+        f"🧹 **ᴄᴏɴᴛʀᴏʟs:** `/forget_memory` ya `/clear_history` se aap apna saara data turant delete kar sakte hain."
+    )
+    me = await safe_get_me(client)
+    markup = None
+    if me is not None and not is_userbot_me(me):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Close ❌", callback_data="CLOSE")]])
+    await safe_reply_text(message, text, reply_markup=markup, quote=True)
+
+
+async def handle_ai_info_command(client: Any, message: Any) -> None:
+    """Transparent /ai_info summary explaining personality profile, privacy & offline/online modes."""
+    from nexichat.ai.personality_engine import get_personality_summary_dict
+    from nexichat.database.chatbot import get_chatbot_mode
+
+    p = get_personality_summary_dict()
+    mode = await get_chatbot_mode()
+    text = (
+        f"🤖 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀʀᴀᴄᴛᴇʀ & ᴘʀɪᴠᴀᴄʏ ɪɴғᴏ**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🌸 **ᴄʜᴀʀᴀᴄᴛᴇʀ:** Fictional Hinglish/Hindi/English conversational AI (`{p['name']}`)\n"
+        f"🎭 **ᴘᴇʀsᴏɴᴀʟɪᴛʏ ᴘʀᴏғɪʟᴇ:** `{p['profile']}` | **ʟᴇɴɢᴛʜ:** `{p['typical_response_length']}`\n"
+        f"⚙️ **ᴀᴄᴛɪᴠᴇ ᴍᴏᴅᴇ:** `{mode}` (multi-provider online AI + local history-grounded fallback)\n"
+        f"🔒 **ᴘʀɪᴠᴀᴄʏ:** Data is isolated per user/chat with 14-day retention.\n"
+        f"📜 **ᴄᴏᴍᴍᴀɴᴅs:** `/memory_status`, `/forget_memory`, `/clear_history`"
+    )
+    me = await safe_get_me(client)
+    markup = None
+    if me is not None and not is_userbot_me(me):
+        from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Close ❌", callback_data="CLOSE")]])
+    await safe_reply_text(message, text, reply_markup=markup, quote=True)
 
 
 async def handle_teach_command(

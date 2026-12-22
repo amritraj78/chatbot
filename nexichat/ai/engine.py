@@ -3246,6 +3246,9 @@ async def generate_conversational_response(
     _detected_user_gender = detect_user_gender(user_text, user_name=user_name or "")
     recent_bot_replies: List[str] = []
 
+    reply_word_cap = max(reply_word_cap, 1)
+    _decision_allow_followup = True
+
     async def _finalize(
         reply_str: str,
         *,
@@ -3278,6 +3281,18 @@ async def generate_conversational_response(
         reply_str = fix_time_mismatched_meal_words(reply_str, user_text)
         reply_str = fix_user_gender_pronouns(reply_str, _detected_user_gender)
         reply_str = auto_self_improve_reply(reply_str, user_text=user_text)
+        try:
+            from nexichat.ai.emotional_intelligence import sanitize_manipulative_empathy
+            from nexichat.ai.texting_style_engine import apply_natural_texting_style
+            reply_str = sanitize_manipulative_empathy(reply_str)
+            if not is_question_mode:
+                reply_str = apply_natural_texting_style(
+                    reply_str,
+                    language=lang,
+                    allow_followup=_decision_allow_followup,
+                )
+        except Exception:
+            pass
         reply_str = _sanitize_gender_and_script_slips(
             reply_str,
             prefer_roman_hinglish=(not _user_wants_dev),
@@ -3738,6 +3753,32 @@ async def generate_conversational_response(
         except Exception:
             pass
 
+    if user_id and cleaned and not is_question_mode and call_purpose != "background":
+        try:
+            from nexichat.ai.decision_engine import build_decision_state
+            _ds = await asyncio.to_thread(
+                build_decision_state,
+                int(user_id),
+                user_text,
+                chat_id=int(chat_id or 0),
+                include_dm=not is_group_turn,
+                bot_id=bot_id,
+                recent_history=user_context,
+                known_topics=(vivid_mem or {}).get("topics") if isinstance(vivid_mem, dict) else None,
+                known_facts=(vivid_mem or {}).get("facts") if isinstance(vivid_mem, dict) else None,
+                is_question_mode=is_question_mode,
+            )
+            _decision_allow_followup = bool(_ds.get("allow_followup", True))
+            if _ds.get("override_reply"):
+                return await _finalize(str(_ds["override_reply"]), apply_quirks=False, max_words=max(reply_word_cap, 24))
+            if int(_ds.get("max_words") or 0) > reply_word_cap and _ds.get("reply_length") in ("medium", "long"):
+                reply_word_cap = int(_ds["max_words"])
+            _ds_dir = str(_ds.get("prompt_directive") or "").strip()
+            if _ds_dir and _ds_dir not in vivid_context:
+                vivid_context = f"{vivid_context}\n{_ds_dir}".strip() if vivid_context else _ds_dir
+        except Exception:
+            pass
+
     mode = await get_chatbot_mode()
     is_strict_api = (mode == "api")
 
@@ -3905,6 +3946,49 @@ async def generate_conversational_response(
                 return fb_implicit
         return None
 
+    async def _resolve_grounded_and_smart_offline() -> Optional[tuple[str, Optional[int]]]:
+        """Run grounded offline intelligence alongside legacy smart-offline continuation checks cleanly."""
+        grounded_res: Optional[Dict[str, Any]] = None
+        if user_id:
+            try:
+                from nexichat.ai.offline_fallback import generate_grounded_offline_reply
+
+                grounded_res = await asyncio.to_thread(
+                    generate_grounded_offline_reply,
+                    int(user_id),
+                    cleaned,
+                    user_name=user_name,
+                    chat_id=int(chat_id or 0),
+                    include_dm=not is_group_turn,
+                    bot_id=bot_id,
+                    recent_bot_replies=recent_bot_replies,
+                )
+            except Exception:
+                grounded_res = None
+
+        if grounded_res and grounded_res.get("text"):
+            src = str(grounded_res.get("source") or "")
+            if src in ("boundary_guard", "clarification", "14d_history_verified", "emotional_support"):
+                cap = max(reply_word_cap, 36) if src in ("14d_history_verified", "emotional_support") else None
+                return str(grounded_res["text"]), cap
+
+        smart_res = _generate_smart_offline_reply(
+            cleaned,
+            user_name,
+            user_context,
+            recent_bot_replies,
+            vivid_mem=vivid_mem,
+            timeline_analysis=_req_tl_holder[0],
+            allow_location_reveal=is_trusted_user,
+        )
+        if smart_res:
+            has_mem = bool(vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events")))
+            return smart_res, (max(reply_word_cap, 24) if has_mem else None)
+
+        if grounded_res and grounded_res.get("text"):
+            return str(grounded_res["text"]), None
+        return None
+
     # If owner enabled 'database' mode: strictly bypass external APIs and reply from DB + 14-Day Telegram Cloud immediately!
     if mode == "database":
         sec_offline = _build_secretary_offline_reply(secretary_prompt, user_name, recent_bot_replies)
@@ -3954,14 +4038,9 @@ async def generate_conversational_response(
         except Exception:
             pass
 
-        smart_offline = _generate_smart_offline_reply(
-            cleaned, user_name, user_context, recent_bot_replies,
-            vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
-            allow_location_reveal=is_trusted_user,
-        )
-        if smart_offline:
-            _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events")) and (time.time() - float(vivid_mem.get("last_seen", 0.0) or 0.0)) >= 0.0) else None
-            return await _finalize(smart_offline, max_words=_ret_cap)
+        offline_pair = await _resolve_grounded_and_smart_offline()
+        if offline_pair:
+            return await _finalize(offline_pair[0], max_words=offline_pair[1])
 
     # If mode is 'auto' or 'api', query live external APIs with SMART DYNAMIC QUOTA ROUTING
     rate_limit_tracker: Dict[str, Any] = {"hit": False, "used_key": None}
@@ -4094,14 +4173,9 @@ async def generate_conversational_response(
         return await _finalize(sec_offline, max_words=max(reply_word_cap, 24))
     if _req_tl_holder[0] is None and (user_id or chat_id):
         await _get_req_timeline(hydrate=False)
-    smart_offline = _generate_smart_offline_reply(
-        cleaned, user_name, user_context, recent_bot_replies,
-        vivid_mem=vivid_mem, timeline_analysis=_req_tl_holder[0],
-        allow_location_reveal=is_trusted_user,
-    )
-    if smart_offline:
-        _ret_cap = max(reply_word_cap, 24) if (vivid_mem and (vivid_mem.get("topics") or vivid_mem.get("facts") or vivid_mem.get("scheduled_events"))) else None
-        return await _finalize(smart_offline, max_words=_ret_cap)
+    offline_pair_auto = await _resolve_grounded_and_smart_offline()
+    if offline_pair_auto:
+        return await _finalize(offline_pair_auto[0], max_words=offline_pair_auto[1])
 
     # 9. Rich Human Girl Sentiment & Emotion Engine (non-repeating)
     sad_match = re.search(r"\b(sad|udaas|mood\s+kharab|rona\s+aa\s+raha|dil\s+toot|breakup|akelapan|depressed|koi\s+nahi\s+hai|haar\s+gaya|thak\s+gaya)\b", cleaned)

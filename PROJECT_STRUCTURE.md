@@ -14,7 +14,7 @@ Yahan sirf main configuration aur deployment files rakhi gayi hain:
 - `sample.env` — Environment variables ka template.
 - `README.md` — Main project overview.
 - `PROJECT_STRUCTURE.md` — Ye guide file.
-- `docs/` — Documentation (`CHANGELOG.md`, `DEPLOYMENT.md`, `CONTRIBUTING.md`, `KNOWN_ISSUES.md`).
+- `docs/` — Documentation (`DEPLOYMENT.md`, `INSTALLATION.md`, `CONFIGURATION.md`, `DATABASE_SCHEMA.md`, `AI_PROVIDER_SETUP.md`, `OFFLINE_AI_SETUP.md`, `MEMORY_SYSTEM.md`, `TELEGRAM_INTEGRATION.md`, `TESTING.md`, `SECURITY.md`).
 - `scripts/` — Utility scripts (`generate_session.py`, `manage.sh`).
 - `tests/` — Saare 218 automated tests.
 
@@ -40,7 +40,25 @@ nexichat/
 │   ├── voice_policy.py       # Strict Text-Only policy guard (outgoing voice disabled)
 │   ├── chat_flow.py          # Human-like DM/Group chat pacing, debounce & reply flow
 │   ├── self_learning.py      # Autonomous self-learning, owner style mirroring & feedback loop
-│   └── persona_analyzer.py   # Full chat history & mood/intent/style analyzer
+│   ├── persona_analyzer.py   # Full chat history & mood/intent/style analyzer
+│   ├── personality_engine.py # 8 configurable personality presets & consistency builder
+│   ├── relationship_engine.py # 5-level relationship progression with anti-spam guard
+│   ├── comfort_engine.py     # Separate per-topic comfort & boundary state engine
+│   ├── boundary_manager.py   # Prompt-level & hard-guard boundary enforcement
+│   ├── emotion_detector.py   # Confidence-scored Hinglish/Hindi/English emotion detection
+│   ├── emotional_intelligence.py # Temporal emotional decay & anti-manipulation filter
+│   ├── conversation_history.py # Short-term sliding window & Asia/Kolkata day keys
+│   ├── daily_summarizer.py   # Idempotent per-day highlights preserving source_msg_ids
+│   ├── history_retrieval.py  # Hybrid 14-day cross-date retrieval & clarification guard
+│   ├── memory_manager.py     # User-facing memory inspection & complete wipe controller
+│   ├── daily_situation_engine.py # Real-time IST daily context cues
+│   ├── adaptive_reply_length.py # 5-bucket adaptive response length planner
+│   ├── language_detector.py  # Hinglish/Hindi/English detection & script matching
+│   ├── texting_style_engine.py # Natural texting rhythm, punctuation & emoji budget
+│   ├── decision_engine.py    # Pre-reply structured reasoning & JSON validation envelope
+│   ├── provider_manager.py   # Unified AIProvider ABC, backoff & circuit breaker manager
+│   ├── ollama_provider.py    # Lightweight HTTP Ollama client (no heavy local runtime)
+│   └── offline_fallback.py   # 14-day history-grounded & boundary-safe offline responder
 │
 ├── healing/                  # 🩺 Self-Healing, Shields, Clone Fleet Brain & Diagnostics
 │   ├── watchdog.py           # 15-Pillar Self-Healing Watchdog (RAM, DB, clones, web, IG)

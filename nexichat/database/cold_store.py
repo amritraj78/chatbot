@@ -1849,6 +1849,11 @@ def clear_user_cold_timeline(user_id: int, bot_id: Optional[Any] = None) -> int:
                 "DELETE FROM cold_digests WHERE scope='dm' AND entity_id=? AND bot_id=?",
                 (uid, bkey),
             )
+            conn.execute("DELETE FROM cold_semantic_memories WHERE user_id=? AND scope='dm'", (uid,))
+            conn.execute("DELETE FROM cold_comfort_boundaries WHERE user_id=? AND bot_id=?", (uid, bkey))
+            conn.execute("DELETE FROM cold_relationship_profiles WHERE user_id=? AND bot_id=?", (uid, bkey))
+            conn.execute("DELETE FROM cold_emotional_context WHERE user_id=? AND bot_id=?", (uid, bkey))
+            conn.execute("DELETE FROM cold_relationship_state WHERE user_id=?", (uid,))
             conn.commit()
             return int(cur.rowcount or 0)
         except sqlite3.Error:
@@ -3347,5 +3352,461 @@ def get_rolling_archive_stats() -> Dict[str, int]:
             }
         except Exception:
             return {"archived_days": 0, "archived_messages": 0}
+        finally:
+            _maybe_close(conn)
+
+
+def query_timeline_turns_with_ids(
+    scope: str,
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    bot_id: Optional[Any] = None,
+    days: int = 14,
+    limit: int = 200,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch chronological timeline turns including primary row IDs for source-verified memory lookup."""
+    bkey = _tl_bot_key(bot_id)
+    sc = "group" if scope == "group" else "dm"
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    cutoff = ref_ts - (max(1, int(days)) * 86400.0)
+    lim = max(1, min(1000, int(limit)))
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if sc == "dm":
+                rows = conn.execute(
+                    """
+                    SELECT id, role, sender_name, text, ts, day_key
+                    FROM cold_timeline
+                    WHERE scope='dm' AND user_id=? AND bot_id=? AND ts >= ?
+                    ORDER BY ts DESC, id DESC LIMIT ?
+                    """,
+                    (int(user_id or 0), bkey, cutoff, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, role, sender_name, text, ts, day_key
+                    FROM cold_timeline
+                    WHERE scope='group' AND chat_id=? AND bot_id=? AND ts >= ?
+                    ORDER BY ts DESC, id DESC LIMIT ?
+                    """,
+                    (int(chat_id or 0), bkey, cutoff, lim),
+                ).fetchall()
+            out = [
+                {
+                    "id": int(r[0]),
+                    "role": str(r[1]),
+                    "sender_name": str(r[2] or ""),
+                    "text": str(r[3] or ""),
+                    "ts": float(r[4] or 0.0),
+                    "day_key": str(r[5] or ""),
+                }
+                for r in rows
+            ]
+            out.reverse()
+            return out
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def upsert_relationship_profile_db(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+    level: str = "unknown",
+    interaction_count: int = 0,
+    quality_score: float = 0.0,
+    mutual_familiarity: float = 0.0,
+    consistency_days_json: str = "[]",
+    explicit_preference: str = "",
+    updated_ts: Optional[float] = None,
+) -> bool:
+    """Persist 5-level user relationship intelligence state in SQLite."""
+    if not user_id:
+        return False
+    bkey = _tl_bot_key(bot_id)
+    now = float(updated_ts if updated_ts is not None else time.time())
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            conn.execute(
+                """
+                INSERT INTO cold_relationship_profiles
+                    (user_id, bot_id, level, interaction_count, quality_score,
+                     mutual_familiarity, consistency_days_json, explicit_preference, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, bot_id) DO UPDATE SET
+                    level = excluded.level,
+                    interaction_count = excluded.interaction_count,
+                    quality_score = excluded.quality_score,
+                    mutual_familiarity = excluded.mutual_familiarity,
+                    consistency_days_json = excluded.consistency_days_json,
+                    explicit_preference = excluded.explicit_preference,
+                    updated_ts = excluded.updated_ts
+                """,
+                (
+                    int(user_id),
+                    bkey,
+                    str(level),
+                    int(interaction_count),
+                    float(quality_score),
+                    float(mutual_familiarity),
+                    str(consistency_days_json),
+                    str(explicit_preference),
+                    now,
+                ),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
+        finally:
+            _maybe_close(conn)
+
+
+def get_relationship_profile_db(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load persisted 5-level user relationship profile from SQLite."""
+    if not user_id:
+        return None
+    bkey = _tl_bot_key(bot_id)
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            row = conn.execute(
+                """
+                SELECT level, interaction_count, quality_score, mutual_familiarity,
+                       consistency_days_json, explicit_preference, updated_ts
+                FROM cold_relationship_profiles
+                WHERE user_id=? AND bot_id=?
+                """,
+                (int(user_id), bkey),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "user_id": int(user_id),
+                "bot_id": bkey,
+                "level": str(row[0]),
+                "interaction_count": int(row[1] or 0),
+                "quality_score": float(row[2] or 0.0),
+                "mutual_familiarity": float(row[3] or 0.0),
+                "consistency_days_json": str(row[4] or "[]"),
+                "explicit_preference": str(row[5] or ""),
+                "updated_ts": float(row[6] or 0.0),
+            }
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return None
+        except Exception:
+            return None
+        finally:
+            _maybe_close(conn)
+
+
+def set_topic_comfort_boundary_db(
+    user_id: int,
+    topic: str,
+    *,
+    bot_id: Optional[Any] = None,
+    comfort_state: str = "neutral",
+    opt_out: bool = False,
+    strikes: int = 0,
+    reason: str = "",
+    updated_ts: Optional[float] = None,
+) -> bool:
+    """Persist per-user, per-topic comfort boundary separately from relationship familiarity."""
+    if not user_id or not topic:
+        return False
+    bkey = _tl_bot_key(bot_id)
+    now = float(updated_ts if updated_ts is not None else time.time())
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            conn.execute(
+                """
+                INSERT INTO cold_comfort_boundaries
+                    (user_id, bot_id, topic, comfort_state, opt_out, strikes, reason, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, bot_id, topic) DO UPDATE SET
+                    comfort_state = excluded.comfort_state,
+                    opt_out = excluded.opt_out,
+                    strikes = excluded.strikes,
+                    reason = excluded.reason,
+                    updated_ts = excluded.updated_ts
+                """,
+                (
+                    int(user_id),
+                    bkey,
+                    str(topic).strip().lower()[:64],
+                    str(comfort_state),
+                    1 if opt_out else 0,
+                    int(strikes),
+                    str(reason)[:160],
+                    now,
+                ),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
+        finally:
+            _maybe_close(conn)
+
+
+def get_user_comfort_boundaries_db(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return map of topic -> comfort boundary state for a user."""
+    if not user_id:
+        return {}
+    bkey = _tl_bot_key(bot_id)
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            rows = conn.execute(
+                """
+                SELECT topic, comfort_state, opt_out, strikes, reason, updated_ts
+                FROM cold_comfort_boundaries
+                WHERE user_id=? AND bot_id=?
+                ORDER BY updated_ts DESC
+                LIMIT 64
+                """,
+                (int(user_id), bkey),
+            ).fetchall()
+            return {
+                str(r[0]): {
+                    "comfort_state": str(r[1]),
+                    "opt_out": bool(r[2]),
+                    "strikes": int(r[3] or 0),
+                    "reason": str(r[4] or ""),
+                    "updated_ts": float(r[5] or 0.0),
+                }
+                for r in rows
+            }
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return {}
+        except Exception:
+            return {}
+        finally:
+            _maybe_close(conn)
+
+
+def save_emotional_context_db(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+    detected_emotion: str = "neutral",
+    confidence: float = 0.5,
+    evidence_type: str = "ambiguous_text",
+    conversation_context: str = "casual",
+    recommended_tone: str = "neutral",
+    updated_ts: Optional[float] = None,
+) -> bool:
+    """Persist the user's latest confidence-scored emotional context snapshot."""
+    if not user_id:
+        return False
+    bkey = _tl_bot_key(bot_id)
+    now = float(updated_ts if updated_ts is not None else time.time())
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            conn.execute(
+                """
+                INSERT INTO cold_emotional_context
+                    (user_id, bot_id, detected_emotion, confidence, evidence_type,
+                     conversation_context, recommended_tone, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, bot_id) DO UPDATE SET
+                    detected_emotion = excluded.detected_emotion,
+                    confidence = excluded.confidence,
+                    evidence_type = excluded.evidence_type,
+                    conversation_context = excluded.conversation_context,
+                    recommended_tone = excluded.recommended_tone,
+                    updated_ts = excluded.updated_ts
+                """,
+                (
+                    int(user_id),
+                    bkey,
+                    str(detected_emotion),
+                    float(confidence),
+                    str(evidence_type),
+                    str(conversation_context),
+                    str(recommended_tone),
+                    now,
+                ),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
+        finally:
+            _maybe_close(conn)
+
+
+def get_emotional_context_db(
+    user_id: int,
+    *,
+    bot_id: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load the user's latest persisted emotional context snapshot."""
+    if not user_id:
+        return None
+    bkey = _tl_bot_key(bot_id)
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            row = conn.execute(
+                """
+                SELECT detected_emotion, confidence, evidence_type,
+                       conversation_context, recommended_tone, updated_ts
+                FROM cold_emotional_context
+                WHERE user_id=? AND bot_id=?
+                """,
+                (int(user_id), bkey),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "detected_emotion": str(row[0]),
+                "confidence": float(row[1] or 0.0),
+                "evidence_type": str(row[2]),
+                "conversation_context": str(row[3]),
+                "recommended_tone": str(row[4]),
+                "updated_ts": float(row[5] or 0.0),
+            }
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return None
+        except Exception:
+            return None
+        finally:
+            _maybe_close(conn)
+
+
+def enqueue_sync_outbox(
+    collection_name: str,
+    entity_key: str,
+    payload_json: str,
+    idempotency_key: str,
+    *,
+    created_ts: Optional[float] = None,
+) -> bool:
+    """Insert an idempotent Mongo/SQLite synchronization event into cold_sync_outbox."""
+    now = float(created_ts if created_ts is not None else time.time())
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO cold_sync_outbox
+                    (collection_name, entity_key, payload_json, idempotency_key, synced, attempts, created_ts)
+                VALUES (?, ?, ?, ?, 0, 0, ?)
+                """,
+                (str(collection_name), str(entity_key), str(payload_json), str(idempotency_key), now),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
+        finally:
+            _maybe_close(conn)
+
+
+def get_pending_sync_outbox(limit: int = 50) -> List[Dict[str, Any]]:
+    """Return pending unsynchronized outbox records ordered oldest-first."""
+    lim = max(1, min(200, int(limit)))
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            rows = conn.execute(
+                """
+                SELECT id, collection_name, entity_key, payload_json, idempotency_key, attempts, created_ts
+                FROM cold_sync_outbox
+                WHERE synced=0 AND attempts < 10
+                ORDER BY id ASC LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r[0]),
+                    "collection_name": str(r[1]),
+                    "entity_key": str(r[2]),
+                    "payload_json": str(r[3]),
+                    "idempotency_key": str(r[4]),
+                    "attempts": int(r[5] or 0),
+                    "created_ts": float(r[6] or 0.0),
+                }
+                for r in rows
+            ]
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return []
+        except Exception:
+            return []
+        finally:
+            _maybe_close(conn)
+
+
+def mark_sync_outbox_done(outbox_id: int, *, success: bool = True) -> bool:
+    """Mark an outbox row as synced or increment failure retry count."""
+    now = time.time()
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if success:
+                conn.execute(
+                    "UPDATE cold_sync_outbox SET synced=1, synced_ts=? WHERE id=?",
+                    (now, int(outbox_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE cold_sync_outbox SET attempts=attempts+1 WHERE id=?",
+                    (int(outbox_id),),
+                )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return False
+        except Exception:
+            return False
         finally:
             _maybe_close(conn)

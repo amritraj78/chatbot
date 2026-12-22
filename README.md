@@ -70,7 +70,9 @@
 /chatbot - Interactive chatbot toggle menu (/chatbot on|off)
 /ask <query> - Ask AI any question directly
 /setname <nick> - Set your custom nickname
-/forget - Clear your personal 14-day DM history & vivid memory
+/forget or /forget_memory or /clear_history - Clear your personal 14-day DM history & local intelligence state
+/memory_status - Inspect your saved 14-day memory, relationship tier & topic boundaries
+/ai_info - View AI transparency info, active personality profile & privacy controls
 /couples - Group couple of the day game 💍
 /propose - Propose to group member with Accept/Reject buttons 💕
 /afk <reason> - Set AFK status & auto-notify mentions 😴
@@ -157,12 +159,27 @@
 ```bash
 git clone https://github.com/amritraj78/chatbot && cd chatbot
 pip install -r requirements.txt
-cp sample.env .env
+cp .env.example .env
 # Edit .env with your BOT_TOKEN and OWNER_ID
 bash start
 ```
 
 </details>
+
+<img src="https://user-images.githubusercontent.com/73097560/115834477-dbab4500-a447-11eb-908a-139a6edaec5c.gif">
+
+### 📚 DOCUMENTATION
+
+- [Installation Guide](docs/INSTALLATION.md)
+- [Configuration Reference](docs/CONFIGURATION.md)
+- [Database Schema & Migrations](docs/DATABASE_SCHEMA.md)
+- [Online AI Provider Setup](docs/AI_PROVIDER_SETUP.md)
+- [Offline & Ollama AI Setup](docs/OFFLINE_AI_SETUP.md)
+- [14-Day Memory & Personality System](docs/MEMORY_SYSTEM.md)
+- [Telegram & Userbot Integration](docs/TELEGRAM_INTEGRATION.md)
+- [Testing & Verification Guide](docs/TESTING.md)
+- [Security & Privacy Architecture](docs/SECURITY.md)
+- [Deployment Runbook](docs/DEPLOYMENT.md)
 
 <img src="https://user-images.githubusercontent.com/73097560/115834477-dbab4500-a447-11eb-908a-139a6edaec5c.gif">
 

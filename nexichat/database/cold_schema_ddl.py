@@ -190,6 +190,38 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         updated_at REAL NOT NULL DEFAULT 0
     )
     """,
+    """CREATE TABLE IF NOT EXISTS cold_relationship_profiles (
+        user_id INTEGER NOT NULL, bot_id TEXT NOT NULL DEFAULT 'main',
+        level TEXT NOT NULL DEFAULT 'unknown', interaction_count INTEGER NOT NULL DEFAULT 0,
+        quality_score REAL NOT NULL DEFAULT 0.0, mutual_familiarity REAL NOT NULL DEFAULT 0.0,
+        consistency_days_json TEXT NOT NULL DEFAULT '[]', explicit_preference TEXT NOT NULL DEFAULT '',
+        updated_ts REAL NOT NULL DEFAULT 0, PRIMARY KEY (user_id, bot_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_comfort_boundaries (
+        user_id INTEGER NOT NULL, bot_id TEXT NOT NULL DEFAULT 'main',
+        topic TEXT NOT NULL, comfort_state TEXT NOT NULL DEFAULT 'neutral',
+        opt_out INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '', updated_ts REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, bot_id, topic)
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_emotional_context (
+        user_id INTEGER NOT NULL, bot_id TEXT NOT NULL DEFAULT 'main',
+        detected_emotion TEXT NOT NULL DEFAULT 'neutral', confidence REAL NOT NULL DEFAULT 0.5,
+        evidence_type TEXT NOT NULL DEFAULT 'ambiguous_text', conversation_context TEXT NOT NULL DEFAULT 'casual',
+        recommended_tone TEXT NOT NULL DEFAULT 'neutral', updated_ts REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, bot_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_personality_prefs (
+        scope_key TEXT PRIMARY KEY, profile_name TEXT NOT NULL DEFAULT 'warm_anshika',
+        custom_json TEXT NOT NULL DEFAULT '{}', updated_ts REAL NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_sync_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, collection_name TEXT NOT NULL,
+        entity_key TEXT NOT NULL, payload_json TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE, synced INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL DEFAULT 0,
+        synced_ts REAL NOT NULL DEFAULT 0
+    )""",
 )
 
 COLD_INDEX_DDL: tuple[str, ...] = (
@@ -215,4 +247,7 @@ COLD_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_cold_rel_updated ON cold_relationship_state(updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_cold_lifetime_updated ON cold_lifetime_summaries(updated_ts DESC)",
     "CREATE INDEX IF NOT EXISTS idx_cold_checkin_prefs_enabled ON cold_checkin_prefs(enabled, last_sent_ts)",
+    "CREATE INDEX IF NOT EXISTS idx_cold_comfort_user ON cold_comfort_boundaries(user_id, bot_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cold_rel_prof_updated ON cold_relationship_profiles(updated_ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_cold_sync_outbox_pending ON cold_sync_outbox(synced, created_ts)",
 )

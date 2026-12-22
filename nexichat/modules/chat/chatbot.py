@@ -70,11 +70,13 @@ from nexichat.ai.chat_flow import (
     deliver_ask_response,
     deliver_edited_message_update,
     extract_ephemeral_message_context,
+    handle_ai_info_command,
     handle_forget_command,
     handle_business_connection_update,
     handle_deleted_business_messages,
     handle_incoming_media_message,
     handle_inspect_command,
+    handle_memory_status_command,
     handle_secretary_command,
     handle_teach_command,
     maybe_react_group_silent,
@@ -570,10 +572,22 @@ async def setname_command(client: Client, message: Message):
     await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(clean_nick)}** bulaungi! ✨")
 
 
-@nexichat.on_message(filters.command(["forget", "newchat", "clearmem"]))
+@nexichat.on_message(filters.command(["forget", "newchat", "clearmem", "forget_memory", "clear_history"]))
 async def forget_memory_command(client: Client, message: Message):
     """Reset the caller's own DM memory and start fresh."""
     await handle_forget_command(client, message)
+
+
+@nexichat.on_message(filters.command(["memory_status"]))
+async def memory_status_command(client: Client, message: Message):
+    """Show the caller's stored 14-day memory stats, boundaries & controls."""
+    await handle_memory_status_command(client, message, bot_id=None)
+
+
+@nexichat.on_message(filters.command(["ai_info"]))
+async def ai_info_command(client: Client, message: Message):
+    """Show transparent AI personality profile, privacy guarantees & controls."""
+    await handle_ai_info_command(client, message)
 
 
 @nexichat.on_message(filters.command(["inspect", "meminfo", "checkuser"]))
