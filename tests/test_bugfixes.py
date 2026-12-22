@@ -6021,6 +6021,22 @@ class TestBugfixRegressions(unittest.TestCase):
 
             self.assertIsNotNone(ai_mod.detect_harassment_or_anger("Yrr ban jao girlfriend"))
 
+            # 5. Primary Mongo index conflict must NEVER abort multi-cluster shard router configuration
+            import nexichat as nx_pkg
+            from nexichat.storage_engine.shard_router import mongo_shard_router as _live_sr
+            _prev_uris, _prev_dbs, _prev_adbs, _prev_warm = list(_live_sr._uris), dict(_live_sr._dbs), dict(_live_sr._async_dbs), dict(_live_sr._last_warmup)
+            try:
+                _bad_col = MagicMock()
+                _bad_col.create_index.side_effect = RuntimeError("IndexOptionsConflict: user_id_1")
+                _good_col = MagicMock()
+                _fake_mdb = SimpleNamespace(users=_bad_col, chats=_bad_col, user_memory_profiles=_good_col, user_graph=_good_col)
+                nx_pkg._setup_primary_mongo_indexes_and_shards(_fake_mdb, MagicMock(), [f"mongodb+srv://u:p@c{i}.mongodb.net/" for i in range(8)], 0, 8.3)
+                self.assertEqual(_live_sr.get_snapshot()["total_shards"], 8)
+                self.assertEqual(_live_sr.get_snapshot()["live_async_shards"], 1)
+                self.assertGreaterEqual(_good_col.create_index.call_count, 2)
+            finally:
+                _live_sr._uris, _live_sr._dbs, _live_sr._async_dbs, _live_sr._last_warmup = _prev_uris, _prev_dbs, _prev_adbs, _prev_warm
+
         asyncio.run(run())
 
 

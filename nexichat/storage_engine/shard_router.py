@@ -99,12 +99,12 @@ class MongoShardRouter:
             client = MongoClient(self._uris[idx], **self._pool_opts)
             client.admin.command("ping")
             shard_db = client.Anonymous
+            for _col, _spec in (("user_graph", "user_id"), ("user_memory_profiles", "user_id"), ("dm_history", [("user_id", 1), ("bot_id", 1)]), ("user_vivid_memory", [("user_id", 1), ("bot_id", 1)]), ("tg_archive", [("user_id", 1), ("bot_id", 1)])):
+                try:
+                    shard_db[_col].create_index(_spec, background=True)
+                except Exception:
+                    pass
             try:
-                shard_db.user_graph.create_index("user_id", background=True)
-                shard_db.user_memory_profiles.create_index("user_id", background=True)
-                shard_db.dm_history.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-                shard_db.user_vivid_memory.create_index([("user_id", 1), ("bot_id", 1)], background=True)
-                shard_db.tg_archive.create_index([("user_id", 1), ("bot_id", 1)], background=True)
                 ensure_ttl_indexes(shard_db)
             except Exception:
                 pass

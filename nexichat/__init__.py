@@ -405,6 +405,37 @@ def _collect_mongo_candidate_uris() -> list[str]:
     return uris
 
 
+def _setup_primary_mongo_indexes_and_shards(mongodb, async_db, candidate_uris, primary_index: int, used_mb: float) -> None:
+    """Configure multi-cluster shard router cleanly and isolate legacy index conflicts per collection."""
+    try:
+        from nexichat.database.nextgen_storage import mongo_shard_router
+        mongo_shard_router.configure(
+            candidate_uris,
+            primary_db=mongodb,
+            primary_async_db=async_db,
+            primary_index=primary_index,
+        )
+        mongo_shard_router._sync_pool_status(primary_index, ok=True, used_mb=round(float(used_mb or 0.0), 3))
+    except Exception:
+        pass
+    for _col, _spec in (
+        (getattr(mongodb, "users", None), "user_id"),
+        (getattr(mongodb, "chats", None), "chat_id"),
+        (getattr(mongodb, "user_memory_profiles", None), "user_id"),
+        (getattr(mongodb, "user_graph", None), "user_id"),
+    ):
+        if _col is not None and hasattr(_col, "create_index"):
+            try:
+                _col.create_index(_spec, background=True)
+            except Exception:
+                pass
+    try:
+        from nexichat.database.nextgen_storage import ensure_ttl_indexes
+        ensure_ttl_indexes(mongodb)
+    except Exception:
+        pass
+
+
 _mongo_candidate_uris = _collect_mongo_candidate_uris()
 
 if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TESTING"):
@@ -453,23 +484,8 @@ if _mongo_candidate_uris and "unittest" not in sys.modules and not os.getenv("TE
                 _mongo_async = MongoCli(_uri, **_koyeb_mongo_opts)
                 db = _mongo_async.Anonymous
                 mongodb = mongo.Anonymous
-                # Ensure lightweight server-side indexes so Atlas does fast indexed lookups (0 Koyeb CPU)
-                try:
-                    mongodb.users.create_index("user_id", background=True)
-                    mongodb.chats.create_index("chat_id", background=True)
-                    mongodb.user_memory_profiles.create_index("user_id", background=True)
-                    mongodb.user_graph.create_index("user_id", background=True)
-                    from nexichat.database.nextgen_storage import ensure_ttl_indexes, mongo_shard_router
-                    ensure_ttl_indexes(mongodb)
-                    mongo_shard_router.configure(
-                        _mongo_candidate_uris,
-                        primary_db=mongodb,
-                        primary_async_db=db,
-                        primary_index=_idx - 1,
-                    )
-                    mongo_shard_router._sync_pool_status(_idx - 1, ok=True, used_mb=round(_used_mb, 3))
-                except Exception:
-                    pass
+                # Configure multi-cluster shard router first and ensure lightweight server-side indexes safely
+                _setup_primary_mongo_indexes_and_shards(mongodb, db, _mongo_candidate_uris, _idx - 1, _used_mb)
                 _connected_mongo = True
                 LOGGER.info(
                     f"Connected to MongoDB Atlas cluster #{_idx}/{len(_mongo_candidate_uris)} "
