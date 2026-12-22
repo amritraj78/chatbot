@@ -22,6 +22,8 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 from nexichat.utils.tg_compat import (
     get_msg_arg,
     get_msg_text,
+    is_bot_or_automated_sender,
+    is_bot_user_obj,
     is_userbot_me,
     safe_get_me,
     safe_get_user_cached,
@@ -174,7 +176,7 @@ async def afk_listener(client: Client, message: Message):
     2. If anyone mentions or replies to an AFK user, notify them.
     """
     user = message.from_user
-    if not user or getattr(user, "is_bot", False) or getattr(message, "via_bot", None):
+    if is_bot_or_automated_sender(message):
         return
 
     bot_me = await safe_get_me(client)
@@ -225,7 +227,7 @@ async def afk_listener(client: Client, message: Message):
     now = time.time()
     if message.reply_to_message and message.reply_to_message.from_user:
         replied_user = message.reply_to_message.from_user
-        if replied_user.id != user.id and not getattr(replied_user, "is_bot", False):
+        if replied_user.id != user.id and not is_bot_user_obj(replied_user):
             replied_afk = await get_user_afk(replied_user.id, bot_id=db_bot_id)
             if replied_afk:
                 notice_key = (bot_id, chat_id, replied_user.id)

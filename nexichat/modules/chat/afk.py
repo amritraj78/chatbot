@@ -27,7 +27,14 @@ from pyrogram.enums import ChatAction, MessageEntityType
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from nexichat import nexichat
-from nexichat.utils.tg_compat import get_msg_text, safe_get_user_cached, safe_answer_callback, safe_reply_text
+from nexichat.utils.tg_compat import (
+    get_msg_text,
+    is_bot_or_automated_sender,
+    is_bot_user_obj,
+    safe_get_user_cached,
+    safe_answer_callback,
+    safe_reply_text,
+)
 from nexichat.ai.chat_flow import (
     build_natural_afk_notice_text,
     build_natural_afk_return_text,
@@ -160,7 +167,7 @@ async def afk_listener(client: Client, message: Message):
     2. If anyone mentions or replies to an AFK user, notify them.
     """
     user = message.from_user
-    if not user or getattr(user, "is_bot", False):
+    if is_bot_or_automated_sender(message):
         return
 
     # In-place cleanup preserves _BoundedDict registration with watchdog
@@ -206,7 +213,7 @@ async def afk_listener(client: Client, message: Message):
     now = time.time()
     if message.reply_to_message and message.reply_to_message.from_user:
         replied_user = message.reply_to_message.from_user
-        if replied_user.id != user.id and not getattr(replied_user, "is_bot", False):
+        if replied_user.id != user.id and not is_bot_user_obj(replied_user):
             replied_afk = await get_user_afk(replied_user.id)
             if replied_afk:
                 tkey = (chat_id, replied_user.id)

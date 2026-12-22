@@ -713,6 +713,7 @@ from nexichat.ai.safety_guards import (
     _STRANGER_PERSONAL_LEAK_RE,
     _TG_CALL_LINK_RE,
     detect_bot_trap_deflection,
+    detect_boy_accusation_reply,
     detect_disinterest_or_signoff,
     detect_girl_proof_or_call_request,
     detect_harassment_or_anger,
@@ -3156,7 +3157,7 @@ async def generate_conversational_response(
             reply_str,
             max_words=eff_cap,
             single_line=use_single,
-            apply_emoji_moderation=True,
+            apply_emoji_moderation=(not is_question_mode),
             allow_casual_tum=(rel_stage == "close_bestie"),
             banned_openers=banned_openers,
             allow_silence=True,
@@ -3372,6 +3373,9 @@ async def generate_conversational_response(
                 apply_quirks=False,
                 max_words=max(reply_word_cap, 36),
             )
+        boy_acc_reply = detect_boy_accusation_reply(user_text)
+        if boy_acc_reply:
+            return await _finalize(boy_acc_reply, apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 30))
         if not is_group_turn and should_stay_silent_after_goodbye(user_text, user_context, user_id=user_id, bot_id=bot_id):
             if user_id:
                 try:

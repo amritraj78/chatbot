@@ -109,6 +109,16 @@ _CLICHE_RULES: Tuple[Tuple[re.Pattern[str], str, Tuple[str, ...]], ...] = (
         "chill_verb",
         ("aaram se raho", "relax karo", "mast raho", "tension mat lo"),
     ),
+    (
+        re.compile(r"(?i)\bbestu+(?:\s+ji)?\b"),
+        "bestuu",
+        ("yaar", "dost", "buddy"),
+    ),
+    (
+        re.compile(r"(?i)\bcheekh[- ]pukaar\b"),
+        "dramatic_cliche",
+        ("bakwas", "drama", "baatein"),
+    ),
 )
 
 

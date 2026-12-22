@@ -383,14 +383,14 @@ _last_db_reply_used: Dict[tuple, tuple] = BoundedDict(max_size=2000)
 
 
 def detect_sticker_mood(text: str) -> str:
-    """Infer coarse mood bucket from surrounding text for smart learned sticker replies."""
+    """Infer coarse mood bucket from surrounding text for wholesome sticker replies."""
     low = (text or "").lower()
     if re.search(r"\b(haha+|hehe+|lol+|lmao|funny|joke|mazak|hasi)\b|😂|🤣", low):
         return "laugh"
     if re.search(r"\b(sad|udaas|miss|sorry|hurt|rona|cry|akele)\b|🥺|😭|😔", low):
         return "sad"
-    if re.search(r"\b(love|pyar|cute|pyari|sweet|dil|hug|kiss|bestie)\b|❤️|💖|🌸", low):
-        return "love"
+    if re.search(r"\b(aww+|cute|pyari|sweet|hug|bestie)\b|🌸|🥹", low):
+        return "cute"
     if re.search(r"\b(bye|good\s*night|gn|tata|sone|sleep)\b", low):
         return "bye"
     if re.search(r"\b(hi+|hey+|hello|good\s*morning|gm|namaste)\b", low):
@@ -471,14 +471,16 @@ async def load_replies_cache(client: Optional[Any] = None):
                                 except Exception:
                                     pass
 
-            # Load learned stickers (capped at 350 in Koyeb RAM)
+            # Load verified-safe learned stickers only (skip legacy scraped 18+/unverified pool)
             stk_cursor = stickers_db.find()
             stk_list = await stk_cursor.to_list(length=350)
             for doc in stk_list[-350:]:
+                if doc.get("verified_safe") is not True:
+                    continue
                 fid = doc.get("file_id")
                 bid = doc.get("bot_id")
                 mood = doc.get("mood")
-                if fid:
+                if fid and str(mood or "").strip().lower() != "love":
                     if mood:
                         _sticker_mood_map[fid] = str(mood)
                     if bid is not None:
@@ -1347,6 +1349,20 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
     except Exception as e:
         logger.debug(f"DB quality purge notice: {e}")
 
+    # Purge legacy unverified/18+ scraped stickers from MongoDB & RAM caches
+    try:
+        unverified_fids = {fid for fid, m in list(_sticker_mood_map.items()) if str(m or "").lower() == "love"}
+        if unverified_fids:
+            _stickers_cache[:] = [fid for fid in _stickers_cache if fid not in unverified_fids]
+            for _bid, _lst in list(_bot_stickers_cache.items()):
+                _bot_stickers_cache[_bid] = [fid for fid in _lst if fid not in unverified_fids]
+            for fid in unverified_fids:
+                _sticker_mood_map.pop(fid, None)
+        res_stk = await stickers_db.delete_many({"verified_safe": {"$ne": True}})
+        stats["stickers_removed"] = int(getattr(res_stk, "deleted_count", 0) or 0) + len(unverified_fids)
+    except Exception:
+        stats["stickers_removed"] = 0
+
     # 3. Curate disk SQLite Cold Store & expire >14d timeline rows / >7d quarantine
     try:
         def _cold_reply_ok(w: str, c: str, src: str) -> bool:
@@ -1378,11 +1394,20 @@ async def save_sticker(
     bot_id: Optional[int] = None,
     *,
     mood: Optional[str] = None,
+    emoji: str = "",
+    set_name: str = "",
+    verified_safe: bool = True,
 ):
-    """Learn and store a sticker file ID (with optional mood tag) in RAM, MongoDB, and Telegram DB."""
+    """Learn and store a verified-safe sticker file ID (with optional mood tag) in RAM, MongoDB, and Telegram DB."""
     global _stickers_cache
-    if not file_id:
+    if not file_id or not verified_safe:
         return
+    try:
+        from nexichat.ai.safety_guards import is_safe_sticker
+        if not is_safe_sticker(emoji=emoji, set_name=set_name, mood=str(mood or "")):
+            return
+    except Exception:
+        pass
     clean_mood = (mood or _sticker_mood_map.get(file_id) or "general").strip().lower()
     _sticker_mood_map[file_id] = clean_mood
     if len(_sticker_mood_map) > 1000:
@@ -1404,7 +1429,7 @@ async def save_sticker(
                 _stickers_cache.pop(0)
     try:
         query = _scoped_filter("file_id", file_id, bot_id)
-        update_fields: Dict[str, Any] = {"file_id": file_id}
+        update_fields: Dict[str, Any] = {"file_id": file_id, "verified_safe": True}
         if bot_id is not None:
             update_fields["bot_id"] = bot_id
         if clean_mood != "general":
@@ -1425,9 +1450,10 @@ async def save_sticker(
 
 
 def get_random_sticker(fallback: Optional[str] = None, bot_id: Optional[int] = None, exclude_file_id: Optional[str] = None) -> Optional[str]:
-    """Get a random sticker file_id from cache (per-bot when bot_id given), or fallback."""
+    """Get a random verified-safe sticker file_id from cache (excluding 'love'/NSFW), or fallback."""
     global _stickers_cache
-    pool = _bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache
+    raw_pool = _bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache
+    pool = [s for s in raw_pool if _sticker_mood_map.get(s) != "love"]
     if pool:
         if exclude_file_id and len(pool) > 1:
             choices = [s for s in pool if s != exclude_file_id]
@@ -1444,10 +1470,10 @@ def get_mood_sticker(
     bot_id: Optional[int] = None,
     exclude_file_id: Optional[str] = None,
 ) -> Optional[str]:
-    """Prefer a learned sticker matching the conversation's mood before falling back randomly."""
+    """Prefer a verified-safe learned sticker matching the conversation's mood before falling back."""
     target_mood = detect_sticker_mood(hint_text)
-    pool = _bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache
-    if pool and target_mood != "general":
+    pool = [s for s in (_bot_stickers_cache.get(bot_id, []) if bot_id is not None else _stickers_cache) if _sticker_mood_map.get(s) != "love"]
+    if pool and target_mood not in ("general", "love"):
         mood_hits = [
             s for s in pool
             if _sticker_mood_map.get(s) == target_mood and s != exclude_file_id

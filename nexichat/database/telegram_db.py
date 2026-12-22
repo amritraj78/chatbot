@@ -1565,16 +1565,21 @@ async def save_sticker_vault_to_telegram(
             await load_master_index_from_telegram(client)
         except Exception:
             pass
-    grouped: Dict[str, List[str]] = {}
+    grouped: Dict[str, Any] = {"_v": 2}
     for fid in stickers_list[-60:]:
         if not fid:
             continue
         m = str(mood_map.get(fid) or "general").strip().lower()
+        if m == "love":
+            continue
         grouped.setdefault(m, []).append(fid)
 
     body_json = json.dumps(grouped, ensure_ascii=False, separators=(",", ":"), default=str)
-    while len(body_json) > 3100 and grouped:
-        longest_k = max(grouped, key=lambda k: len(grouped[k]))
+    while len(body_json) > 3100 and any(isinstance(v, list) and v for v in grouped.values()):
+        list_keys = [k for k, v in grouped.items() if isinstance(v, list) and v]
+        if not list_keys:
+            break
+        longest_k = max(list_keys, key=lambda k: len(grouped[k]))
         grouped[longest_k].pop(0)
         if not grouped[longest_k]:
             grouped.pop(longest_k)
@@ -1587,9 +1592,10 @@ async def save_sticker_vault_to_telegram(
     if not target_peer:
         return None
 
+    stk_total = sum(len(v) for v in grouped.values() if isinstance(v, list))
     text = (
         f"✦ **#DATABASE #STICKER_VAULT** ✦\n"
-        f"🎨 `stickers={sum(len(v) for v in grouped.values())}`\n"
+        f"🎨 `stickers={stk_total}`\n"
         f"```json\n{body_json}\n```"
     )
     ref = await _edit_or_send_db_message(client, target_peer, existing_mid, text)
@@ -1621,13 +1627,14 @@ async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -
             grouped = json.loads(match.group(0))
         except Exception:
             continue
-        if isinstance(grouped, dict):
+        if isinstance(grouped, dict) and grouped.get("_v") == 2:
             for mood, fids in grouped.items():
-                if isinstance(fids, list):
-                    for fid in fids:
-                        if fid:
-                            await save_sticker(str(fid), client=None, mood=str(mood or "general"))
-                            added += 1
+                if mood == "_v" or mood == "love" or not isinstance(fids, list):
+                    continue
+                for fid in fids:
+                    if fid:
+                        await save_sticker(str(fid), client=None, mood=str(mood or "general"))
+                        added += 1
     return added
 
 
@@ -2885,7 +2892,7 @@ async def log_sticker_to_telegram(
     scope_tag = str(bot_id) if bot_id is not None else "main"
     clean_mood = (mood or "general").strip().lower()
     text = (
-        f"✦ **#DATABASE #STICKER_LEARNED** ✦\n"
+        f"✦ **#DATABASE #STICKER_LEARNED #SAFE_V2** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 **Bot:** {bot_label}\n"
         f"🔑 **Bot ID:** `{scope_tag}`\n"
@@ -2978,10 +2985,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
     from nexichat.database.users import add_served_user
     from nexichat.database.chats import add_served_chat
 
-    if getattr(msg, "sticker", None) and getattr(msg.sticker, "file_id", None):
-        await save_sticker(msg.sticker.file_id, client=None)
-        counts["stickers"] += 1
-
+    # Skip unverified legacy raw sticker messages to keep 18+/stranger stickers purged
     msg_text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
     if not msg_text:
         return counts
@@ -3010,7 +3014,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
         else:
             await save_chat_reply(w_str, rtype, c_str, client=None, source=src)
 
-    if "#sticker_learned" in text_lower:
+    if "#sticker_learned" in text_lower and "#safe_v2" in text_lower:
         fields = _parse_multiline_fields(msg_text, ["bot id", "mood", "sticker id"])
         fid_m = (fields.get("sticker id") or "").strip("` ")
         mood_m = (fields.get("mood") or "general").strip("` ").lower()
@@ -3018,7 +3022,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
         parsed_bid: Optional[int] = None
         if bid_raw and bid_raw != "main" and bid_raw.lstrip("-").isdigit():
             parsed_bid = int(bid_raw)
-        if fid_m:
+        if fid_m and mood_m != "love":
             await save_sticker(fid_m, client=None, bot_id=parsed_bid, mood=mood_m)
             counts["stickers"] += 1
     elif "#dm_chat" in text_lower:

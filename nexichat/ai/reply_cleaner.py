@@ -10,8 +10,10 @@ from typing import List, Optional, Set, Tuple
 from nexichat.ai.knowledge_bank import GIRL_FALLBACK_REPLIES
 from nexichat.ai.safety_guards import (
     _DOUBLE_GREETING_RE,
+    _MALE_GF_CLAIM_RE,
     _MONEY_SOLICIT_RE,
     _PHONE_LEAK_RE,
+    _ROMANTIC_LOVE_LEAK_RE,
     _STRANGER_PERSONAL_LEAK_RE,
 )
 from nexichat.ai.text_sanitizer import (
@@ -134,6 +136,10 @@ def clean_modern_girl_reply(
         return random.choice(["chhee yaar aisi baatein mat karo", "weird baatein kyu kar rahe ho", "ye sab mat bolo ajeeb lagta hai"])
     if _MONEY_SOLICIT_RE.search(t):
         return None if return_none_on_invalid else "aur sunao aaj din kaisa gaya"
+    if _MALE_GF_CLAIM_RE.search(t):
+        return "main khud ek ladki hu aisi ajeeb baatein mat karo"
+    if (not allow_casual_tum or block_stranger_leaks) and _ROMANTIC_LOVE_LEAK_RE.search(t):
+        return "oye mazak me bhi aisi filmy lines mat bolo || normal dost ki tarah baat karo"
     if block_phone_leaks and _PHONE_LEAK_RE.search(t):
         return random.choice(["main apna phone number ya whatsapp online kisi ko nhi deti samjha karo", "number share nhi karti main telegram pe hi normal baat karo"])
     if block_stranger_leaks and _STRANGER_PERSONAL_LEAK_RE.search(t):
@@ -227,7 +233,7 @@ def clean_modern_girl_reply(
         m_op = _OPENER_STRIP_RE.match(cleaned)
         if m_op and m_op.group(1).lower() in banned_openers and len(m_op.group(2).split()) >= 2:
             cleaned = m_op.group(2).strip()
-    if apply_emoji_moderation and single_line:
+    if apply_emoji_moderation:
         if "||" in cleaned:
             p1, p2 = [p.strip() for p in cleaned.split("||", 1)]
             p1 = EMOJI_PATTERN.sub("", p1).strip() or p1

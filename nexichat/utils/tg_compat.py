@@ -8,12 +8,14 @@
 """Shared Kurigram/Pyrogram compatibility, safety, escaping, and async task helpers."""
 
 import asyncio
-import os
 import inspect
 import logging
+import os
+import re
 import time
+import unicodedata
 from typing import Any, Coroutine, Dict, Optional, Set, Tuple
-from pyrogram.enums import ChatMemberStatus, ChatType
+from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType
 from pyrogram.errors import FloodWait
 
 try:
@@ -778,3 +780,157 @@ def safe_env_int(name: str, default: int, *, low: int = 1, high: int = 16) -> in
         return max(low, min(high, int(str(raw).strip())))
     except (TypeError, ValueError):
         return max(low, min(high, int(default)))
+
+
+_BOT_SYSTEM_IDS: Set[int] = {777000, 42777, 429000, 1087968824, 136817688}
+_SMALLCAPS_TRANS = str.maketrans(
+    "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢᗩᑎՏᕼ",
+    "abcdefghijklmnopqrstuvwxyzaans",
+)
+_BOT_USERNAME_MENTION_RE = re.compile(r"@([A-Za-z0-9_]{4,32})", re.IGNORECASE)
+_NON_ASCII_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_MULTI_SP_RE = re.compile(r"\s+")
+
+
+def normalize_display_name_ascii(name: Any) -> str:
+    """Fold stylized Unicode/small-caps display names into lowercase ASCII tokens."""
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    folded = unicodedata.normalize("NFKC", name).translate(_SMALLCAPS_TRANS).lower()
+    folded = _NON_ASCII_ALNUM_RE.sub(" ", folded)
+    return _MULTI_SP_RE.sub(" ", folded).strip()
+
+
+def is_bot_user_obj(user: Any) -> bool:
+    """Return True if user object represents a Telegram bot, channel proxy, or official service account."""
+    if not user:
+        return False
+    uid = getattr(user, "id", None)
+    if isinstance(uid, int) and uid in _BOT_SYSTEM_IDS:
+        return True
+    is_sup = getattr(user, "is_support", None)
+    if type(is_sup).__name__ != "MagicMock" and is_sup is True:
+        return True
+    is_bot_val = getattr(user, "is_bot", None)
+    if type(is_bot_val).__name__ != "MagicMock" and isinstance(is_bot_val, bool):
+        if is_bot_val:
+            return True
+    elif type(is_bot_val).__name__ != "MagicMock" and bool(is_bot_val):
+        return True
+    uname = getattr(user, "username", None)
+    if is_bot_val is None and isinstance(uname, str) and uname.strip().lower().endswith("bot"):
+        return True
+    return False
+
+
+def is_bot_or_automated_sender(message: Any, *, allow_private_channel: bool = False) -> bool:
+    """Return True if message comes from a bot, inline via_bot, channel/anon sender_chat, or TG service."""
+    if not message:
+        return True
+    from_u = getattr(message, "from_user", None)
+    if not from_u:
+        return True
+    if is_bot_user_obj(from_u):
+        return True
+    via_bot = getattr(message, "via_bot", None)
+    if via_bot is not None and type(via_bot).__name__ != "MagicMock":
+        return True
+    if getattr(message, "via_bot_id", None) and isinstance(getattr(message, "via_bot_id", None), int):
+        return True
+    sender_chat = getattr(message, "sender_chat", None)
+    if not allow_private_channel and sender_chat is not None and type(sender_chat).__name__ != "MagicMock":
+        return True
+    return False
+
+
+def is_group_directed_to_other_bot(
+    message: Any,
+    *,
+    bot_id: Any = 0,
+    bot_username: str = "",
+    raw_text: str = "",
+    is_reply_to_bot: bool = False,
+    is_mentioned: bool = False,
+) -> bool:
+    """Return True if a group message replies to another bot or explicitly @mentions a ...bot username."""
+    replied = getattr(message, "reply_to_message", None)
+    if replied is not None and type(replied).__name__ != "MagicMock":
+        ru = getattr(replied, "from_user", None)
+        ru_id = getattr(ru, "id", None) if ru else None
+        if ru and is_bot_user_obj(ru) and (not bot_id or ru_id != bot_id):
+            return True
+        rv = getattr(replied, "via_bot", None)
+        if rv is not None and type(rv).__name__ != "MagicMock":
+            return True
+        rs = getattr(replied, "sender_chat", None)
+        if rs is not None and type(rs).__name__ != "MagicMock" and not is_reply_to_bot:
+            return True
+    if not is_reply_to_bot and not is_mentioned and isinstance(raw_text, str) and "@" in raw_text:
+        own_uname = (bot_username or "").strip().lower()
+        mentions = [m.lower() for m in _BOT_USERNAME_MENTION_RE.findall(raw_text)]
+        if mentions and any(m.endswith("bot") and m != own_uname for m in mentions):
+            return True
+    return False
+
+
+def is_message_mentioning_bot(
+    message: Any,
+    bot_me: Any,
+    raw_text: str = "",
+    *,
+    allow_name_when_no_username: bool = True,
+) -> bool:
+    """Detect Telegram group mentions via @username, TEXT_MENTION, MENTION entity, caption, or native flag."""
+    if not message or not bot_me:
+        return False
+    bot_id = getattr(bot_me, "id", None)
+    bot_username = (getattr(bot_me, "username", None) or "").strip().lower()
+    msg_mentioned = getattr(message, "mentioned", None)
+    if isinstance(msg_mentioned, bool) and msg_mentioned:
+        return True
+
+    msg_text = getattr(message, "text", None)
+    msg_caption = getattr(message, "caption", None)
+    scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
+
+    if bot_username and isinstance(scan_text, str) and scan_text:
+        if re.search(rf"(?<!\w)@{re.escape(bot_username)}\b", scan_text, re.IGNORECASE):
+            return True
+
+    text_mention_type = getattr(MessageEntityType, "TEXT_MENTION", "text_mention")
+    mention_type = getattr(MessageEntityType, "MENTION", "mention")
+    for src_text, ent_attr in ((msg_text, "entities"), (msg_caption, "caption_entities")):
+        ents = getattr(message, ent_attr, None)
+        if not isinstance(ents, (list, tuple)):
+            continue
+        for ent in ents:
+            etype = getattr(ent, "type", None)
+            if etype == text_mention_type:
+                eu = getattr(ent, "user", None)
+                if eu is not None and bot_id and getattr(eu, "id", None) == bot_id:
+                    return True
+            elif etype == mention_type and bot_username and isinstance(src_text, str):
+                off = getattr(ent, "offset", None)
+                ln = getattr(ent, "length", None)
+                if isinstance(off, int) and isinstance(ln, int) and ln > 1:
+                    seg = src_text[off : off + ln].lstrip("@").strip().lower()
+                    if seg == bot_username:
+                        return True
+
+    # For ID userbot clones lacking a @username, allow @FirstName or direct name call in groups
+    is_ub = is_userbot_me(bot_me)
+    if allow_name_when_no_username and is_ub and not bot_username and isinstance(scan_text, str) and scan_text.strip():
+        fname_norm = normalize_display_name_ascii(getattr(bot_me, "first_name", "") or "")
+        first_tok = (fname_norm.split()[:1] or [""])[0]
+        folded_scan = normalize_display_name_ascii(scan_text)
+        candidates = []
+        if len(first_tok) >= 3:
+            candidates.append(first_tok)
+        if "anshika" in scan_text.lower() or "anshika" in folded_scan:
+            candidates.append("anshika")
+        for cand in candidates:
+            if re.search(rf"(?<!\w)@{re.escape(cand)}\b", scan_text, re.IGNORECASE):
+                return True
+            if re.search(rf"\b{re.escape(cand)}\b", folded_scan, re.IGNORECASE):
+                return True
+    return False

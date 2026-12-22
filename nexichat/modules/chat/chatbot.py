@@ -52,7 +52,10 @@ from nexichat.utils.tg_compat import (
     escape_md,
     get_msg_arg,
     get_msg_text,
+    is_bot_or_automated_sender,
     is_group_chat,
+    is_group_directed_to_other_bot,
+    is_message_mentioning_bot,
     safe_edit_text,
     is_userbot_me,
     safe_get_me,
@@ -616,22 +619,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
     """
     global _message_counts, _blocklist
 
-    if not message.from_user:
-        return
-
-    # 0. Strictly ignore official Telegram service/support accounts (e.g. 777000)
+    is_priv_chat = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
     if (
-        getattr(message.from_user, "id", None) in {777000, 42777, 429000}
+        not getattr(message, "from_user", None)
+        or getattr(message.from_user, "id", None) in {777000, 42777, 429000}
         or getattr(message.from_user, "is_support", False) is True
+        or is_bot_or_automated_sender(message, allow_private_channel=is_priv_chat)
     ):
-        return
-
-    # 1. Strictly ignore any bot messages
-    if getattr(message.from_user, "is_bot", False):
-        return
-
-    # 2. Ignore messages sent via inline bots
-    if getattr(message, "via_bot", None):
         return
 
     # 3. Ignore own messages
@@ -647,24 +641,20 @@ async def auto_chatbot_listener(client: Client, message: Message):
     except Exception:
         pass
 
-    # 5. In groups: if message was a reply to another bot (and not to our bot), do not reply
+    # 5. In groups: if message was a reply to another bot/inline/channel-bot (and not to our bot), do not reply
+    bot_id = getattr(me, "id", 0) or 0
     if is_group_chat(message.chat):
-        if (
-            message.reply_to_message
-            and message.reply_to_message.from_user
-            and getattr(message.reply_to_message.from_user, "is_bot", False)
-            and me
-            and message.reply_to_message.from_user.id != me.id
-        ):
+        if is_group_directed_to_other_bot(message, bot_id=bot_id):
             return
 
     # Ignore animated dice and game triggers so games module processes them
     if getattr(message, "dice", None):
         return
 
-    # Ignore bot commands so commands are handled by their own handlers
+    # Ignore bot commands so commands are handled by their own handlers (preserve '..' ellipsis!)
     raw_text = get_msg_text(message)
-    if raw_text.startswith(("/", "!", ".")) or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
+    is_dot_cmd = raw_text.startswith(".") and len(raw_text) > 1 and raw_text[1].isalpha()
+    if raw_text.startswith(("/", "!")) or is_dot_cmd or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
         return
 
     user_id = message.from_user.id
@@ -729,10 +719,20 @@ async def auto_chatbot_listener(client: Client, message: Message):
     bot_id = getattr(me, "id", 0) or 0
     bot_username = (getattr(me, "username", None) or "").lower()
 
-    is_mentioned = bool(bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw_text, re.IGNORECASE))
+    is_mentioned = is_message_mentioning_bot(message, me, raw_text)
     replied_msg = getattr(message, "reply_to_message", None)
     replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
     is_reply_to_bot = bool(replied_u and bot_id and getattr(replied_u, "id", None) == bot_id)
+
+    if not is_private and is_group_directed_to_other_bot(
+        message,
+        bot_id=bot_id,
+        bot_username=bot_username,
+        raw_text=raw_text,
+        is_reply_to_bot=is_reply_to_bot,
+        is_mentioned=is_mentioned,
+    ):
+        return
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:

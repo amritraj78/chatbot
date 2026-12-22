@@ -43,7 +43,10 @@ from nexichat.utils.tg_compat import (
     escape_md,
     get_msg_arg,
     get_msg_text,
+    is_bot_or_automated_sender,
     is_group_chat,
+    is_group_directed_to_other_bot,
+    is_message_mentioning_bot,
     is_userbot_me,
     safe_edit_text,
     safe_get_me,
@@ -834,23 +837,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
     """Conversational girl listener for cloned bots."""
     global _message_counts, _blocklist
 
-    if not message.from_user:
-        return
-
-    # 0. Strictly ignore official Telegram service/support accounts (e.g. 777000)
+    is_priv_chat = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
     if (
-        getattr(message.from_user, "id", None) in {777000, 42777, 429000}
+        not getattr(message, "from_user", None)
+        or getattr(message.from_user, "id", None) in {777000, 42777, 429000}
         or getattr(message.from_user, "is_support", False) is True
+        or is_bot_or_automated_sender(message, allow_private_channel=is_priv_chat)
     ):
-        return
-
-    # 1. Strictly ignore any bot messages
-    if isinstance(getattr(message.from_user, "is_bot", None), bool) and message.from_user.is_bot:
-        return
-
-    # 2. Ignore messages sent via inline bots
-    via_bot = getattr(message, "via_bot", None)
-    if via_bot is not None and isinstance(getattr(via_bot, "id", None), int):
         return
 
     bot_me = await safe_get_me(client)
@@ -870,14 +863,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
     except Exception:
         pass
 
-    # 5. In groups: if message was a reply to another bot (and not to our bot), do not reply
+    # 5. In groups: if message was a reply to another bot/inline/channel-bot (and not to our bot), do not reply
     if is_group_chat(message.chat):
-        if (
-            message.reply_to_message
-            and message.reply_to_message.from_user
-            and message.reply_to_message.from_user.is_bot
-            and message.reply_to_message.from_user.id != bot_id
-        ):
+        if is_group_directed_to_other_bot(message, bot_id=bot_id):
             return
 
     # Ignore animated dice and game triggers so games module processes them
@@ -885,7 +873,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     raw_text = get_msg_text(message)
-    if raw_text.startswith(("/", "!", ".")) or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
+    is_dot_cmd = raw_text.startswith(".") and len(raw_text) > 1 and raw_text[1].isalpha()
+    if raw_text.startswith(("/", "!")) or is_dot_cmd or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
         return
 
     user_id = message.from_user.id
@@ -951,9 +940,19 @@ async def auto_chatbot_listener(client: Client, message: Message):
         and message.reply_to_message.from_user
         and message.reply_to_message.from_user.id == bot_id
     )
-    is_mentioned = bool(bot_username and (f"@{bot_username}" in raw_text.lower()))
+    is_mentioned = is_message_mentioning_bot(message, bot_me, raw_text)
 
-    # Userbot ID Clones: In groups, ONLY reply when directly replied to or @mentioned!
+    if not is_private and is_group_directed_to_other_bot(
+        message,
+        bot_id=bot_id,
+        bot_username=bot_username,
+        raw_text=raw_text,
+        is_reply_to_bot=is_reply_to_bot,
+        is_mentioned=is_mentioned,
+    ):
+        return
+
+    # Userbot ID Clones: In groups, ONLY reply when directly replied to or tagged/mentioned by a real member!
     if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
         return
 
@@ -1214,7 +1213,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
 async def auto_edited_clone_chatbot_listener(client: Client, message: Message):
     """Update pending clone DM draft when user edits a typo before reply generation starts."""
-    if not message.from_user or getattr(message.from_user, "is_bot", False):
+    if is_bot_or_automated_sender(message, allow_private_channel=(getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE)):
         return
     bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", 0) or 0

@@ -355,19 +355,14 @@ def should_reply_in_group(
 ) -> bool:
     """
     Decide if Anshika should reply to a group message:
-    - If busy talking in a Private DM (Single-Human Focus), NEVER jump into groups.
+    - Direct @mention / TEXT_MENTION / reply-to-Anshika from a real member ALWAYS gets a reply.
+    - If busy talking in a Private DM (Single-Human Focus), pause unsolicited group chatter.
     - If the group is in heated/fight silent shield, stay quiet unless directly @mentioned or replied to.
-    - If DM is idle and message quotes Anshika, @mentions her, or calls her name, reply.
     - Otherwise avoid unsolicited cross-speaker jumping (<45s) and respect per-group 60s cooldown (~18%).
     """
     bscope = bot_id or 0
-    if is_dm_busy(bscope):
-        return False
     if is_group_heated(bscope, chat_id) and not is_reply_to_bot and not is_mentioned:
         return False
-    low = (text or "").strip().lower()
-    name_token = (bot_name or "anshika").strip().lower().split()[0] if (bot_name or "").strip() else "anshika"
-    called_by_name = bool(len(name_token) >= 3 and re.search(rf"\b{re.escape(name_token)}\b", low))
     now = time.monotonic()
     gkey = (bscope, chat_id)
     if is_reply_to_bot or is_mentioned:
@@ -375,6 +370,17 @@ def should_reply_in_group(
         if user_id:
             _last_group_reply_uid[gkey] = (int(user_id), now)
         return True
+    if is_dm_busy(bscope):
+        return False
+    from nexichat.utils.tg_compat import normalize_display_name_ascii
+    low_ascii = normalize_display_name_ascii(text or "")
+    low = (text or "").strip().lower()
+    raw_bot_norm = normalize_display_name_ascii(bot_name or "anshika")
+    name_token = (raw_bot_norm.split()[:1] or ["anshika"])[0]
+    called_by_name = bool(
+        (len(name_token) >= 3 and re.search(rf"\b{re.escape(name_token)}\b", low_ascii))
+        or re.search(r"\banshika\b", low_ascii)
+    )
     if called_by_name:
         name_cd = float(TIMING_CONFIG.get("group_name_cooldown_s", 12.0))
         if (now - _last_group_name_reply_ts.get(gkey, 0.0)) < name_cd:
@@ -1019,11 +1025,17 @@ async def _deliver_mood_sticker(
         primary_pool = list(_bot_stickers_cache.get(scope_bid, []) if scope_bid is not None else _stickers_cache)
         global_pool = list(_stickers_cache or [])
 
-        candidates = [s for s in primary_pool if _sticker_mood_map.get(s) == mood]
+        candidates = [
+            s for s in primary_pool
+            if _sticker_mood_map.get(s) == mood and _sticker_mood_map.get(s) != "love"
+        ]
         if not candidates and scope_bid is not None and global_pool:
-            candidates = [s for s in global_pool if _sticker_mood_map.get(s) == mood]
+            candidates = [
+                s for s in global_pool
+                if _sticker_mood_map.get(s) == mood and _sticker_mood_map.get(s) != "love"
+            ]
         if not candidates and allow_general_fallback:
-            candidates = primary_pool or global_pool
+            candidates = [s for s in (primary_pool or global_pool) if _sticker_mood_map.get(s) != "love"]
         if not candidates:
             return False
 
@@ -2169,6 +2181,8 @@ async def handle_incoming_media_message(
         if not is_private and chat_id is not None and min_gap > 0 and prev_ts > 0 and (time.monotonic() - prev_ts) < min_gap:
             return True
 
+        from config import OWNER_ID
+        from nexichat.ai.safety_guards import is_safe_sticker
         from nexichat.database.chatbot import detect_sticker_mood, get_mood_sticker, save_sticker
         reply_hint = (
             (getattr(getattr(message, "reply_to_message", None), "text", None)
@@ -2176,14 +2190,36 @@ async def handle_incoming_media_message(
              or "").strip()
         )
         stk_emoji = getattr(message.sticker, "emoji", None) or ""
+        stk_set = getattr(message.sticker, "set_name", None) or ""
         stk_mood = detect_sticker_mood(reply_hint or stk_emoji)
-        await save_sticker(message.sticker.file_id, client=log_client, bot_id=db_bot_id, mood=stk_mood)
+        stk_is_safe = is_safe_sticker(
+            message.sticker,
+            emoji=stk_emoji if isinstance(stk_emoji, str) else "",
+            set_name=stk_set if isinstance(stk_set, str) else "",
+            mood=stk_mood,
+            text_hint=reply_hint,
+            require_emoji=True,
+        )
+        # Never auto-save stranger or group stickers (prevents 18+/vulgar sticker poisoning); only owner-curated safe stickers allowed
+        if stk_is_safe and user_id and int(user_id) == int(OWNER_ID):
+            await save_sticker(
+                message.sticker.file_id,
+                client=log_client,
+                bot_id=db_bot_id,
+                mood=stk_mood,
+                emoji=stk_emoji if isinstance(stk_emoji, str) else "",
+                set_name=stk_set if isinstance(stk_set, str) else "",
+            )
         excl_fid = prev_fid or message.sticker.file_id
-        reply_stk = get_mood_sticker(
-            reply_hint or stk_emoji,
-            fallback=message.sticker.file_id,
-            bot_id=db_bot_id,
-            exclude_file_id=excl_fid,
+        reply_stk = (
+            get_mood_sticker(
+                reply_hint or stk_emoji,
+                fallback=None,
+                bot_id=db_bot_id,
+                exclude_file_id=excl_fid,
+            )
+            if stk_is_safe
+            else None
         )
         if not is_private and prev_fid and reply_stk == prev_fid:
             reply_stk = None
@@ -2206,6 +2242,9 @@ async def handle_incoming_media_message(
             except Exception:
                 pass
             bc_id = get_business_connection_id(message)
+            if not stk_is_safe:
+                await send_natural_chat_reply(client, message, "chhee aise ajeeb gande stickers mat bhejo", skip_read_wait=True)
+                return
             if reply_stk:
                 await safe_send_chat_action(
                     client,
@@ -2219,18 +2258,7 @@ async def handle_incoming_media_message(
                     if chat_id is not None:
                         _last_sent_sticker_by_chat[ckey] = (reply_stk, time.monotonic())
                     return
-                if not bc_id:
-                    try:
-                        if is_private:
-                            await message.copy(chat_id)
-                        else:
-                            await message.copy(chat_id, reply_to_message_id=message.id)
-                        if chat_id is not None:
-                            _last_sent_sticker_by_chat[ckey] = (message.sticker.file_id, time.monotonic())
-                        return
-                    except Exception:
-                        pass
-            await send_natural_chat_reply(client, message, "hehe cute sticker hai ye", skip_read_wait=True)
+            await send_natural_chat_reply(client, message, "haha acha sticker hai", skip_read_wait=True)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
         return True

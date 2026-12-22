@@ -75,6 +75,25 @@ _DOUBLE_GREETING_RE = re.compile(
     r"^\s*(?:hi+|hey+|hello+|hlo+|namaste|kya\s+chal\s+raha|kya\s+haal|aur\s+batao|kaise\s+ho|kaun\s+ho)\b",
     re.IGNORECASE,
 )
+_MALE_GF_CLAIM_RE = re.compile(
+    r"\b(?:mere\s+pa+s+|mer[ie]\s+koi|i\s+don'?t\s+have\s+(?:a|any)|i\s+have\s+no)\s+(?:koi\s+)?(?:girlfriend|gf)\b|\bmeri\s+(?:gf|girlfriend)\s+(?:nhi|nahi)\b",
+    re.IGNORECASE,
+)
+_ROMANTIC_LOVE_LEAK_RE = re.compile(
+    r"\b(?:i\s+love\s+(?:you|u)|love\s+(?:you|u)\s+(?:too|2|so\s+much)|i\s*l\s*y\s*t(?:oo)?|pyaa?r\s+karti\s+h[ou]+n?|gf\s+ban\s+jaungi)\b",
+    re.IGNORECASE,
+)
+_BOY_ACCUSATION_RE = re.compile(
+    r"\b(?:tu\s+(?:ek\s+)?l[ae]?dka+\s+h|l[ae]?dka+\s+ha+i?\s+(?:kya|naa?|tu+|baa)|(?:boy|guy|male)\s+(?:ho|hai)\s+(?:kya|naa?)|ladka\s+ban\s+ke|fake\s+ladki)\b",
+    re.IGNORECASE,
+)
+_UNSAFE_STICKER_EMOJI_RE = re.compile(r"(?:💋|😘|🔞|🍆|🍑|💦|👄|👅|👙|🥵|🤤|🖕|💑|💏|🫦|❤️‍🔥|💕|💞|💓|💗|💘|💝|👩‍❤️‍💋‍👨|👨‍❤️‍💋‍👨|👩‍❤️‍💋‍👩)")
+_UNSAFE_STICKER_TEXT_RE = re.compile(
+    r"(?:18\s*(?:\+|plus)|(?:^|[^a-z0-9])(?:18|nsfw|adult|porn|xxx|sex|sexy|nude|nudes|boob|boobs|tits|"
+    r"ass|dick|lund|lun|chut|gaand|gand|randi|bsdk|gaali|gali|kiss|kissing|chumma|"
+    r"lip|horny|erotic|hentai|ecchi|romance|romantic|couple|meme18|bakchod|flirt)(?=$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
 _STRANGER_FRIEND_ASK_RE = re.compile(
     r"\b(?:dost\s+ban(?:o|ogi|egi|ge|jao)|friend\s+ban(?:o|ogi|egi|ge|jao)|become\s+my\s+friend|be\s+my\s+friend|mere\s+dost\s+ban|mera\s+dost\s+ban)\b",
     re.IGNORECASE,
@@ -191,6 +210,39 @@ def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
     if kind == "voice":
         return random.choice(["abhi voice note nhi bhej sakti ghar pe sab baithe hain || yakeen nhi toh jabardasti nhi hai", "bol toh rahi hu abhi audio nhi bhejungi text pe hi baat karni ho toh karo"])
     return random.choice(["kisi ko prove karne ka theka nhi le rakha maine || vishwas karna ho toh karo warna koi baat nhi", "arey ajeeb ho yaar har kisi ko kya proof deti firu text pe hi normal baat karo"])
+
+
+def is_safe_sticker(
+    sticker_obj: object = None,
+    *,
+    emoji: str = "",
+    set_name: str = "",
+    mood: str = "",
+    text_hint: str = "",
+    require_emoji: bool = False,
+) -> bool:
+    """Reject 18+, kissing, romantic-couple, empty-emoji meme, or vulgar stickers."""
+    em = emoji or (getattr(sticker_obj, "emoji", None) if sticker_obj is not None else "")
+    em_s = em if isinstance(em, str) else ""
+    sn = set_name or (getattr(sticker_obj, "set_name", None) if sticker_obj is not None else "")
+    sn_s = sn if isinstance(sn, str) else ""
+    h_s = text_hint if isinstance(text_hint, str) else ""
+    if (mood or "").strip().lower() == "love" and (not em_s or _UNSAFE_STICKER_EMOJI_RE.search(em_s)):
+        return False
+    if (em_s and _UNSAFE_STICKER_EMOJI_RE.search(em_s)) or (sn_s and _UNSAFE_STICKER_TEXT_RE.search(sn_s)) or (h_s and _UNSAFE_STICKER_TEXT_RE.search(h_s)):
+        return False
+    return not (require_emoji and not em_s.strip())
+
+
+def detect_boy_accusation_reply(text: str) -> Optional[str]:
+    """Handle 'tu ladka hai na' accusations calmly instead of awkward nonsense."""
+    if not text or not _BOY_ACCUSATION_RE.search(text):
+        return None
+    return random.choice([
+        "kuch bhi bolte ho yaar ladki hi hu main || yakeen nhi toh rehne do",
+        "paagal ho kya kuch bhi guess kar rahe ho normal baat karni hai toh karo",
+        "har kisi ko prove karne thodi baithi hu ladki hu yaar",
+    ])
 
 
 def detect_disinterest_or_signoff(text: str) -> Optional[str]:

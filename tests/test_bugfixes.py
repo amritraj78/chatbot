@@ -1734,13 +1734,18 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertGreaterEqual(cf.TIMING_CONFIG["dm_focus_window_s"], 70.0)
                     self.assertGreaterEqual(cf.TIMING_CONFIG["global_cross_chat_gap_s"], 4.0)
 
-                    # 2. Single-Human Focus Mode: active DM blocks Group replies even when @mentioned
+                    # 2. Single-Human Focus Mode: active DM pauses unsolicited group chatter, while direct @tags still get replied
                     self.assertTrue(
                         cf.should_reply_in_group(bot_id, grp_id, "anshika kahan ho", bot_name="Anshika")
                     )
                     cf.mark_dm_active(bot_id, window_s=75.0)
                     self.assertTrue(cf.is_dm_busy(bot_id))
                     self.assertFalse(
+                        cf.should_reply_in_group(
+                            bot_id, grp_id, "guys kya haal hai sabke", bot_name="Anshika"
+                        )
+                    )
+                    self.assertTrue(
                         cf.should_reply_in_group(
                             bot_id, grp_id, "@anshika_bot hello", is_reply_to_bot=True, is_mentioned=True, bot_name="Anshika"
                         )
@@ -4879,10 +4884,11 @@ class TestBugfixRegressions(unittest.TestCase):
                      patch.object(cb, "save_sticker", wraps=cb.save_sticker) as spy_stk, \
                      patch.object(cb.stickers_db, "find_one", AsyncMock(return_value=None)), \
                      patch.object(cb.stickers_db, "insert_one", AsyncMock()):
+                    from config import OWNER_ID as _TEST_OWNER_ID
                     handled = await chat_flow.handle_incoming_media_message(
                         fake_stk_cli,
                         fake_stk_msg,
-                        user_id=9091005,
+                        user_id=int(_TEST_OWNER_ID),
                         user_name="StkTester",
                         bot_id=999999,
                         is_private=True,
@@ -6357,6 +6363,239 @@ class TestBugfixRegressions(unittest.TestCase):
             cb._daily_api_usage.update(orig_usage)
             cb._cf_live_health_cache.clear()
             cb._cf_live_health_cache.update(orig_cf_cache)
+
+
+    def test_tier31_unsafe_sticker_guard_group_mentions_bot_filter_and_chat_fixes(self):
+        """Verify 18+ sticker blocking/purging, userbot group member tag detection, anti-bot filter, and chat persona fixes."""
+        from types import SimpleNamespace
+        import nexichat.ai.chat_flow as cf
+        import nexichat.ai.engine as ai_mod
+        import nexichat.database.chatbot as cb
+        import nexichat.database.telegram_db as tg_db
+        import nexichat.modules.chat.chatbot as mod_cb
+        import nexichat.mplugin.chat.chatbot as mplug_cb
+        from pyrogram.enums import ChatType, MessageEntityType
+        from nexichat.ai.safety_guards import detect_boy_accusation_reply, is_safe_sticker
+        from nexichat.utils.tg_compat import (
+            is_bot_or_automated_sender,
+            is_group_directed_to_other_bot,
+            is_message_mentioning_bot,
+        )
+
+        # 1. Sticker Safety Filter: reject 18+/NSFW/kiss/empty-emoji stickers, allow wholesome ones
+        self.assertFalse(is_safe_sticker(emoji="💋", set_name="cute_pack"))
+        self.assertFalse(is_safe_sticker(emoji="😘", set_name="couple_romance"))
+        self.assertFalse(is_safe_sticker(emoji="🔞", set_name="pack"))
+        self.assertFalse(is_safe_sticker(emoji="😂", set_name="Lun_Lelo_18plus"))
+        self.assertFalse(is_safe_sticker(emoji="", set_name="normal_pack", require_emoji=True))
+        self.assertFalse(is_safe_sticker(emoji="😊", text_hint="18+ adult meme"))
+        self.assertTrue(is_safe_sticker(emoji="😂", set_name="FunnyIndianMemes", require_emoji=True))
+
+        # 2. Stranger/Group stickers NEVER auto-save & NEVER echo via message.copy()
+        prev_stk = list(cb._stickers_cache)
+        prev_mood = dict(cb._sticker_mood_map)
+        try:
+            cb._stickers_cache.clear()
+            cb._sticker_mood_map.clear()
+
+            async def _run_sticker_and_group_checks():
+                bad_stk_msg = MagicMock()
+                bad_stk_msg.id = 9101
+                bad_stk_msg.chat = MagicMock(id=-1009911, type=ChatType.SUPERGROUP, title="Grp")
+                bad_stk_msg.from_user = SimpleNamespace(id=7771234, first_name="Stranger", is_bot=False)
+                bad_stk_msg.sticker = SimpleNamespace(file_id="BAD_NSFW_18_STK", emoji="😘", set_name="KissCouple18")
+                bad_stk_msg.reply_to_message = None
+                bad_stk_msg.copy = AsyncMock()
+
+                with patch.object(cf, "run_media_cadence", AsyncMock()), \
+                     patch.object(cb, "save_sticker", wraps=cb.save_sticker) as spy_save, \
+                     patch.object(cf, "send_natural_chat_reply", AsyncMock()) as mock_txt_reply:
+                    orig_min = cf.TIMING_CONFIG["typing_min"]
+                    cf.TIMING_CONFIG["typing_min"] = 0.01
+                    try:
+                        await cf.handle_incoming_media_message(
+                            MagicMock(send_chat_action=AsyncMock()),
+                            bad_stk_msg,
+                            user_id=7771234,
+                            user_name="Stranger",
+                            bot_id=888001,
+                            is_private=False,
+                            db_bot_id=888001,
+                        )
+                    finally:
+                        cf.TIMING_CONFIG["typing_min"] = orig_min
+
+                spy_save.assert_not_awaited()
+                bad_stk_msg.copy.assert_not_awaited()
+                self.assertNotIn("BAD_NSFW_18_STK", cb._stickers_cache)
+                self.assertIn("gande stickers", mock_txt_reply.call_args[0][2].lower())
+
+                # Even benign emoji stranger sticker must NOT be scraped/copied into bot cache
+                benign_stranger = MagicMock()
+                benign_stranger.id = 9102
+                benign_stranger.chat = MagicMock(id=7771235, type=ChatType.PRIVATE, title="")
+                benign_stranger.from_user = SimpleNamespace(id=7771235, first_name="Stranger2", is_bot=False)
+                benign_stranger.sticker = SimpleNamespace(file_id="STRANGER_MEME_NO_SAVE", emoji="😂", set_name="RandomPack")
+                benign_stranger.reply_to_message = None
+                benign_stranger.copy = AsyncMock()
+                with patch.object(cf, "run_media_cadence", AsyncMock()), \
+                     patch.object(cb, "save_sticker", wraps=cb.save_sticker) as spy_save2, \
+                     patch.object(cf, "send_natural_chat_reply", AsyncMock()):
+                    orig_min = cf.TIMING_CONFIG["typing_min"]
+                    cf.TIMING_CONFIG["typing_min"] = 0.01
+                    try:
+                        await cf.handle_incoming_media_message(
+                            MagicMock(send_chat_action=AsyncMock()),
+                            benign_stranger,
+                            user_id=7771235,
+                            user_name="Stranger2",
+                            bot_id=888001,
+                            is_private=True,
+                            db_bot_id=888001,
+                        )
+                    finally:
+                        cf.TIMING_CONFIG["typing_min"] = orig_min
+                spy_save2.assert_not_awaited()
+                benign_stranger.copy.assert_not_awaited()
+
+                # Legacy unverified Mongo stickers are ignored on load and purged by purge_low_quality_db_entries
+                cb._stickers_cache.clear()
+                cb._sticker_mood_map["OLD_LOVE_STK"] = "love"
+                cb._stickers_cache.append("OLD_LOVE_STK")
+                with patch.object(cb.stickers_db, "delete_many", AsyncMock(return_value=SimpleNamespace(deleted_count=3))) as mock_del_stk:
+                    p_res = await cb.purge_low_quality_db_entries()
+                mock_del_stk.assert_awaited_once()
+                self.assertGreaterEqual(p_res["stickers_removed"], 3)
+                self.assertNotIn("OLD_LOVE_STK", cb._stickers_cache)
+
+                # Legacy v1 Telegram #STICKER_VAULT (without _v: 2) is skipped on restore
+                with patch.object(tg_db, "load_master_index_from_telegram", AsyncMock(return_value={"stk": {"peer": "-1001", "msg_id": 55}})), \
+                     patch.object(tg_db, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[SimpleNamespace(text='{"love":["OLD_18_STK"]}', caption="")])):
+                    restored_v1 = await tg_db.restore_sticker_vault_from_telegram(MagicMock())
+                self.assertEqual(restored_v1, 0)
+
+                # 3. Userbot Group Tag Detection: TEXT_MENTION, stylized Unicode name, no @username, dm_busy bypass
+                ub_me_no_uname = SimpleNamespace(id=665544, username=None, first_name="ᗩᑎՏᕼIKA 🌷", is_bot=False)
+                ent_tm = SimpleNamespace(type=MessageEntityType.TEXT_MENTION, offset=0, length=7, user=SimpleNamespace(id=665544))
+                tm_msg = SimpleNamespace(
+                    text="Anshika suno kaise ho",
+                    caption=None,
+                    mentioned=False,
+                    entities=[ent_tm],
+                    caption_entities=None,
+                )
+                self.assertTrue(is_message_mentioning_bot(tm_msg, ub_me_no_uname, tm_msg.text))
+
+                styled_msg = SimpleNamespace(text="anshika kahan ho", caption=None, mentioned=False, entities=None, caption_entities=None)
+                self.assertTrue(is_message_mentioning_bot(styled_msg, ub_me_no_uname, styled_msg.text))
+
+                # 4. Strict Anti-Bot Filter on Groups (bots, via_bot, channel/anon bots, @other_bot mentions)
+                bot_msg = SimpleNamespace(
+                    from_user=SimpleNamespace(id=123456, is_bot=True, username="RoseBot"),
+                    via_bot=None,
+                    sender_chat=None,
+                    chat=SimpleNamespace(id=-10055, type=ChatType.SUPERGROUP),
+                )
+                self.assertTrue(is_bot_or_automated_sender(bot_msg))
+
+                anon_msg = SimpleNamespace(
+                    from_user=SimpleNamespace(id=1087968824, is_bot=False, username="GroupAnonymousBot"),
+                    via_bot=None,
+                    sender_chat=SimpleNamespace(id=-10055),
+                    chat=SimpleNamespace(id=-10055, type=ChatType.SUPERGROUP),
+                )
+                self.assertTrue(is_bot_or_automated_sender(anon_msg))
+
+                other_bot_cmd_msg = SimpleNamespace(reply_to_message=None)
+                self.assertTrue(
+                    is_group_directed_to_other_bot(
+                        other_bot_cmd_msg,
+                        bot_id=665544,
+                        bot_username="anshika_bot",
+                        raw_text="hi @MissRose_bot rules bhejo",
+                        is_reply_to_bot=False,
+                        is_mentioned=False,
+                    )
+                )
+
+                # Live group listener integration: bot message skipped; real user TEXT_MENTION triggers userbot reply even when DM busy
+                grp_chat = SimpleNamespace(id=-1008899, type=ChatType.SUPERGROUP, title="FriendsGrp")
+                in_bot_msg = MagicMock(
+                    id=10,
+                    chat=grp_chat,
+                    from_user=SimpleNamespace(id=5550001, is_bot=True, username="SomeBot", first_name="Bot"),
+                    via_bot=None,
+                    sender_chat=None,
+                    dice=None,
+                    reply_to_message=None,
+                    text="hello humans",
+                )
+                with patch.object(mplug_cb, "safe_get_me", AsyncMock(return_value=ub_me_no_uname)), \
+                     patch.object(mplug_cb.chat_turn_coordinator, "process_text_turn", AsyncMock()) as m_turn, \
+                     patch.object(mod_cb, "safe_get_me", AsyncMock(return_value=SimpleNamespace(id=9988, is_bot=True, username="anshika_bot"))), \
+                     patch.object(mod_cb.chat_turn_coordinator, "process_text_turn", AsyncMock()) as mod_turn:
+                    await mplug_cb.auto_chatbot_listener(MagicMock(), in_bot_msg)
+                    await mod_cb.auto_chatbot_listener(MagicMock(), in_bot_msg)
+                m_turn.assert_not_awaited()
+                mod_turn.assert_not_awaited()
+
+                cf.mark_dm_active(ub_me_no_uname.id, window_s=75.0)
+                in_member_tag = MagicMock(
+                    id=11,
+                    chat=grp_chat,
+                    from_user=SimpleNamespace(id=44332211, is_bot=False, username="rohit", first_name="Rohit", mention="@rohit"),
+                    via_bot=None,
+                    via_bot_id=None,
+                    sender_chat=None,
+                    dice=None,
+                    mentioned=False,
+                    entities=[ent_tm],
+                    caption=None,
+                    caption_entities=None,
+                    reply_to_message=None,
+                    text="Anshika kaise ho",
+                )
+                with patch.object(mplug_cb, "safe_get_me", AsyncMock(return_value=ub_me_no_uname)), \
+                     patch.object(mplug_cb, "add_served_cchat", AsyncMock()), \
+                     patch.object(mplug_cb, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                     patch.object(mplug_cb, "get_user_nickname", AsyncMock(return_value=None)), \
+                     patch.object(mplug_cb, "record_group_observation", AsyncMock()), \
+                     patch.object(mplug_cb, "should_skip_duplicate_album", return_value=False), \
+                     patch.object(mplug_cb, "handle_incoming_media_message", AsyncMock(return_value=False)), \
+                     patch.object(mplug_cb.chat_turn_coordinator, "process_text_turn", AsyncMock()) as m_turn2:
+                    await mplug_cb.auto_chatbot_listener(MagicMock(), in_member_tag)
+                m_turn2.assert_awaited_once()
+                cf._active_dm_until.clear()
+
+            asyncio.run(_run_sticker_and_group_checks())
+        finally:
+            cb._stickers_cache[:] = prev_stk
+            cb._sticker_mood_map.clear()
+            cb._sticker_mood_map.update(prev_mood)
+
+        # 5. Chat Screenshot Persona & Sanitizer Fixes
+        fixed_busy = ai_mod.clean_modern_girl_reply("Haaan, thoda busy tha abhi dekha", max_words=25)
+        self.assertIn("busy thi", fixed_busy.lower())
+        self.assertNotIn("busy tha", fixed_busy.lower())
+        self.assertIn("silent tha", ai_mod.clean_modern_girl_reply("phone silent tha abhi dekha", max_words=25).lower())
+
+        fixed_gf = ai_mod.clean_modern_girl_reply("Arey yaar, koi baat nhi mere pass koi gf nhi hai abhi", max_words=25)
+        self.assertNotIn("koi gf", fixed_gf.lower())
+
+        blocked_love = ai_mod.clean_modern_girl_reply("i love you too :)", max_words=25, allow_casual_tum=False, block_stranger_leaks=True)
+        self.assertNotIn("i love you", blocked_love.lower())
+
+        self.assertIsNotNone(detect_boy_accusation_reply("Tu ldka ha naa..."))
+
+        mod_emojis = ai_mod.clean_modern_girl_reply(
+            "tameez se baat karo, itna over-flattery aur maska mat lagao 💁‍♀️✨🙈😂 ab chup chap normal baat karo yaar sun lo baat meri abhi",
+            max_words=35,
+            single_line=False,
+            apply_emoji_moderation=True,
+        )
+        from nexichat.ai.text_sanitizer import EMOJI_PATTERN
+        self.assertLessEqual(len(EMOJI_PATTERN.findall(mod_emojis)), 1)
+        self.assertNotIn("over-flattery", mod_emojis.lower())
 
 
 if __name__ == "__main__":
