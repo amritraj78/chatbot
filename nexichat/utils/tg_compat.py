@@ -428,6 +428,26 @@ def _is_non_retryable_telegram_send_error(ex: Exception) -> bool:
     return any(tok in err_txt for tok in _NON_RETRYABLE_TG_SEND_ERRORS)
 
 
+def _mark_userbot_outgoing(client_or_msg: Any, chat_id: Any, text: str, sent_msg: Any = None) -> None:
+    """Fast no-API fingerprint registration so outgoing automation never triggers fake Owner takeover."""
+    if not isinstance(chat_id, int) or chat_id <= 0 or not text:
+        return
+    try:
+        cli = getattr(client_or_msg, "_client", None) or client_or_msg
+        me = getattr(cli, "me", None)
+        me_id = getattr(me, "id", None)
+        if not me_id or getattr(me, "is_bot", None) is True:
+            return
+        from nexichat.healing.userbot_shield import userbot_shield
+        from nexichat.ai.human_realism import mark_bot_sent_dm
+        userbot_shield.mark_bot_sent(me_id, chat_id, text)
+        mark_bot_sent_dm(me_id, chat_id, text)
+        if sent_msg is not None:
+            userbot_shield.mark_bot_sent_msg_id(me_id, chat_id, getattr(sent_msg, "id", None))
+    except Exception:
+        pass
+
+
 async def safe_reply_text(
     message: Any,
     text: str,
@@ -450,8 +470,12 @@ async def safe_reply_text(
     if quote is not None and _supports_param(fn, "quote"):
         kwargs["quote"] = quote
 
+    chat_id_hint = getattr(getattr(message, "chat", None), "id", None)
+    _mark_userbot_outgoing(message, chat_id_hint, text)
     try:
-        return await fn(text, **kwargs)
+        sent_r = await fn(text, **kwargs)
+        _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
+        return sent_r
     except TypeError:
         kwargs.pop("quote", None)
         kwargs.pop("link_preview_options", None)
@@ -598,8 +622,11 @@ async def safe_send_message(
     if isinstance(business_connection_id, str) and business_connection_id.strip():
         if _supports_param(fn, "business_connection_id"):
             kwargs["business_connection_id"] = business_connection_id.strip()
+    _mark_userbot_outgoing(client, chat_id, text)
     try:
-        return await fn(chat_id, text, **kwargs)
+        sent_m = await fn(chat_id, text, **kwargs)
+        _mark_userbot_outgoing(client, chat_id, text, sent_m)
+        return sent_m
     except TypeError:
         kwargs.pop("link_preview_options", None)
         kwargs.pop("disable_web_page_preview", None)

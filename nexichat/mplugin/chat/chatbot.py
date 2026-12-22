@@ -23,6 +23,7 @@ import os
 import re
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any, Dict
 from datetime import datetime, timedelta, timezone
 _IST_CB_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -739,9 +740,9 @@ async def userbot_auto_evolution_command(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.command(["ignore", "unignore", "ignorelist", "vip", "unvip", "viplist", "resume"]))
+@Client.on_message(filters.command(["ignore", "unignore", "ignorelist", "vip", "unvip", "viplist", "resume", "pending", "catchup"]))
 async def userbot_acl_commands(client: Client, message: Message):
-    """Owner/Self persistent Ignore & VIP contact controls for Telegram Userbots & Clones."""
+    """Owner/Self persistent Ignore, VIP, Resume, Pending & Unread Catchup controls for Userbots & Clones."""
     bot_me = await safe_get_me(client)
     if not bot_me or not message.from_user:
         return
@@ -752,6 +753,36 @@ async def userbot_acl_commands(client: Client, message: Message):
     from nexichat.database.cold_store import list_userbot_acl, remove_userbot_acl, set_userbot_acl
 
     cmd = (message.command[0] if getattr(message, "command", None) else "").lower()
+    if cmd in ("pending", "catchup"):
+        summary = await scan_userbot_pending_summary(client)
+        sk = summary.get("skipped") or {}
+        if cmd == "catchup" and is_userbot_me(bot_me):
+            track_task(
+                catchup_userbot_unread_dms(client, max_chats=40, delay_between_chats_s=2.5, initial_delay_s=0.0),
+                name=f"manual_catchup_{bot_me.id}",
+            )
+            await safe_reply_text(
+                message,
+                f"🚀 **Userbot Unread Catch-Up Started!**\n\n"
+                f"• **Pending Unread DMs:** `{summary.get('eligible_unread', 0)}`\n"
+                f"• **Owner Takeover Active:** `{summary.get('owner_takeover_active', 0)}`\n"
+                f"• **Owner Resumes Queued:** `{summary.get('owner_resumes_queued', 0)}`\n"
+                f"• **Ignored/Bot/Old Skipped:** `{sk.get('ignored', 0) + sk.get('bot', 0) + sk.get('old', 0)}`",
+            )
+            return
+        await safe_reply_text(
+            message,
+            f"📊 **Userbot DM Pending Report (`{bot_me.id}`)**\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• **Eligible Unread DMs Pending:** `{summary.get('eligible_unread', 0)}`\n"
+            f"• **Total Unread Private Dialogs:** `{summary.get('unread_private_total', 0)}`\n"
+            f"• **Owner Takeover Active (Paused):** `{summary.get('owner_takeover_active', 0)}`\n"
+            f"• **Owner Auto-Resumes Queued:** `{summary.get('owner_resumes_queued', 0)}`\n"
+            f"• **Total Caught Up This Session:** `{summary.get('total_replied', 0)}`\n"
+            f"• **Skipped (Ign/Bot/Old/>7d/Out):** `{sk.get('ignored', 0)}/{sk.get('bot', 0)}/{sk.get('old', 0)}/{sk.get('outgoing', 0)}`\n\n"
+            f"💡 Use `/catchup` to sweep the next batch immediately.",
+        )
+        return
     if cmd in ("ignorelist", "viplist"):
         role = "ignore" if cmd == "ignorelist" else "vip"
         ids = list_userbot_acl(bot_me.id, role)
@@ -809,9 +840,15 @@ async def capture_owner_manual_dm_context(client: Client, message: Message):
         if not text or text.startswith(("/", "!", ".")):
             return
         from nexichat.healing.userbot_shield import userbot_shield
-        if userbot_shield.was_bot_sent(bot_me.id, message.chat.id, text):
+        from nexichat.ai.human_realism import is_bot_sent_dm
+        if (
+            userbot_shield.was_bot_sent_msg_id(bot_me.id, message.chat.id, getattr(message, "id", None))
+            or userbot_shield.was_bot_sent(bot_me.id, message.chat.id, text)
+            or is_bot_sent_dm(bot_me.id, message.chat.id, text)
+        ):
             return
-        # Owner Reply Priority: temporarily pause bot auto-reply for this DM & cancel any queued burst
+        # Genuine Owner manual reply: temporarily pause auto-reply in THIS DM & refresh history cache
+        _TG_HISTORY_SYNC_TS.pop((bot_me.id, message.chat.id), None)
         try:
             from nexichat.ai.human_realism import record_owner_manual_takeover
             record_owner_manual_takeover(bot_me.id, message.chat.id, owner_text=text)
@@ -930,9 +967,11 @@ async def auto_chatbot_listener(client: Client, message: Message):
             if not _allowed:
                 return
             if message.chat.type == ChatType.PRIVATE:
-                from nexichat.ai.human_realism import is_owner_takeover_active
+                from nexichat.ai.human_realism import is_owner_takeover_active, note_user_dm_during_owner_takeover
                 if is_owner_takeover_active(bot_id, user_id):
-                    # Owner is actively chatting: record user's message into context without interrupting!
+                    # Owner is actively chatting: record user's message & queue auto-resume check when Owner pauses out!
+                    note_user_dm_during_owner_takeover(bot_id, user_id)
+                    _TG_HISTORY_SYNC_TS.pop((bot_id, user_id), None)
                     if raw_text.strip():
                         try:
                             from nexichat.database.chatbot import append_user_context, record_timeline_event, save_dm_message
@@ -956,6 +995,13 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 )
                 clear_userbot_peer_quarantine(bot_id, user_id)
                 auto_evolve_userbot_contact_tier(bot_id, user_id, owner_replied=False)
+                await sync_telegram_private_dm_history(
+                    client,
+                    user_id,
+                    bot_id,
+                    user_name=getattr(message.from_user, "first_name", None) or "Friend",
+                    limit=40,
+                )
     except Exception:
         pass
 
@@ -1347,17 +1393,228 @@ async def checkin_pref_command(client: Client, message: Message):
 
 _CATCHUP_IN_PROGRESS: set[int] = set()
 _CATCHUP_DONE_CHATS = BoundedDict(max_size=2000)
+_TG_HISTORY_SYNC_TS = BoundedDict(max_size=2000)
+_CATCHUP_STATS: Dict[int, Dict[str, Any]] = {}
+
+
+def get_userbot_catchup_snapshot() -> Dict[str, Any]:
+    """Return aggregated live unread catchup & owner-resume metrics across active userbots."""
+    accounts = len(_CATCHUP_STATS)
+    pending = sum(int(v.get("pending_remaining") or 0) for v in _CATCHUP_STATS.values())
+    replied = sum(int(v.get("total_replied") or 0) for v in _CATCHUP_STATS.values())
+    resumed = sum(int(v.get("owner_resumed_total") or 0) for v in _CATCHUP_STATS.values())
+    return {
+        "accounts": accounts,
+        "pending_remaining": pending,
+        "total_replied": replied,
+        "owner_resumed_total": resumed,
+        "per_account": {str(k): dict(v) for k, v in _CATCHUP_STATS.items()},
+    }
+
+
+def _extract_catchup_turn_text(hm: Any, *, allow_media_tag: bool = True) -> str:
+    """Extract clean text/caption or safe non-NSFW media cue from a historical DM message."""
+    if not hm or getattr(hm, "dice", None):
+        return ""
+    if getattr(hm, "sticker", None):
+        # Never store sticker file IDs or echo explicit stickers; use harmless emoji cue if safe
+        em = str(getattr(hm.sticker, "emoji", "") or "").strip()
+        if allow_media_tag and em and em not in ("🍆", "🍑", "💦", "🔞"):
+            return em
+        return ""
+    txt = (get_msg_text(hm) or "").strip()
+    if txt:
+        return txt
+    if not allow_media_tag:
+        return ""
+    if getattr(hm, "voice", None):
+        return "User sent a voice note"
+    if getattr(hm, "photo", None):
+        return "[User sent a photo]"
+    if getattr(hm, "video", None) or getattr(hm, "video_note", None):
+        return "[User sent a video]"
+    return ""
+
+
+async def sync_telegram_private_dm_history(
+    client: Any,
+    chat_id: int,
+    bot_id: Any,
+    *,
+    user_name: str = "Friend",
+    limit: int = 40,
+    force: bool = False,
+) -> int:
+    """
+    Sync up to `limit` real Telegram private DM turns (User + Owner/Bot) into local/MongoDB
+    history cache BEFORE generating a reply so Anshika analyzes the full conversation accurately.
+    """
+    if not client or not hasattr(client, "get_chat_history") or not chat_id:
+        return 0
+    skey = (bot_id, int(chat_id))
+    now_t = time.time()
+    last_sync = _TG_HISTORY_SYNC_TS.get(skey)
+    if not force and last_sync and (now_t - float(last_sync)) < 300.0:
+        return 0
+    try:
+        from nexichat.database.chatbot import hydrate_telegram_dm_turns
+
+        raw_msgs = []
+        src = client.get_chat_history(chat_id, limit=limit)
+        if asyncio.iscoroutine(src):
+            src = await src
+        if hasattr(src, "__aiter__"):
+            async for hm in src:
+                raw_msgs.append(hm)
+        elif src:
+            raw_msgs = list(src)
+        if not raw_msgs:
+            _TG_HISTORY_SYNC_TS[skey] = now_t
+            return 0
+
+        # Ensure chronological order (oldest first)
+        if len(raw_msgs) >= 2:
+            f_id = getattr(raw_msgs[0], "id", 0) or 0
+            l_id = getattr(raw_msgs[-1], "id", 0) or 0
+            if isinstance(f_id, int) and isinstance(l_id, int) and f_id > l_id:
+                raw_msgs = list(reversed(raw_msgs))
+
+        turns = []
+        for hm in raw_msgs:
+            if getattr(hm, "service", None):
+                continue
+            htxt = _extract_catchup_turn_text(hm, allow_media_tag=False)
+            if not htxt or htxt.startswith("/"):
+                continue
+            raw_dt = getattr(hm, "date", None)
+            if isinstance(raw_dt, (int, float)):
+                ts_val = float(raw_dt)
+            elif isinstance(raw_dt, datetime):
+                dt_u = raw_dt.astimezone(timezone.utc) if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+                ts_val = dt_u.timestamp()
+            else:
+                ts_val = now_t
+            role = "anshika" if getattr(hm, "outgoing", False) else "user"
+            turns.append({"role": role, "text": htxt, "time": ts_val})
+
+        added = await hydrate_telegram_dm_turns(chat_id, bot_id, turns, user_name=user_name)
+        _TG_HISTORY_SYNC_TS[skey] = time.time()
+        return added
+    except Exception as ex:
+        logger.debug(f"Telegram history sync notice for {chat_id}: {ex}")
+        return 0
+
+
+async def _collect_dialogs_safe(client: Any, limit: int = 250) -> list:
+    if not client or not hasattr(client, "get_dialogs"):
+        return []
+    dlg_src = client.get_dialogs(limit=limit)
+    if asyncio.iscoroutine(dlg_src):
+        dlg_src = await dlg_src
+    if hasattr(dlg_src, "__aiter__"):
+        return [dlg async for dlg in dlg_src]
+    return list(dlg_src) if dlg_src else []
+
+
+async def scan_userbot_pending_summary(
+    client: Any,
+    *,
+    dialog_limit: int = 250,
+    max_age_hours: float = 168.0,
+) -> Dict[str, Any]:
+    """Read-only diagnostic scan reporting exact pending unread DMs & active owner takeovers."""
+    me = await safe_get_me(client)
+    bot_id = int(getattr(me, "id", 0) or 0) if me else 0
+    prev = dict(_CATCHUP_STATS.get(bot_id) or {})
+    if not me or not is_userbot_me(me) or not hasattr(client, "get_dialogs"):
+        return {
+            "bot_id": bot_id,
+            "eligible_unread": 0,
+            "unread_private_total": 0,
+            "owner_takeover_active": 0,
+            "owner_resumes_queued": 0,
+            "total_replied": int(prev.get("total_replied") or 0),
+            "skipped": {},
+        }
+
+    from nexichat.ai.human_realism import _OWNER_RESUME_WATCH, is_owner_takeover_active
+    from nexichat.database.cold_store import has_userbot_acl
+
+    raw_dialogs = await _collect_dialogs_safe(client, limit=dialog_limit)
+    now_utc = datetime.now(timezone.utc)
+    now_ts = time.time()
+    skipped = {"paused_takeover": 0, "ignored": 0, "bot": 0, "old": 0, "outgoing": 0, "disabled": 0, "empty": 0}
+    unread_private = 0
+    eligible = 0
+    active_takeovers = 0
+
+    for dlg in raw_dialogs:
+        chat = getattr(dlg, "chat", None)
+        if not chat or getattr(chat, "type", None) != ChatType.PRIVATE:
+            continue
+        chat_id = getattr(chat, "id", None)
+        if not isinstance(chat_id, int) or chat_id <= 0 or chat_id in (bot_id, 777000):
+            continue
+        if is_owner_takeover_active(bot_id, chat_id, now_ts=now_ts):
+            active_takeovers += 1
+        if int(getattr(dlg, "unread_messages_count", 0) or 0) <= 0:
+            continue
+        unread_private += 1
+        if getattr(chat, "is_bot", False):
+            skipped["bot"] += 1
+            continue
+        top_msg = getattr(dlg, "top_message", None)
+        if not top_msg or getattr(top_msg, "outgoing", False):
+            skipped["outgoing"] += 1
+            continue
+        if is_bot_or_automated_sender(top_msg, allow_private_channel=False):
+            skipped["bot"] += 1
+            continue
+        raw_dt = getattr(top_msg, "date", None)
+        if isinstance(raw_dt, (int, float)):
+            dt_utc = datetime.fromtimestamp(float(raw_dt), tz=timezone.utc)
+        elif isinstance(raw_dt, datetime):
+            dt_utc = raw_dt.astimezone(timezone.utc) if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+        else:
+            dt_utc = None
+        if dt_utc is not None and (now_utc - dt_utc).total_seconds() > max_age_hours * 3600.0:
+            skipped["old"] += 1
+            continue
+        if has_userbot_acl(bot_id, chat_id, "ignore"):
+            skipped["ignored"] += 1
+            continue
+        if is_owner_takeover_active(bot_id, chat_id, now_ts=now_ts):
+            skipped["paused_takeover"] += 1
+            continue
+        if not _extract_catchup_turn_text(top_msg, allow_media_tag=True):
+            skipped["empty"] += 1
+            continue
+        eligible += 1
+
+    resumes_queued = sum(1 for (bid, _uid) in _OWNER_RESUME_WATCH.keys() if bid == (bot_id or "main"))
+    return {
+        "bot_id": bot_id,
+        "dialogs_scanned": len(raw_dialogs),
+        "unread_private_total": unread_private,
+        "eligible_unread": eligible,
+        "owner_takeover_active": active_takeovers,
+        "owner_resumes_queued": resumes_queued,
+        "total_replied": int(prev.get("total_replied") or 0),
+        "skipped": skipped,
+    }
 
 
 async def catchup_userbot_unread_dms(
     client: Client,
     *,
-    max_chats: int = 35,
-    max_age_hours: float = 48.0,
-    delay_between_chats_s: float = 3.0,
+    max_chats: int = 40,
+    max_age_hours: float = 168.0,
+    delay_between_chats_s: float = 3.5,
     initial_delay_s: float = 8.0,
+    dialog_limit: int = 250,
+    include_owner_resumes: bool = True,
 ) -> int:
-    """Catch up recent unread incoming private DMs missed while a userbot was offline or rate-limited."""
+    """Catch up recent unread private DMs + expired Owner-takeover chats with full conversation sync."""
     if not client or not hasattr(client, "get_dialogs"):
         return 0
     me = await safe_get_me(client)
@@ -1369,6 +1626,13 @@ async def catchup_userbot_unread_dms(
 
     _CATCHUP_IN_PROGRESS.add(bot_id)
     replied_count = 0
+    resumed_count = 0
+    prev_stat = dict(_CATCHUP_STATS.get(bot_id) or {})
+    total_replied_acc = int(prev_stat.get("total_replied") or 0)
+    total_resumed_acc = int(prev_stat.get("owner_resumed_total") or 0)
+    skipped = {"paused_takeover": 0, "ignored": 0, "bot": 0, "old": 0, "outgoing": 0, "disabled": 0, "empty": 0, "rate_limited": 0}
+    eligible_total = 0
+
     try:
         if initial_delay_s > 0:
             await asyncio.sleep(float(initial_delay_s))
@@ -1379,7 +1643,12 @@ async def catchup_userbot_unread_dms(
             resolve_business_secretary_prompt,
             split_human_bubbles,
         )
-        from nexichat.ai.human_realism import is_owner_takeover_active
+        from nexichat.ai.safety_guards import detect_disinterest_or_signoff
+        from nexichat.ai.human_realism import (
+            get_ready_owner_resume_targets,
+            is_owner_takeover_active,
+            mark_owner_resume_handled,
+        )
         from nexichat.database.cold_store import has_userbot_acl
         from nexichat.healing.userbot_shield import userbot_shield
 
@@ -1392,39 +1661,29 @@ async def catchup_userbot_unread_dms(
         if paused:
             return 0
 
-        raw_dialogs = []
-        dlg_src = client.get_dialogs(limit=80)
-        if asyncio.iscoroutine(dlg_src):
-            dlg_src = await dlg_src
-        if hasattr(dlg_src, "__aiter__"):
-            async for dlg in dlg_src:
-                raw_dialogs.append(dlg)
-        elif dlg_src:
-            raw_dialogs = list(dlg_src)
-
+        raw_dialogs = await _collect_dialogs_safe(client, limit=dialog_limit)
         now_utc = datetime.now(timezone.utc)
-        for dlg in raw_dialogs:
-            if replied_count >= max_chats:
-                break
-            paused_now, _, _ = userbot_shield.is_paused(bot_id)
-            if paused_now:
-                break
+        candidates = []
 
+        for dlg in raw_dialogs:
             chat = getattr(dlg, "chat", None)
             if not chat or getattr(chat, "type", None) != ChatType.PRIVATE:
                 continue
             chat_id = getattr(chat, "id", None)
             if not isinstance(chat_id, int) or chat_id <= 0 or chat_id in (bot_id, 777000):
                 continue
-            if getattr(chat, "is_bot", False):
-                continue
             if int(getattr(dlg, "unread_messages_count", 0) or 0) <= 0:
+                continue
+            if getattr(chat, "is_bot", False):
+                skipped["bot"] += 1
                 continue
 
             top_msg = getattr(dlg, "top_message", None)
             if not top_msg or getattr(top_msg, "outgoing", False):
+                skipped["outgoing"] += 1
                 continue
             if is_bot_or_automated_sender(top_msg, allow_private_channel=False):
+                skipped["bot"] += 1
                 continue
 
             raw_dt = getattr(top_msg, "date", None)
@@ -1435,16 +1694,83 @@ async def catchup_userbot_unread_dms(
             else:
                 dt_utc = None
             if dt_utc is not None and (now_utc - dt_utc).total_seconds() > max_age_hours * 3600.0:
+                skipped["old"] += 1
                 continue
 
             top_id = getattr(top_msg, "id", None)
             if top_id is not None and _CATCHUP_DONE_CHATS.get((bot_id, chat_id)) == top_id:
                 continue
             if has_userbot_acl(bot_id, chat_id, "ignore"):
+                skipped["ignored"] += 1
                 continue
             if is_owner_takeover_active(bot_id, chat_id):
+                skipped["paused_takeover"] += 1
                 continue
             if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
+                skipped["disabled"] += 1
+                continue
+            candidates.append((dlg, chat, chat_id, top_msg, top_id, ""))
+
+        # Also queue expired Owner-takeover chats where Owner stepped away and User replied last
+        seen_cids = {c[2] for c in candidates}
+        if include_owner_resumes:
+            for resume_uid in get_ready_owner_resume_targets(bot_id):
+                if resume_uid in seen_cids or resume_uid in (bot_id, 777000):
+                    continue
+                if has_userbot_acl(bot_id, resume_uid, "ignore") or is_owner_takeover_active(bot_id, resume_uid):
+                    continue
+                if not await is_chatbot_enabled(resume_uid, bot_id=bot_id):
+                    mark_owner_resume_handled(bot_id, resume_uid)
+                    continue
+                try:
+                    hist = []
+                    if hasattr(client, "get_chat_history"):
+                        h_src = client.get_chat_history(resume_uid, limit=8)
+                        if asyncio.iscoroutine(h_src):
+                            h_src = await h_src
+                        hist = [m async for m in h_src] if hasattr(h_src, "__aiter__") else (list(h_src) if h_src else [])
+                    if not hist:
+                        mark_owner_resume_handled(bot_id, resume_uid)
+                        continue
+                    if len(hist) >= 2 and isinstance(getattr(hist[0], "id", 0), int) and isinstance(getattr(hist[-1], "id", 0), int):
+                        if hist[0].id < hist[-1].id:
+                            hist = list(reversed(hist))
+                    latest_m = hist[0]
+                    if getattr(latest_m, "outgoing", False) or is_bot_or_automated_sender(latest_m, allow_private_channel=False):
+                        mark_owner_resume_handled(bot_id, resume_uid)
+                        continue
+                    raw_dt = getattr(latest_m, "date", None)
+                    if isinstance(raw_dt, datetime):
+                        dt_u = raw_dt.astimezone(timezone.utc) if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+                        if (now_utc - dt_u).total_seconds() > 6 * 3600.0:
+                            mark_owner_resume_handled(bot_id, resume_uid)
+                            continue
+                    l_txt = _extract_catchup_turn_text(latest_m, allow_media_tag=True)
+                    if not l_txt or detect_disinterest_or_signoff(l_txt):
+                        mark_owner_resume_handled(bot_id, resume_uid)
+                        continue
+                    r_chat = getattr(latest_m, "chat", None) or SimpleNamespace(id=resume_uid, first_name="Friend", is_bot=False)
+                    r_dlg = SimpleNamespace(chat=r_chat, unread_messages_count=2, top_message=latest_m)
+                    resume_hint = (
+                        "[Situation Resume: Earlier the owner replied manually here and paused automation, "
+                        "and now automation has resumed cleanly. Read the full prior chat history carefully and "
+                        "respond naturally to the user's waiting message matching the ongoing conversation.]"
+                    )
+                    candidates.append((r_dlg, r_chat, resume_uid, latest_m, getattr(latest_m, "id", None), resume_hint))
+                    seen_cids.add(resume_uid)
+                except Exception:
+                    mark_owner_resume_handled(bot_id, resume_uid)
+
+        eligible_total = len(candidates)
+
+        for dlg, chat, chat_id, top_msg, top_id, resume_hint in candidates:
+            if replied_count >= max_chats:
+                break
+            paused_now, _, _ = userbot_shield.is_paused(bot_id)
+            if paused_now:
+                break
+            if is_owner_takeover_active(bot_id, chat_id):
+                skipped["paused_takeover"] += 1
                 continue
 
             unread_n = min(6, max(2, int(getattr(dlg, "unread_messages_count", 1) or 1)))
@@ -1476,12 +1802,15 @@ async def catchup_userbot_unread_dms(
                     break
                 if is_bot_or_automated_sender(hm, allow_private_channel=False):
                     break
-                htxt = (get_msg_text(hm) or "").strip()
+                htxt = _extract_catchup_turn_text(hm, allow_media_tag=True)
                 if htxt and not htxt.startswith("/"):
                     collected.append(htxt)
             collected.reverse()
             merged_text = "\n".join(collected).strip()[:1800]
             if not merged_text:
+                skipped["empty"] += 1
+                if resume_hint:
+                    mark_owner_resume_handled(bot_id, chat_id)
                 continue
 
             _is_vip = has_userbot_acl(bot_id, chat_id, "vip")
@@ -1492,13 +1821,25 @@ async def catchup_userbot_unread_dms(
                     await asyncio.sleep(_w)
                     _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
             if not _allowed:
+                skipped["rate_limited"] += 1
                 if str(_reason).startswith("paused:") or _reason == "hour_rate_limit":
                     break
                 continue
 
             try:
+                from_u = getattr(top_msg, "from_user", None)
+                u_name = getattr(from_u, "first_name", None) or getattr(chat, "first_name", None) or "Friend"
+                await sync_telegram_private_dm_history(
+                    client,
+                    chat_id,
+                    bot_id,
+                    user_name=u_name,
+                    limit=40,
+                    force=True,
+                )
                 await mark_as_read(client, top_msg, max_id=top_id if isinstance(top_id, int) else None)
                 if is_owner_takeover_active(bot_id, chat_id):
+                    skipped["paused_takeover"] += 1
                     continue
                 if hasattr(client, "send_chat_action"):
                     try:
@@ -1506,9 +1847,8 @@ async def catchup_userbot_unread_dms(
                     except Exception:
                         pass
 
-                from_u = getattr(top_msg, "from_user", None)
-                u_name = getattr(from_u, "first_name", None) or getattr(chat, "first_name", None) or "Friend"
                 sec_p = await resolve_business_secretary_prompt(top_msg, bot_id=bot_id)
+                eff_sec = f"{sec_p}\n{resume_hint}".strip() if (sec_p and resume_hint) else (resume_hint or sec_p)
                 response_text = await generate_conversational_response(
                     merged_text,
                     u_name,
@@ -1517,8 +1857,14 @@ async def catchup_userbot_unread_dms(
                     user_id=chat_id,
                     bot_id=bot_id,
                     chat_id=chat_id,
-                    secretary_prompt=sec_p,
+                    secretary_prompt=eff_sec,
                 )
+                if response_text == "":
+                    if top_id is not None:
+                        _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                    if resume_hint:
+                        mark_owner_resume_handled(bot_id, chat_id)
+                    continue
                 if not response_text or not str(response_text).strip():
                     continue
 
@@ -1529,6 +1875,9 @@ async def catchup_userbot_unread_dms(
                 await deliver_chat_reply(client, top_msg, response_text)
                 if top_id is not None:
                     _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                if resume_hint:
+                    mark_owner_resume_handled(bot_id, chat_id)
+                    resumed_count += 1
                 replied_count += 1
                 try:
                     await add_served_cuser(bot_id, chat_id)
@@ -1545,8 +1894,55 @@ async def catchup_userbot_unread_dms(
                     await asyncio.sleep(min(25, wait_sec + 1))
                 else:
                     logger.debug(f"Userbot unread catchup skipped chat {chat_id}: {exc}")
+
+        pending_rem = max(0, eligible_total - replied_count)
+        _CATCHUP_STATS[bot_id] = {
+            "last_scan_ts": time.time(),
+            "dialogs_scanned": len(raw_dialogs),
+            "pending_remaining": pending_rem,
+            "replied_last_pass": replied_count,
+            "total_replied": total_replied_acc + replied_count,
+            "owner_resumed_total": total_resumed_acc + resumed_count,
+            "skipped": skipped,
+        }
     except Exception as ex:
         logger.warning(f"Userbot unread catchup notice ({bot_id}): {ex}")
     finally:
         _CATCHUP_IN_PROGRESS.discard(bot_id)
     return replied_count
+
+
+async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
+    """Adaptive background sweep clearing remaining unread userbot DMs & expired Owner resumes."""
+    if os.getenv("TESTING"):
+        return
+    await asyncio.sleep(35.0)
+    while True:
+        try:
+            from nexichat.modules.clones.clone import USER_CLONES
+
+            had_pending = False
+            for _uid, uc in list(USER_CLONES.items()):
+                if not uc or not getattr(uc, "is_connected", False):
+                    continue
+                if os.getenv("TESTING"):
+                    break
+                await catchup_userbot_unread_dms(
+                    uc,
+                    max_chats=30,
+                    max_age_hours=168.0,
+                    delay_between_chats_s=3.5,
+                    initial_delay_s=0.0,
+                    dialog_limit=250,
+                    include_owner_resumes=True,
+                )
+            snap = get_userbot_catchup_snapshot()
+            if int(snap.get("pending_remaining") or 0) > 0:
+                had_pending = True
+            sleep_s = max(60, int(interval_seconds)) if had_pending else 600
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(f"userbot_unread_catchup_loop notice: {exc}")
+            sleep_s = 120
+        await asyncio.sleep(sleep_s)

@@ -314,6 +314,7 @@ def deduplicate_recent_bot_reply(
 # Tracks (bot_id, user_id) -> pause_until_ts when the account owner manually sends a DM reply.
 _OWNER_TAKEOVER_UNTIL: Dict[Tuple[Any, int], float] = {}
 _OWNER_TAKEOVER_CONTEXT: Dict[Tuple[Any, int], Tuple[str, float]] = {}
+_OWNER_RESUME_WATCH: Dict[Tuple[Any, int], Dict[str, Any]] = {}
 _BOT_SENT_SIGS: Dict[Tuple[Any, int], List[Tuple[str, float]]] = {}
 
 
@@ -380,6 +381,18 @@ def record_owner_manual_takeover(
     key = (bot_id or "main", int(user_id))
     until = now + eff_pause
     _OWNER_TAKEOVER_UNTIL[key] = until
+    prev_watch = _OWNER_RESUME_WATCH.get(key) or {}
+    _OWNER_RESUME_WATCH[key] = {
+        "owner_ts": now,
+        "resume_after": until,
+        "user_waiting": False,
+        "user_ts": float(prev_watch.get("user_ts") or 0.0),
+    }
+    if len(_OWNER_RESUME_WATCH) > 512:
+        try:
+            _OWNER_RESUME_WATCH.pop(next(iter(_OWNER_RESUME_WATCH)), None)
+        except Exception:
+            pass
     clean_ot = str(owner_text or "").strip()[:300]
     if clean_ot:
         _OWNER_TAKEOVER_CONTEXT[key] = (clean_ot, now)
@@ -445,6 +458,47 @@ def clear_owner_takeover(bot_id: Any, user_id: int) -> None:
     key = (bot_id or "main", int(user_id))
     _OWNER_TAKEOVER_UNTIL.pop(key, None)
     _OWNER_TAKEOVER_CONTEXT.pop(key, None)
+    _OWNER_RESUME_WATCH.pop(key, None)
+
+
+def note_user_dm_during_owner_takeover(
+    bot_id: Any,
+    user_id: int,
+    *,
+    msg_ts: Optional[float] = None,
+) -> None:
+    """Record that user texted while Owner pause was active so auto-resume can respond if Owner steps away."""
+    if not user_id:
+        return
+    now = float(msg_ts if msg_ts is not None else time.time())
+    key = (bot_id or "main", int(user_id))
+    rec = _OWNER_RESUME_WATCH.get(key)
+    if rec is not None:
+        rec["user_waiting"] = True
+        rec["user_ts"] = now
+
+
+def get_ready_owner_resume_targets(
+    bot_id: Any,
+    *,
+    now_ts: Optional[float] = None,
+) -> List[int]:
+    """Return user IDs whose Owner pause has elapsed without fresh manual replies."""
+    now = float(now_ts if now_ts is not None else time.time())
+    scope = bot_id or "main"
+    ready: List[int] = []
+    for (bid, uid), rec in list(_OWNER_RESUME_WATCH.items()):
+        if bid != scope:
+            continue
+        if float(rec.get("resume_after") or 0.0) <= now and not is_owner_takeover_active(scope, uid, now_ts=now):
+            ready.append(int(uid))
+    return ready
+
+
+def mark_owner_resume_handled(bot_id: Any, user_id: int) -> None:
+    if not user_id:
+        return
+    _OWNER_RESUME_WATCH.pop((bot_id or "main", int(user_id)), None)
 
 
 def get_human_realism_stats() -> Dict[str, int]:
@@ -453,6 +507,7 @@ def get_human_realism_stats() -> Dict[str, int]:
     active_takeovers = sum(1 for ts in _OWNER_TAKEOVER_UNTIL.values() if ts > now)
     return {
         "active_owner_takeovers": active_takeovers,
+        "pending_owner_resumes": len(_OWNER_RESUME_WATCH),
         "tracked_bot_dm_sigs": len(_BOT_SENT_SIGS),
         "tracked_group_bot_sent": len(_GROUP_BOT_SENT),
     }

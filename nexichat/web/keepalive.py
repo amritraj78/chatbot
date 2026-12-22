@@ -742,6 +742,14 @@ def _safe_nightly_distiller_health() -> dict:
         return {"runs_completed": 0, "status": "unavailable"}
 
 
+def _safe_userbot_catchup_health() -> dict:
+    try:
+        from nexichat.mplugin.chat.chatbot import get_userbot_catchup_snapshot
+        return get_userbot_catchup_snapshot()
+    except Exception:
+        return {"accounts": 0, "pending_remaining": 0, "total_replied": 0}
+
+
 def _build_codebase_v3_health() -> dict:
     try:
         from nexichat.framework.ai_gateway import ai_gateway
@@ -753,6 +761,7 @@ def _build_codebase_v3_health() -> dict:
             "ai_gateway": ai_gateway.get_snapshot(),
             "policy": default_runtime_policy.to_dict(),
             "nightly_quota_distiller": _safe_nightly_distiller_health(),
+            "userbot_catchup": _safe_userbot_catchup_health(),
             "nextgen_storage": _safe_nextgen_storage_health(),
             "brain_pipeline_v4": _safe_brain_pipeline_health(),
         }

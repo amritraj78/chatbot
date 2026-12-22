@@ -96,6 +96,7 @@ from nexichat.ai.human_realism import (
     detect_user_gender,
     fix_time_mismatched_meal_words,
     fix_user_gender_pronouns,
+    get_last_owner_manual_message,
     get_recent_group_bot_replies,
     is_reply_time_appropriate,
     mark_bot_sent_dm,
@@ -3633,6 +3634,14 @@ async def generate_conversational_response(
                     ).strip()
         except Exception:
             pass
+    if user_id and not is_group_turn:
+        _owner_manual_last = get_last_owner_manual_message(bot_id, user_id)
+        if _owner_manual_last:
+            _om_clean = re.sub(r"\s+", " ", _owner_manual_last).strip()[:180]
+            vivid_context = (
+                f"{vivid_context}\n[Owner Continuity Note: Earlier in this chat you manually replied: \"{_om_clean}\" — "
+                f"seamlessly match that exact context, vibe, and flow without contradicting it.]"
+            ).strip()
     if _detected_user_gender == "male":
         vivid_context = (
             f"{vivid_context}\n[User Gender: male — address with male/neutral Hinglish verbs "

@@ -203,6 +203,8 @@ async def anony_boot():
         track_task(sentinel_monitor_loop(nexichat), name="sentinel_monitor")
         from nexichat.ai.proactive_checkin import proactive_checkin_loop
         track_task(proactive_checkin_loop(nexichat, interval_seconds=900), name="proactive_checkin_loop")
+        from nexichat.mplugin.chat.chatbot import userbot_unread_catchup_loop
+        track_task(userbot_unread_catchup_loop(interval_seconds=90), name="userbot_unread_catchup")
         from nexichat.ai.self_evolution import auto_evolution_background_loop
         track_task(auto_evolution_background_loop(interval_seconds=1800), name="auto_evolution_loop")
         from nexichat.healing.nightly_quota_distiller import nightly_quota_distiller_loop

@@ -6804,7 +6804,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
                 d_ok = _mk_dlg(11101, 2, 502, "kaise ho")
                 d_out = _mk_dlg(11102, 1, 601, "haan", outgoing=True)
-                d_old = _mk_dlg(11103, 1, 701, "purana msg", age_h=72.0)
+                d_old = _mk_dlg(11103, 1, 701, "purana msg", age_h=200.0)
                 d_bot = _mk_dlg(11104, 1, 801, "bot msg", is_bot=True)
                 d_ign = _mk_dlg(11105, 1, 901, "ignored msg")
 
@@ -6912,6 +6912,204 @@ class TestBugfixRegressions(unittest.TestCase):
             "docs/DEPLOYMENT.md",
         ):
             self.assertNotIn("anshika ai", (repo_root / rel).read_text(encoding="utf-8").lower(), f"Found 'Anshika AI' in {rel}")
+
+    def test_tier34_self_takeover_fix_history_sync_and_owner_resume(self):
+        """Verify userbot never pauses itself on its own DM bubbles, syncs full Telegram DM history, and resumes after owner pause ends."""
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from pyrogram.enums import ChatType
+        import nexichat.ai.chat_flow as cf
+        import nexichat.ai.human_realism as hr
+        import nexichat.database.chatbot as cb
+        from nexichat.healing.userbot_shield import userbot_shield
+        from nexichat.mplugin.chat import chatbot as mplug_cb
+        from nexichat.web import keepalive
+
+        prev_until = dict(hr._OWNER_TAKEOVER_UNTIL)
+        prev_ctx = dict(hr._OWNER_TAKEOVER_CONTEXT)
+        prev_watch = {k: dict(v) for k, v in hr._OWNER_RESUME_WATCH.items()}
+        prev_done = dict(mplug_cb._CATCHUP_DONE_CHATS)
+        prev_sync = dict(mplug_cb._TG_HISTORY_SYNC_TS)
+        prev_stats = {k: dict(v) for k, v in mplug_cb._CATCHUP_STATS.items()}
+        prev_dm_cache = dict(cb._dm_history_cache)
+        prev_dm_hyd = dict(cb._dm_history_hydrated)
+        try:
+            hr._OWNER_TAKEOVER_UNTIL.clear()
+            hr._OWNER_TAKEOVER_CONTEXT.clear()
+            hr._OWNER_RESUME_WATCH.clear()
+            mplug_cb._CATCHUP_DONE_CHATS.clear()
+            mplug_cb._TG_HISTORY_SYNC_TS.clear()
+            mplug_cb._CATCHUP_STATS.clear()
+            cb.dm_history_db._data.clear()
+
+            async def _run_tier34():
+                ub_id = 998801
+                peer_id = 776601
+                me_obj = SimpleNamespace(id=ub_id, is_bot=False, username="ub_t34")
+                sent_ids = [301, 302, 303]
+                sent_records = []
+
+                async def _fake_send_msg(cid, txt, **kwargs):
+                    mid = sent_ids.pop(0) if sent_ids else 399
+                    sent_records.append((mid, txt))
+                    return SimpleNamespace(id=mid, chat=SimpleNamespace(id=cid), text=txt)
+
+                ub_client = SimpleNamespace(
+                    id=ub_id,
+                    me=me_obj,
+                    is_bot=False,
+                    get_me=AsyncMock(return_value=me_obj),
+                    send_message=AsyncMock(side_effect=_fake_send_msg),
+                    send_chat_action=AsyncMock(),
+                    read_chat_history=AsyncMock(),
+                )
+                in_msg = SimpleNamespace(
+                    id=101,
+                    chat=SimpleNamespace(id=peer_id, type=ChatType.PRIVATE, first_name="Rohan", is_bot=False),
+                    from_user=SimpleNamespace(id=peer_id, first_name="Rohan", is_bot=False),
+                    text="Hii kaise ho",
+                    business_connection_id=None,
+                )
+
+                # 1. deliver_chat_reply sends multiple bubbles -> must NOT trigger Owner takeover pause when echoed back!
+                with patch.object(cf, "run_typing_indicator", AsyncMock()):
+                    await cf.deliver_chat_reply(
+                        ub_client,
+                        in_msg,
+                        "Hii sab theek chal raha hai aaj subah se kaafi kaam tha\nTum batao aaj din kaisa gaya aur sab kuch ho gaya kya?",
+                    )
+
+                self.assertGreaterEqual(len(sent_records), 1)
+                for echo_id, echo_txt in sent_records:
+                    echo_msg = SimpleNamespace(
+                        id=echo_id,
+                        chat=SimpleNamespace(id=peer_id, type=ChatType.PRIVATE, is_bot=False),
+                        text=echo_txt,
+                        caption="",
+                    )
+                    await mplug_cb.capture_owner_manual_dm_context(ub_client, echo_msg)
+                self.assertFalse(hr.is_owner_takeover_active(ub_id, peer_id))
+                self.assertEqual(hr.get_ready_owner_resume_targets(ub_id), [])
+
+                # 2. Genuine Owner manual outgoing message DOES trigger pause + watch queue!
+                owner_msg = SimpleNamespace(
+                    id=405,
+                    chat=SimpleNamespace(id=peer_id, type=ChatType.PRIVATE, is_bot=False),
+                    text="haan abhi meeting me hu sham ko batati hu",
+                    caption="",
+                )
+                await mplug_cb.capture_owner_manual_dm_context(ub_client, owner_msg)
+                self.assertTrue(hr.is_owner_takeover_active(ub_id, peer_id))
+                self.assertEqual(hr.get_last_owner_manual_message(ub_id, peer_id), "haan abhi meeting me hu sham ko batati hu")
+
+                # User replies during pause -> stays quiet and records waiting turn
+                user_wait_msg = SimpleNamespace(
+                    id=406,
+                    outgoing=False,
+                    from_user=SimpleNamespace(id=peer_id, first_name="Rohan", is_bot=False, username="rohan"),
+                    sender_chat=None,
+                    chat=SimpleNamespace(id=peer_id, type=ChatType.PRIVATE, title=None, username="rohan"),
+                    text="achha theek hai kab free hogi fir",
+                    caption="",
+                    reply_to_message=None,
+                    service=None,
+                    media_group_id=None,
+                    dice=None,
+                    sticker=None,
+                    photo=None,
+                    video=None,
+                    voice=None,
+                    audio=None,
+                    document=None,
+                    animation=None,
+                    media=None,
+                    empty=False,
+                    command=None,
+                    entities=None,
+                    via_bot=None,
+                    forward_date=None,
+                    business_connection_id=None,
+                )
+                with patch("nexichat.database.cold_store.has_userbot_acl", return_value=False), \
+                     patch.object(mplug_cb.chat_turn_coordinator, "process_text_turn", AsyncMock()) as blocked_turn:
+                    await mplug_cb.auto_chatbot_listener(ub_client, user_wait_msg)
+                blocked_turn.assert_not_called()
+                self.assertTrue(hr._OWNER_RESUME_WATCH[(ub_id, peer_id)]["user_waiting"])
+
+                # 3. Pause expires & Owner stepped away -> unread/resume sweep syncs full 40-msg Telegram history and resumes!
+                now_utc = datetime.now(timezone.utc)
+                hist_items = [
+                    SimpleNamespace(id=406, outgoing=False, text="achha theek hai kab free hogi fir", caption="", date=now_utc - timedelta(minutes=5), service=None, sticker=None, dice=None, chat=user_wait_msg.chat, from_user=user_wait_msg.from_user),
+                    SimpleNamespace(id=405, outgoing=True, text="haan abhi meeting me hu sham ko batati hu", caption="", date=now_utc - timedelta(minutes=8), service=None, sticker=None, dice=None, chat=user_wait_msg.chat, from_user=me_obj),
+                    SimpleNamespace(id=404, outgoing=False, text="kya kar rahi ho", caption="", date=now_utc - timedelta(minutes=10), service=None, sticker=None, dice=None, chat=user_wait_msg.chat, from_user=user_wait_msg.from_user),
+                ]
+
+                async def _hist_gen(cid, limit=40):
+                    for item in hist_items[:limit]:
+                        yield item
+
+                async def _dlg_gen(limit=250):
+                    if False:
+                        yield None
+
+                ub_client.get_chat_history = _hist_gen
+                ub_client.get_dialogs = _dlg_gen
+
+                # Fast-forward watch timestamp past expiry
+                hr._OWNER_TAKEOVER_UNTIL[(ub_id, peer_id)] = 100.0
+                hr._OWNER_RESUME_WATCH[(ub_id, peer_id)]["resume_after"] = 100.0
+
+                deliver_mock = AsyncMock()
+                with patch("nexichat.database.cold_store.has_userbot_acl", return_value=False), \
+                     patch.object(mplug_cb, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                     patch.object(mplug_cb, "generate_conversational_response", AsyncMock(return_value="abhi free hui hu, batao kya bol rahe the")) as gen_m, \
+                     patch("nexichat.ai.chat_flow.deliver_chat_reply", deliver_mock), \
+                     patch("nexichat.ai.chat_flow.resolve_business_secretary_prompt", AsyncMock(return_value=None)), \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.allow_reply", return_value=(True, "ok")), \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.is_paused", return_value=(False, "", 0)):
+                    resumed_cnt = await mplug_cb.catchup_userbot_unread_dms(ub_client, delay_between_chats_s=0.0, initial_delay_s=0.0, include_owner_resumes=True)
+
+                self.assertEqual(resumed_cnt, 1)
+                gen_m.assert_awaited_once()
+                self.assertIn("Situation Resume", gen_m.call_args.kwargs.get("secretary_prompt") or "")
+                deliver_mock.assert_awaited_once()
+                self.assertEqual(hr.get_ready_owner_resume_targets(ub_id), [])
+
+                # Full Telegram DM history was hydrated chronologically (both user + owner manual turns!)
+                hydrated_hist = await cb.get_dm_history(peer_id, limit=20, bot_id=ub_id)
+                texts = [t.get("text", "") for t in hydrated_hist]
+                self.assertIn("kya kar rahi ho", texts)
+                self.assertIn("haan abhi meeting me hu sham ko batati hu", texts)
+                self.assertIn("achha theek hai kab free hogi fir", texts)
+
+                # Pending snapshot + health check
+                snap = mplug_cb.get_userbot_catchup_snapshot()
+                self.assertEqual(snap["accounts"], 1)
+                self.assertEqual(snap["owner_resumed_total"], 1)
+                v3h = keepalive._build_codebase_v3_health()
+                self.assertIn("userbot_catchup", v3h)
+
+            self.loop.run_until_complete(_run_tier34())
+        finally:
+            hr._OWNER_TAKEOVER_UNTIL.clear()
+            hr._OWNER_TAKEOVER_UNTIL.update(prev_until)
+            hr._OWNER_TAKEOVER_CONTEXT.clear()
+            hr._OWNER_TAKEOVER_CONTEXT.update(prev_ctx)
+            hr._OWNER_RESUME_WATCH.clear()
+            hr._OWNER_RESUME_WATCH.update(prev_watch)
+            mplug_cb._CATCHUP_DONE_CHATS.clear()
+            mplug_cb._CATCHUP_DONE_CHATS.update(prev_done)
+            mplug_cb._TG_HISTORY_SYNC_TS.clear()
+            mplug_cb._TG_HISTORY_SYNC_TS.update(prev_sync)
+            mplug_cb._CATCHUP_STATS.clear()
+            mplug_cb._CATCHUP_STATS.update(prev_stats)
+            cb._dm_history_cache.clear()
+            cb._dm_history_cache.update(prev_dm_cache)
+            cb._dm_history_hydrated.clear()
+            cb._dm_history_hydrated.update(prev_dm_hyd)
+            userbot_shield._bot_sent_msg_ids.clear()
+            userbot_shield._bot_sent_fps.clear()
 
 
 if __name__ == "__main__":

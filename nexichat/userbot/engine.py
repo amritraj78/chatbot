@@ -32,10 +32,17 @@ class UserbotFrameworkEngine:
         tg = self.telegram.probe_status()
         ig = self.instagram.probe_status()
         humanizer_stats: Dict[str, Any] = {}
+        catchup_stats: Dict[str, Any] = {}
         try:
             from nexichat.ai.userbot_humanizer import get_userbot_humanizer_stats
 
             humanizer_stats = dict(get_userbot_humanizer_stats() or {})
+        except Exception:
+            pass
+        try:
+            from nexichat.mplugin.chat.chatbot import get_userbot_catchup_snapshot
+
+            catchup_stats = dict(get_userbot_catchup_snapshot() or {})
         except Exception:
             pass
 
@@ -51,6 +58,7 @@ class UserbotFrameworkEngine:
             "policy": self.policy.to_dict(),
             "pipeline": self.pipeline.get_stats(),
             "humanizer": humanizer_stats,
+            "catchup": catchup_stats,
             "heals_run": self._heals_run,
             "grade": grade,
         }
@@ -80,12 +88,14 @@ def format_userbot_framework_report() -> str:
     ig = snap["instagram"]
     pol = snap["policy"]
     pipe = snap["pipeline"]
+    cu = snap.get("catchup") or {}
     ig_state = "PAUSED (Challenge)" if ig.get("challenge_paused") else ("LIVE" if ig.get("running") else "IDLE")
     return (
         f"👤 **NEXIUSERBOT v{snap['version']} — MULTI-PLATFORM USERBOT FRAMEWORK** 👤\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"✦ **Telegram Userbots:** `{tg.get('active_accounts', 0)} Live` | Stale: `{tg.get('stale_accounts', 0)}` | "
         f"Shield Paused: `{tg.get('paused_shields', 0)}`\n"
+        f"✦ **Unread DM Catchup:** Pending `{cu.get('pending_remaining', 0)}` | Replied `{cu.get('total_replied', 0)}` | Resumed `{cu.get('owner_resumed_total', 0)}`\n"
         f"✦ **Instagram Userbot:** `{ig_state}` | Configured: `{'YES' if ig.get('configured') else 'NO'}`\n"
         f"✦ **4-Stage DM Pipeline:** `{pipe['processed_total']} processed` | `{pipe['quarantined_skips']} blocked`\n"
         f"✦ **Safety Invariants:** Markup=`{'SAFE (None)' if not pol['reply_markup_allowed'] else 'UNSAFE'}` | "

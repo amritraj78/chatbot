@@ -33,6 +33,7 @@ class UserbotSafetyShield:
         self._stranger_hour_windows: Dict[str, Deque[float]] = register_bounded_cache(BoundedDict(max_size=500))
         self._paused_until: Dict[str, Tuple[float, str]] = {}
         self._bot_sent_fps: Dict[Tuple[str, str], float] = register_bounded_cache(BoundedDict(max_size=2000))
+        self._bot_sent_msg_ids: Dict[Tuple[str, str, int], float] = register_bounded_cache(BoundedDict(max_size=4000))
         self._afk_notes: Dict[str, List[Dict[str, Any]]] = register_bounded_cache(BoundedDict(max_size=200))
         self._error_streaks: Dict[str, int] = {}
         self._degraded_until: Dict[str, float] = {}
@@ -170,7 +171,7 @@ class UserbotSafetyShield:
         fp = f"{peer_id}:{' '.join(str(text).strip().lower().split())[:120]}"
         self._bot_sent_fps[(self._cid(clone_id), fp)] = ts
 
-    def was_bot_sent(self, clone_id: Any, peer_id: Any, text: str, *, window_s: float = 30.0, now: Optional[float] = None) -> bool:
+    def was_bot_sent(self, clone_id: Any, peer_id: Any, text: str, *, window_s: float = 90.0, now: Optional[float] = None) -> bool:
         """Return True if this outgoing message matches a reply the bot itself just sent."""
         if not text:
             return False
@@ -182,6 +183,27 @@ class UserbotSafetyShield:
             return False
         if (ts - sent_ts) <= window_s:
             self._bot_sent_fps.pop(key, None)
+            return True
+        return False
+
+    def mark_bot_sent_msg_id(self, clone_id: Any, peer_id: Any, msg_id: Any, *, now: Optional[float] = None) -> None:
+        """Record exact Telegram message ID sent by the userbot so outgoing handler never mistakes it for owner."""
+        if not isinstance(msg_id, int) or msg_id <= 0 or not peer_id:
+            return
+        ts = time.time() if now is None else float(now)
+        self._bot_sent_msg_ids[(self._cid(clone_id), str(peer_id), int(msg_id))] = ts
+
+    def was_bot_sent_msg_id(self, clone_id: Any, peer_id: Any, msg_id: Any, *, window_s: float = 180.0, now: Optional[float] = None) -> bool:
+        """Return True if outgoing Telegram message ID was created by bot automation."""
+        if not isinstance(msg_id, int) or msg_id <= 0 or not peer_id:
+            return False
+        ts = time.time() if now is None else float(now)
+        key = (self._cid(clone_id), str(peer_id), int(msg_id))
+        sent_ts = self._bot_sent_msg_ids.get(key)
+        if sent_ts is None:
+            return False
+        if (ts - sent_ts) <= window_s:
+            self._bot_sent_msg_ids.pop(key, None)
             return True
         return False
 
@@ -244,6 +266,7 @@ class UserbotSafetyShield:
             "paused_clones": active_paused,
             "afk_owners_with_notes": len(self._afk_notes),
             "degraded_clones": [c for c, u in self._degraded_until.items() if u > now],
+            "tracked_bot_msg_ids": len(self._bot_sent_msg_ids),
         }
 
 

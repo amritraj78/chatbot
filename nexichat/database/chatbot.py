@@ -2261,6 +2261,87 @@ async def get_dm_history(
     return get_user_context(user_id, bot_id=bot_id)[-limit:]
 
 
+async def hydrate_telegram_dm_turns(
+    user_id: int,
+    bot_id: Optional[Any],
+    turns: List[Dict[str, Any]],
+    *,
+    user_name: str = "Friend",
+) -> int:
+    """
+    Merge historical Telegram DM turns (in chronological order) into hot cache,
+    SQLite 14-day timeline, and sharded MongoDB without overwriting newer messages.
+    """
+    if not user_id or not turns:
+        return 0
+    ckey = _scoped_key(user_id, bot_id)
+    forget_ts = await get_dm_forget_ts(user_id, bot_id=bot_id)
+    existing = await get_dm_history(user_id, limit=120, bot_id=bot_id)
+    seen = {
+        (
+            str(m.get("role") or "user"),
+            " ".join(str(m.get("text") or "").strip().lower().split()),
+            int(float(m.get("time") or 0.0) // 60) if float(m.get("time") or 0.0) > 0 else 0,
+        )
+        for m in (existing or [])
+        if isinstance(m, dict) and m.get("text")
+    }
+    added_turns: List[Dict[str, Any]] = []
+    for raw in turns:
+        if not isinstance(raw, dict):
+            continue
+        role = str(raw.get("role") or "user")
+        clean_txt = str(raw.get("text") or "").strip()
+        if not clean_txt or not _is_safe_timeline_turn(role, clean_txt):
+            continue
+        t_ts = float(raw.get("time") or time.time())
+        if forget_ts > 0 and t_ts <= forget_ts:
+            continue
+        sig_bucket = int(t_ts // 60) if t_ts > 0 else 0
+        norm_txt = " ".join(clean_txt.lower().split())
+        sig = (role, norm_txt, sig_bucket)
+        # Also skip exact text duplicate in adjacent minute bucket
+        if sig in seen or (role, norm_txt, sig_bucket - 1) in seen or (role, norm_txt, sig_bucket + 1) in seen:
+            continue
+        seen.add(sig)
+        t_obj = {"role": role, "text": clean_txt, "time": t_ts}
+        added_turns.append(t_obj)
+        record_timeline_event(
+            "dm",
+            user_id=user_id,
+            bot_id=bot_id,
+            role="assistant" if role != "user" else "user",
+            sender_name=user_name or "Friend",
+            text=clean_txt,
+            ts=t_ts,
+        )
+
+    if not added_turns:
+        return 0
+
+    merged = list(existing or []) + added_turns
+    merged.sort(key=lambda x: float(x.get("time") or 0.0))
+    merged = merged[-120:]
+    _dm_history_cache[ckey] = merged[-80:]
+    _dm_history_hydrated[ckey] = True
+    try:
+        dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
+        await dm_col.update_one(
+            _scoped_filter("user_id", user_id, bot_id),
+            {
+                "$set": {
+                    "user_name": user_name or "Friend",
+                    "messages": merged,
+                    "updated_at": time.time(),
+                }
+            },
+            upsert=True,
+        )
+    except Exception:
+        pass
+    return len(added_turns)
+
+
 async def restore_dm_chat_from_telegram(
     user_id: int,
     user_name: str,

@@ -945,12 +945,30 @@ async def deliver_chat_reply(
         if allow_typo_edit and allow_runtime_typo and len(bubbles) == 1 and random.random() < typo_prob:
             typo_str = make_natural_typo(bubbles[0])
 
+        _dm_bot_id = getattr(getattr(client, "me", None), "id", None)
+        if _dm_bot_id is None:
+            try:
+                _dm_me = await safe_get_me(client)
+                _dm_bot_id = getattr(_dm_me, "id", None)
+            except Exception:
+                _dm_bot_id = None
         last_sent = None
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
                 await run_typing_indicator(client, chat_id, gap, business_connection_id=bc_id)
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
+            if _dm_bot_id is not None:
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    from nexichat.ai.human_realism import mark_bot_sent_dm
+                    userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, send_txt)
+                    mark_bot_sent_dm(_dm_bot_id, chat_id, send_txt)
+                    if idx == 0 and typo_str:
+                        userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, bubbles[0])
+                        mark_bot_sent_dm(_dm_bot_id, chat_id, bubbles[0])
+                except Exception:
+                    pass
             should_quote = (
                 idx == 0
                 and isinstance(selective_quote_id, int)
@@ -966,6 +984,12 @@ async def deliver_chat_reply(
                 business_connection_id=bc_id,
                 silent_errors=True,
             )
+            if _dm_bot_id is not None and last_sent is not None:
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    userbot_shield.mark_bot_sent_msg_id(_dm_bot_id, chat_id, getattr(last_sent, "id", None))
+                except Exception:
+                    pass
 
         if typo_str and last_sent is not None:
             sent_mid = getattr(last_sent, "id", None)

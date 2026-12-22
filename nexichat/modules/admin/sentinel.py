@@ -1132,6 +1132,7 @@ async def format_dbhealth_text() -> str:
         f"💬 **Active Rolling #DM_CHAT Shards:** `{len(_USER_DM_EDIT_STATE)}` (24-turn / 18-edit rollup)\n"
         f"🌙 **Per-User Sleep Cooldowns:** `{active_sleep}` (global 24/7 active)\n"
         f"🤝 **Tracked Bot DM Sigs:** `{hr_stats['tracked_bot_dm_sigs']}`\n"
+        f"⏸️ **Owner Takeovers Active:** `{hr_stats.get('active_owner_takeovers', 0)}` (Resume Watch: `{hr_stats.get('pending_owner_resumes', 0)}`)\n"
         "🛡️ **Active Guards:** `777000-block` • `IST-DB` • `MD-escape` • `Gender-Fix` • `Anti-Repeat`"
     )
 
@@ -2223,5 +2224,54 @@ async def offline_framework_callback_handler(client: Client, query: CallbackQuer
         body,
         reply_markup=get_offline_framework_keyboard(),
         fallback_message=query.message,
+    )
+
+
+@nexichat.on_message(filters.command(["pending", "catchup"]))
+async def owner_userbot_pending_command(client: Client, message: Message):
+    """Owner/Sudo live pending unread DM counter & instant catchup trigger across live Userbots."""
+    from nexichat.modules.clones.clone import USER_CLONES
+    from nexichat.mplugin.chat.chatbot import catchup_userbot_unread_dms, scan_userbot_pending_summary
+    from nexichat.utils.tg_compat import is_userbot_me, safe_get_me, track_task
+
+    uid = message.from_user.id if message.from_user else 0
+    if uid != int(OWNER_ID) and uid not in SUDOERS:
+        return await safe_reply_text(message, "❌ **Only Owner/Sudoers can run /pending or /catchup.**")
+
+    cmd = (message.command[0] if getattr(message, "command", None) else "pending").lower()
+    if not USER_CLONES:
+        return await safe_reply_text(message, "ℹ️ **Abhi koi active ID Userbot connected nahi hai.**", reply_markup=None)
+
+    lines = []
+    total_elig = 0
+    triggered = 0
+    for ub_id, uc in list(USER_CLONES.items()):
+        if not uc or not getattr(uc, "is_connected", False):
+            lines.append(f"• `{ub_id}`: 🔴 Offline")
+            continue
+        sm = await scan_userbot_pending_summary(uc)
+        elig = int(sm.get("eligible_unread") or 0)
+        total_elig += elig
+        sk = sm.get("skipped") or {}
+        lines.append(
+            f"• `{ub_id}`: Pending=`{elig}` (TotalUnread=`{sm.get('unread_private_total', 0)}`, "
+            f"Takeover=`{sm.get('owner_takeover_active', 0)}`, ResumeQ=`{sm.get('owner_resumes_queued', 0)}`, "
+            f"CaughtUp=`{sm.get('total_replied', 0)}`, Skip Ign/Bot/Old=`{sk.get('ignored', 0)}/{sk.get('bot', 0)}/{sk.get('old', 0)}`)"
+        )
+        if cmd == "catchup":
+            track_task(
+                catchup_userbot_unread_dms(uc, max_chats=40, delay_between_chats_s=2.5, initial_delay_s=0.0),
+                name=f"owner_catchup_{ub_id}",
+            )
+            triggered += 1
+
+    header = "🚀 **Userbot Catch-Up Started**" if cmd == "catchup" else "📊 **Live Userbot Pending DM Queue**"
+    footer = f"\n\n✨ Started catch-up sweep on `{triggered}` live userbot(s)." if cmd == "catchup" else "\n\n💡 Run `/catchup` to reply to pending DMs now."
+    markup = None if is_userbot_me(await safe_get_me(client)) else None
+    await safe_reply_text(
+        message,
+        f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + f"\n\n📌 **Total Eligible Pending:** `{total_elig}`{footer}",
+        reply_markup=markup,
+        quote=True,
     )
 
