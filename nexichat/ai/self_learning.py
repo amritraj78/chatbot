@@ -352,6 +352,17 @@ def learn_from_owner_manual_reply(
         return False
     if user_name and len(user_name.strip()) >= 3 and user_name.strip().lower() in rep.lower():
         return False
+    try:
+        from nexichat.ai.safety_guards import _HARASSMENT_OR_RUDE_RE, _MONEY_SOLICIT_RE, _STRANGER_PERSONAL_LEAK_RE
+        from nexichat.database.hibiscus_lexicon import is_quality_db_reply
+        if _MONEY_SOLICIT_RE.search(trig) or _MONEY_SOLICIT_RE.search(rep):
+            return False
+        if _STRANGER_PERSONAL_LEAK_RE.search(rep) or _HARASSMENT_OR_RUDE_RE.search(rep):
+            return False
+        if not is_quality_db_reply(trig, rep, "text", require_girl_persona=True):
+            return False
+    except Exception:
+        pass
     q = check_reply_quality(rep, recent_bot_replies=[])
     if not q.get("ok"):
         return False

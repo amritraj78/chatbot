@@ -294,8 +294,14 @@ async def heal_mongodb_connection(mongo_client: Any = None, timeout_s: float = 4
     cli = mongo_client
     if cli is None:
         try:
-            from nexichat import mongodb as default_mongo
-            cli = getattr(default_mongo, "client", None)
+            import sys as _sys
+            import nexichat as _nx_pkg
+            _testing = bool(os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST") or ("unittest" in _sys.modules))
+            if not _testing and mongo_client is None and getattr(_nx_pkg.mongodb, "client", None) is None:
+                _retry_fn = getattr(_nx_pkg, "retry_primary_mongo_boot", None)
+                if callable(_retry_fn):
+                    await _retry_fn()
+            cli = getattr(_nx_pkg.mongodb, "client", None)
         except Exception:
             cli = None
 

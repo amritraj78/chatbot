@@ -63,14 +63,14 @@ _KNOCK_KNOCK_REPLIES = (
 _FRESH_SOFT_VARIATIONS = (
     "theek hai yaar, ab chhodo us baat ko, aage badhte hain",
     "chalo koi baat nahi, ab normal baat karte hain",
-    "samajh gayi yaar, ab chill karo",
+    "samajh gayi, aaram se normal baat karte hain",
     "haan theek hai, ab us topic ko yahin chhodte hain",
 )
 
 _FRESH_ANGRY_COOLDOWN_VARIATIONS = (
-    "chalo theek hai, gussa thanda ho gaya ab normal baat karte hain",
-    "theek hai maaf kiya, ab aage se dhyan rakhna bas",
-    "haan samajh gayi, ab us baat ko chhodo aur chill karo",
+    "ab aage se tameez aur limit me hi baat karna",
+    "dubara aisi baat mat karna ab normal rehna bas",
+    "last chance samjho, aise behaviour dubara mat dikhana",
 )
 
 # Cliché pattern -> (group_key, fresh Hinglish rotations)
@@ -254,6 +254,7 @@ def humanize_dm_reply(
     chat_id: Any = 0,
     user_text: str = "",
     is_private: bool = True,
+    is_angry: bool = False,
 ) -> str:
     """Post-process private DM reply: strip AI lists, condense essay walls, rotate clichés, block duplicate & angry loops."""
     if not reply_text or not isinstance(reply_text, str) or not is_private:
@@ -265,7 +266,7 @@ def humanize_dm_reply(
         return reply_text
 
     key = (bot_id or 0, chat_id or 0)
-    is_angry_now = bool(_ANGRY_RE.search(text))
+    is_angry_now = bool(is_angry or _ANGRY_RE.search(text))
     user_apologized = bool(_APOLOGY_RE.search(user_text or ""))
 
     with _LOCK:
@@ -280,11 +281,12 @@ def humanize_dm_reply(
 
         recent_list = list(hist)
 
-    text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
+    if not is_angry_now:
+        text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
 
-    # 1. Cool infinite angry loop if user apologized and bot already scolded >= 2 times recently
-    recent_angry_cnt = sum(1 for _, _, _, ang in recent_list[-4:] if ang)
-    if is_angry_now and user_apologized and recent_angry_cnt >= 2:
+    # 1. Cool infinite angry loop only when user apologized and bot already scolded >= 3 times recently
+    recent_angry_cnt = sum(1 for _, _, _, ang in recent_list[-5:] if ang)
+    if is_angry_now and user_apologized and not is_angry and recent_angry_cnt >= 3:
         text = random.choice(_FRESH_ANGRY_COOLDOWN_VARIATIONS)
         is_angry_now = False
         with _LOCK:
@@ -299,12 +301,18 @@ def humanize_dm_reply(
             break
 
     if is_dup:
-        pool = _FRESH_ANGRY_COOLDOWN_VARIATIONS if (is_angry_now or user_apologized) else _FRESH_SOFT_VARIATIONS
+        pool = _FRESH_ANGRY_COOLDOWN_VARIATIONS if is_angry_now else _FRESH_SOFT_VARIATIONS
         candidates = [c for c in pool if c.lower() not in {p[1] for p in recent_list[-4:]}]
         text = random.choice(candidates or list(pool))
-        norm_now = " ".join(text.lower().split())
         with _LOCK:
             _STATS["duplicates_rewritten"] += 1
+
+    try:
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+        text = _sanitize_gender_and_script_slips(text)
+    except Exception:
+        pass
+    norm_now = " ".join(text.lower().split())
 
     with _LOCK:
         _RECENT_REPLIES[key].append((time.time(), norm_now, text[:180], is_angry_now))

@@ -36,15 +36,20 @@ _GOODBYE_TURN_RE = re.compile(
 
 _DRY_ACK_AFTER_BYE_RE = re.compile(
     r"^(?:hm+|hmm+|hmmm+|ok+|okk+|okii+|ha+|haa+|haan+|hn+|hnn+|k|kk|"
-    r"bye+|byee+|good\s*night|goodnight|gn|tc|take\s*care|thk|theek(?:\s*hai)?|"
-    r"ha+\s*bye+|hm+\s*good\s*night|hm+\s*bye+|ok\s*bye+|acha\s*bye+|"
-    r"👍|🙏|❤️|👌|👋|😴|🌙|✨|\s|\.|!)+$",
+    r"bye+|byee+|good\s*night|goodnight|gn8?|gn\s*sd|sd|sweet\s*dreams|"
+    r"tc|take\s*care|thk|theek(?:\s*hai)?|so\s*jao?|subh\s*ratri|shubh\s*ratri|"
+    r"sleep\s*well|rest\s*well|kal\s*milte(?:\s*hai)?|ok+\s*gn|hm+\s*gn|"
+    r"ha+\s*bye+|hm+\s*good\s*night|hm+\s*bye+|ok+\s*bye+|acha+\s*bye+|"
+    r"good\s*night\s*(?:sweet\s*dreams|sd|take\s*care|tc)|"
+    r"👍|🙏|❤️|👌|👋|😴|🌙|✨|💤|\s|\.|!)+$",
     re.IGNORECASE,
 )
 
 _SLEEP_TRAP_RE = re.compile(
     r"^(?:so\s*g(?:ye|aye|ayi|yi)(?:\s+(?:ho|kya|na)){0,3}\??|so\s*gaye\??|uth\s*gayi\??|"
-    r"jag\s*rahi\s*ho\??|online\s*ho\??|hm+|hmm+|bye+|good\s*night|gn|ok+)[\s\?\.!]*$",
+    r"sone\s*(?:ja|j[ao])(?:\s*rahi)?(?:\s*ho)?\??|so\s*ja+\s*na+\??|"
+    r"neend\s*(?:nhi|nahi)\s*a+yi\??|abhi\s*(?:nhi|nahi)\s*so(?:yi|ye)\??|"
+    r"jag\s*rahi\s*ho\??|online\s*ho\??|hm+|hmm+|bye+|good\s*night|sweet\s*dreams|gn8?|ok+)[\s\?\.!]*$",
     re.IGNORECASE,
 )
 
@@ -75,13 +80,16 @@ _DEVANAGARI_SLIP_MAP = {
 }
 
 _FEMALE_SELF_VERB_RULES = (
-    (re.compile(r"\bsamajh\s+gaya\b", re.IGNORECASE), "samajh gayi"),
-    (re.compile(r"\b(?:main|mai|me)\s+([a-z]+\s+)?kar\s+raha\s+h[ou]+n?\b", re.IGNORECASE), r"main \1kar rahi hu"),
-    (re.compile(r"\b(?:main|mai|me)\s+ja\s+raha\s+h[ou]+n?\b", re.IGNORECASE), "main ja rahi hu"),
-    (re.compile(r"\b(?:main|mai|me)\s+so\s+raha\s+h[ou]+n?\b", re.IGNORECASE), "main so rahi hu"),
-    (re.compile(r"\bkarunga\b", re.IGNORECASE), "karungi"),
-    (re.compile(r"\bbolunga\b", re.IGNORECASE), "bolungi"),
-    (re.compile(r"\bjaunga\b", re.IGNORECASE), "jaungi"),
+    (re.compile(r"\bsamajh\s+g(?:aya|ya)\b", re.IGNORECASE), "samajh gayi"),
+    (re.compile(r"\b([a-z]{2,18})\s+g(?:aya|ya)\s+h[ou]+n?\b", re.IGNORECASE), r"\1 gayi hu"),
+    (re.compile(r"\b(main|mai|me)\s+(thak|so|aa|ja|bhool|ruk|ban)\s+g(?:aya|ya)\b", re.IGNORECASE), r"\1 \2 gayi"),
+    (re.compile(r"\b([a-z]{2,18})\s+r[ae]?h[ae]?\s+h[ou]+n?\b", re.IGNORECASE), r"\1 rahi hu"),
+    (re.compile(r"\brah?a\s+h[ou]+n?\b", re.IGNORECASE), "rahi hu"),
+    (re.compile(r"\b(kar|padh|reh|soch|samajh|jaan|jan|dekh|bol|sun|likh|bhej|chah|sak|paa|bat|puch|maan|man|kha|pi|rakh)ta\s+h[ou]+n?\b", re.IGNORECASE), r"\1ti hu"),
+    (re.compile(r"\b(kar|bol|ja|dekh|bhej|soch|likh|aa|kha|pi|rakh|padh|sun|mil|d|l|samjh|bata)unga\b", re.IGNORECASE), r"\1ungi"),
+    (re.compile(r"\bdekh(?:a)?\s+(?:nhi|nahi)(?:\s+hi\s+(?:nhi|nahi))?\s+tha\b", re.IGNORECASE), "dekh hi nhi payi thi"),
+    (re.compile(r"\bsaktai\b", re.IGNORECASE), "sakte"),
+    (re.compile(r"\b(arey|arre|oye)\s+beta\b", re.IGNORECASE), r"\1"),
     (re.compile(r"\bAashika\b"), "Anshika"),
     (re.compile(r"\bAnshika\s+(?:Sharma|Bisht|Verma|Singh)\b", re.IGNORECASE), "Anshika"),
 )

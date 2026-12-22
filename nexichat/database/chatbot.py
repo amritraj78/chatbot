@@ -553,7 +553,7 @@ async def save_chat_reply(
         word,
         content,
         reply_type=reply_type,
-        require_girl_persona=(src_key in ("group", "owner")),
+        require_girl_persona=(src_key != "manual"),
     ):
         return
 
@@ -670,7 +670,7 @@ def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
             word or "chat",
             content,
             "text",
-            require_girl_persona=(src == "group"),
+            require_girl_persona=(src != "manual"),
         )
     return True
 
@@ -678,15 +678,27 @@ def _is_valid_cached_reply(r: Dict[str, Any]) -> bool:
 def _pick_highest_priority_unseen(
     candidates: List[Dict[str, Any]],
     exclude_set: Optional[set] = None,
+    *,
+    user_text: str = "",
 ) -> Optional[Dict[str, Any]]:
     if not candidates:
         return None
+    try:
+        from nexichat.ai.human_realism import is_reply_time_appropriate
+        time_ok = [
+            r for r in candidates
+            if is_reply_time_appropriate(str(r.get("content", "")), user_text)
+        ]
+    except Exception:
+        time_ok = candidates
+    if not time_ok:
+        return None
     excl = exclude_set or set()
     fresh = [
-        r for r in candidates
+        r for r in time_ok
         if re.sub(r"[^\w\s]", "", str(r.get("content", "")).strip().lower()) not in excl
     ]
-    pool = fresh or candidates
+    pool = fresh or time_ok
     best_rank = max((int(r.get("priority", 1)), int(r.get("score", 0))) for r in pool)
     top_tier = [r for r in pool if (int(r.get("priority", 1)), int(r.get("score", 0))) == best_rank]
     return random.choice(top_tier)
@@ -839,7 +851,7 @@ async def get_chat_reply(
         )
     ]
     if exact_matches:
-        return _pick_highest_priority_unseen(exact_matches, exclude_set)
+        return _pick_highest_priority_unseen(exact_matches, exclude_set, user_text=target_text)
 
     # Synonym alias expansion check in RAM (e.g. 'coffee peeli' -> matches 'chai peeli')
     alias_variants = expand_prompt_aliases(word_norm) if word_norm else []
@@ -850,7 +862,7 @@ async def get_chat_reply(
             and (r.get("word_norm") or normalize_hinglish(r.get("word", ""))) in alias_variants
         ]
         if alias_matches:
-            return _pick_highest_priority_unseen(alias_matches, exclude_set)
+            return _pick_highest_priority_unseen(alias_matches, exclude_set, user_text=target_text)
 
     # High-precision normalized similarity match (avoids false 1-word hits like 'kya')
     q_tokens = set(word_norm.split())
@@ -875,7 +887,7 @@ async def get_chat_reply(
                 elif score == best_score:
                     best_candidates.append(r)
         if best_candidates:
-            return _pick_highest_priority_unseen(best_candidates, exclude_set)
+            return _pick_highest_priority_unseen(best_candidates, exclude_set, user_text=target_text)
 
     # Consonant-skeleton + difflib typo fallback in RAM (catches extreme typos like 'kkrhh aj', 'khaana khya')
     if len(word_skel.replace(" ", "")) >= 4:
@@ -894,9 +906,9 @@ async def get_chat_reply(
                 if difflib.SequenceMatcher(None, word_skel, cand_skel).ratio() >= 0.84:
                     skel_fuzzy.append(r)
         if skel_exact:
-            return _pick_highest_priority_unseen(skel_exact, exclude_set)
+            return _pick_highest_priority_unseen(skel_exact, exclude_set, user_text=target_text)
         if skel_fuzzy:
-            return _pick_highest_priority_unseen(skel_fuzzy, exclude_set)
+            return _pick_highest_priority_unseen(skel_fuzzy, exclude_set, user_text=target_text)
 
     # 1st Priority: On-demand Telegram DB Topic Shard recall
     try:
@@ -910,7 +922,7 @@ async def get_chat_reply(
                 )
             ]
             if re_matches:
-                return _pick_highest_priority_unseen(re_matches, exclude_set)
+                return _pick_highest_priority_unseen(re_matches, exclude_set, user_text=target_text)
     except Exception:
         pass
 
@@ -926,12 +938,15 @@ async def get_chat_reply(
             db_rows = await chatai_db.find(query_filt).sort([("priority", -1)]).limit(5).to_list(length=5)
             valid_rows = [r for r in db_rows if _is_valid_cached_reply(r)]
             if valid_rows:
-                return _pick_highest_priority_unseen(valid_rows, exclude_set)
+                picked_row = _pick_highest_priority_unseen(valid_rows, exclude_set, user_text=target_text)
+                if picked_row:
+                    return picked_row
     except Exception:
         pass
 
     # 3rd Priority: Koyeb Local Disk SQLite Cold Index (<1ms overflow cache)
     try:
+        from nexichat.ai.human_realism import is_reply_time_appropriate
         from nexichat.database.cold_store import lookup_cold_reply
         cold_hit = lookup_cold_reply(
             word_clean,
@@ -940,7 +955,7 @@ async def get_chat_reply(
             candidates_list=alias_variants,
             word_skel=word_skel,
         )
-        if cold_hit and _is_valid_cached_reply(cold_hit):
+        if cold_hit and _is_valid_cached_reply(cold_hit) and is_reply_time_appropriate(str(cold_hit.get("content") or ""), target_text):
             return cold_hit
     except Exception:
         pass
@@ -1005,7 +1020,7 @@ async def get_semantic_chat_reply(
             elif abs(score - best_score) <= 0.01:
                 best_candidates.append(r)
         if best_candidates:
-            return _pick_highest_priority_unseen(best_candidates, exclude_set)
+            return _pick_highest_priority_unseen(best_candidates, exclude_set, user_text=query_text)
         return None
 
     ram_hit = _scan_ram_semantic()
@@ -1024,9 +1039,10 @@ async def get_semantic_chat_reply(
 
     # 3rd Priority: Koyeb SQLite Cold Store (FTS5)
     try:
+        from nexichat.ai.human_realism import is_reply_time_appropriate
         from nexichat.database.cold_store import lookup_cold_semantic
         cold_hit = lookup_cold_semantic(q_kw, stopwords=_OFFLINE_STOPWORDS, exclude_set=exclude_set)
-        if cold_hit and _is_valid_cached_reply(cold_hit):
+        if cold_hit and _is_valid_cached_reply(cold_hit) and is_reply_time_appropriate(str(cold_hit.get("content") or ""), query_text):
             return cold_hit
     except Exception:
         pass
@@ -1299,7 +1315,7 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
             c = str(doc.get("content") or "").strip()
             rtype = doc.get("type", "text")
             is_dup = (w, c) in seen_db_pairs
-            if is_dup or ((src := doc.get("source", "group")) != "manual" and int(doc.get("score", 0)) <= -2) or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=(src == "group")):
+            if is_dup or ((src := doc.get("source", "group")) != "manual" and int(doc.get("score", 0)) <= -2) or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=(src != "manual")):
                 if "_id" in doc:
                     await chatai_db.delete_one({"_id": doc["_id"]})
                 else:
@@ -1333,7 +1349,7 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
     # 3. Curate disk SQLite Cold Store & expire >14d timeline rows / >7d quarantine
     try:
         def _cold_reply_ok(w: str, c: str, src: str) -> bool:
-            return is_quality_db_reply(w, c, reply_type="text", require_girl_persona=(src == "group"))
+            return is_quality_db_reply(w, c, reply_type="text", require_girl_persona=(src != "manual"))
 
         def _cold_qa_ok(q: str, a: str) -> bool:
             return is_quality_db_reply(q, a, reply_type="text")
@@ -1342,6 +1358,12 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
         stats["cold_replies_removed"] = c_res.get("replies_removed", 0)
         stats["cold_qa_removed"] = c_res.get("qa_removed", 0)
         stats["timeline_expired"] = c_res.get("timeline_removed", 0)
+    except Exception:
+        pass
+
+    try:
+        from nexichat.ai.offline_evolution import purge_bad_offline_vault_entries
+        stats["offline_vault_removed"] = purge_bad_offline_vault_entries()
     except Exception:
         pass
 

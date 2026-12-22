@@ -98,7 +98,9 @@ _NEG_FEEDBACK_RE = re.compile(
 _UNSAFE_OR_META_RE = re.compile(
     r"(?:as\s+an\s+ai|language\s+model|i\s+am\s+a\s+bot|openai|gemini|groq|prompt|"
     r"\(no\s+reply\)|\(कोई\s+जवाब\s+नहीं\)|tameez\s+se\s+baat|block\s+kar\s+dungi|"
-    r"gandi\s+baat|gaali|matchmaker|http://|https://|@\w+)",
+    r"pais[ae]\s+ka\s+need|paise\s+chahiye|paise\s+bhej|help\s+kar\s+saktai|saktai|"
+    r"dekh\s+nhi\s+hi\s+nahi|arey\s+beta|sochne\s+do\s+thoda|thoda\s+time\s+toh\s+do|"
+    r"\b(?:gpay|phonepe|paytm|upi)\b|gandi\s+baat|gaali|matchmaker|http://|https://|@\w+)",
     re.I,
 )
 _HALLUCINATION_OR_PERSONA_SLIP_RE = re.compile(
@@ -194,13 +196,19 @@ def _entry_id(intent: str, trigger: str, reply: str, prev_intent: str = "") -> s
 
 
 def _is_time_contradicting_reply(reply_text: str, *, now_ist: Optional[datetime] = None) -> bool:
-    """Prevent serving 'good morning' at night or 'good night' during the morning/afternoon."""
+    """Prevent serving 'good morning' at night, 'good night' in daytime, or 'dinner' at noon."""
     dt = now_ist or datetime.now(_IST)
     hr = dt.hour
     if _MORNING_REPLY_RE.search(reply_text) and not (5 <= hr <= 11):
         return True
     if _NIGHT_REPLY_RE.search(reply_text) and (6 <= hr <= 18):
         return True
+    try:
+        from nexichat.ai.human_realism import is_reply_time_appropriate
+        if not is_reply_time_appropriate(reply_text, "", now_ist=dt):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -522,10 +530,42 @@ def improve_offline_reply_quality(
         return ""
     for pat, repl in _SELF_GENDER_FIXES:
         out = pat.sub(repl, out)
+    try:
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+        out = _sanitize_gender_and_script_slips(out)
+    except Exception:
+        pass
     if (user_gender or "").lower() == "male":
         for pat, repl in _MALE_VERB_FIXES:
             out = pat.sub(repl, out)
     return out.strip()
+
+
+def purge_bad_offline_vault_entries() -> int:
+    """Purge masculine slips, money solicitations, or unsafe entries from Offline Vault & SQLite."""
+    _ensure_vault_loaded()
+    removed = 0
+    try:
+        from nexichat.database.hibiscus_lexicon import is_girl_persona_appropriate
+    except Exception:
+        is_girl_persona_appropriate = None
+    for eid in list(_OFFLINE_VAULT.keys()):
+        ent = _OFFLINE_VAULT.get(eid) or {}
+        rep = str(ent.get("reply") or "").strip()
+        trig = str(ent.get("trigger") or "").strip()
+        bad_persona = bool(is_girl_persona_appropriate and not is_girl_persona_appropriate(rep))
+        if (
+            not rep
+            or float(ent.get("score", 0.0)) <= -1.0
+            or _UNSAFE_OR_META_RE.search(rep)
+            or _UNSAFE_OR_META_RE.search(trig)
+            or _HALLUCINATION_OR_PERSONA_SLIP_RE.search(rep)
+            or bad_persona
+        ):
+            _OFFLINE_VAULT.pop(eid, None)
+            _delete_vault_entry_db(eid)
+            removed += 1
+    return removed
 
 
 def record_offline_reply_served(

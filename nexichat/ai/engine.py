@@ -94,8 +94,12 @@ from nexichat.ai.human_realism import (
     build_ist_time_reality_hint,
     deduplicate_recent_bot_reply,
     detect_user_gender,
+    fix_time_mismatched_meal_words,
     fix_user_gender_pronouns,
+    get_recent_group_bot_replies,
+    is_reply_time_appropriate,
     mark_bot_sent_dm,
+    record_group_bot_sent,
 )
 import config
 from nexichat.utils.tg_compat import redact_secrets, track_task, safe_send_message
@@ -1767,12 +1771,21 @@ def should_stay_silent_after_goodbye(
             record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=3600.0, now_ts=now_ts)
         return True
     if user_id and is_user_in_goodnight_cooldown(user_id, bot_id=bot_id, now_ts=now_ts):
-        if _SLEEP_TRAP_RE.match(txt) or _DRY_ACK_AFTER_BYE_RE.match(txt):
+        if _SLEEP_TRAP_RE.match(txt) or _DRY_ACK_AFTER_BYE_RE.match(txt) or _GOODBYE_TURN_RE.search(txt):
+            record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=3600.0, now_ts=now_ts)
             return True
-    if user_context and _DRY_ACK_AFTER_BYE_RE.match(txt):
+    if user_context and (_DRY_ACK_AFTER_BYE_RE.match(txt) or _SLEEP_TRAP_RE.match(txt)):
+        now = float(now_ts if now_ts is not None else time.time())
         recent = list(user_context)[-4:]
-        if any(_GOODBYE_TURN_RE.search(str(t.get("text") or "")) for t in recent):
-            return True
+        for t in recent:
+            t_ts = float(t.get("time") or 0.0)
+            if t_ts > 0.0 and (now - t_ts) > 21600.0:
+                continue
+            t_txt = str(t.get("text") or "")
+            if (t.get("role") != "user" and _BOT_GOODNIGHT_LOCK_RE.search(t_txt)) or _GOODBYE_TURN_RE.search(t_txt):
+                if user_id:
+                    record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=3600.0, now_ts=now_ts)
+                return True
     return False
 
 
@@ -3013,8 +3026,10 @@ async def generate_conversational_response(
         if cleaned_reply == "":
             return ""
         reply_str = cleaned_reply or "hii aur kya haal hai"
+        reply_str = fix_time_mismatched_meal_words(reply_str, user_text)
         reply_str = fix_user_gender_pronouns(reply_str, _detected_user_gender)
         reply_str = auto_self_improve_reply(reply_str, user_text=user_text)
+        reply_str = _sanitize_gender_and_script_slips(reply_str) or reply_str
         if user_id and reply_str:
             try:
                 from nexichat.brain import BrainTurnInput, nexi_brain_pipeline
@@ -3034,7 +3049,11 @@ async def generate_conversational_response(
         if user_id and not is_group_turn:
             mark_bot_sent_dm(bot_id, user_id, reply_str)
             if _BOT_GOODNIGHT_LOCK_RE.search(reply_str):
-                record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=3600.0)
+                _hr_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).hour
+                _gn_sec = 10800.0 if (_hr_now >= 22 or _hr_now < 5) else 3600.0
+                record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=_gn_sec)
+        elif is_group_turn and chat_id and reply_str:
+            record_group_bot_sent(bot_id or "main", chat_id, reply_str)
         if apply_quirks:
             reply_str = apply_human_texting_quirks(
                 reply_str,
@@ -3201,6 +3220,9 @@ async def generate_conversational_response(
             strikes_now = int(vivid_mem.get("anger_strikes", 1) or 1)
             return await _finalize(get_grudge_anger_reply(strikes_now), apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 36))
 
+    _raw_dm_history = await get_dm_history(user_id, limit=500, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
+    user_context = _raw_dm_history
+
     if not is_question_mode:
         proof_kind = detect_girl_proof_or_call_request(user_text)
         if proof_kind:
@@ -3209,6 +3231,14 @@ async def generate_conversational_response(
                 apply_quirks=False,
                 max_words=max(reply_word_cap, 36),
             )
+        if not is_group_turn and should_stay_silent_after_goodbye(user_text, user_context, user_id=user_id, bot_id=bot_id):
+            if user_id:
+                try:
+                    await save_dm_message(user_id, "user", user_text, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
+                    append_user_context(user_id, "user", user_text, bot_id=bot_id)
+                except Exception:
+                    pass
+            return ""
         signoff_reply = detect_disinterest_or_signoff(user_text)
         if signoff_reply:
             return await _finalize(signoff_reply, apply_quirks=False)
@@ -3271,9 +3301,9 @@ async def generate_conversational_response(
         try:
             from nexichat.ai.question_checklist import (
                 build_checklist_prompt_hint,
-                record_question_answer,
+                sync_checklist_from_history,
             )
-            record_question_answer(user_id, cleaned, bot_id=bot_id)
+            sync_checklist_from_history(user_id, user_context, cleaned, bot_id=bot_id)
             _cl_hint = build_checklist_prompt_hint(
                 user_id,
                 bot_id=bot_id,
@@ -3283,6 +3313,11 @@ async def generate_conversational_response(
                 vivid_context = f"{vivid_context}\n{_cl_hint}".strip()
         except Exception:
             pass
+    if isinstance(vivid_mem, dict) and (vivid_mem.get("mood") == "guarded" or vivid_mem.get("anger_reason") == "harassment"):
+        vivid_context = (
+            f"{vivid_context}\n[Guarded Boundary Rule: User crossed boundaries earlier. Keep replies firm, neutral/polite, "
+            f"and strictly reject flirting, girlfriend offers, 'chill/bindaas', or call demands.]"
+        ).strip()
     if is_userbot:
         try:
             from nexichat.healing.userbot_evolution import (
@@ -3307,8 +3342,6 @@ async def generate_conversational_response(
         ).strip()
     elif _detected_user_gender == "female":
         vivid_context = f"{vivid_context}\n[User Gender: female — friendly girl-to-girl tone]".strip()
-    _raw_dm_history = await get_dm_history(user_id, limit=500, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []
-    user_context = _raw_dm_history
     if _raw_dm_history and len(_raw_dm_history) > 32:
         try:
             from nexichat.ai.deep_history import analyze_power_user_500_turn_history
@@ -3327,18 +3360,6 @@ async def generate_conversational_response(
                 vivid_context = f"{vivid_context}\n{_life_sum}".strip()
         except Exception:
             pass
-    if (
-        not is_question_mode
-        and not is_group_turn
-        and should_stay_silent_after_goodbye(user_text, user_context, user_id=user_id, bot_id=bot_id)
-    ):
-        if user_id:
-            try:
-                await save_dm_message(user_id, "user", user_text, user_name=user_name, bot_id=bot_id, client=client, upload_to_channel=True)
-                append_user_context(user_id, "user", user_text, bot_id=bot_id)
-            except Exception:
-                pass
-        return ""
     if not is_question_mode and not quoted_context and "?" not in (user_text or "") and count_consecutive_dry_turns(user_context) >= 2:
         vivid_context = (
             f"{vivid_context}\n[Dry Chat Steering: User gave short dry replies twice — naturally pivot by bringing back "
@@ -3350,14 +3371,18 @@ async def generate_conversational_response(
         for t in (user_context or [])[-8:]
         if t.get("role") != "user" and t.get("text")
     ]
-    if is_group_turn and grp_recent:
-        _bot_label = (getattr(getattr(client, "me", None), "first_name", None) or "anshika").strip().lower()
-        for _gline in grp_recent.splitlines():
-            if ": " in _gline:
-                _gsender, _gtext = _gline.split(": ", 1)
-                _glow = _gsender.strip().lower()
-                if (_glow == _bot_label or "anshika" in _glow) and _gtext.strip():
-                    recent_bot_replies.append(_gtext.strip())
+    if is_group_turn:
+        if grp_recent:
+            _bot_label = (getattr(getattr(client, "me", None), "first_name", None) or "anshika").strip().lower()
+            for _gline in grp_recent.splitlines():
+                if ": " in _gline:
+                    _gsender, _gtext = _gline.split(": ", 1)
+                    _glow = _gsender.strip().lower()
+                    if (_glow == _bot_label or "anshika" in _glow) and _gtext.strip():
+                        recent_bot_replies.append(_gtext.strip())
+        for _g_sent in get_recent_group_bot_replies(bot_id or "main", chat_id, limit=8):
+            if _g_sent and _g_sent not in recent_bot_replies:
+                recent_bot_replies.append(_g_sent)
         recent_bot_replies = recent_bot_replies[-8:]
     if user_id and not is_question_mode:
         learn_user_conversation_dna(user_id, user_text)
@@ -3506,7 +3531,8 @@ async def generate_conversational_response(
             r"good\s+(?:morning|afternoon|evening|night)|subh\s+ratri|gn|gm|ga|ge|bye+|byee+|tata)$",
             cleaned,
         ))
-        if mode == "auto" and not quoted_context and (_is_routine_ping or (len(cleaned.split()) <= 5 and not _is_ctx_sensitive)):
+        _allow_short_cold_db = (not has_active_chat) and (not is_group_turn) and (len(cleaned.split()) <= 3 and not _is_ctx_sensitive)
+        if mode == "auto" and not quoted_context and not is_group_turn and (_is_routine_ping or _allow_short_cold_db):
             try:
                 fast_db = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
                 min_score = 0 if _is_routine_ping else 2
@@ -3517,6 +3543,7 @@ async def generate_conversational_response(
                     and fast_db.get("content")
                     and not is_abusive(fast_db["content"])
                     and not is_toxic_or_canned_reply(fast_db["content"])
+                    and is_reply_time_appropriate(fast_db["content"], cleaned)
                 ):
                     mark_db_reply_used(user_id, bot_id, fast_db.get("word") or cleaned, fast_db["content"])
                     return await _finalize(fast_db["content"])

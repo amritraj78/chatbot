@@ -93,8 +93,20 @@ ROUTINE_CHECKLIST_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 _ANSWER_CUES_RE = re.compile(
-    r"\b(?:haan|han|ha|yes|nahi|nhi|no|kar\s+liya|kha\s+liya|ho\s+gaya|thak\s+gaya|mast|acha|accha|theek|busy|free|padhai|office|college|school|kaam|ghar|khaya|khai|banaya|order|maggi|paneer|roti|chawal|dal|biryani|chai|coffee|pizza|pasta|chill|so\s+raha|so\s+rahi|dekha|dekh\s+raha|coding|game|gym|travel)\b",
+    r"\b(?:haan|han|ha|yes|nahi|nhi|no|kar\s+liya|kha\s+liya|ho\s+gaya|thak\s+gaya|mast|acha|accha|theek|busy|free|"
+    r"kuch\s+n[ahi]+|lunch|dinner|breakfast|nashta|naashta|10th|11th|12th|class\s*1[012]|b\.?tech|bca|bsc|mca|mbbs|"
+    r"patna|delhi|mumbai|kolkata|lucknow|jaipur|chamoli|dehradun|bihar|up|"
+    r"padhai|office|college|school|coaching|kaam|ghar|khaya|khai|banaya|order|maggi|paneer|roti|sabzi|sabji|"
+    r"paratha|pharate|chawal|dal|biryani|chai|coffee|pizza|pasta|chill|so\s+raha|so\s+rahi|dekha|dekh\s+raha|coding|game|gym|travel)\b",
     re.IGNORECASE,
+)
+
+_UNSOLICITED_FACT_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("study_class", re.compile(r"\b(?:class\s*(?:10|11|12)|(?:10|11|12)th|b\.?tech|bca|mca|bsc|bcom|ba\b|mbbs|jee|neet|upsc|graduation|diploma|job\s+karta|college\s+me|school\s+me)\b", re.IGNORECASE)),
+    ("city_info", re.compile(r"\b(?:patna|delhi|mumbai|kolkata|lucknow|jaipur|chamoli|dehradun|pune|bangalore|hyderabad|chennai|noida|gurgaon|varanasi|kanpur|indore|bhopal|ranchi|bihar|uttarakhand|jharkhand)\b", re.IGNORECASE)),
+    ("breakfast", re.compile(r"\b(?:breakfast|nashta|naashta)\b", re.IGNORECASE)),
+    ("lunch", re.compile(r"\b(?:lunch|dopahar\s+ka\s+khana)\b", re.IGNORECASE)),
+    ("dinner", re.compile(r"\b(?:dinner|raat\s+ka\s+khana)\b", re.IGNORECASE)),
 )
 
 _IMPORTANT_PREF_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
@@ -365,6 +377,99 @@ def record_question_answer(
         transfer_important_facts_to_long_term_memory(user_id, important_facts, bot_id=bot_id, now_ts=now)
 
     return answered_entries
+
+
+def record_unsolicited_user_answer(
+    user_id: int,
+    user_text: str,
+    *,
+    bot_id: Any = "main",
+    now_ts: Optional[float] = None,
+) -> List[str]:
+    """Capture direct user answers ('11th', 'Patna', 'Lunch', 'Pharate aur sabji') even before checklist saw an explicit ask."""
+    if not user_id or not user_text:
+        return []
+    clean = " ".join(str(user_text).split()).strip()
+    if not clean:
+        return []
+    now = float(now_ts if now_ts is not None else time.time())
+    ttl_s = float(DEFAULT_CHECKLIST_TTL_HOURS) * 3600.0
+    uk = _user_key(bot_id, user_id)
+    updated: List[str] = []
+
+    with _lock:
+        bucket = _checklist_store.setdefault(uk, {})
+        for fact_key, pat in _UNSOLICITED_FACT_PATTERNS:
+            if pat.search(clean):
+                prev = bucket.get(fact_key) or {}
+                bucket[fact_key] = {
+                    "question_key": fact_key,
+                    "question_text": str(prev.get("question_text") or fact_key),
+                    "is_dynamic": fact_key not in ROUTINE_CHECKLIST_SPECS,
+                    "asked": True,
+                    "asked_at": float(prev.get("asked_at") or now),
+                    "asked_ist": str(prev.get("asked_ist") or _format_ist_timestamp(now)),
+                    "answered": True,
+                    "answered_at": now,
+                    "answer_summary": clean[:140],
+                    "created_at": float(prev.get("created_at") or now),
+                    "expires_at": now + ttl_s,
+                }
+                updated.append(fact_key)
+                if fact_key in ("breakfast", "lunch", "dinner"):
+                    bucket["khana"] = {
+                        "question_key": "khana",
+                        "question_text": "khana kha liya?",
+                        "is_dynamic": False,
+                        "asked": True,
+                        "asked_at": now,
+                        "asked_ist": _format_ist_timestamp(now),
+                        "answered": True,
+                        "answered_at": now,
+                        "answer_summary": clean[:140],
+                        "created_at": now,
+                        "expires_at": now + ttl_s,
+                    }
+        _evict_if_over_cap()
+    return updated
+
+
+def sync_checklist_from_history(
+    user_id: int,
+    user_context: Optional[List[Dict[str, Any]]],
+    current_text: str = "",
+    *,
+    bot_id: Any = "main",
+    now_ts: Optional[float] = None,
+) -> None:
+    """Hydrate & sync asked/answered checklist slots across recent conversation turns (resilient to restarts)."""
+    if not user_id:
+        return
+    now = float(now_ts if now_ts is not None else time.time())
+    if user_context:
+        for t in list(user_context)[-14:]:
+            if not isinstance(t, dict):
+                continue
+            txt = str(t.get("text") or "").strip()
+            if not txt:
+                continue
+            t_ts = float(t.get("time") or 0.0) or now
+            if (now - t_ts) > 14.0 * 3600.0:
+                continue
+            role = str(t.get("role") or "user").lower()
+            if role != "user":
+                detect_and_record_asked_questions(user_id, txt, bot_id=bot_id, now_ts=t_ts)
+                low_b = txt.lower()
+                if re.search(r"\b(?:kahan\s+se|kaha\s+se|city|shehar)\b", low_b):
+                    record_question_asked(user_id, "city_info", question_text="kahan se ho?", bot_id=bot_id, now_ts=t_ts)
+                if re.search(r"\b(?:konsi\s+class|kaun\s+si\s+class|kya\s+padh|kya\s+karte\s+ho|study)\b", low_b):
+                    record_question_asked(user_id, "study_class", question_text="konsi class/kaam?", bot_id=bot_id, now_ts=t_ts)
+            else:
+                record_question_answer(user_id, txt, bot_id=bot_id, now_ts=t_ts)
+                record_unsolicited_user_answer(user_id, txt, bot_id=bot_id, now_ts=t_ts)
+    if current_text:
+        record_question_answer(user_id, current_text, bot_id=bot_id, now_ts=now)
+        record_unsolicited_user_answer(user_id, current_text, bot_id=bot_id, now_ts=now)
 
 
 def cleanup_expired_checklist_entries(

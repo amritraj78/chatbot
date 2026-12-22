@@ -392,6 +392,8 @@ def should_reply_in_group(
         if prev_uid and int(user_id) != prev_uid and (now - prev_ts) < 45.0:
             return False
     prob = float(TIMING_CONFIG.get("group_spontaneous_prob", 0.18))
+    if prob < 0.99 and len(low.split()) <= 2 and "?" not in low:
+        prob *= 0.35
     if prob > 0.0 and random.random() <= prob:
         _last_group_reply_ts[gkey] = now
         if user_id:
@@ -1007,6 +1009,8 @@ async def _deliver_mood_sticker(
         ckey = (bot_id or 0, chat_id)
         now_mono = time.monotonic()
         min_gap = float(TIMING_CONFIG.get("sticker_min_gap_s", 45.0))
+        if not is_private_chat(message) and min_gap > 0:
+            min_gap = max(min_gap, 90.0)
         prev_fid, prev_ts = _last_sent_sticker_by_chat.get(ckey, ("", 0.0))
         if chat_id is not None and min_gap > 0 and prev_ts > 0 and (now_mono - prev_ts) < min_gap:
             return False
@@ -1493,7 +1497,7 @@ class ChatTurnCoordinator:
                     effective_text = merged_text
 
             reply_text = None
-            if private_dm:
+            if private_dm and not is_angry_dm and not is_paused_dm:
                 try:
                     from nexichat.ai.userbot_humanizer import maybe_get_playful_hook_reply
                     reply_text = maybe_get_playful_hook_reply(effective_text)
@@ -1513,7 +1517,25 @@ class ChatTurnCoordinator:
                         chat_id=chat_id,
                         user_text=effective_text,
                         is_private=True,
+                        is_angry=is_angry_dm,
                     )
+                except Exception:
+                    pass
+            elif chat_id is not None:
+                try:
+                    from nexichat.ai.human_realism import (
+                        deduplicate_recent_bot_reply,
+                        fix_time_mismatched_meal_words,
+                        get_recent_group_bot_replies,
+                    )
+                    reply_text = fix_time_mismatched_meal_words(reply_text, effective_text)
+                    _ded = deduplicate_recent_bot_reply(
+                        reply_text,
+                        get_recent_group_bot_replies(bot_id or "main", chat_id, limit=8),
+                    )
+                    if not _ded:
+                        return None
+                    reply_text = _ded
                 except Exception:
                     pass
 
@@ -2141,6 +2163,8 @@ async def handle_incoming_media_message(
     if getattr(message, "sticker", None):
         ckey = (bot_id or 0, chat_id)
         min_gap = float(TIMING_CONFIG.get("sticker_min_gap_s", 45.0))
+        if not is_private and min_gap > 0:
+            min_gap = max(min_gap, 90.0)
         prev_fid, prev_ts = _last_sent_sticker_by_chat.get(ckey, ("", 0.0))
         if not is_private and chat_id is not None and min_gap > 0 and prev_ts > 0 and (time.monotonic() - prev_ts) < min_gap:
             return True

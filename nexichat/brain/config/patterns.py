@@ -55,15 +55,21 @@ _CITY_EXTRACT_RE = re.compile(
     r"\b(?:main|mai|mein|me|i\s+am|i'm)?\s*([a-z]{3,20})\s+(?:se\s+hu|se\s+hoon|se\s+hun|mein\s+rehta|me\s+rehta|mein\s+rehti|me\s+rehti)\b",
     re.IGNORECASE,
 )
+_BARE_CITY_RE = re.compile(
+    r"\b(patna|new\s+delhi|delhi|mumbai|kolkata|lucknow|jaipur|chamoli|dehradun|"
+    r"pune|bangalore|bengaluru|hyderabad|chennai|noida|gurgaon|gurugram|varanasi|"
+    r"kanpur|indore|bhopal|ranchi|nagpur|surat|ahmedabad|chandigarh|agra|gaya|kota|guwahati|shimla)\b",
+    re.IGNORECASE,
+)
 _CITY_STOPWORDS = {"bahut", "bohot", "kal", "aaj", "yahan", "wahan", "ghar", "school", "college", "office", "tab", "kab", "abhi", "pehle", "baad", "din", "raat", "subah", "shaam"}
 
 _STUDY_EXTRACT_RE = re.compile(
-    r"\b(jee|neet|upsc|ssc|btech|b\.tech|bca|mca|mbbs|10th|11th|12th|class\s*1[012]|graduation|job|coding)\b",
+    r"\b(jee|neet|upsc|ssc|b\.?tech|bca|mca|mbbs|bcom|bsc|ba\b|mba|diploma|inter(?:mediate)?|matric|10th|11th|12th|class\s*1[012]|graduation|job|coding)\b",
     re.IGNORECASE,
 )
 
 _MEAL_ITEM_RE = re.compile(
-    r"\b(dal\s+chawal|roti\s+sabzi|paneer|biryani|maggi|pasta|pizza|paratha|poha|dosa|idli|momos|khichdi|chicken|chole|rajma)\b",
+    r"\b(dal\s+chawal|roti\s+sab[jz]i|sab[jz]i|pharate|paratha|roti|chawal|paneer|biryani|maggi|pasta|pizza|poha|dosa|idli|momos|khichd?i|chicken|chole|rajma|lunch|dinner|breakfast|nashta)\b",
     re.IGNORECASE,
 )
 

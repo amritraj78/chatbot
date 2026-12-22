@@ -6064,6 +6064,128 @@ class TestBugfixRegressions(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_tier29_masculine_slips_goodnight_loop_memory_time_and_group_spam_fixes(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import nexichat.ai.engine as ai_mod
+        import nexichat.ai.human_realism as hr
+        import nexichat.ai.offline_evolution as oe
+        import nexichat.ai.question_checklist as qc
+        import nexichat.ai.self_learning as sl
+        import nexichat.ai.userbot_humanizer as uh
+        import nexichat.database.chatbot as cb
+
+        _ist = timezone(timedelta(hours=5, minutes=30))
+
+        # 1. Eliminate masculine slips ('soch Raha hu', 'dekh rha hu', 'thak gaya', 'padhta hu', 'saktai', 'arey beta')
+        rep1 = ai_mod.clean_modern_girl_reply("main abhi soch Raha hu aur dekh rha hu bhejunga", max_words=25)
+        self.assertIn("soch rahi hu", rep1.lower())
+        self.assertIn("dekh rahi hu", rep1.lower())
+        self.assertIn("bhejungi", rep1.lower())
+        self.assertNotIn("raha", rep1.lower())
+
+        rep2 = ai_mod.clean_modern_girl_reply("main thak gaya aur padhta hu", max_words=25)
+        self.assertIn("thak gayi", rep2.lower())
+        self.assertIn("padhti hu", rep2.lower())
+
+        rep3 = ai_mod.clean_modern_girl_reply("arey beta kar saktai abhi", max_words=25)
+        self.assertNotIn("beta", rep3.lower())
+        self.assertNotIn("saktai", rep3.lower())
+        self.assertEqual(hr.detect_user_gender("soch raha hu abhi"), "male")
+
+        # 2. Strict IST Time-of-Day Enforcement
+        noon_ist = datetime(2026, 12, 22, 13, 15, tzinfo=_ist)
+        night_ist = datetime(2026, 12, 22, 21, 15, tzinfo=_ist)
+        self.assertFalse(hr.is_reply_time_appropriate("hi, dinner ho gaya?", "", now_ist=noon_ist))
+        self.assertTrue(hr.is_reply_time_appropriate("hi, dinner ho gaya?", "", now_ist=night_ist))
+        self.assertEqual(
+            hr.fix_time_mismatched_meal_words("hi, dinner ho gaya?", "", now_ist=noon_ist).lower(),
+            "hi, lunch ho gaya?",
+        )
+
+        # 3. Good Night / Sleep Loop Silence & Checklist History Sync + Active-Chat Zero-Burn Protection
+        async def run():
+            uid = 9988291
+            cb.clear_user_context(uid)
+            await cb.clear_dm_history(uid)
+            cb._user_vivid_memory.pop(uid, None)
+            ai_mod.clear_user_goodnight_cooldown(uid)
+            qc.clear_user_checklist(uid)
+            try:
+                with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="database")):
+                    r_gn1 = await ai_mod.generate_conversational_response("good night", "Ankit", user_id=uid)
+                    self.assertTrue(r_gn1)
+                    r_gn2 = await ai_mod.generate_conversational_response("sweet dreams", "Ankit", user_id=uid)
+                    self.assertEqual(r_gn2, "")
+                    r_gn3 = await ai_mod.generate_conversational_response("good night", "Ankit", user_id=uid)
+                    self.assertEqual(r_gn3, "")
+                    # Restart-resilient context check
+                    ai_mod.clear_user_goodnight_cooldown(uid)
+                    ctx = await cb.get_dm_history(uid, limit=10)
+                    self.assertTrue(ai_mod.should_stay_silent_after_goodbye("gn", ctx, user_id=uid))
+
+                # Smart Checklist captures '11th', 'Patna', 'Lunch', 'Ha ho gaya' without repeating
+                hist = [
+                    {"role": "anshika", "text": "konsi class me ho?"},
+                    {"role": "user", "text": "11th"},
+                    {"role": "anshika", "text": "kahan se ho?"},
+                    {"role": "user", "text": "Patna"},
+                    {"role": "user", "text": "Lunch"},
+                ]
+                qc.sync_checklist_from_history(uid, hist, "Ha ho gaya")
+                hint = qc.build_checklist_prompt_hint(uid, conversation_context="Ha ho gaya")
+                self.assertIn("DO NOT repeat", hint)
+                self.assertIn("study_class", hint)
+                self.assertIn("city_info", hint)
+
+                # Active chat bypasses stale global short-phrase DB override on '11th'
+                orig_cache = list(cb._replies_cache)
+                cb._replies_cache = [
+                    {"word": "11th", "word_norm": "11th", "content": "random stale reply", "priority": 3, "score": 5, "source": "ai", "type": "text"},
+                    {"word": "hi", "word_norm": "hi", "content": "main soch raha hu", "priority": 3, "score": 5, "source": "owner_manual_style", "type": "text"},
+                ]
+                try:
+                    self.assertFalse(cb._is_valid_cached_reply(cb._replies_cache[1]))
+                    await cb.save_dm_message(uid, "anshika", "konsi class me ho?", user_name="Ankit")
+                    with patch.object(ai_mod, "get_chatbot_mode", AsyncMock(return_value="auto")):
+                        with patch.object(ai_mod, "_resolve_live_ai_provider_reply", AsyncMock(return_value="achha 11th me ho sahi hai")) as mock_live:
+                            ans_ctx = await ai_mod.generate_conversational_response("11th", "Ankit", user_id=uid)
+                    mock_live.assert_awaited()
+                    self.assertIn("11th", ans_ctx)
+                finally:
+                    cb._replies_cache = orig_cache
+            finally:
+                ai_mod.clear_user_goodnight_cooldown(uid)
+                qc.clear_user_checklist(uid)
+                cb._user_vivid_memory.pop(uid, None)
+                await cb.clear_dm_history(uid)
+
+        asyncio.run(run())
+
+        # 4. Owner manual reply guard, money-begging vault rejection & boundary preservation
+        self.assertFalse(sl.learn_from_owner_manual_reply("hi", "Suno mere help kar saktai mujhe kuch paisa ka need hai"))
+        self.assertIsNone(oe.distill_online_reply_for_offline("hi", "Suno nah mujhe abhi kuch paisa ka need hai"))
+        self.assertEqual(oe.improve_offline_reply_quality("abhi dekh rha hu"), "abhi dekh rahi hu")
+
+        # Aggressive userbot humanizer must NEVER rewrite firm anger into 'chill karo' or 'maaf kiya'
+        firm_rep = uh.humanize_dm_reply(
+            "tameez se baat karo ab",
+            bot_id=77001,
+            chat_id=88001,
+            user_text="sorry",
+            is_private=True,
+            is_angry=True,
+        )
+        self.assertNotIn("maaf kiya", firm_rep.lower())
+        self.assertNotIn("chill karo", firm_rep.lower())
+
+        # 5. Dedicated group bot sent tracking works even if group traffic overflows grp_recent
+        hr.record_group_bot_sent(99002, -1009999, "hii kaise ho ap")
+        grp_sent = hr.get_recent_group_bot_replies(99002, -1009999, limit=8)
+        self.assertIn("hii kaise ho ap", grp_sent)
+        self.assertNotEqual(hr.deduplicate_recent_bot_reply("hii kaise ho ap", grp_sent).lower(), "hii kaise ho ap")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,8 +22,10 @@ _IST_TZ = timezone(timedelta(hours=5, minutes=30))
 _MALE_SELF_RE = re.compile(
     r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladka|larka|boy|guy|mard|male)\b|"
     r"\b(?:kar\s+raha\s+hu|ja\s+raha\s+hu|dekh\s+raha\s+hu|bol\s+raha\s+hu|so\s+raha\s+hu|"
-    r"padh\s+raha\s+hu|kha\s+raha\s+hu|aa\s+raha\s+hu|rehta\s+hu|karta\s+hu|gaya\s+hu|"
-    r"ladki\s+nhi\s+hu|ladki\s+nahi\s+hu|manunga|karunga|bolunga|jaunga)\b",
+    r"soch\s+raha\s+hu|baith\s+raha\s+hu|likh\s+raha\s+hu|sun\s+raha\s+hu|bhej\s+raha\s+hu|"
+    r"samajh\s+raha\s+hu|padh\s+raha\s+hu|kha\s+raha\s+hu|aa\s+raha\s+hu|rehta\s+hu|karta\s+hu|"
+    r"padhta\s+hu|batata\s+hu|puchta\s+hu|gaya\s+hu|thak\s+gaya|"
+    r"ladki\s+nhi\s+hu|ladki\s+nahi\s+hu|manunga|karunga|bolunga|jaunga|dekhunga|bhejunga|likhunga|sochunga|aaunga)\b",
     re.IGNORECASE,
 )
 
@@ -132,6 +134,70 @@ def build_ist_time_reality_hint(now_dt: Optional[datetime] = None) -> str:
         slot = "late night (kaafi raat ho gayi hai, neend aa rahi hogi)"
 
     return f"[Real IST Clock: {day_name}, {time_label} — {slot}. Keep activities realistic (cooking takes 20+ mins, not 2 mins).]"
+
+
+_DINNER_MISMATCH_RE = re.compile(r"\b(?:dinner|raat\s+ka\s+khana|night\s+meal)\b", re.IGNORECASE)
+_LUNCH_MISMATCH_RE = re.compile(r"\b(?:lunch|dopahar\s+ka\s+khana)\b", re.IGNORECASE)
+_BREAKFAST_MISMATCH_RE = re.compile(r"\b(?:breakfast|nashta|naashta)\b", re.IGNORECASE)
+_MORNING_GREET_RE = re.compile(r"\b(?:good\s*morning|subah\s+ho\s+gayi|gm|suprabhat)\b", re.IGNORECASE)
+_NIGHT_GREET_RE = re.compile(r"\b(?:good\s*night|goodnight|sweet\s*dreams|shubh\s*ratri|subh\s*ratri)\b", re.IGNORECASE)
+
+
+def is_reply_time_appropriate(
+    reply_text: str,
+    user_text: str = "",
+    *,
+    now_ist: Optional[datetime] = None,
+) -> bool:
+    """Reject out-of-hour meal or greeting replies (e.g. 'dinner ho gaya?' at noon or 'good morning' at 11 PM)."""
+    rep = (reply_text or "").strip()
+    if not rep:
+        return True
+    u_low = (user_text or "").lower()
+    dt = now_ist.astimezone(_IST_TZ) if now_ist else datetime.now(_IST_TZ)
+    hr = dt.hour
+
+    if _DINNER_MISMATCH_RE.search(rep) and not _DINNER_MISMATCH_RE.search(u_low):
+        if 4 <= hr <= 17:
+            return False
+    if _LUNCH_MISMATCH_RE.search(rep) and not _LUNCH_MISMATCH_RE.search(u_low):
+        if hr < 11 or hr >= 18:
+            return False
+    if _BREAKFAST_MISMATCH_RE.search(rep) and not _BREAKFAST_MISMATCH_RE.search(u_low):
+        if hr < 5 or hr >= 13:
+            return False
+    if _MORNING_GREET_RE.search(rep) and not _MORNING_GREET_RE.search(u_low):
+        if not (4 <= hr <= 12):
+            return False
+    if _NIGHT_GREET_RE.search(rep) and not re.search(r"\b(?:good\s*night|goodnight|gn|sleep|so\s*jao|sone|bye)\b", u_low):
+        if 5 <= hr < 20:
+            return False
+    return True
+
+
+def fix_time_mismatched_meal_words(
+    reply_text: str,
+    user_text: str = "",
+    *,
+    now_ist: Optional[datetime] = None,
+) -> str:
+    """Adapt an accidentally out-of-hour meal word (e.g. 'dinner' at noon -> 'lunch'/'khana')."""
+    if not reply_text or is_reply_time_appropriate(reply_text, user_text, now_ist=now_ist):
+        return reply_text
+    u_low = (user_text or "").lower()
+    dt = now_ist.astimezone(_IST_TZ) if now_ist else datetime.now(_IST_TZ)
+    hr = dt.hour
+    out = reply_text
+    if _DINNER_MISMATCH_RE.search(out) and not _DINNER_MISMATCH_RE.search(u_low) and 4 <= hr <= 17:
+        repl = "nashta" if hr < 11 else ("lunch" if hr < 16 else "chai nashta")
+        out = _DINNER_MISMATCH_RE.sub(repl, out)
+    elif _LUNCH_MISMATCH_RE.search(out) and not _LUNCH_MISMATCH_RE.search(u_low) and (hr < 11 or hr >= 18):
+        repl = "nashta" if 5 <= hr < 11 else "khana"
+        out = _LUNCH_MISMATCH_RE.sub(repl, out)
+    elif _BREAKFAST_MISMATCH_RE.search(out) and not _BREAKFAST_MISMATCH_RE.search(u_low) and hr >= 13:
+        repl = "lunch" if hr < 17 else "khana"
+        out = _BREAKFAST_MISMATCH_RE.sub(repl, out)
+    return out
 
 
 # ==============================================================================
@@ -388,4 +454,62 @@ def get_human_realism_stats() -> Dict[str, int]:
     return {
         "active_owner_takeovers": active_takeovers,
         "tracked_bot_dm_sigs": len(_BOT_SENT_SIGS),
+        "tracked_group_bot_sent": len(_GROUP_BOT_SENT),
     }
+
+
+_GROUP_BOT_SENT: Dict[Tuple[Any, int], List[Tuple[str, float]]] = {}
+_GROUP_BOT_SENT_MAX_GROUPS = 300
+_GROUP_BOT_SENT_TTL_SEC = 600.0
+
+
+def record_group_bot_sent(
+    bot_id: Any,
+    chat_id: Optional[int],
+    text: str,
+    *,
+    now_ts: Optional[float] = None,
+) -> None:
+    """Remember Anshika's own recent group replies independently of busy group traffic."""
+    if not chat_id or not text:
+        return
+    clean = " ".join(str(text).split()).strip()
+    if not clean:
+        return
+    now = float(now_ts if now_ts is not None else time.time())
+    key = (bot_id or "main", int(chat_id))
+    bucket = _GROUP_BOT_SENT.setdefault(key, [])
+    bucket.append((clean, now))
+    cutoff = now - _GROUP_BOT_SENT_TTL_SEC
+    bucket[:] = [(t, ts) for (t, ts) in bucket if ts >= cutoff][-12:]
+    while len(_GROUP_BOT_SENT) > _GROUP_BOT_SENT_MAX_GROUPS:
+        try:
+            _GROUP_BOT_SENT.pop(next(iter(_GROUP_BOT_SENT)), None)
+        except Exception:
+            break
+
+
+def get_recent_group_bot_replies(
+    bot_id: Any,
+    chat_id: Optional[int],
+    *,
+    limit: int = 8,
+    now_ts: Optional[float] = None,
+) -> List[str]:
+    """Return Anshika's own recent replies sent in this group within TTL."""
+    if not chat_id:
+        return []
+    now = float(now_ts if now_ts is not None else time.time())
+    key = (bot_id or "main", int(chat_id))
+    bucket = _GROUP_BOT_SENT.get(key)
+    if not bucket:
+        return []
+    cutoff = now - _GROUP_BOT_SENT_TTL_SEC
+    fresh = [(t, ts) for (t, ts) in bucket if ts >= cutoff]
+    if len(fresh) != len(bucket):
+        if fresh:
+            _GROUP_BOT_SENT[key] = fresh
+        else:
+            _GROUP_BOT_SENT.pop(key, None)
+            return []
+    return [t for t, _ in fresh[-max(1, int(limit)):]]

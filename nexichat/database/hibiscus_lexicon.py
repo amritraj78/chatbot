@@ -59,6 +59,15 @@ _TOXIC_PHRASES = (
     "paise chahiye",
     "paise bhej",
     "send me money",
+    "sochne do thoda",
+    "thoda time toh do",
+    "dekh nhi hi nahi",
+    "dekh nahi hi nahi",
+    "arey beta",
+    "kar saktai",
+    "help kar saktai",
+    "saktai",
+    "arey chill, bindaas",
 )
 
 _QUALITY_SPAM_RE = re.compile(
@@ -69,8 +78,10 @@ _QUALITY_SPAM_RE = re.compile(
 
 _MASCULINE_GROUP_SLANG_RE = re.compile(
     r"\b(bro+|bhai+|bhaiya|laund[ae]|ladka\s+hu|karunga|bolunga|jaunga|aaunga|rahunga|"
-    r"khelunga|so\s+jaunga|gaya\s+tha|aa\s+raha\s+hu|raha\s+hoon|raha\s+hu|baitha\s+hu|"
-    r"chal\s+be|nikal\s+be|mc|bc|bkl)\b",
+    r"khelunga|dekhunga|bhejunga|likhunga|sochunga|padhunga|sununga|so\s+jaunga|gaya\s+tha|"
+    r"(?:[a-z]+\s+)?rah?a\s+h[ou]+n?|baitha\s+hu|thak\s+g(?:aya|ya)|"
+    r"(?:karta|padhta|rehta|sochta|samajhta|jaanta|janta|dekhta|bolta|sunta|sakta|chahta|batata|puchta)\s+h[ou]+n?|"
+    r"saktai|arey\s+beta|chal\s+be|nikal\s+be|mc|bc|bkl)\b",
     re.IGNORECASE,
 )
 

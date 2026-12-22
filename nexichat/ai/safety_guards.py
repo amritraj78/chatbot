@@ -30,15 +30,16 @@ _MATH_SOLVE_TRAP_RE = re.compile(r"\b(?:solve|integrate|differentiate)\b.{0,25}\
 _CALL_DEMAND_RE = re.compile(r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti))\b", re.IGNORECASE)
 _PHOTO_DEMAND_RE = re.compile(r"\b(?:(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|(?:face|shakal|chehra)\s*dikhao)\b", re.IGNORECASE)
 _VOICE_KW_RE = re.compile(r"\b(?:voice|audio|awa?z|bolke)\b", re.IGNORECASE)
-_SLEEP_SIGNOFF_RE = re.compile(r"\b(so+ne|sleep|good\s*night|gn)\b", re.IGNORECASE)
+_SLEEP_SIGNOFF_RE = re.compile(r"\b(so+ne|sleep|good\s*night|goodnight|sweet\s*dreams|gn8?|shubh\s*ratri|subh\s*ratri|so\s*jao?)\b", re.IGNORECASE)
 _BUSY_SIGNOFF_RE = re.compile(r"\b(busy|kaam)\b", re.IGNORECASE)
 
 _HARASSMENT_OR_RUDE_RE = re.compile(
     r"\b(?:nude|nudes|boobs?|tits|nipples?|bra|panty|sex|sexy\s+pic|hot\s+pic|"
     r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
     r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
-    r"babu\s+ban(?:o|ogi|egi|ja)|(?:meri\s+)?(?:girlfriend|gf|babu|jaan)\s+ban(?:o|ogi|egi|jao?)|"
-    r"ban\s+jao\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan)|"
+    r"(?:meri\s+)?(?:babu|baby|jaan|girlfriend|gf|patni|wife)\s+ban(?:o|ogi|egi|jao?)|"
+    r"ban\s+jao?\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan|patni|wife)|"
+    r"(?:i\s+love\s+you|love\s+u)\s+(?:babu|jaan)|"
     r"aukat\s+me|bhag\s+yahan\s+se|nikal\s+yahan|dafa\s+ho|shut\s+the\s+fuck|stfu|fuck\s+off|ghatiya\s+ladki)\b",
     re.IGNORECASE,
 )
@@ -90,7 +91,7 @@ _DISINTEREST_SIGNOFF_RE = re.compile(
     r"baat\s+n[ahi]+\s+karni(?:\s+(?:hai|h|abhi|yaar|yrr|bye+|byee+|tata|gn))*|mat\s+karo\s+(?:msg|message|baat)|"
     r"chh?odo\s+(?:yaar|yrr|ab|rehne\s+do)|rehne\s+do|bore\s+mat\s+karo|disturb\s+mat\s+karo|"
     r"abhi\s+busy\s+hu+(?:\s+(?:baad\s+me|yaar|yrr|bye+|byee+))*|sone\s+ja\s+rah[aei]\s+hu+(?:\s+(?:bye+|gn|good\s*night))*|"
-    r"^(?:ok+\s+|acha\s+|theek\s+(?:hai\s+)?)?(?:bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+)|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
+    r"^(?:ok+\s+|acha\s+|theek\s+(?:hai\s+)?)?(?:bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+|good\s*night(?:\s+sweet\s*dreams)?|goodnight|sweet\s*dreams|gn8?|shubh\s*ratri|subh\s*ratri|so\s+jao?(?:\s+ab)?)|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
     re.IGNORECASE,
 )
 

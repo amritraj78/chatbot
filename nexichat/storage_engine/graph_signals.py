@@ -6,6 +6,7 @@ import re
 from typing import Dict, Optional, Tuple
 
 from nexichat.brain.config.patterns import (
+    _BARE_CITY_RE,
     _CITY_EXTRACT_RE,
     _CITY_STOPWORDS,
     _FAMILY_PATTERNS,
@@ -57,6 +58,8 @@ def apply_interaction_signals(rec: UserGraphRecord, txt: str, now_ts: float) -> 
         changed = True
 
     city_m = _CITY_EXTRACT_RE.search(txt)
+    if not city_m and len(txt.split()) <= 4:
+        city_m = _BARE_CITY_RE.search(txt)
     if city_m:
         city_val = city_m.group(1).strip().lower()
         if city_val not in _CITY_STOPWORDS:
