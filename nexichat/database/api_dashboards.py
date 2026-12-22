@@ -47,6 +47,7 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     live_data = await _cb.check_live_ai_apis() if live_check else {}
     groq_info = live_data.get("groq", {})
     gemini_info = live_data.get("gemini", {})
+    cf_info = live_data.get("cloudflare", {}) if live_check else (getattr(_cb, "_cf_live_health_cache", None) or {})
     waterfall_info = live_data.get("waterfall", {})
     nvidia_info = live_data.get("nvidia", {})
     mongo_info = live_data.get("mongo", {})
@@ -55,12 +56,37 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     groq_key_count = len([k for k in groq_keys if k])
     gemini_keys = getattr(config, "GEMINI_API_KEYS", [])
     gemini_key_count = len([k for k in gemini_keys if k])
+    cf_accounts = getattr(_cb, "_get_cloudflare_account_pairs", lambda: [])()
+    cf_account_count = len(cf_accounts)
 
     gemini_status = gemini_info.get("status", "🟢 ᴏɴʟɪɴᴇ")
     gemini_pool = f"🟢 {gemini_info.get('active', gemini_key_count)} / {gemini_key_count} Keys Online" if gemini_key_count > 0 else "⚪ ɴᴏ ᴋᴇʏs"
 
     groq_status = groq_info.get("status", "🟢 ᴏɴʟɪɴᴇ")
     groq_pool = f"🟢 {groq_info.get('active', groq_key_count)} / {groq_key_count} Keys Online" if groq_key_count > 0 else "⚪ ɴᴏ ᴋᴇʏs"
+
+    if cf_account_count <= 0:
+        cf_issue = getattr(_cb, "_get_cloudflare_config_issue", lambda: "CONFIGURATION MISSING")()
+        cf_status = "⚪ CONFIGURATION MISSING"
+        cf_pool = f"⚪ Not Configured (`{cf_issue}`)" if cf_issue else "⚪ ɴᴏ ᴀᴄᴄᴏᴜɴᴛs"
+    elif cf_info:
+        cf_status = cf_info.get("status", "⏳ NOT TESTED")
+        cf_act = int(cf_info.get("active", 0) or 0)
+        pool_icon = "🟢" if cf_act > 0 else "🔴"
+        cf_pool = f"{pool_icon} {cf_act} / {cf_account_count} Accounts Online"
+    else:
+        cf_status = "⏳ NOT TESTED"
+        cf_pool = f"⏳ {cf_account_count} Account(s) Configured (Tap Refresh to test)"
+
+    cf_model_name = str(stats.get("cloudflare_model") or getattr(config, "CLOUDFLARE_AI_MODEL", None) or "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
+    cf_ok_calls = int(stats.get("cloudflare_calls", 0) or 0)
+    cf_err_calls = int(stats.get("cloudflare_failed_calls", 0) or 0)
+    cf_last_ts = float(stats.get("cloudflare_last_success_ts", 0.0) or 0.0)
+    cf_last_ok_str = f"`{datetime.fromtimestamp(cf_last_ts, IST).strftime('%I:%M:%S %p')} ɪsᴛ`" if cf_last_ts > 0 else "`N/A`"
+    cf_last_err_raw = str(stats.get("cloudflare_last_error", "") or "").strip()
+    cf_last_err_str = f"`{cf_last_err_raw[:80]}`" if cf_last_err_raw else "`N/A`"
+    cf_tokens_val = int(stats.get("cloudflare_tokens", 0) or 0)
+    cf_tokens_str = f"`{cf_tokens_val}` tokens" if (stats.get("cloudflare_has_token_data") and cf_tokens_val > 0) else "`N/A`"
 
     groq_left = stats["groq_left_pct"]
     gemini_left = stats["gemini_left_pct"]
@@ -70,6 +96,8 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         active_priority = f"Groq AI Engine ({groq_left}% left)"
     elif getattr(config, "NVIDIA_API_KEY", None):
         active_priority = "NVIDIA NIM AI Engine"
+    elif cf_account_count > 0:
+        active_priority = f"Cloudflare Workers AI ({cf_account_count} Accounts)"
     else:
         active_priority = "Free Pollinations Waterfall"
 
@@ -97,14 +125,17 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
 
     per_key = _cb.get_per_key_usage_breakdown()
     per_key_sections: List[str] = []
-    for prov_k, title_lbl in (("gemini", "Gemini Keys"), ("groq", "Groq Keys"), ("nvidia", "NVIDIA Keys")):
+    for prov_k, title_lbl in (("gemini", "Gemini Keys"), ("groq", "Groq Keys"), ("nvidia", "NVIDIA Keys"), ("cloudflare", "Cloudflare Accounts")):
         items = per_key.get(prov_k) or []
         if not items:
             continue
         lines = [f"🔑 **{title_lbl}:**"]
         for it in items[:12]:
             st_em = "❄️" if it["cooling"] else ("⚠️" if it["used_pct"] >= 80.0 else "🟢")
-            lines.append(f"  {st_em} `#{it['index']} {it['mask']}`: `{it['used']}/{it['limit']}` (`{it['remaining']}` left • `{it['used_pct']}%`)")
+            if prov_k == "cloudflare":
+                lines.append(f"  {st_em} `#{it['index']} {it.get('account_mask', it['mask'])}`: `{it['used']}` calls today")
+            else:
+                lines.append(f"  {st_em} `#{it['index']} {it['mask']}`: `{it['used']}/{it['limit']}` (`{it['remaining']}` left • `{it['used_pct']}%`)")
         if len(items) > 12:
             lines.append(f"  _...and {len(items) - 12} more keys_")
         per_key_sections.append("\n".join(lines))
@@ -128,6 +159,13 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"  • Used Today: `{stats['groq_calls']}` / `{stats['groq_quota']}` requests (`{max(0, stats['groq_quota'] - stats['groq_calls'])}` left)\n"
         f"  • Quota: `{stats['groq_used_pct']}%` used  |  `{stats['groq_left_pct']}%` left\n\n"
         f"✦ **ɴᴠɪᴅɪᴀ ɴɪᴍ ᴀɪ:** {nvidia_info.get('status', '⚪ sᴛᴀɴᴅʙʏ')} (`{stats['nvidia_calls']}` requests)\n"
+        f"✦ **ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴡᴏʀᴋᴇʀs ᴀɪ (CLOUDFLARE WORKERS AI):**\n"
+        f"  • Live Status: {cf_status}\n"
+        f"  • Active Pool: {cf_pool}\n"
+        f"  • Model: `{cf_model_name}`\n"
+        f"  • Requests: `{cf_ok_calls}` success | `{cf_err_calls}` failed\n"
+        f"  • Last Success: {cf_last_ok_str} | Last Error: {cf_last_err_str}\n"
+        f"  • Token Usage: {cf_tokens_str}\n"
         f"✦ **ғʀᴇᴇ ᴡᴀᴛᴇʀғᴀʟʟ ᴀɪ:** {waterfall_info.get('status', '🔴 ᴏғғʟɪɴᴇ')} (`{stats['waterfall_calls']}` requests)\n"
         f"✦ **ᴛᴏᴛᴀʟ ᴀɪ ǫᴜᴇʀɪᴇs:** `{stats['total_calls']}` requests\n\n"
         f"✦ **ᴇxᴛʀᴀ ᴘʀᴏᴠɪᴅᴇʀ ᴘᴏᴏʟs:**\n"

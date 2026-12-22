@@ -26,6 +26,7 @@ _SECRET_REGEXES: List[Tuple[Pattern[str], str]] = [
     (re.compile(r"\bnvapi-[A-Za-z0-9\-_]{16,}\b"), _REDACTED),
     (re.compile(r"\bcsk-[A-Za-z0-9\-_]{16,}\b"), _REDACTED),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), _REDACTED),
+    (re.compile(r"\bcfut_[A-Za-z0-9\-_]{16,}\b"), "[REDACTED_CF_TOKEN]"),
     # MongoDB / Database URI credentials: mongodb+srv://user:PASS@host
     (re.compile(r"(mongodb(?:\+srv)?://[^/\s:@\"']+:)(?:[^@\s\"']+)(@)"), r"\1***\2"),
     # PostgreSQL / Redis / AMQP database URI credentials
@@ -60,6 +61,11 @@ _SENSITIVE_ENV_VARS = (
     "MONGO_URI",
     "DATABASE_URL",
     "POLLINATIONS_API_KEY",
+    "CF_WORKERS_AI_TOKEN",
+    "CF_WORKERS_AI_TOKENS",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_AI_ACCOUNTS",
+    "CF_AI_ACCOUNTS",
     "INSTAGRAM_PASSWORD",
     "INSTAGRAM_PASS",
 )
@@ -78,11 +84,13 @@ def _collect_live_secrets() -> List[str]:
         return _LIVE_SECRETS_CACHE
     secrets: List[str] = []
     seen = set()
-    for raw in snap:
+    for env_name, raw in zip(_SENSITIVE_ENV_VARS, snap):
         if not raw:
             continue
         for part in _RE_SECRET_SPLIT.split(raw):
             tok = part.strip()
+            if env_name in ("CLOUDFLARE_AI_ACCOUNTS", "CF_AI_ACCOUNTS", "CF_WORKERS_AI_TOKENS") and ":" in tok:
+                tok = tok.split(":", 1)[1].strip()
             if len(tok) >= 12 and tok not in seen:
                 seen.add(tok)
                 secrets.append(tok)

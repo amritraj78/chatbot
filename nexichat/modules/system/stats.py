@@ -46,6 +46,20 @@ from nexichat.database.chatbot import (
 logger = logging.getLogger(__name__)
 
 
+def _format_owner_api_usage(st: dict) -> str:
+    """Format compact live AI quota block for Owner/Sudo /stats output."""
+    cf_calls = int(st.get("cloudflare_calls", 0) or 0)
+    cf_accts = int(st.get("cloudflare_accounts", 0) or 0)
+    cf_line = f"• **ᴄʟᴏᴜᴅғʟᴀʀᴇ ᴀɪ:** `{cf_calls}` reqs ({cf_accts} accts)\n" if (cf_accts or cf_calls) else ""
+    return (
+        f"\n\n📊 **ᴠɪᴘ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ**\n"
+        f"• **ɢʀᴏǫ ᴀɪ:** `{st['groq_calls']}`/`{st['groq_quota']}` ({st['groq_used_pct']}% ᴜsᴇᴅ | {st['groq_left_pct']}% ʟᴇғᴛ)\n"
+        f"• **ɢᴇᴍɪɴɪ ᴀɪ:** `{st['gemini_calls']}`/`{st['gemini_quota']}` ({st['gemini_used_pct']}% ᴜsᴇᴅ | {st['gemini_left_pct']}% ʟᴇғᴛ)\n"
+        f"{cf_line}"
+        f"• **ᴛᴏᴛᴀʟ ǫᴜᴇʀɪᴇs:** `{st['total_calls']}` | **ᴅʙ ғᴀʟʟʙᴀᴄᴋ:** `{st['db_fallback_calls']}`"
+    )
+
+
 @nexichat.on_message(filters.command("stats"))
 async def stats(cli: Client, message: Message):
     users = len(await get_served_users())
@@ -56,13 +70,7 @@ async def stats(cli: Client, message: Message):
     if user_id in SUDOERS or user_id == int(OWNER_ID):
         try:
             from nexichat.database.chatbot import get_api_usage_stats
-            st = await get_api_usage_stats()
-            api_info = (
-                f"\n\n📊 **ᴠɪᴘ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ**\n"
-                f"• **ɢʀᴏǫ ᴀɪ:** `{st['groq_calls']}`/`{st['groq_quota']}` ({st['groq_used_pct']}% ᴜsᴇᴅ | {st['groq_left_pct']}% ʟᴇғᴛ)\n"
-                f"• **ɢᴇᴍɪɴɪ ᴀɪ:** `{st['gemini_calls']}`/`{st['gemini_quota']}` ({st['gemini_used_pct']}% ᴜsᴇᴅ | {st['gemini_left_pct']}% ʟᴇғᴛ)\n"
-                f"• **ᴛᴏᴛᴀʟ ǫᴜᴇʀɪᴇs:** `{st['total_calls']}` | **ᴅʙ ғᴀʟʟʙᴀᴄᴋ:** `{st['db_fallback_calls']}`"
-            )
+            api_info = _format_owner_api_usage(await get_api_usage_stats())
         except Exception:
             pass
 
@@ -100,13 +108,7 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     if user_id in SUDOERS or user_id == int(OWNER_ID):
         try:
             from nexichat.database.chatbot import get_api_usage_stats
-            st = await get_api_usage_stats()
-            api_info = (
-                f"\n\n📊 **ᴠɪᴘ ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ**\n"
-                f"• **ɢʀᴏǫ ᴀɪ:** `{st['groq_calls']}`/`{st['groq_quota']}` ({st['groq_used_pct']}% ᴜsᴇᴅ | {st['groq_left_pct']}% ʟᴇғᴛ)\n"
-                f"• **ɢᴇᴍɪɴɪ ᴀɪ:** `{st['gemini_calls']}`/`{st['gemini_quota']}` ({st['gemini_used_pct']}% ᴜsᴇᴅ | {st['gemini_left_pct']}% ʟᴇғᴛ)\n"
-                f"• **ᴛᴏᴛᴀʟ ǫᴜᴇʀɪᴇs:** `{st['total_calls']}` | **ᴅʙ ғᴀʟʟʙᴀᴄᴋ:** `{st['db_fallback_calls']}`"
-            )
+            api_info = _format_owner_api_usage(await get_api_usage_stats())
         except Exception:
             pass
     bot_obj = await safe_get_me(cli)

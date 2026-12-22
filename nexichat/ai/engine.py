@@ -2265,12 +2265,35 @@ async def query_cloudflare_api(
     keys = [tok for _, tok in pairs if not is_key_cooling_down(tok)]
     if not keys:
         return None
+
+    def _record_cf_fail(err_msg: str, mdl_name: str = "") -> None:
+        try:
+            from nexichat.database.chatbot import record_cloudflare_failure
+            record_cloudflare_failure(err_msg, mdl_name)
+        except Exception:
+            pass
+        try:
+            from nexichat.framework.ai_gateway import ai_gateway
+            ai_gateway.record_failure("cloudflare_ai", error=err_msg)
+        except Exception:
+            pass
+
     system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
     messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
-    models = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast", "@cf/qwen/qwen2.5-72b-instruct"]
+    cfg_model = str(getattr(config, "CLOUDFLARE_AI_MODEL", "") or "").strip()
+    verified_defaults = [
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/meta/llama-3.1-8b-instruct-fast",
+        "@cf/meta/llama-4-scout-17b-16e-instruct",
+    ]
+    models: List[str] = []
+    for m_name in ([cfg_model] if cfg_model else []) + verified_defaults:
+        if m_name and m_name not in models:
+            models.append(m_name)
     loop = asyncio.get_running_loop()
+    last_err = ""
 
     for _, api_key in _iter_rotated_keys("cloudflare_ai", keys):
         acct_id = tok_to_acct.get(api_key, "")
@@ -2287,17 +2310,32 @@ async def query_cloudflare_api(
                 "max_tokens": 300 if is_question_mode else (75 if (max_words is not None and int(max_words) <= 16) else 200),
             }
             payload_snap = dict(payload)
+
             def _fetch(u=endpoint_url, m_payload=payload_snap, m_hdrs=headers):
                 return _ai_session.post(u, headers=m_hdrs, json=m_payload, timeout=8.0)
+
             try:
                 t0 = time.monotonic()
                 resp = await loop.run_in_executor(None, _fetch)
                 if resp.status_code == 200:
-                    reset_key_strikes(api_key)
-                    record_model_latency("cloudflare_ai", model, time.monotonic() - t0)
-                    body = resp.json() or {}
-                    choices = body.get("choices") or []
-                    content = (choices[0].get("message", {}) or {}).get("content") if choices else (body.get("result") or {}).get("response")
+                    latency_s = time.monotonic() - t0
+                    try:
+                        body = resp.json()
+                    except Exception:
+                        last_err = "Invalid JSON response from Cloudflare"
+                        continue
+                    if not isinstance(body, dict) or body.get("success") is False:
+                        last_err = "Unsuccessful Cloudflare inference payload"
+                        continue
+                    result_obj = body.get("result") if isinstance(body.get("result"), dict) else {}
+                    choices = body.get("choices") or result_obj.get("choices") or []
+                    content = None
+                    if isinstance(choices, list) and choices:
+                        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+                        msg_obj = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+                        content = msg_obj.get("content") or first_choice.get("text")
+                    if not content:
+                        content = result_obj.get("response") or result_obj.get("text")
                     if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
                         cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
                         use_single = bool(single_line) if single_line is not None else (not is_question_mode)
@@ -2307,21 +2345,67 @@ async def query_cloudflare_api(
                             allow_casual_tum=(rel_stage == "close_bestie" or "Close Bestie" in (vivid_context or "")),
                         )
                         if cleaned:
+                            reset_key_strikes(api_key)
+                            record_model_latency("cloudflare_ai", model, latency_s)
+                            try:
+                                from nexichat.framework.ai_gateway import ai_gateway
+                                ai_gateway.record_success("cloudflare_ai", latency_ms=latency_s * 1000.0)
+                            except Exception:
+                                pass
+                            usage_obj = result_obj.get("usage") or body.get("usage") or {}
+                            usage_tokens = None
+                            if isinstance(usage_obj, dict):
+                                tot_t = usage_obj.get("total_tokens")
+                                if isinstance(tot_t, int) and tot_t > 0:
+                                    usage_tokens = tot_t
+                                elif isinstance(usage_obj.get("prompt_tokens"), int) and isinstance(usage_obj.get("completion_tokens"), int):
+                                    cand_t = usage_obj["prompt_tokens"] + usage_obj["completion_tokens"]
+                                    if cand_t > 0:
+                                        usage_tokens = cand_t
                             if rate_limit_tracker is not None:
                                 rate_limit_tracker["used_key"] = api_key
+                                rate_limit_tracker["used_model"] = model
+                                if usage_tokens is not None:
+                                    rate_limit_tracker["usage_tokens"] = usage_tokens
                             return cleaned
+                    last_err = "Empty or filtered Cloudflare reply"
                 elif resp.status_code in (401, 402, 403):
+                    last_err = f"Invalid credential or forbidden (HTTP {resp.status_code})"
                     set_key_cooldown(api_key, 86400.0)
                     break
+                elif resp.status_code == 400:
+                    err_txt = ""
+                    try:
+                        err_body = resp.json() or {}
+                        err_txt = json.dumps(err_body.get("errors") or err_body, default=str)[:160].lower()
+                    except Exception:
+                        err_txt = ""
+                    if any(tok in err_txt for tok in ("9106", "10000", "10001", "authentication")):
+                        last_err = "Authentication error (HTTP 400)"
+                        set_key_cooldown(api_key, 86400.0)
+                        break
+                    if "7000" in err_txt or "no route" in err_txt or "model" in err_txt:
+                        last_err = f"Unsupported model route: {model}"
+                        mark_model_dead("cloudflare_ai", model)
+                        continue
+                    last_err = "Bad request (HTTP 400)"
                 elif resp.status_code == 429:
+                    last_err = "Rate limited (HTTP 429)"
                     if rate_limit_tracker is not None:
                         rate_limit_tracker["hit"] = True
                     record_key_rate_limit(api_key, base_seconds=60.0)
                     break
                 elif resp.status_code in (404, 410):
+                    last_err = f"Model not found (HTTP {resp.status_code})"
                     mark_model_dead("cloudflare_ai", model)
+                else:
+                    last_err = f"HTTP {resp.status_code}"
             except Exception as e:
-                logger.debug(f"cloudflare_ai ({model}) notice: {e}")
+                safe_e = redact_secrets(e)
+                last_err = safe_e[:120] if safe_e else type(e).__name__
+                logger.debug(f"cloudflare_ai ({model}) notice: {safe_e}")
+    if last_err:
+        _record_cf_fail(last_err, models[0] if models else cfg_model)
     return None
 
 
@@ -2859,11 +2943,11 @@ async def _resolve_live_ai_provider_reply(
 
     smart_order = ["gemini", "groq"] if (gemini_avail and (not groq_avail or gemini_left >= groq_left)) else (["groq", "gemini"] if groq_avail else ["gemini", "groq"])
 
-    async def _accept(prov_name: str, ai_raw: Optional[str], *, track_key: Any = None) -> Optional[str]:
+    async def _accept(prov_name: str, ai_raw: Optional[str], *, track_key: Any = None, tokens: Optional[int] = None, model: Optional[str] = None) -> Optional[str]:
         if not ai_raw:
             return None
         reset_auto_api_circuit()
-        await track_api_call(prov_name, success=True, client=client, api_key=track_key)
+        await track_api_call(prov_name, success=True, client=client, api_key=track_key, tokens=tokens, model=model)
         try:
             from nexichat.healing.persona_evolution import record_reply_quality_signal
             record_reply_quality_signal(user_text, ai_raw)
@@ -2904,7 +2988,13 @@ async def _resolve_live_ai_provider_reply(
             return ans
 
     if getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None):
-        ans = await _accept("cloudflare_ai", await query_cloudflare_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+        ans = await _accept(
+            "cloudflare_ai",
+            await query_cloudflare_api(user_text, **common_kw),
+            track_key=rate_limit_tracker.get("used_key"),
+            tokens=rate_limit_tracker.get("usage_tokens"),
+            model=rate_limit_tracker.get("used_model"),
+        )
         if ans:
             return ans
 

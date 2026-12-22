@@ -106,8 +106,10 @@ CEREBRAS_API_KEY = CEREBRAS_API_KEYS[0] if CEREBRAS_API_KEYS else None
 
 
 def _collect_cloudflare_accounts():
+    """Parse multi-account Cloudflare Workers AI pairs and single-account fallback env vars."""
     accounts = []
     seen = set()
+    single_acct = (getenv("CF_ACCOUNT_ID") or getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
     for entry in _collect_env_keys("CLOUDFLARE_AI_ACCOUNTS", "CF_AI_ACCOUNTS", "CF_WORKERS_AI_TOKENS"):
         if ":" in entry:
             acct, tok = entry.split(":", 1)
@@ -115,7 +117,9 @@ def _collect_cloudflare_accounts():
             if acct and tok and (acct, tok) not in seen:
                 seen.add((acct, tok))
                 accounts.append((acct, tok))
-    single_acct = (getenv("CF_ACCOUNT_ID") or getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+        elif single_acct and entry and (single_acct, entry) not in seen:
+            seen.add((single_acct, entry))
+            accounts.append((single_acct, entry))
     for tok in _collect_env_keys("CF_WORKERS_AI_TOKEN", "CLOUDFLARE_API_TOKEN"):
         if single_acct and tok and (single_acct, tok) not in seen:
             seen.add((single_acct, tok))
@@ -126,6 +130,15 @@ def _collect_cloudflare_accounts():
 CLOUDFLARE_AI_ACCOUNTS = _collect_cloudflare_accounts()
 CF_WORKERS_AI_TOKENS = [tok for _, tok in CLOUDFLARE_AI_ACCOUNTS]
 CF_WORKERS_AI_TOKEN = CF_WORKERS_AI_TOKENS[0] if CF_WORKERS_AI_TOKENS else None
+CLOUDFLARE_ACCOUNT_ID = (
+    CLOUDFLARE_AI_ACCOUNTS[0][0]
+    if CLOUDFLARE_AI_ACCOUNTS
+    else ((getenv("CF_ACCOUNT_ID") or getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip() or None)
+)
+CLOUDFLARE_AI_MODEL = (
+    (getenv("CLOUDFLARE_AI_MODEL") or getenv("CF_WORKERS_AI_MODEL") or "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
+    or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+)
 KOYEB_PUBLIC_URL = (getenv("KOYEB_PUBLIC_URL") or getenv("PING_URL") or "").strip() or None
 STORAGE_THRESHOLD = _safe_int("STORAGE_THRESHOLD", 90)
 

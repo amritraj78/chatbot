@@ -404,6 +404,12 @@ async def collect_live_api_quota_snapshot(*, live_ping: bool = False) -> Dict[st
         f"• **Groq:** `{groq_rem}/{groq_q}` left (`{stats.get('groq_left_pct', 0)}%`) | Slots Ready: `{groq_slots}`{hdr_note} {groq_st}".strip(),
         f"• **Combined Live Remaining:** `{total_rem}/{total_q}` (`{combined_left_pct}%`)",
     ]
+    cf_accts = int(stats.get("cloudflare_accounts", 0) or 0)
+    if cf_accts or int(stats.get("cloudflare_calls", 0) or 0):
+        cf_st = (live_info.get("cloudflare") or {}).get("status", "")
+        summary_lines.append(
+            f"• **Cloudflare Workers AI:** `{cf_accts}` acct(s) | `{stats.get('cloudflare_calls', 0)}` ok / `{stats.get('cloudflare_failed_calls', 0)}` err {cf_st}".strip()
+        )
     snap = {
         "has_quota_data": True,
         "combined_left_pct": combined_left_pct,

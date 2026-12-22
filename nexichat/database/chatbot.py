@@ -30,6 +30,7 @@ import time
 import json
 import hashlib
 import difflib
+import urllib.error
 import urllib.request
 import random
 import asyncio
@@ -4270,6 +4271,55 @@ NVIDIA_DAILY_QUOTA = 1000    # 1,000 requests/day tracked quota
 MILESTONES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
 KEY_ALERT_THRESHOLDS = (80, 95)
 
+_cf_live_health_cache: Dict[str, Any] = {}
+
+
+def _sanitize_error_note(err: Any, max_len: int = 120) -> str:
+    """Return compact secret-free error description for dashboards."""
+    try:
+        from nexichat.utils.tg_compat import redact_secrets
+        txt = redact_secrets(str(err or ""))
+    except Exception:
+        txt = str(err or "")
+    cleaned = " ".join(txt.split()).strip()
+    return cleaned[:max_len]
+
+
+def _get_cloudflare_account_pairs() -> List[Tuple[str, str]]:
+    """Return unique (account_id, api_token) pairs configured for Cloudflare Workers AI."""
+    import config
+    pairs: List[Tuple[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for item in (getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None) or []):
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            acct = str(item[0] or "").strip()
+            tok = str(item[1] or "").strip()
+            if acct and tok and (acct, tok) not in seen:
+                seen.add((acct, tok))
+                pairs.append((acct, tok))
+    if not pairs:
+        acct_single = str(getattr(config, "CLOUDFLARE_ACCOUNT_ID", None) or os.getenv("CLOUDFLARE_ACCOUNT_ID") or os.getenv("CF_ACCOUNT_ID") or "").strip()
+        tok_single = str(getattr(config, "CF_WORKERS_AI_TOKEN", None) or os.getenv("CF_WORKERS_AI_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+        if acct_single and tok_single:
+            pairs.append((acct_single, tok_single))
+    return pairs
+
+
+def _get_cloudflare_config_issue() -> str:
+    """Detect partial Cloudflare env configuration without inventing missing credentials."""
+    if _get_cloudflare_account_pairs():
+        return ""
+    has_acct = bool((os.getenv("CLOUDFLARE_ACCOUNT_ID") or os.getenv("CF_ACCOUNT_ID") or "").strip())
+    has_tok = bool((os.getenv("CF_WORKERS_AI_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN") or os.getenv("CF_WORKERS_AI_TOKENS") or "").strip())
+    raw_pairs = (os.getenv("CLOUDFLARE_AI_ACCOUNTS") or os.getenv("CF_AI_ACCOUNTS") or "").strip()
+    if raw_pairs and ":" not in raw_pairs:
+        return "CLOUDFLARE_AI_ACCOUNTS must use account_id:api_token format"
+    if has_acct and not has_tok:
+        return "Missing CF_WORKERS_AI_TOKEN"
+    if has_tok and not has_acct:
+        return "Missing CLOUDFLARE_ACCOUNT_ID"
+    return "No Cloudflare Account ID / API Token configured"
+
 
 def mask_api_key(key: str) -> str:
     """Return non-secret masked key label like 'gsk_0IsD..M9B8' for dashboards & owner alerts."""
@@ -4299,6 +4349,8 @@ def _get_provider_keys(provider: str) -> List[str]:
     elif prov == "nvidia":
         raw_items.extend(getattr(config, "NVIDIA_API_KEYS", []) or [])
         raw_items.append(getattr(config, "NVIDIA_API_KEY", None))
+    elif prov in ("cloudflare", "cloudflare_ai"):
+        raw_items.extend(tok for _, tok in _get_cloudflare_account_pairs())
     seen: List[str] = []
     for item in raw_items:
         s = str(item or "").strip()
@@ -4329,6 +4381,13 @@ async def _ensure_daily_usage_loaded() -> str:
             "groq_calls": 0,
             "gemini_calls": 0,
             "nvidia_calls": 0,
+            "cloudflare_calls": 0,
+            "cloudflare_failed_calls": 0,
+            "cloudflare_tokens": 0,
+            "cloudflare_has_token_data": False,
+            "cloudflare_last_success_ts": 0.0,
+            "cloudflare_last_error": "",
+            "cloudflare_last_model": "",
             "waterfall_calls": 0,
             "db_fallback_calls": 0,
             "total_calls": 0,
@@ -4342,6 +4401,13 @@ async def _ensure_daily_usage_loaded() -> str:
                     "groq_calls": doc.get("groq_calls", 0),
                     "gemini_calls": doc.get("gemini_calls", 0),
                     "nvidia_calls": doc.get("nvidia_calls", 0),
+                    "cloudflare_calls": doc.get("cloudflare_calls", 0),
+                    "cloudflare_failed_calls": doc.get("cloudflare_failed_calls", 0),
+                    "cloudflare_tokens": doc.get("cloudflare_tokens", 0),
+                    "cloudflare_has_token_data": bool(doc.get("cloudflare_has_token_data", False)),
+                    "cloudflare_last_success_ts": float(doc.get("cloudflare_last_success_ts", 0.0) or 0.0),
+                    "cloudflare_last_error": str(doc.get("cloudflare_last_error", "") or ""),
+                    "cloudflare_last_model": str(doc.get("cloudflare_last_model", "") or ""),
                     "waterfall_calls": doc.get("waterfall_calls", doc.get("waterfall_free_calls", 0)),
                     "db_fallback_calls": doc.get("db_fallback_calls", 0),
                     "total_calls": doc.get("total_calls", 0),
@@ -4363,11 +4429,29 @@ async def _ensure_daily_usage_loaded() -> str:
         return today
 
 
+def record_cloudflare_failure(error: Any = "", model: str = "") -> None:
+    """Record a failed Cloudflare Workers AI attempt safely in RAM without blocking or leaking secrets."""
+    global _daily_api_usage
+    today = _get_today_utc()
+    if _daily_api_usage.get("date") != today:
+        _daily_api_usage["date"] = today
+    _daily_api_usage["cloudflare_failed_calls"] = int(_daily_api_usage.get("cloudflare_failed_calls", 0) or 0) + 1
+    safe_err = _sanitize_error_note(error)
+    if safe_err:
+        _daily_api_usage["cloudflare_last_error"] = safe_err
+    if model:
+        _daily_api_usage["cloudflare_last_model"] = str(model).strip()
+
+
 async def track_api_call(
     provider: str,
     success: bool = True,
     client: Optional[Any] = None,
     api_key: Optional[str] = None,
+    *,
+    tokens: Optional[int] = None,
+    model: Optional[str] = None,
+    error: Optional[str] = None,
 ):
     """Record a provider & per-key API request in RAM and MongoDB and check 80% / milestone alerts."""
     global _daily_api_usage
@@ -4385,15 +4469,44 @@ async def track_api_call(
     elif "nvidia" in provider_lower:
         field = "nvidia_calls"
         prov_norm = "nvidia"
+    elif "cloudflare" in provider_lower:
+        prov_norm = "cloudflare"
+        field = "cloudflare_calls" if success else "cloudflare_failed_calls"
     elif "waterfall" in provider_lower:
         field = "waterfall_calls"
         prov_norm = "waterfall"
 
+    if not success and prov_norm == "cloudflare":
+        _daily_api_usage["cloudflare_failed_calls"] = int(_daily_api_usage.get("cloudflare_failed_calls", 0) or 0) + 1
+        safe_err = _sanitize_error_note(error)
+        if safe_err:
+            _daily_api_usage["cloudflare_last_error"] = safe_err
+        if model:
+            _daily_api_usage["cloudflare_last_model"] = str(model).strip()
+        try:
+            await api_usage_db.update_one(
+                {"date": today},
+                {"$inc": {"cloudflare_failed_calls": 1}},
+                upsert=True,
+            )
+        except Exception:
+            pass
+        return
+
     _daily_api_usage[field] = _daily_api_usage.get(field, 0) + 1
     _daily_api_usage["total_calls"] = _daily_api_usage.get("total_calls", 0) + 1
+    if prov_norm == "cloudflare":
+        _daily_api_usage["cloudflare_last_success_ts"] = time.time()
+        _daily_api_usage["cloudflare_last_error"] = ""
+        if model:
+            _daily_api_usage["cloudflare_last_model"] = str(model).strip()
+        if isinstance(tokens, int) and tokens > 0:
+            _daily_api_usage["cloudflare_tokens"] = int(_daily_api_usage.get("cloudflare_tokens", 0) or 0) + tokens
+            _daily_api_usage["cloudflare_has_token_data"] = True
+
     key_calls = _daily_api_usage.setdefault("key_calls", {})
     safe_k_uid = ""
-    if api_key and prov_norm in ("groq", "gemini", "nvidia"):
+    if api_key and prov_norm in ("groq", "gemini", "nvidia", "cloudflare"):
         k_uid = get_key_usage_id(prov_norm, api_key)
         safe_k_uid = k_uid.replace(".", "_")
         key_calls[safe_k_uid] = int(key_calls.get(safe_k_uid, 0)) + 1
@@ -4402,7 +4515,19 @@ async def track_api_call(
         inc_doc: Dict[str, Any] = {field: 1, "total_calls": 1}
         if safe_k_uid:
             inc_doc[f"key_calls.{safe_k_uid}"] = 1
+        if prov_norm == "cloudflare" and isinstance(tokens, int) and tokens > 0:
+            inc_doc["cloudflare_tokens"] = tokens
         update_doc: Dict[str, Any] = {"$inc": inc_doc}
+        if prov_norm == "cloudflare":
+            set_doc: Dict[str, Any] = {
+                "cloudflare_last_success_ts": _daily_api_usage.get("cloudflare_last_success_ts", 0.0),
+                "cloudflare_last_error": "",
+            }
+            if model:
+                set_doc["cloudflare_last_model"] = str(model).strip()
+            if _daily_api_usage.get("cloudflare_has_token_data"):
+                set_doc["cloudflare_has_token_data"] = True
+            update_doc["$set"] = set_doc
         await api_usage_db.update_one(
             {"date": today},
             update_doc,
@@ -4452,6 +4577,26 @@ def get_per_key_usage_breakdown() -> Dict[str, List[Dict[str, Any]]]:
                 "cooling": bool(is_key_cooling_down(raw_key)),
             })
         out[prov_key] = entries
+
+    cf_entries: List[Dict[str, Any]] = []
+    for idx, (acct_id, raw_tok) in enumerate(_get_cloudflare_account_pairs(), start=1):
+        k_uid = get_key_usage_id("cloudflare", raw_tok)
+        used = int(key_calls.get(k_uid, 0) or 0)
+        cf_entries.append({
+            "index": idx,
+            "provider": "cloudflare",
+            "provider_label": "Cloudflare Workers AI",
+            "account_mask": mask_api_key(acct_id),
+            "key_uid": k_uid,
+            "mask": mask_api_key(raw_tok),
+            "used": used,
+            "limit": None,
+            "remaining": None,
+            "used_pct": 0.0,
+            "left_pct": 100.0,
+            "cooling": bool(is_key_cooling_down(raw_tok)),
+        })
+    out["cloudflare"] = cf_entries
     return out
 
 
@@ -4724,11 +4869,19 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     groq_calls = _daily_api_usage.get("groq_calls", 0)
     gemini_calls = _daily_api_usage.get("gemini_calls", 0)
     nvidia_calls = _daily_api_usage.get("nvidia_calls", 0)
+    cloudflare_calls = _daily_api_usage.get("cloudflare_calls", 0)
+    cloudflare_failed_calls = _daily_api_usage.get("cloudflare_failed_calls", 0)
+    cloudflare_tokens = _daily_api_usage.get("cloudflare_tokens", 0)
+    cloudflare_has_token_data = bool(_daily_api_usage.get("cloudflare_has_token_data", False))
+    cloudflare_last_success_ts = float(_daily_api_usage.get("cloudflare_last_success_ts", 0.0) or 0.0)
+    cloudflare_last_error = str(_daily_api_usage.get("cloudflare_last_error", "") or "")
     waterfall_calls = _daily_api_usage.get("waterfall_calls", 0)
     db_fallback_calls = _daily_api_usage.get("db_fallback_calls", 0)
     total_calls = _daily_api_usage.get("total_calls", 0)
 
     import config
+    cf_pairs = _get_cloudflare_account_pairs()
+    cf_model = str(_daily_api_usage.get("cloudflare_last_model") or getattr(config, "CLOUDFLARE_AI_MODEL", None) or "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
     groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
     gemini_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
     groq_quota = max(len([k for k in groq_keys if k]) * GROQ_DAILY_QUOTA, GROQ_DAILY_QUOTA)
@@ -4754,6 +4907,14 @@ async def get_api_usage_stats() -> Dict[str, Any]:
         "gemini_used_pct": gemini_used_pct,
         "gemini_left_pct": gemini_left_pct,
         "nvidia_calls": nvidia_calls,
+        "cloudflare_calls": cloudflare_calls,
+        "cloudflare_failed_calls": cloudflare_failed_calls,
+        "cloudflare_tokens": cloudflare_tokens,
+        "cloudflare_has_token_data": cloudflare_has_token_data,
+        "cloudflare_last_success_ts": cloudflare_last_success_ts,
+        "cloudflare_last_error": cloudflare_last_error,
+        "cloudflare_model": cf_model,
+        "cloudflare_accounts": len(cf_pairs),
         "waterfall_calls": waterfall_calls,
         "db_fallback_calls": db_fallback_calls,
         "total_calls": total_calls,
@@ -4792,6 +4953,51 @@ def _ping_gemini_key(key: str) -> tuple:
             return resp.status == 200, ms
     except Exception:
         return False, 0
+
+
+def _ping_cloudflare_account(account_id: str, token: str) -> tuple:
+    """Safely check Cloudflare Workers AI account+token via model catalog (0 inference credits spent)."""
+    t0 = time.perf_counter()
+    if not account_id or not token:
+        return "CONFIGURATION MISSING", 0
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Authorization": f"Bearer {token}",
+    }
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search?per_page=1"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            ms = round((time.perf_counter() - t0) * 1000)
+            if resp.status != 200:
+                return "OFFLINE", 0
+            raw = resp.read(65536).decode("utf-8", errors="ignore")
+            try:
+                data = json.loads(raw) if raw.strip().startswith("{") else {}
+                if isinstance(data, dict) and data.get("success") is True:
+                    return "ONLINE", ms
+                return "OFFLINE", 0
+            except Exception:
+                compact = raw.replace(" ", "").lower()
+                if raw.lstrip().startswith("{") and '"success":true' in compact:
+                    return "ONLINE", ms
+                return "OFFLINE", 0
+    except urllib.error.HTTPError as e:
+        code = int(getattr(e, "code", 0) or 0)
+        if code in (401, 403):
+            return "INVALID KEY", 0
+        if code == 429:
+            return "RATE LIMITED", 0
+        if code == 400:
+            try:
+                err_raw = e.read(512).decode("utf-8", errors="ignore").lower()
+                if any(tok in err_raw for tok in ("9106", "10000", "10001", "authentication error", "authentication failed")):
+                    return "INVALID KEY", 0
+            except Exception:
+                pass
+        return "OFFLINE", 0
+    except Exception:
+        return "OFFLINE", 0
 
 
 def _ping_nvidia_key(key: str) -> tuple:
@@ -4881,14 +5087,17 @@ async def check_live_ai_apis() -> Dict[str, Any]:
     Perform ultra-fast, concurrent real-time health and latency pings across all configured AI providers.
     Uses asyncio.to_thread and asyncio.gather for non-blocking execution.
     """
+    global _cf_live_health_cache
 
     groq_keys = _get_provider_keys("groq")
     gemini_keys = _get_provider_keys("gemini")
     nvidia_keys = _get_provider_keys("nvidia")
+    cf_pairs = _get_cloudflare_account_pairs()
 
     groq_tasks = [asyncio.to_thread(_ping_groq_key, k) for k in groq_keys]
     gemini_tasks = [asyncio.to_thread(_ping_gemini_key, k) for k in gemini_keys]
     nvidia_tasks = [asyncio.to_thread(_ping_nvidia_key, k) for k in nvidia_keys]
+    cf_tasks = [asyncio.to_thread(_ping_cloudflare_account, acct, tok) for acct, tok in cf_pairs]
     waterfall_task = asyncio.to_thread(_ping_waterfall)
 
     # Honest MongoDB ping (never fake online when using In-Memory DB or unreachable)
@@ -4900,6 +5109,7 @@ async def check_live_ai_apis() -> Dict[str, Any]:
         waterfall_task,
         mongo_task,
         asyncio.gather(*nvidia_tasks, return_exceptions=True) if nvidia_tasks else asyncio.sleep(0, result=[]),
+        asyncio.gather(*cf_tasks, return_exceptions=True) if cf_tasks else asyncio.sleep(0, result=[]),
     ]
 
     def _safe_pairs(items):
@@ -4914,8 +5124,9 @@ async def check_live_ai_apis() -> Dict[str, Any]:
         waterfall_res = res[2] if isinstance(res[2], tuple) and len(res[2]) == 2 else (False, 0)
         mongo_ok, mongo_ms = res[3] if isinstance(res[3], tuple) and len(res[3]) == 2 else (False, 0)
         nvidia_res = _safe_pairs(res[4])
+        cf_res = _safe_pairs(res[5])
     except Exception:
-        groq_res, gemini_res, waterfall_res, (mongo_ok, mongo_ms), nvidia_res = [], [], (False, 0), (False, 0), []
+        groq_res, gemini_res, waterfall_res, (mongo_ok, mongo_ms), nvidia_res, cf_res = [], [], (False, 0), (False, 0), [], []
 
     groq_active = sum(1 for ok, _ in groq_res if ok)
     groq_latencies = [ms for ok, ms in groq_res if ok]
@@ -4928,6 +5139,40 @@ async def check_live_ai_apis() -> Dict[str, Any]:
     nvidia_active = sum(1 for ok, _ in nvidia_res if ok)
     nvidia_latencies = [ms for ok, ms in nvidia_res if ok]
     nvidia_avg_ms = round(sum(nvidia_latencies) / len(nvidia_latencies)) if nvidia_latencies else 0
+
+    cf_active = sum(1 for st, _ in cf_res if st == "ONLINE")
+    cf_invalid = sum(1 for st, _ in cf_res if st == "INVALID KEY")
+    cf_rl = sum(1 for st, _ in cf_res if st == "RATE LIMITED")
+    cf_latencies = [ms for st, ms in cf_res if st == "ONLINE"]
+    cf_avg_ms = round(sum(cf_latencies) / len(cf_latencies)) if cf_latencies else 0
+
+    if not cf_pairs:
+        cf_state = "CONFIGURATION MISSING"
+        cf_status_text = "⚪ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ ᴍɪssɪɴɢ"
+    elif cf_active > 0:
+        cf_state = "ONLINE"
+        cf_status_text = f"🟢 ᴏɴʟɪɴᴇ ({cf_avg_ms}ms)"
+    elif cf_rl > 0:
+        cf_state = "RATE LIMITED"
+        cf_status_text = "🟡 ʀᴀᴛᴇ ʟɪᴍɪᴛᴇᴅ"
+    elif cf_invalid > 0 and cf_invalid == len(cf_pairs):
+        cf_state = "INVALID KEY"
+        cf_status_text = "🔴 ɪɴᴠᴀʟɪᴅ ᴋᴇʏ"
+    else:
+        cf_state = "OFFLINE"
+        cf_status_text = "🔴 ᴏғғʟɪɴᴇ"
+
+    cf_payload = {
+        "total": len(cf_pairs),
+        "active": cf_active,
+        "invalid": cf_invalid,
+        "rate_limited": cf_rl,
+        "avg_ms": cf_avg_ms,
+        "state": cf_state,
+        "status": cf_status_text,
+        "checked_ts": time.time(),
+    }
+    _cf_live_health_cache = dict(cf_payload)
 
     waterfall_ok, waterfall_ms = waterfall_res
 
@@ -4954,6 +5199,7 @@ async def check_live_ai_apis() -> Dict[str, Any]:
         "nvidia": {
             "status": f"🟢 ᴏɴʟɪɴᴇ ({nvidia_avg_ms}ms)" if nvidia_active > 0 else ("⚪ sᴛᴀɴᴅʙʏ" if not nvidia_keys else "🔴 ᴏғғʟɪɴᴇ")
         },
+        "cloudflare": cf_payload,
         "waterfall": {
             "status": f"🟢 ᴏɴʟɪɴᴇ ({waterfall_ms}ms)" if waterfall_ok else "🔴 ᴏғғʟɪɴᴇ"
         },

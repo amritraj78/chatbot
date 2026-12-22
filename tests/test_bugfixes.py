@@ -6210,6 +6210,128 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertIsNotNone(res8)
         self.assertEqual(res8[0], 8)
 
+    def test_tier30_cloudflare_workers_ai_full_integration_and_dashboard(self):
+        """Verify Cloudflare env config, Workers AI parsing/tokens/errors, live health check, dashboard & redaction."""
+        import asyncio
+        import io
+        import json
+        import os
+        import urllib.error
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import config
+        import nexichat.ai.engine as ai_mod
+        import nexichat.database.chatbot as cb
+        from nexichat.utils.secret_guard import redact_secrets
+
+        # 1. Single-account + multi-account env resolution + secret masking
+        with patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "acct_single_99", "CF_WORKERS_AI_TOKEN": "cfut_SecretSingleToken987654321"}, clear=False):
+            single_pairs = config._collect_cloudflare_accounts()
+            self.assertIn(("acct_single_99", "cfut_SecretSingleToken987654321"), single_pairs)
+            red = redact_secrets("Bearer cfut_SecretSingleToken987654321 leaked")
+            self.assertNotIn("cfut_SecretSingleToken987654321", red)
+
+        # 2. Cloudflare inference: result.choices + result.usage token extraction, 401/400/429 handling, malformed JSON
+        ai_mod._key_cooldowns.clear()
+        ai_mod._dead_models.clear()
+        orig_usage = dict(cb._daily_api_usage)
+        orig_cf_cache = dict(cb._cf_live_health_cache)
+        try:
+            cb._daily_api_usage.clear()
+            cb._cf_live_health_cache.clear()
+            seen_urls = []
+
+            def _mock_cf_post(url, headers=None, json=None, timeout=8.0):
+                seen_urls.append(url)
+                if "acct_bad" in url:
+                    return SimpleNamespace(status_code=401, json=lambda: {"success": False})
+                if "llama-3.3-70b" in url:
+                    return SimpleNamespace(status_code=400, json=lambda: {"success": False, "errors": [{"code": 7000, "message": "No route for that URI"}]})
+                if "llama-3.1-8b" in url:
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {
+                            "success": True,
+                            "result": {
+                                "choices": [{"message": {"content": "sab badhiya hai tum batao"}}],
+                                "usage": {"prompt_tokens": 20, "completion_tokens": 11, "total_tokens": 31},
+                            },
+                        },
+                    )
+                return SimpleNamespace(status_code=200, json=lambda: {"success": True, "result": {"response": "ok"}})
+
+            async def run():
+                tracker = {}
+                with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_bad", "cfut_badtoken123456789"), ("acct_ok", "cfut_oktoken123456789")]), \
+                     patch.object(config, "CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"), \
+                     patch.object(ai_mod._ai_session, "post", side_effect=_mock_cf_post):
+                    rep = await ai_mod.query_cloudflare_api("kaisi ho", "Amrit", rate_limit_tracker=tracker)
+                self.assertTrue(rep and "badhiya" in rep.lower())
+                self.assertEqual(tracker.get("usage_tokens"), 31)
+                self.assertEqual(tracker.get("used_model"), "@cf/meta/llama-3.1-8b-instruct-fast")
+                self.assertTrue(ai_mod.is_model_dead("cloudflare_ai", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"))
+
+                await cb.track_api_call(
+                    "cloudflare_ai",
+                    success=True,
+                    api_key="cfut_oktoken123456789",
+                    tokens=tracker.get("usage_tokens"),
+                    model=tracker.get("used_model"),
+                )
+                cb.record_cloudflare_failure("Rate limit hit for cfut_oktoken123456789")
+                stats = await cb.get_api_usage_stats()
+                self.assertEqual(stats["cloudflare_calls"], 1)
+                self.assertEqual(stats["cloudflare_failed_calls"], 1)
+                self.assertEqual(stats["cloudflare_tokens"], 31)
+                self.assertNotIn("cfut_oktoken123456789", stats["cloudflare_last_error"])
+
+                # 3. Dashboard before ping shows NOT TESTED (never fake ONLINE), zero raw secrets
+                with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_ok", "cfut_oktoken123456789")]):
+                    dash_untested = await cb.format_api_usage_dashboard(live_check=False)
+                self.assertIn("CLOUDFLARE WORKERS AI", dash_untested)
+                self.assertIn("NOT TESTED", dash_untested)
+                self.assertIn("31", dash_untested)
+                self.assertNotIn("cfut_oktoken123456789", dash_untested)
+
+                # 4. Health check handles ONLINE, INVALID KEY, RATE LIMITED, CONFIGURATION MISSING
+                def _fake_urlopen(req, timeout=3.5):
+                    u = req.full_url
+                    if "acct_ok" in u:
+                        cm = MagicMock()
+                        cm.status = 200
+                        cm.read.return_value = json.dumps({"success": True, "result": []}).encode()
+                        cm.__enter__ = MagicMock(return_value=cm)
+                        cm.__exit__ = MagicMock(return_value=False)
+                        return cm
+                    if "acct_bad" in u:
+                        raise urllib.error.HTTPError(u, 403, "Forbidden", {}, io.BytesIO(b'{"success":false,"errors":[{"code":10000}]}'))
+                    raise urllib.error.HTTPError(u, 429, "Too Many Requests", {}, io.BytesIO(b"{}"))
+
+                with patch("nexichat.database.chatbot.urllib.request.urlopen", side_effect=_fake_urlopen):
+                    self.assertEqual(cb._ping_cloudflare_account("acct_ok", "tok1")[0], "ONLINE")
+                    self.assertEqual(cb._ping_cloudflare_account("acct_bad", "tok2")[0], "INVALID KEY")
+                    self.assertEqual(cb._ping_cloudflare_account("acct_rl", "tok3")[0], "RATE LIMITED")
+                    with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_ok", "cfut_oktoken123456789")]), \
+                         patch("nexichat.database.chatbot._ping_waterfall", MagicMock(return_value=(True, 10))):
+                        dash_live = await cb.format_api_usage_dashboard(live_check=True)
+                self.assertIn("1 / 1 Accounts Online", dash_live)
+                self.assertNotIn("CONFIGURATION MISSING", dash_live)
+
+                # Missing config displays CONFIGURATION MISSING cleanly
+                cb._cf_live_health_cache.clear()
+                with patch.object(cb, "_get_cloudflare_account_pairs", return_value=[]):
+                    dash_missing = await cb.format_api_usage_dashboard(live_check=False)
+                self.assertIn("CONFIGURATION MISSING", dash_missing)
+
+            asyncio.run(run())
+        finally:
+            ai_mod._key_cooldowns.clear()
+            ai_mod._dead_models.clear()
+            cb._daily_api_usage.clear()
+            cb._daily_api_usage.update(orig_usage)
+            cb._cf_live_health_cache.clear()
+            cb._cf_live_health_cache.update(orig_cf_cache)
+
 
 if __name__ == "__main__":
     unittest.main()
