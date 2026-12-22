@@ -926,7 +926,7 @@ def health():
     return jsonify(_get_cached_health_payload())
 
 
-def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = "🌸 Anshika AI"):
+def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = "🌸 Anshika"):
     """Configures the Telegram Chat Menu Button to open the Web App."""
     if not bot_token or not public_url:
         return
@@ -1017,7 +1017,7 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
 
     bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN")
     if bot_token and public_url:
-        await asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika AI")
+        await asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika")
 
     fail_streak = 0
     while True:

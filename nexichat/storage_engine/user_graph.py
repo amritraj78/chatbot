@@ -77,6 +77,7 @@ class UnifiedUserGraphStore:
         if (mongo_db is not None or immediate_write) and target_db is not None:
             try:
                 target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)
+                mongo_shard_router.record_shard_io(uid, is_write=True)
                 self._dirty_ids.discard(uid)
             except Exception:
                 self._mark_dirty(uid)
@@ -96,6 +97,7 @@ class UnifiedUserGraphStore:
                 continue
             try:
                 target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)
+                mongo_shard_router.record_shard_io(uid, is_write=True)
                 flushed += 1
             except Exception:
                 self._mark_dirty(uid)

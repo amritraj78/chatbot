@@ -1,6 +1,6 @@
 # 🚀 KOYEB DEPLOYMENT & PRODUCTION RUNBOOK
 
-> **VIP REACTION & AI CHATBOT (Anshika AI Engine)**  
+> **VIP REACTION & CHATBOT (Anshika Engine)**  
 > **Author & Creator:** [Amrit Raj (@Villanns)](https://t.me/Villanns)  
 > **Instagram:** [@ex_amrit](https://instagram.com/ex_amrit) | **Snapchat:** [@ex_amrit](https://snapchat.com/add/ex_amrit)  
 > **Support:** [@amrit_feel](https://t.me/amrit_feel) | **Updates:** [@privatethink](https://t.me/privatethink)

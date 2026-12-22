@@ -45,7 +45,7 @@ _HEAL_STATS: Dict[str, Any] = {
 
 def register_bounded_cache(cache_obj: Any) -> Any:
     """Register a BoundedDict/dict so the self-healer can trim it under RAM pressure."""
-    if cache_obj is not None and cache_obj not in _REGISTERED_CACHES:
+    if cache_obj is not None and not any(c is cache_obj for c in _REGISTERED_CACHES):
         _REGISTERED_CACHES.append(cache_obj)
     return cache_obj
 

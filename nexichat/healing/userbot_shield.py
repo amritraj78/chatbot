@@ -21,9 +21,9 @@ class UserbotSafetyShield:
     def __init__(
         self,
         *,
-        max_per_min: int = 8,
-        max_per_hour: int = 120,
-        max_stranger_per_hour: int = 45,
+        max_per_min: int = 15,
+        max_per_hour: int = 240,
+        max_stranger_per_hour: int = 100,
     ) -> None:
         self.max_per_min = max(2, int(max_per_min))
         self.max_per_hour = max(10, int(max_per_hour))
@@ -140,6 +140,27 @@ class UserbotSafetyShield:
         mw.append(ts)
         hw.append(ts)
         return (True, "ok")
+
+    def get_minute_retry_wait_s(
+        self,
+        clone_id: Any,
+        *,
+        is_vip: bool = False,
+        now: Optional[float] = None,
+    ) -> float:
+        """Return bounded seconds until oldest minute-window slot frees up."""
+        ts = time.time() if now is None else float(now)
+        cid = self._cid(clone_id)
+        mw = self._min_windows.get(cid)
+        if not mw:
+            return 0.0
+        while mw and (ts - mw[0]) > 60.0:
+            mw.popleft()
+        min_cap = self.max_per_min + (4 if is_vip else 0)
+        if len(mw) < min_cap:
+            return 0.0
+        rem = 60.2 - (ts - mw[0])
+        return round(max(1.5, min(20.0, rem)), 2)
 
     def mark_bot_sent(self, clone_id: Any, peer_id: Any, text: str, *, now: Optional[float] = None) -> None:
         """Record fingerprint of a bot-generated reply so outgoing listener knows it wasn't manual."""

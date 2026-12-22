@@ -27,8 +27,8 @@ class CloneStatus(str, Enum):
 class FleetPolicy:
     """Central architectural invariants for Bot Clones & ID Userbots on Koyeb 0.1 vCPU."""
 
-    bot_workers: int = field(default_factory=lambda: safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8))
-    userbot_workers: int = field(default_factory=lambda: safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8))
+    bot_workers: int = field(default_factory=lambda: safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12))
+    userbot_workers: int = field(default_factory=lambda: safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12))
     bot_reply_markup_allowed: bool = True
     userbot_reply_markup_allowed: bool = False
     max_reconnect_retries: int = 3

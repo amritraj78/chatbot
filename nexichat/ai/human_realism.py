@@ -1,5 +1,5 @@
 """
-Human-Realism Engine for Anshika AI Chatbot.
+Human-Realism Engine for Anshika Chatbot.
 Provides:
 1. User Gender Detection & Pronoun Guard (fixes male users being addressed with 'chahegi'/'karti ho').
 2. Recent-Reply Anti-Repeat & Natural Boundary Escalation Rotator (stops 3x identical angry/refusal/bye loops).

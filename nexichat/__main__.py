@@ -109,7 +109,7 @@ async def anony_boot():
             await nexichat.send_message(
                 int(OWNER_ID),
                 f"**{nexichat.mention} Is started✅**\n\n"
-                f"✦ **Engine:** Anshika AI\n"
+                f"✦ **Persona:** Anshika\n"
                 f"✦ **Health Port:** `{port}`\n"
                 f"✦ **RAM & Storage Sentinel:** Active 🛡️"
             )
@@ -226,13 +226,13 @@ async def anony_boot():
             commands=[
                 BotCommand("start", "Start the bot & main menu"),
                 BotCommand("help", "Help & all commands guide"),
-                BotCommand("chatbot", "Toggle Anshika AI chat (on/off)"),
+                BotCommand("chatbot", "Toggle Anshika chat (on/off)"),
                 BotCommand("reactions", "Toggle reactions (on/off)"),
                 BotCommand("setreactions", "Set custom group reactions"),
                 BotCommand("resetreactions", "Reset default group reactions"),
                 BotCommand("setname", "Set your custom nickname for AI"),
                 BotCommand("forget", "Reset your own DM chat memory 🧹"),
-                BotCommand("ask", "Ask Anshika AI any question"),
+                BotCommand("ask", "Ask Anshika any question"),
                 BotCommand("couples", "Couple of the day game 💍"),
                 BotCommand("propose", "Group propose game 💕"),
                 BotCommand("afk", "Set AFK status 😴"),

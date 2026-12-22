@@ -23,7 +23,7 @@ Kaise kaam karta hai?
      - Reply bhejne se pehle 2-4 seconds ka natural human delay rakhta hai.
      - Instagram checkpoint / challenge ya rate-limit hone par clear logs deta hai.
   3. AI Brain Integration:
-     - Naye incoming text message ko seedha Anshika AI (`generate_conversational_response`)
+     - Naye incoming text message ko seedha Anshika (`generate_conversational_response`)
        se connect karta hai aur sweet & friendly reply bhejta hai.
 ================================================================================
 """

@@ -36,6 +36,7 @@ from nexichat.modules.clones.clone import (
     CLONES,
     CLONE_CLIENTS,
     _clone_commands,
+    _schedule_userbot_unread_catchup,
     get_clone_stat_summary,
     mark_clone_online,
 )
@@ -86,7 +87,7 @@ async def clone_txt(client, message):
             api_hash=API_HASH,
             bot_token=bot_token,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
         await ai.start()
@@ -382,7 +383,7 @@ async def id_clone_txt(client, message):
             api_hash=API_HASH,
             session_string=session_string,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
         await user_client.start()
@@ -422,6 +423,7 @@ async def id_clone_txt(client, message):
         await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
         mark_clone_online("id", me.id)
+        _schedule_userbot_unread_catchup(user_client, str(me.id))
 
         cloned_users_list = await cloneuserdb.find().to_list(length=1000)
         total_users = len(cloned_users_list)

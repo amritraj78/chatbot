@@ -33,7 +33,7 @@ from pyrogram.types import BotCommand
 from config import API_HASH, API_ID, OWNER_ID
 from nexichat import nexichat as app, SUDOERS, save_clonebot_owner, delete_clone_owner, save_idclonebot_owner
 from nexichat import db as mongodb
-from nexichat.utils.tg_compat import escape_code, escape_md, get_msg_arg, safe_edit_text, safe_reply_text, safe_send_message
+from nexichat.utils.tg_compat import escape_code, escape_md, get_msg_arg, safe_edit_text, safe_reply_text, safe_send_message, track_task
 from nexichat.database.clonestats import get_served_cusers, get_served_cchats
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,17 @@ def mark_clone_online(kind: str, cid: Any, *, is_reconnect: bool = False) -> Non
         if is_reconnect:
             entry["started_at"] = now
             entry["reconnects"] = int(entry.get("reconnects", 0)) + 1
+
+
+def _schedule_userbot_unread_catchup(uc_client: Any, tag: str) -> None:
+    """Schedule one background unread-DM catch-up sweep after userbot start/reconnect."""
+    if os.getenv("TESTING") or not uc_client:
+        return
+    try:
+        from nexichat.mplugin.chat.chatbot import catchup_userbot_unread_dms
+        track_task(catchup_userbot_unread_dms(uc_client), name=f"ub_catchup_{tag}")
+    except Exception as _ce:
+        logger.debug(f"Userbot unread catch-up schedule notice ({tag}): {_ce}")
 
 
 def record_clone_reply_stat(cid: Any, *, is_userbot: bool = False) -> None:
@@ -192,7 +203,7 @@ async def clone_txt(client, message):
                 api_hash=API_HASH,
                 bot_token=bot_token,
                 plugins={"root": "nexichat/mplugin"},
-                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
                 in_memory=True,
             )
             await ai.start()
@@ -505,7 +516,7 @@ async def id_clone_txt(client, message):
             api_hash=API_HASH,
             session_string=session_string,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True
         )
         await user_client.start()
@@ -542,6 +553,7 @@ async def id_clone_txt(client, message):
         await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
         mark_clone_online("id", me.id)
+        _schedule_userbot_unread_catchup(user_client, str(me.id))
 
         cloned_users_list = await cloneuserdb.find().to_list(length=1000)
         total_users = len(cloned_users_list)
@@ -785,13 +797,14 @@ async def restart_user_clones():
                     api_hash=API_HASH,
                     session_string=session_str,
                     plugins={"root": "nexichat/mplugin"},
-                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
                     in_memory=True
                 )
                 try:
                     await uc.start()
                     USER_CLONES[uid] = uc
                     mark_clone_online("id", uid)
+                    _schedule_userbot_unread_catchup(uc, str(uid))
                     logging.info(f"ID Clone user {uid} successfully restarted.")
                 except Exception as e:
                     try:
@@ -841,7 +854,7 @@ async def restart_bots():
                     api_hash=API_HASH,
                     bot_token=bot_token,
                     plugins={"root": "nexichat/mplugin"},
-                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
                     in_memory=True,
                 )
                 try:
@@ -965,7 +978,7 @@ async def heal_disconnected_clones(
             api_hash=API_HASH,
             bot_token=token,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
         try:
@@ -1048,13 +1061,14 @@ async def heal_disconnected_clones(
             api_hash=API_HASH,
             session_string=session_str,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
         try:
             await uc.start()
             USER_CLONES[uid] = uc
             mark_clone_online("id", uid, is_reconnect=True)
+            _schedule_userbot_unread_catchup(uc, f"heal_{uid}")
             summary["reconnected"] += 1
             logging.info(f"Watchdog auto-reconnected ID clone {uid}")
         except Exception as e:

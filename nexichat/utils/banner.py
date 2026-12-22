@@ -35,7 +35,7 @@ def get_startup_banner(username: Optional[str], owner_id: int, db_mode: str, por
     banner = (
         "\n"
         "╔═══════════════════════════════════════════════════════════════════════════╗\n"
-        "║                    VIP REACTION & AI CHATBOT (ANSHIKA AI)                 ║\n"
+        f"║{'VIP REACTION & CHATBOT (ANSHIKA)':^75}║\n"
         "║              Copyright (c) 2026 Amrit Raj. All Rights Reserved.           ║\n"
         "╠═══════════════════════════════════════════════════════════════════════════╣\n"
         f"║  • Bot Username   : @{safe_uname:<51} ║\n"

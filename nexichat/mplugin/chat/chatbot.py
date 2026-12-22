@@ -918,6 +918,15 @@ async def auto_chatbot_listener(client: Client, message: Message):
             from nexichat.healing.userbot_shield import userbot_shield
             _is_vip = has_userbot_acl(bot_id, user_id, "vip")
             _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+            if not _allowed and _reason == "minute_rate_limit":
+                for _ in range(2):
+                    _wait_s = min(15.0, userbot_shield.get_minute_retry_wait_s(bot_id, is_vip=_is_vip))
+                    if _wait_s <= 0.0:
+                        break
+                    await asyncio.sleep(_wait_s)
+                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+                    if _allowed or _reason != "minute_rate_limit":
+                        break
             if not _allowed:
                 return
             if message.chat.type == ChatType.PRIVATE:
@@ -1334,3 +1343,210 @@ async def checkin_pref_command(client: Client, message: Message):
         f"⚙️ `/checkin on` | `/checkin off`",
         reply_markup=markup,
     )
+
+
+_CATCHUP_IN_PROGRESS: set[int] = set()
+_CATCHUP_DONE_CHATS = BoundedDict(max_size=2000)
+
+
+async def catchup_userbot_unread_dms(
+    client: Client,
+    *,
+    max_chats: int = 35,
+    max_age_hours: float = 48.0,
+    delay_between_chats_s: float = 3.0,
+    initial_delay_s: float = 8.0,
+) -> int:
+    """Catch up recent unread incoming private DMs missed while a userbot was offline or rate-limited."""
+    if not client or not hasattr(client, "get_dialogs"):
+        return 0
+    me = await safe_get_me(client)
+    if not me or not is_userbot_me(me):
+        return 0
+    bot_id = int(getattr(me, "id", 0) or 0)
+    if not bot_id or bot_id in _CATCHUP_IN_PROGRESS:
+        return 0
+
+    _CATCHUP_IN_PROGRESS.add(bot_id)
+    replied_count = 0
+    try:
+        if initial_delay_s > 0:
+            await asyncio.sleep(float(initial_delay_s))
+
+        from nexichat.ai.chat_flow import (
+            deliver_chat_reply,
+            mark_as_read,
+            resolve_business_secretary_prompt,
+            split_human_bubbles,
+        )
+        from nexichat.ai.human_realism import is_owner_takeover_active
+        from nexichat.database.cold_store import has_userbot_acl
+        from nexichat.healing.userbot_shield import userbot_shield
+
+        try:
+            from pyrogram.errors import FloodWait
+        except Exception:
+            FloodWait = None
+
+        paused, _p_reason, _ = userbot_shield.is_paused(bot_id)
+        if paused:
+            return 0
+
+        raw_dialogs = []
+        dlg_src = client.get_dialogs(limit=80)
+        if asyncio.iscoroutine(dlg_src):
+            dlg_src = await dlg_src
+        if hasattr(dlg_src, "__aiter__"):
+            async for dlg in dlg_src:
+                raw_dialogs.append(dlg)
+        elif dlg_src:
+            raw_dialogs = list(dlg_src)
+
+        now_utc = datetime.now(timezone.utc)
+        for dlg in raw_dialogs:
+            if replied_count >= max_chats:
+                break
+            paused_now, _, _ = userbot_shield.is_paused(bot_id)
+            if paused_now:
+                break
+
+            chat = getattr(dlg, "chat", None)
+            if not chat or getattr(chat, "type", None) != ChatType.PRIVATE:
+                continue
+            chat_id = getattr(chat, "id", None)
+            if not isinstance(chat_id, int) or chat_id <= 0 or chat_id in (bot_id, 777000):
+                continue
+            if getattr(chat, "is_bot", False):
+                continue
+            if int(getattr(dlg, "unread_messages_count", 0) or 0) <= 0:
+                continue
+
+            top_msg = getattr(dlg, "top_message", None)
+            if not top_msg or getattr(top_msg, "outgoing", False):
+                continue
+            if is_bot_or_automated_sender(top_msg, allow_private_channel=False):
+                continue
+
+            raw_dt = getattr(top_msg, "date", None)
+            if isinstance(raw_dt, (int, float)):
+                dt_utc = datetime.fromtimestamp(float(raw_dt), tz=timezone.utc)
+            elif isinstance(raw_dt, datetime):
+                dt_utc = raw_dt.astimezone(timezone.utc) if raw_dt.tzinfo else raw_dt.replace(tzinfo=timezone.utc)
+            else:
+                dt_utc = None
+            if dt_utc is not None and (now_utc - dt_utc).total_seconds() > max_age_hours * 3600.0:
+                continue
+
+            top_id = getattr(top_msg, "id", None)
+            if top_id is not None and _CATCHUP_DONE_CHATS.get((bot_id, chat_id)) == top_id:
+                continue
+            if has_userbot_acl(bot_id, chat_id, "ignore"):
+                continue
+            if is_owner_takeover_active(bot_id, chat_id):
+                continue
+            if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
+                continue
+
+            unread_n = min(6, max(2, int(getattr(dlg, "unread_messages_count", 1) or 1)))
+            hist_msgs = []
+            try:
+                if hasattr(client, "get_chat_history"):
+                    h_src = client.get_chat_history(chat_id, limit=unread_n)
+                    if asyncio.iscoroutine(h_src):
+                        h_src = await h_src
+                    if hasattr(h_src, "__aiter__"):
+                        async for hm in h_src:
+                            hist_msgs.append(hm)
+                    elif h_src:
+                        hist_msgs = list(h_src)
+            except Exception:
+                hist_msgs = []
+
+            if not hist_msgs:
+                hist_msgs = [top_msg]
+            elif len(hist_msgs) >= 2:
+                first_id = getattr(hist_msgs[0], "id", 0) or 0
+                last_id = getattr(hist_msgs[-1], "id", 0) or 0
+                if isinstance(first_id, int) and isinstance(last_id, int) and first_id < last_id:
+                    hist_msgs = list(reversed(hist_msgs))
+
+            collected = []
+            for hm in hist_msgs:
+                if getattr(hm, "outgoing", False):
+                    break
+                if is_bot_or_automated_sender(hm, allow_private_channel=False):
+                    break
+                htxt = (get_msg_text(hm) or "").strip()
+                if htxt and not htxt.startswith("/"):
+                    collected.append(htxt)
+            collected.reverse()
+            merged_text = "\n".join(collected).strip()[:1800]
+            if not merged_text:
+                continue
+
+            _is_vip = has_userbot_acl(bot_id, chat_id, "vip")
+            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+            if not _allowed and _reason == "minute_rate_limit":
+                _w = min(16.0, userbot_shield.get_minute_retry_wait_s(bot_id, is_vip=_is_vip))
+                if _w > 0:
+                    await asyncio.sleep(_w)
+                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+            if not _allowed:
+                if str(_reason).startswith("paused:") or _reason == "hour_rate_limit":
+                    break
+                continue
+
+            try:
+                await mark_as_read(client, top_msg, max_id=top_id if isinstance(top_id, int) else None)
+                if is_owner_takeover_active(bot_id, chat_id):
+                    continue
+                if hasattr(client, "send_chat_action"):
+                    try:
+                        await client.send_chat_action(chat_id, ChatAction.TYPING)
+                    except Exception:
+                        pass
+
+                from_u = getattr(top_msg, "from_user", None)
+                u_name = getattr(from_u, "first_name", None) or getattr(chat, "first_name", None) or "Friend"
+                sec_p = await resolve_business_secretary_prompt(top_msg, bot_id=bot_id)
+                response_text = await generate_conversational_response(
+                    merged_text,
+                    u_name,
+                    is_question_mode=False,
+                    client=client,
+                    user_id=chat_id,
+                    bot_id=bot_id,
+                    chat_id=chat_id,
+                    secretary_prompt=sec_p,
+                )
+                if not response_text or not str(response_text).strip():
+                    continue
+
+                userbot_shield.mark_bot_sent(bot_id, chat_id, response_text)
+                for _b in split_human_bubbles(response_text):
+                    userbot_shield.mark_bot_sent(bot_id, chat_id, _b)
+
+                await deliver_chat_reply(client, top_msg, response_text)
+                if top_id is not None:
+                    _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                replied_count += 1
+                try:
+                    await add_served_cuser(bot_id, chat_id)
+                except Exception:
+                    pass
+                if delay_between_chats_s > 0:
+                    await asyncio.sleep(float(delay_between_chats_s))
+            except Exception as exc:
+                wait_sec = int(getattr(exc, "value", 0) or 0) if (FloodWait and isinstance(exc, FloodWait)) else 0
+                if wait_sec > 0 or "peer_flood" in str(exc).lower() or "flood" in str(exc).lower():
+                    userbot_shield.record_safety_event(bot_id, str(exc), wait_seconds=wait_sec)
+                    if wait_sec > 25 or userbot_shield.is_paused(bot_id)[0]:
+                        break
+                    await asyncio.sleep(min(25, wait_sec + 1))
+                else:
+                    logger.debug(f"Userbot unread catchup skipped chat {chat_id}: {exc}")
+    except Exception as ex:
+        logger.warning(f"Userbot unread catchup notice ({bot_id}): {ex}")
+    finally:
+        _CATCHUP_IN_PROGRESS.discard(bot_id)
+    return replied_count

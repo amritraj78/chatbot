@@ -90,8 +90,13 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_wr
     if not user_id or getattr(db, "is_in_memory", None) is True:
         return default_col
     try:
-        if default_col is not db[coll_name]:
-            return default_col
+        target_ref = db[coll_name]
+        if default_col is not target_ref:
+            same_name = getattr(default_col, "name", None) == coll_name
+            col_db = getattr(default_col, "database", None)
+            same_db = (col_db is db) or (col_db is not None and col_db == db)
+            if not (same_name and same_db) and (default_col != target_ref):
+                return default_col
     except Exception:
         return default_col
     try:

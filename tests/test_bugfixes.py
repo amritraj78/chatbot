@@ -6710,6 +6710,209 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertIn("NEVER use chatbot English words", sys_p)
         self.assertIn("UNKNOWN PERSON", sys_p)
 
+    def test_tier33_motor_shard_distribution_userbot_catchup_and_nodrop_pacing(self):
+        """Verify Motor fresh-wrapper sharding, UserGraph shard write metrics, userbot no-drop wait retry, unread catchup, and zero 'Anshika AI' labels."""
+        import asyncio
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import nexichat as nx_pkg
+        from nexichat.database import chatbot as cb
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+        from nexichat.mplugin.chat import chatbot as mplug_cb
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        from nexichat.storage_engine.user_graph import UnifiedUserGraphStore
+
+        # 1. Real Motor creates a new Collection wrapper on every db[coll_name] access.
+        class _MotorWrapperCol:
+            def __init__(self, db_ref, name: str) -> None:
+                self.database = db_ref
+                self.name = name
+
+            def __bool__(self) -> bool:
+                raise NotImplementedError("Collection bool() is disallowed")
+
+        class _MotorWrapperDB:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def __bool__(self) -> bool:
+                raise NotImplementedError("Database bool() is disallowed")
+
+            def __getitem__(self, name: str):
+                return _MotorWrapperCol(self, name)
+
+        primary_db = _MotorWrapperDB("primary")
+        shard_db = _MotorWrapperDB("shard_4")
+        cached_dm_col = primary_db["dm_history"]  # distinct object from future primary_db["dm_history"]
+
+        with patch.object(cb, "db", primary_db), patch.object(nx_pkg, "db", primary_db):
+            with patch("nexichat.get_async_mongo_shard_db", return_value=shard_db):
+                with patch.object(mongo_shard_router, "record_shard_io") as rec_io:
+                    routed = cb._get_user_shard_col("dm_history", cached_dm_col, 987654, is_write=True)
+                    isolated = cb._get_user_shard_col("dm_history", MagicMock(name="custom_mock"), 987654, is_write=True)
+            self.assertEqual(routed.database.tag, "shard_4")
+            self.assertEqual(routed.name, "dm_history")
+            self.assertNotIsInstance(isolated, _MotorWrapperCol)
+            rec_io.assert_called_once_with(987654, is_write=True)
+
+        # UserGraph records shard write telemetry on immediate upsert and periodic flush.
+        fake_graph_db = MagicMock()
+        fake_graph_db.__getitem__.return_value.find_one.return_value = None
+        ug = UnifiedUserGraphStore(max_ram_entries=50)
+        with patch.object(mongo_shard_router, "record_shard_io") as ug_io:
+            ug.upsert_user(55501, name="Amrit", dm_summary="namaste didi", mongo_db=fake_graph_db, immediate_write=True)
+            self.assertEqual(ug_io.call_count, 1)
+            ug_io.assert_called_with(55501, is_write=True)
+
+        # 2. UserbotSafetyShield higher safe defaults & minute retry wait helper.
+        shield = UserbotSafetyShield()
+        self.assertEqual(shield.max_per_min, 15)
+        self.assertEqual(shield.max_per_hour, 240)
+        self.assertEqual(shield.max_stranger_per_hour, 100)
+        t0 = 1700000500.0
+        for _ in range(15):
+            ok, _ = shield.allow_reply("ub_tier33", now=t0)
+            self.assertTrue(ok)
+        ok16, reason16 = shield.allow_reply("ub_tier33", now=t0 + 1.0)
+        self.assertFalse(ok16)
+        self.assertEqual(reason16, "minute_rate_limit")
+        self.assertGreater(shield.get_minute_retry_wait_s("ub_tier33", now=t0 + 1.0), 0.0)
+
+        # 3. Unread DM catchup replies cleanly to recent incoming unread DM and skips outgoing/old/bot/ignored chats.
+        prev_done = dict(mplug_cb._CATCHUP_DONE_CHATS)
+        mplug_cb._CATCHUP_DONE_CHATS.clear()
+        try:
+            async def _run_catchup_and_retry():
+                now_dt = datetime.now(timezone.utc)
+                from pyrogram.enums import ChatType
+
+                def _mk_dlg(cid, unread, msg_id, txt, *, outgoing=False, is_bot=False, age_h=0.5):
+                    u_from = SimpleNamespace(id=cid, first_name=f"User{cid}", is_bot=is_bot)
+                    chat = SimpleNamespace(id=cid, type=ChatType.PRIVATE, first_name=f"User{cid}", is_bot=is_bot)
+                    msg = SimpleNamespace(
+                        id=msg_id,
+                        chat=chat,
+                        from_user=u_from,
+                        outgoing=outgoing,
+                        text=txt,
+                        caption="",
+                        date=now_dt - timedelta(hours=age_h),
+                    )
+                    return SimpleNamespace(chat=chat, unread_messages_count=unread, top_message=msg)
+
+                d_ok = _mk_dlg(11101, 2, 502, "kaise ho")
+                d_out = _mk_dlg(11102, 1, 601, "haan", outgoing=True)
+                d_old = _mk_dlg(11103, 1, 701, "purana msg", age_h=72.0)
+                d_bot = _mk_dlg(11104, 1, 801, "bot msg", is_bot=True)
+                d_ign = _mk_dlg(11105, 1, 901, "ignored msg")
+
+                async def _fake_dialogs(limit=80):
+                    for item in (d_ok, d_out, d_old, d_bot, d_ign):
+                        yield item
+
+                async def _fake_hist(chat_id, limit=6):
+                    if chat_id == 11101:
+                        older = _mk_dlg(11101, 2, 501, "Hey", age_h=0.5).top_message
+                        for m in (d_ok.top_message, older):
+                            yield m
+
+                ub_client = SimpleNamespace(
+                    id=990001,
+                    is_bot=False,
+                    get_me=AsyncMock(return_value=SimpleNamespace(id=990001, is_bot=False, username="ub")),
+                    get_dialogs=_fake_dialogs,
+                    get_chat_history=_fake_hist,
+                    read_chat_history=AsyncMock(),
+                    send_chat_action=AsyncMock(),
+                    send_message=AsyncMock(),
+                )
+
+                deliver_mock = AsyncMock()
+                with patch("nexichat.database.cold_store.has_userbot_acl", side_effect=lambda bid, uid, r: (uid == 11105 and r == "ignore")), \
+                     patch("nexichat.ai.human_realism.is_owner_takeover_active", return_value=False), \
+                     patch.object(mplug_cb, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                     patch.object(mplug_cb, "generate_conversational_response", AsyncMock(return_value="Badhiya hu, tum batao")) as gen_mock, \
+                     patch("nexichat.ai.chat_flow.deliver_chat_reply", deliver_mock), \
+                     patch("nexichat.ai.chat_flow.resolve_business_secretary_prompt", AsyncMock(return_value=None)), \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.allow_reply", return_value=(True, "ok")), \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.is_paused", return_value=(False, "", 0)):
+                    cnt1 = await mplug_cb.catchup_userbot_unread_dms(ub_client, delay_between_chats_s=0.0, initial_delay_s=0.0)
+                    cnt2 = await mplug_cb.catchup_userbot_unread_dms(ub_client, delay_between_chats_s=0.0, initial_delay_s=0.0)
+
+                self.assertEqual(cnt1, 1)
+                self.assertEqual(cnt2, 0)
+                gen_mock.assert_awaited_once()
+                self.assertEqual(gen_mock.call_args.args[0], "Hey\nkaise ho")
+                deliver_mock.assert_awaited_once()
+                ub_client.read_chat_history.assert_awaited_once()
+
+                # Minute rate-limit triggers bounded wait-retry instead of silent drop.
+                retry_client = SimpleNamespace(
+                    id=990002,
+                    get_me=AsyncMock(return_value=SimpleNamespace(id=990002, is_bot=False, username="ub2")),
+                )
+                msg_in = SimpleNamespace(
+                    id=999,
+                    outgoing=False,
+                    from_user=SimpleNamespace(id=22201, first_name="Aman", is_bot=False, username="aman"),
+                    sender_chat=None,
+                    chat=SimpleNamespace(id=22201, type=ChatType.PRIVATE, title=None, username="aman"),
+                    text="hellooo",
+                    caption="",
+                    reply_to_message=None,
+                    service=None,
+                    media_group_id=None,
+                    dice=None,
+                    sticker=None,
+                    photo=None,
+                    video=None,
+                    voice=None,
+                    audio=None,
+                    document=None,
+                    animation=None,
+                    media=None,
+                    empty=False,
+                    command=None,
+                    entities=None,
+                    via_bot=None,
+                    forward_date=None,
+                    business_connection_id=None,
+                )
+                allow_seq = [(False, "minute_rate_limit"), (True, "ok")]
+                with patch("nexichat.database.cold_store.has_userbot_acl", return_value=False), \
+                     patch("nexichat.ai.human_realism.is_owner_takeover_active", return_value=False), \
+                     patch.object(mplug_cb, "is_chatbot_enabled", AsyncMock(return_value=True)), \
+                     patch.object(mplug_cb, "is_admin_or_sudo", AsyncMock(return_value=False)), \
+                     patch.object(mplug_cb, "resolve_business_secretary_prompt", AsyncMock(return_value=None)), \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.allow_reply", side_effect=allow_seq) as allow_m, \
+                     patch("nexichat.healing.userbot_shield.userbot_shield.get_minute_retry_wait_s", return_value=0.01), \
+                     patch.object(mplug_cb.asyncio, "sleep", AsyncMock()) as sleep_m, \
+                     patch.object(mplug_cb.chat_turn_coordinator, "process_text_turn", AsyncMock(return_value="hii")) as turn_m:
+                    await mplug_cb.auto_chatbot_listener(retry_client, msg_in)
+                self.assertEqual(allow_m.call_count, 2)
+                sleep_m.assert_awaited()
+                turn_m.assert_awaited_once()
+
+            self.loop.run_until_complete(_run_catchup_and_retry())
+        finally:
+            mplug_cb._CATCHUP_DONE_CHATS.clear()
+            mplug_cb._CATCHUP_DONE_CHATS.update(prev_done)
+
+        # 4. Zero "Anshika AI" branding remaining across runtime modules & docs.
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in (
+            "nexichat/web/webapp_html.py",
+            "nexichat/web/keepalive.py",
+            "nexichat/__main__.py",
+            "nexichat/utils/banner.py",
+            "nexichat/ai/human_realism.py",
+            "nexichat/integrations/instagram_bot.py",
+            "docs/DEPLOYMENT.md",
+        ):
+            self.assertNotIn("anshika ai", (repo_root / rel).read_text(encoding="utf-8").lower(), f"Found 'Anshika AI' in {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()
