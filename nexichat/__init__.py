@@ -449,19 +449,17 @@ def _setup_primary_mongo_indexes_and_shards(mongodb, async_db, candidate_uris, p
 
 
 def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, motor_cls=None, opts: dict | None = None, budget_s: float = 22.0):
-    """Connect to the first healthy MongoDB cluster under 460MB without leaking failed clients."""
+    """Connect to the lowest-index healthy MongoDB cluster under 460MB without leaking failed clients."""
     if not candidate_uris:
         return None
+    custom_cls = mongo_cls is not None
     if mongo_cls is None:
         from pymongo import MongoClient as mongo_cls
     if motor_cls is None:
         from motor.motor_asyncio import AsyncIOMotorClient as motor_cls
     pool_opts = dict(opts or _KOYEB_MONGO_OPTS)
-    started_at = time.monotonic()
-    for _idx, _uri in enumerate(candidate_uris, start=1):
-        if _idx > 1 and (time.monotonic() - started_at) >= budget_s:
-            LOGGER.warning(f"MongoDB boot probe budget ({budget_s:.0f}s) reached at cluster #{_idx}/{len(candidate_uris)}; background recovery will retry.")
-            break
+
+    def _try_one(_idx: int, _uri: str):
         _cand_sync = None
         try:
             _cand_sync = mongo_cls(_uri, **pool_opts)
@@ -472,25 +470,68 @@ def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, moto
                 _used_mb = float(_stats.get("dataSize", 0) + _stats.get("indexSize", 0)) / (1024 * 1024)
             except Exception:
                 _used_mb = 0.0
-            if _used_mb >= 460.0 and _idx < len(candidate_uris):
-                LOGGER.warning(
-                    f"MongoDB cluster #{_idx}/{len(candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — switching to next cluster..."
-                )
-                try:
-                    _cand_sync.close()
-                except Exception:
-                    pass
-                continue
-            _async_cli = motor_cls(_uri, **pool_opts)
-            return (_idx, _cand_sync, _async_cli, _async_cli.Anonymous, _cand_sync.Anonymous, _used_mb)
+            return (_idx, _uri, _cand_sync, _used_mb, None)
         except Exception as _ce:
             if _cand_sync is not None:
                 try:
                     _cand_sync.close()
                 except Exception:
                     pass
-            LOGGER.warning(f"MongoDB cluster #{_idx}/{len(candidate_uris)} failed: {_ce}")
-    return None
+            return (_idx, _uri, None, 0.0, _ce)
+
+    results = []
+    if not custom_cls and len(candidate_uris) > 1:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        workers = min(8, len(candidate_uris))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_try_one, _idx, _uri) for _idx, _uri in enumerate(candidate_uris, start=1)]
+            try:
+                for fut in as_completed(futs, timeout=max(6.0, float(budget_s))):
+                    results.append(fut.result())
+            except Exception:
+                LOGGER.warning(f"MongoDB parallel probe budget ({budget_s:.0f}s) elapsed across {len(candidate_uris)} clusters.")
+    else:
+        started_at = time.monotonic()
+        for _idx, _uri in enumerate(candidate_uris, start=1):
+            if _idx > 1 and (time.monotonic() - started_at) >= budget_s:
+                LOGGER.warning(f"MongoDB boot probe budget ({budget_s:.0f}s) reached at cluster #{_idx}/{len(candidate_uris)}; background recovery will retry.")
+                break
+            res_one = _try_one(_idx, _uri)
+            results.append(res_one)
+            if res_one[2] is not None and res_one[3] < 460.0:
+                break
+
+    results.sort(key=lambda x: x[0])
+    chosen = None
+    fallback_full = None
+    for _idx, _uri, _cand_sync, _used_mb, _err in results:
+        if _err is not None or _cand_sync is None:
+            LOGGER.warning(f"MongoDB cluster #{_idx}/{len(candidate_uris)} failed: {_err}")
+            continue
+        if _used_mb >= 460.0:
+            if fallback_full is None:
+                fallback_full = (_idx, _uri, _cand_sync, _used_mb)
+                LOGGER.warning(f"MongoDB cluster #{_idx}/{len(candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — checking next cluster...")
+                continue
+        if chosen is None:
+            chosen = (_idx, _uri, _cand_sync, _used_mb)
+        else:
+            try:
+                _cand_sync.close()
+            except Exception:
+                pass
+
+    picked = chosen or fallback_full
+    if picked is not None and chosen is not None and fallback_full is not None:
+        try:
+            fallback_full[2].close()
+        except Exception:
+            pass
+    if picked is None:
+        return None
+    _idx, _uri, _cand_sync, _used_mb = picked
+    _async_cli = motor_cls(_uri, **pool_opts)
+    return (_idx, _cand_sync, _async_cli, _async_cli.Anonymous, _cand_sync.Anonymous, _used_mb)
 
 
 def _rebind_live_mongo_handles(new_db, new_mongodb, new_mongo) -> None:

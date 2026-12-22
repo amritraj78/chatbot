@@ -104,6 +104,11 @@ _CLICHE_RULES: Tuple[Tuple[re.Pattern[str], str, Tuple[str, ...]], ...] = (
         "bindaas",
         ("aaram se", "khul ke", "normal hokar"),
     ),
+    (
+        re.compile(r"(?i)\bchill\s+(?:kar|karo|karte\s+raho)\b"),
+        "chill_verb",
+        ("aaram se raho", "relax karo", "mast raho", "tension mat lo"),
+    ),
 )
 
 

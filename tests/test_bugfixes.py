@@ -6186,6 +6186,30 @@ class TestBugfixRegressions(unittest.TestCase):
         self.assertIn("hii kaise ho ap", grp_sent)
         self.assertNotEqual(hr.deduplicate_recent_bot_reply("hii kaise ho ap", grp_sent).lower(), "hii kaise ho ap")
 
+        # 6. 'by' ack after goodbye stays silent & 'chill kar' rotates naturally
+        self.assertTrue(ai_mod.should_stay_silent_after_goodbye("by", [{"role": "anshika", "text": "acha chalo theek hai bye take care"}]))
+        chill_rot = uh.diversify_overused_cliches("theek hai chill kar yaar", recent_texts=["chill kar yaar"])
+        self.assertNotIn("chill kar", chill_rot.lower())
+
+        # 7. _probe_primary_mongo_sync probes through #8/8 when #1..#7 fail
+        import nexichat as nx_pkg
+        def _probe_8th_cls(uri, **kw):
+            c = MagicMock()
+            if "c7" in uri:
+                c.admin.command.return_value = {"ok": 1}
+                c.Anonymous.command.return_value = {"dataSize": 1024, "indexSize": 1024}
+                return c
+            c.admin.command.side_effect = TimeoutError("7.5s timeout")
+            return c
+        res8 = nx_pkg._probe_primary_mongo_sync(
+            [f"mongodb+srv://u:p@c{i}.mongodb.net/" for i in range(8)],
+            mongo_cls=_probe_8th_cls,
+            motor_cls=MagicMock(),
+            budget_s=22.0,
+        )
+        self.assertIsNotNone(res8)
+        self.assertEqual(res8[0], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

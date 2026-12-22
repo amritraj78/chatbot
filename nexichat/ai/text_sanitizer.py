@@ -36,10 +36,10 @@ _GOODBYE_TURN_RE = re.compile(
 
 _DRY_ACK_AFTER_BYE_RE = re.compile(
     r"^(?:hm+|hmm+|hmmm+|ok+|okk+|okii+|ha+|haa+|haan+|hn+|hnn+|k|kk|"
-    r"bye+|byee+|good\s*night|goodnight|gn8?|gn\s*sd|sd|sweet\s*dreams|"
+    r"bye+|byee+|by+|good\s*night|goodnight|gn8?|gn\s*sd|sd|sweet\s*dreams|"
     r"tc|take\s*care|thk|theek(?:\s*hai)?|so\s*jao?|subh\s*ratri|shubh\s*ratri|"
     r"sleep\s*well|rest\s*well|kal\s*milte(?:\s*hai)?|ok+\s*gn|hm+\s*gn|"
-    r"ha+\s*bye+|hm+\s*good\s*night|hm+\s*bye+|ok+\s*bye+|acha+\s*bye+|"
+    r"ha+\s*bye+|hm+\s*good\s*night|hm+\s*bye+|ok+\s*bye+|acha+\s*bye+|ok+\s*bye+\s*tc|"
     r"good\s*night\s*(?:sweet\s*dreams|sd|take\s*care|tc)|"
     r"👍|🙏|❤️|👌|👋|😴|🌙|✨|💤|\s|\.|!)+$",
     re.IGNORECASE,

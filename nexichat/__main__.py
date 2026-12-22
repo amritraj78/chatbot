@@ -291,11 +291,23 @@ async def anony_boot():
 
     _self_heal_wd = None
     try:
-        from nexichat.healing.watchdog import SelfHealWatchdog, heal_disconnected_clones, heal_telegram_db_channel
+        from nexichat.healing.watchdog import (
+            SelfHealWatchdog,
+            heal_disconnected_clones,
+            heal_mongodb_connection,
+            heal_telegram_db_channel,
+        )
         from nexichat.healing.api_shield import maybe_send_live_low_api_alert
         from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
 
         async def _periodic_live_checks():
+            m_heal = await heal_mongodb_connection()
+            if m_heal.get("recovered"):
+                try:
+                    await ensure_database_indexes()
+                    await purge_low_quality_db_entries()
+                except Exception:
+                    pass
             await heal_disconnected_clones(CLONE_CLIENTS)
             await heal_disconnected_clones(USER_CLONES)
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
