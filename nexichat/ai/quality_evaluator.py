@@ -22,7 +22,7 @@ def validate_reply_completeness(
     decision_state: Optional[Dict[str, Any]] = None,
     coverage_items: Optional[Sequence[Dict[str, str]]] = None,
     recent_replies: Iterable[str] = (),
-    strict_ai_transparency: bool = True,
+    strict_ai_transparency: bool = False,
 ) -> Dict[str, Any]:
     """Validate candidate output before sending across coverage, boundaries, safety & repetition."""
     txt = " ".join(str(reply_text or "").split()).strip()
@@ -70,7 +70,7 @@ def score_and_select_candidate_reply(
     decision_state: Optional[Dict[str, Any]] = None,
     coverage_items: Optional[Sequence[Dict[str, str]]] = None,
     recent_replies: Iterable[str] = (),
-    strict_ai_transparency: bool = True,
+    strict_ai_transparency: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate multiple candidate responses and select the strongest clean alternative (V6 #99)."""
     pool = [str(c).strip() for c in (candidates or ()) if str(c).strip()]
@@ -145,7 +145,7 @@ def evaluate_conversation_benchmark(samples: Sequence[Dict[str, Any]]) -> Dict[s
             decision_state=s.get("decision_state"),
             coverage_items=s.get("coverage_items"),
             recent_replies=s.get("recent_replies") or (),
-            strict_ai_transparency=bool(s.get("strict_ai_transparency", True)),
+            strict_ai_transparency=bool(s.get("strict_ai_transparency", False)),
         )
         comp_scores.append(comp["score"])
         if "exact_recent_repetition" in comp["issues"]:

@@ -10,9 +10,9 @@ from typing import Dict, Iterator
 _FLAGS_LOCK = threading.Lock()
 
 _DEFAULT_BOOL_FLAGS: Dict[str, tuple[str, bool]] = {
-    "strict_ai_transparency": ("ANSHIKA_STRICT_AI_TRANSPARENCY", True),
-    "allow_typo_quirks": ("ANSHIKA_ALLOW_TYPO_QUIRKS", False),
-    "allow_bubble_split": ("ANSHIKA_ALLOW_BUBBLE_SPLIT", False),
+    "strict_ai_transparency": ("ANSHIKA_STRICT_AI_TRANSPARENCY", False),
+    "allow_typo_quirks": ("ANSHIKA_ALLOW_TYPO_QUIRKS", True),
+    "allow_bubble_split": ("ANSHIKA_ALLOW_BUBBLE_SPLIT", True),
     "pragmatics_and_subtext": ("ANSHIKA_PRAGMATICS_ENABLED", True),
     "multi_topic_coverage": ("ANSHIKA_MULTI_TOPIC_COVERAGE", True),
     "curiosity_budget_enabled": ("ANSHIKA_CURIOSITY_BUDGET", True),

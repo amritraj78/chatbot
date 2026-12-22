@@ -20,9 +20,9 @@ All variables are read via `config.py` and engine modules with safe defaults.
 | `NVIDIA_API_KEY` | Optional | NVIDIA NIM fallback key |
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | `""` / `qwen2.5:1.5b` | Optional external HTTP Ollama server & model |
 | `PORT` | `8000` | HTTP health check (`/health`) and WebApp port |
-| `ANSHIKA_STRICT_AI_TRANSPARENCY` | `1` | Enforce fictional AI identity & strip deceptive human/real-girl claims |
-| `ANSHIKA_ALLOW_TYPO_QUIRKS` | `0` | Enable/disable synthetic typing errors (`0` recommended) |
-| `ANSHIKA_ALLOW_BUBBLE_SPLIT` | `0` | Split `\|\|` responses into multi-bubble messages (`0` joins coherently) |
+| `ANSHIKA_STRICT_AI_TRANSPARENCY` | `0` | Optional strict AI identity mode (`0` keeps natural realistic girl persona; `1` discloses fictional AI) |
+| `ANSHIKA_ALLOW_TYPO_QUIRKS` | `1` | Enable natural casual texting quirks & rare self-edited typos |
+| `ANSHIKA_ALLOW_BUBBLE_SPLIT` | `1` | Split `\|\|` responses into multi-bubble DM messages (`0` joins coherently) |
 | `ANSHIKA_PRAGMATICS_ENABLED` | `1` | Enable subtext, unfinished-thought, and listening-vs-advice selection |
 | `ANSHIKA_MULTI_TOPIC_COVERAGE` | `1` | Extract multi-clause question coverage checklists |
 | `ANSHIKA_CURIOSITY_BUDGET` | `1` | Limit consecutive follow-up questions across rapid turns |

@@ -3288,8 +3288,8 @@ async def generate_conversational_response(
             from nexichat.ai.quality_evaluator import validate_reply_completeness
             from nexichat.ai.texting_style_engine import apply_natural_texting_style
             reply_str = sanitize_manipulative_empathy(reply_str)
-            _strict_ai = is_feature_enabled("strict_ai_transparency", True)
-            if not is_feature_enabled("allow_bubble_split", False) and "||" in reply_str:
+            _strict_ai = is_feature_enabled("strict_ai_transparency", False)
+            if not is_feature_enabled("allow_bubble_split", True) and "||" in reply_str:
                 reply_str = " ".join(p.strip() for p in reply_str.split("||") if p.strip())
             if not is_question_mode:
                 reply_str = apply_natural_texting_style(
@@ -3311,7 +3311,7 @@ async def generate_conversational_response(
                     strict_ai_transparency=_strict_ai,
                 )
                 if "meta_or_schema_leak" in comp.get("issues", ()):
-                    reply_str = "haan samajh gayi boliye kya help chahiye"
+                    reply_str = "haan samajh gayi bolo kya baat hai"
         except Exception:
             pass
         reply_str = _sanitize_gender_and_script_slips(
@@ -3345,9 +3345,9 @@ async def generate_conversational_response(
             record_group_bot_sent(bot_id or "main", chat_id, reply_str)
         try:
             from nexichat.ai.feature_flags import is_feature_enabled
-            _runtime_quirks = is_feature_enabled("allow_typo_quirks", False)
+            _runtime_quirks = is_feature_enabled("allow_typo_quirks", True)
         except Exception:
-            _runtime_quirks = False
+            _runtime_quirks = True
         if apply_quirks and _runtime_quirks:
             reply_str = apply_human_texting_quirks(
                 reply_str,
@@ -3731,7 +3731,7 @@ async def generate_conversational_response(
     if is_userbot:
         if re.search(r"\b(?:tera|tumhara|apka|your|koi)\s+(?:owner|creator|boss|admin|developer)\b|\b(?:kisne banaya|who made you|owner kaun|creator kaun)\b", cleaned):
             from nexichat.ai.feature_flags import is_feature_enabled
-            if is_feature_enabled("strict_ai_transparency", True):
+            if is_feature_enabled("strict_ai_transparency", False):
                 userbot_owner_replies = [
                     "koi human malik ya boss nhi hai mera, main fictional AI character Anshika hu",
                     "mera koi owner ya malik nhi hai, main Anshika fictional AI persona hu",
@@ -3826,7 +3826,7 @@ async def generate_conversational_response(
     if not is_question_mode and not is_strict_api:
         if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
             from nexichat.ai.feature_flags import is_feature_enabled
-            if is_feature_enabled("strict_ai_transparency", True):
+            if is_feature_enabled("strict_ai_transparency", False):
                 return await _finalize("koi human owner ya malik nhi hai, main fictional AI character Anshika hu", max_words=max(reply_word_cap, 18))
             return await _finalize(random.choice([
                 "arey mera koi owner nhi hai khud ki marzi se chalti hu",

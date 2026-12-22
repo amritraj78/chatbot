@@ -45,9 +45,9 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         from nexichat.ai.texting_style_engine import apply_natural_texting_style
 
         flags = get_feature_flags()
-        self.assertTrue(flags["strict_ai_transparency"])
-        self.assertFalse(flags["allow_typo_quirks"])
-        self.assertFalse(flags["allow_bubble_split"])
+        self.assertFalse(flags["strict_ai_transparency"])
+        self.assertTrue(flags["allow_typo_quirks"])
+        self.assertTrue(flags["allow_bubble_split"])
 
         scrubbed = apply_natural_texting_style(
             "Certainly! As an AI language model, real ladki hu mai!",
@@ -177,6 +177,7 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
     def test_05_candidate_ranking_delivery_confirmation_and_concurrency_benchmark(self):
         from nexichat.ai.chat_flow import deliver_chat_reply, was_delivery_confirmed
         from nexichat.ai.engine import generate_conversational_response
+        from nexichat.ai.feature_flags import feature_flag_override
         from nexichat.ai.provider_manager import AIProvider, ProviderManager
         from nexichat.ai.quality_evaluator import (
             check_conversation_state_integrity,
@@ -227,6 +228,11 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         self.assertEqual(out_p["provider"], "backup")
 
         # Concurrent multi-user isolation + latency benchmark measurement
+        # Check realistic girl default + optional strict AI transparency mode toggle
+        with feature_flag_override(strict_ai_transparency=True):
+            strict_reply = self.loop.run_until_complete(generate_conversational_response("owner kaun hai", "Aman", user_id=72012))
+            self.assertNotIn("real ladki hu", strict_reply.lower())
+
         async def run_concurrent():
             t_start = time.perf_counter()
             r_a, r_b = await asyncio.gather(
@@ -240,7 +246,7 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         ra, rb, ms = self.loop.run_until_complete(run_concurrent())
         self.assertIsInstance(ra, str)
         self.assertIsInstance(rb, str)
-        self.assertNotIn("real ladki hu", ra.lower())
+        self.assertNotIn("fictional ai character", ra.lower())
 
         integrity = check_conversation_state_integrity(
             user_id=72010,
@@ -249,7 +255,7 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         self.assertTrue(integrity["healthy"])
 
         bench = evaluate_conversation_benchmark([
-            {"reply": ra, "expected_keywords": ["anshika", "fictional", "malik"], "latency_ms": ms / 2.0},
+            {"reply": ra, "expected_keywords": ["owner", "malik", "marzi"], "latency_ms": ms / 2.0},
             {"reply": rb, "expected_keywords": ["sun", "stress", "theek", "batao"], "latency_ms": ms / 2.0},
         ])
         rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

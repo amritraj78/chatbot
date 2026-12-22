@@ -58,7 +58,7 @@ def generate_grounded_offline_reply(
 
     if pragmatics.get("correction_detected"):
         repair = get_aged_natural_expression("repair", recent_replies=recent_bot_replies or ())
-        return {"text": f"{repair}, batao ab clear kya kehna chah rahe the", "decision": decision, "source": "correction_repair"}
+        return {"text": f"{repair} || batao ab clear kya bol rahe the", "decision": decision, "source": "correction_repair"}
 
     if pragmatics.get("unfinished"):
         return {
@@ -103,7 +103,7 @@ def generate_grounded_offline_reply(
         name_bit = user_name if (user_name and user_name.lower() != "friend") else "yaar"
         if pragmatics.get("ask_before_advice"):
             return {
-                "text": f"samajh sakti hu {name_bit} thoda heavy lag raha hoga, main sun rahi hu chaho toh bas share kar lo ya suggestion chahiye toh batao",
+                "text": f"samajh rahi hu {name_bit} thoda heavy lag raha hoga || main sun rahi hu chaho toh dil halka kar lo ya batao kya scene hai",
                 "decision": decision,
                 "source": "emotional_support",
             }
@@ -129,12 +129,12 @@ def generate_grounded_offline_reply(
         joined_q = " ".join(q_clauses).lower()
         if any(k in joined_q for k in ("exam", "padhai", "notes", "study", "syllabus")):
             return {
-                "text": "aapke exam schedule ka exact record abhi saved nhi hai par padhai ke liye pehle weak topics short notes me revise karo aur practice questions solve karo",
+                "text": "aapke exam date ka exact toh yaad nhi abhi || par padhai ke liye pehle weak topics short notes me revise karke practice questions solve karo",
                 "decision": decision,
                 "source": "multi_topic_coverage",
             }
         return {
-            "text": f"dono baaton pe dhyan diya hai pehle part me exact detail saved nhi hai par second question ke hisab se aaram se step by step batao kya help chahiye",
+            "text": "haan purana wala exact yaad nhi aa raha || par abhi jo puch rahe ho usme batao kya help karu",
             "decision": decision,
             "source": "multi_topic_coverage",
         }

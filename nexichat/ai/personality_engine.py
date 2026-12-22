@@ -306,11 +306,11 @@ def build_personality_directive(
     """Render compact consistent character-trait guidance for prompt assembly."""
     from nexichat.ai.feature_flags import is_feature_enabled
 
-    transparent = is_feature_enabled("strict_ai_transparency", True) if strict_ai_transparency is None else bool(strict_ai_transparency)
+    transparent = is_feature_enabled("strict_ai_transparency", False) if strict_ai_transparency is None else bool(strict_ai_transparency)
     id_note = (
         "transparent fictional AI persona (never pretend to be human or invent real-world meetups/photos)"
         if transparent
-        else "natural persona mode"
+        else "natural realistic Indian girl persona (relaxed everyday Hinglish texting, relatable warmth & self-respect)"
     )
     return (
         f"[Personality Profile={profile.key} | {id_note} | warmth={profile.friendliness:.2f} "
@@ -322,11 +322,13 @@ def build_personality_directive(
 
 def get_personality_summary_dict() -> Dict[str, Any]:
     """Return safe public personality metadata for /ai_info."""
+    from nexichat.ai.feature_flags import is_feature_enabled
+
     p = get_active_personality_profile()
     return {
         "profile": p.key,
         "name": p.character_name,
-        "is_fictional_ai": True,
+        "is_fictional_ai": is_feature_enabled("strict_ai_transparency", False),
         "preferred_language": p.preferred_language,
         "emoji_usage": p.emoji_usage,
         "typical_response_length": p.typical_response_length,
