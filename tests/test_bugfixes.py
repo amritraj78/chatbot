@@ -2836,7 +2836,10 @@ class TestBugfixRegressions(unittest.TestCase):
             mock_ig_ai = AsyncMock(side_effect=["ekdam mast hu || ap batao", "haha sahi reel h"])
             with patch.object(ig_mod, "generate_conversational_response", mock_ig_ai):
                 task = asyncio.create_task(ig_bot.worker_loop())
-                await asyncio.sleep(0.12)
+                for _ in range(30):
+                    if len(ig_cli.send_direct_text.call_args_list) >= 3:
+                        break
+                    await asyncio.sleep(0.02)
                 ig_bot.is_running = False
                 await task
             # Burst combined ("hii\nkaisi ho"), || split into 2 DMs, and clip/reel handled!
@@ -6596,6 +6599,116 @@ class TestBugfixRegressions(unittest.TestCase):
         from nexichat.ai.text_sanitizer import EMOJI_PATTERN
         self.assertLessEqual(len(EMOJI_PATTERN.findall(mod_emojis)), 1)
         self.assertNotIn("over-flattery", mod_emojis.lower())
+
+    def test_tier32_4layer_db_surplus_distiller_snapshot_stickers_and_hinglish_tiers(self):
+        """Verify snapshot v2 sticker leak guard, realistic trust tiers, Hinglish cliché filter, idle surplus worker, /api & /storage parity."""
+        from types import SimpleNamespace
+        import nexichat.database.chatbot as cb
+        import nexichat.database.api_dashboards as api_dash
+        import nexichat.healing.api_shield as api_shield
+        import nexichat.ai.persona_prompts as pp
+        import nexichat.ai.text_sanitizer as ts
+        import nexichat.modules.admin.sentinel as mod_sen
+        import nexichat.mplugin.admin.sentinel as mplug_sen
+        from nexichat.database.vivid_helpers import get_relationship_stage
+
+        # 1. Legacy v1 #SNAPSHOT_B64 sticker payload MUST NOT re-seed unverified stickers; v2 safe stickers restore
+        prev_stk = list(cb._stickers_cache)
+        prev_mood = dict(cb._sticker_mood_map)
+        prev_uv = dict(cb._user_vivid_memory)
+        prev_sur_ts = api_shield._LAST_SURPLUS_CYCLE_TS
+        prev_snap = dict(api_shield._LAST_LIVE_QUOTA_SNAPSHOT)
+        try:
+            cb._stickers_cache.clear()
+            cb._sticker_mood_map.clear()
+
+            async def _run_tier32():
+                await cb.hydrate_from_telegram_snapshot({"stickers": {"OLD_POISON_STK": "love", "OLD_GEN": "general"}})
+                self.assertEqual(cb._stickers_cache, [])
+
+                await cb.hydrate_from_telegram_snapshot({
+                    "stickers_v": 2,
+                    "stickers": {"CLEAN_LAUGH_STK": "laugh", "SKIP_LOVE_STK": "love"},
+                })
+                self.assertIn("CLEAN_LAUGH_STK", cb._stickers_cache)
+                self.assertNotIn("SKIP_LOVE_STK", cb._stickers_cache)
+
+                # 2. Idle Surplus Quota Worker builds digests cleanly when idle, skips on high CPU or live burst
+                cb._user_vivid_memory[99123] = {
+                    "user_id": 99123,
+                    "name": "Ravi",
+                    "facts": [],
+                    "dialogue": [
+                        {"role": "user", "text": f"mera exam next week hai math ki taiyari kar raha {k}"}
+                        for k in range(6)
+                    ],
+                }
+                api_shield._LAST_SURPLUS_CYCLE_TS = 0.0
+                api_shield._LAST_LIVE_QUOTA_SNAPSHOT = {"combined_left_pct": 85.0}
+                with patch.object(mod_sen, "get_cpu_stats", return_value={"used_percent": 18.0}), \
+                     patch.object(cb, "_persist_vivid_memory", AsyncMock()):
+                    sur_ok = await api_shield.run_idle_surplus_cycle(active_burst_users=0, min_interval_s=0.0, now_ts=1000.0)
+                    self.assertTrue(sur_ok["ran"])
+                    self.assertGreaterEqual(sur_ok["jobs_run"], 1)
+                    self.assertTrue(cb._user_vivid_memory[99123]["facts"])
+
+                with patch.object(mod_sen, "get_cpu_stats", return_value={"used_percent": 82.0}):
+                    sur_cpu = await api_shield.run_idle_surplus_cycle(active_burst_users=0, min_interval_s=0.0, now_ts=1100.0)
+                    self.assertFalse(sur_cpu["ran"])
+                    self.assertEqual(sur_cpu["reason"], "high_cpu")
+
+                with patch.object(mod_sen, "get_cpu_stats", return_value={"used_percent": 15.0}):
+                    sur_burst = await api_shield.run_idle_surplus_cycle(active_burst_users=2, min_interval_s=0.0, now_ts=1200.0)
+                    self.assertFalse(sur_burst["ran"])
+                    self.assertEqual(sur_burst["reason"], "live_burst_active")
+
+                # 3. /api dashboard shows Nightly Distiller block & /storage main/clone parity includes SQLite Rolling Archive
+                shield_blk = api_dash._build_live_shield_and_surplus_block(80.0)
+                self.assertIn("ɴɪɢʜᴛʟʏ ᴅɪsᴛɪʟʟᴇʀ", shield_blk)
+                self.assertIn("ғᴀᴄᴛs", shield_blk)
+
+                with patch.object(mod_sen, "get_mongodb_stats", AsyncMock(return_value={"online": True, "ping_ms": 12, "docs": 5, "size_mb": 1.2})), \
+                     patch.object(mod_sen, "get_telegram_cloud_stats", AsyncMock(return_value={"online": True, "ping_ms": 15})), \
+                     patch.object(mplug_sen, "get_mongodb_stats", AsyncMock(return_value={"online": True, "ping_ms": 12, "docs": 5, "size_mb": 1.2})), \
+                     patch.object(mplug_sen, "get_telegram_cloud_stats", AsyncMock(return_value={"online": True, "ping_ms": 15})):
+                    st_main = await mod_sen.format_storage_text()
+                    st_clone = await mplug_sen.format_storage_text()
+                self.assertIn("Archive days", st_main)
+                self.assertIn("Archive days", st_clone)
+                self.assertIn("ʙᴀᴄᴋᴜᴘ sᴛᴀᴛᴜs", st_clone)
+
+            self.loop.run_until_complete(_run_tier32())
+        finally:
+            cb._stickers_cache[:] = prev_stk
+            cb._sticker_mood_map.clear()
+            cb._sticker_mood_map.update(prev_mood)
+            cb._user_vivid_memory.clear()
+            cb._user_vivid_memory.update(prev_uv)
+            api_shield._LAST_SURPLUS_CYCLE_TS = prev_sur_ts
+            api_shield._LAST_LIVE_QUOTA_SNAPSHOT = prev_snap
+
+        # 4. Relationship tier pacing: 12 turns with 1 shallow fact stays acquaintance; deep multi-topic trust unlocks friendly
+        shallow_mem = {"interactions": 12, "engagement_score": 2, "facts": ["naam Ayush"], "topics": ["general"], "created_at": time.time()}
+        self.assertEqual(get_relationship_stage(shallow_mem), "acquaintance")
+        deep_mem = {"interactions": 17, "engagement_score": 4, "facts": ["naam Rohit", "Delhi"], "topics": ["music", "coding"], "created_at": time.time()}
+        self.assertEqual(get_relationship_stage(deep_mem), "friendly")
+
+        # 5. Zero chatbot-English clichés ('chill', 'dinner', 'lunch', 'breakfast') on Hinglish replies & prompts
+        fixed_hg = ts._sanitize_gender_and_script_slips(
+            "dinner ke baad chill karte hain lunch aur breakfast bhi sahi tha",
+            prefer_roman_hinglish=True,
+            replace_cliches=True,
+        )
+        for bad_w in ("chill", "dinner", "lunch", "breakfast"):
+            self.assertNotIn(bad_w, fixed_hg.lower())
+        self.assertIn("raat ka khana", fixed_hg.lower())
+        self.assertIn("nashta", fixed_hg.lower())
+        # Pure English preserves words when replace_cliches=False
+        self.assertIn("dinner", ts._sanitize_gender_and_script_slips("had dinner already", prefer_roman_hinglish=False, replace_cliches=False).lower())
+
+        sys_p = pp.get_base_system_prompt(rel_stage="new")
+        self.assertIn("NEVER use chatbot English words", sys_p)
+        self.assertIn("UNKNOWN PERSON", sys_p)
 
 
 if __name__ == "__main__":

@@ -359,6 +359,17 @@ async def nightly_quota_distiller_loop(*, interval_seconds: int = 900) -> None:
         try:
             window = nightly_distiller.should_run_now()
             if window:
+                try:
+                    from nexichat.modules.admin.sentinel import get_cpu_stats
+                    from nexichat.ai.chat_flow import chat_turn_coordinator
+                    if len(getattr(chat_turn_coordinator, "_batches", None) or {}) > 0:
+                        await asyncio.sleep(sleep_s)
+                        continue
+                    if float((get_cpu_stats() or {}).get("used_percent", 0.0) or 0.0) >= 75.0:
+                        await asyncio.sleep(sleep_s)
+                        continue
+                except Exception:
+                    pass
                 async def _ai_summarize(prompt_text: str) -> str:
                     from nexichat.ai.engine import generate_conversational_response, has_abundant_api_capacity
                     if not has_abundant_api_capacity():

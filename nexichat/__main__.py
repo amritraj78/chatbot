@@ -318,6 +318,11 @@ async def anony_boot():
             await heal_disconnected_clones(USER_CLONES)
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
             try:
+                from nexichat.healing.api_shield import run_idle_surplus_cycle
+                await run_idle_surplus_cycle(nexichat)
+            except Exception:
+                pass
+            try:
                 from nexichat.ai.self_learning import run_self_learning_maintenance
                 await asyncio.to_thread(run_self_learning_maintenance)
                 await heal_telegram_db_channel(nexichat)

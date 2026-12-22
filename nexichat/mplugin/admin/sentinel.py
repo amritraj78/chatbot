@@ -259,6 +259,15 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     tg_ping = f" 🟢 {tg_stats['ping_ms']}ms" if tg_stats.get("online") else " 🔴 ᴏғғʟɪɴᴇ"
 
+    cold_line = ""
+    try:
+        from nexichat.database.cold_store import count_cold_entries, get_rolling_archive_stats, is_fts5_enabled
+        cold_r, cold_q = await asyncio.to_thread(count_cold_entries)
+        arc_st = await asyncio.to_thread(get_rolling_archive_stats)
+        cold_line = f"\n• **sǫʟɪᴛᴇ & 14ᴅ ᴀʀᴄʜɪᴠᴇ:** `{cold_r} replies | {cold_q} Q&A | FTS5: {'ON' if is_fts5_enabled() else 'OFF'} | {arc_st.get('archived_days', 0)} Archive days`"
+    except Exception:
+        pass
+
     action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
@@ -279,7 +288,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 • **ᴀᴄᴛɪᴠᴇ ᴛʜʀᴇᴀᴅs:** `{thread_count} threads`
 
 ☁️ **ᴘᴇʀᴍᴀɴᴇɴᴛ ᴄʟᴏᴜᴅ sᴛᴏʀᴀɢᴇ**
-{mongo_line}• **ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️
+{mongo_line}• **ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ:** ᴜɴʟɪᴍɪᴛᴇᴅ (>1000ɢʙ){tg_ping} ☁️{cold_line}
 • **ʜᴇᴀʟᴛʜ sᴛᴀᴛᴜs:** {status_text}
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** {uptime_str}
 

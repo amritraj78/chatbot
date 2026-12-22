@@ -30,24 +30,24 @@ MAX_TRACKED_USERS = 1200
 # (key, ist_start_hour, ist_end_hour, cooldown_hours, prompt_sample, ask_regex)
 ROUTINE_CHECKLIST_SPECS: Dict[str, Dict[str, Any]] = {
     "breakfast": {
-        "label": "Breakfast / Nashta",
+        "label": "Subah ka nashta",
         "ist_hours": (6, 11),
         "cooldown_h": 18.0,
-        "sample": "nashta / breakfast ho gaya?",
+        "sample": "nashta kar liya?",
         "ask_re": re.compile(r"\b(?:breakfast|nashta|naashta|subah\s+ka\s+khana)\b", re.IGNORECASE),
     },
     "lunch": {
-        "label": "Lunch / Dopahar ka khana",
+        "label": "Dopahar ka khana",
         "ist_hours": (12, 16),
         "cooldown_h": 18.0,
-        "sample": "lunch kar liya kya?",
+        "sample": "dopahar ka khana kha liya?",
         "ask_re": re.compile(r"\b(?:lunch|dopahar\s+ka\s+khana|dopahar\s+me\s+kya\s+khaya)\b", re.IGNORECASE),
     },
     "dinner": {
-        "label": "Dinner / Raat ka khana",
+        "label": "Raat ka khana",
         "ist_hours": (19, 23),
         "cooldown_h": 18.0,
-        "sample": "dinner ho gaya?",
+        "sample": "raat ka khana kha liya?",
         "ask_re": re.compile(r"\b(?:dinner|raat\s+ka\s+khana|night\s+meal)\b", re.IGNORECASE),
     },
     "khana": {

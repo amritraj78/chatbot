@@ -15,20 +15,23 @@ def _sc(text: object) -> str:
 
 
 def _build_live_shield_and_surplus_block(max_left_pct: float) -> str:
-    """Format live API Survival Shield, Self-Heal circuit recovery, and Surplus Quota utilization block."""
+    """Format live API Survival Shield, Self-Heal, Surplus Quota & Nightly Distiller block."""
     try:
         from nexichat.healing.api_shield import evaluate_surplus_quota, get_api_shield_stats
+        from nexichat.healing.nightly_quota_distiller import get_nightly_distiller_snapshot
         from nexichat.healing.watchdog import get_self_heal_status
 
-        sh, he = get_api_shield_stats(), get_self_heal_status()
+        sh, he, nd = get_api_shield_stats(), get_self_heal_status(), get_nightly_distiller_snapshot()
         sur = evaluate_surplus_quota(max_left_pct)
         sur_badge = f"🟢 {_sc('ready')} (`{sur['budget_jobs']}` {_sc('jobs/hr')})" if sur["allowed"] else f"🟡 {_sc('standby')} (`{_sc(sur['reason'])}`)"
+        nd_line = f"  • {_sc('nightly distiller')}: `{_sc(nd['last_run_window'])}` (`{nd['facts_distilled_total']}` {_sc('facts')} • `{nd['junk_deleted_total']}` {_sc('junk pruned')})"
         return (
             f"\n\n🛡️ **{_sc('api survival shield & surplus quota')}:**\n"
             f"  • {_sc('zero-token saves')}: `{sh['zero_token_saves']}` | {_sc('compact prompts')}: `{sh['compact_prompts_used']}`\n"
             f"  • {_sc('spam throttles')}: `{sh['budget_throttles']}` | {_sc('self-healed circuits')}: `{he['circuits_recovered']}`\n"
             f"  • {_sc('surplus utilization')}: {sur_badge}\n"
-            f"  • {_sc('surplus done')}: `{sh['surplus_jobs_completed']}` (`{sh['surplus_offline_enriched']}` {_sc('offline brain')} • `{sh['surplus_digests_built']}` {_sc('digests')})"
+            f"  • {_sc('surplus done')}: `{sh['surplus_jobs_completed']}` (`{sh['surplus_offline_enriched']}` {_sc('offline brain')} • `{sh['surplus_digests_built']}` {_sc('digests')})\n"
+            f"{nd_line}"
         )
     except Exception:
         return ""

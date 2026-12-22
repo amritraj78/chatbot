@@ -1371,7 +1371,7 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
         def _cold_qa_ok(q: str, a: str) -> bool:
             return is_quality_db_reply(q, a, reply_type="text")
 
-        c_res = curate_cold_store(_cold_reply_ok, _cold_qa_ok)
+        c_res = await asyncio.to_thread(curate_cold_store, _cold_reply_ok, _cold_qa_ok)
         stats["cold_replies_removed"] = c_res.get("replies_removed", 0)
         stats["cold_qa_removed"] = c_res.get("qa_removed", 0)
         stats["timeline_expired"] = c_res.get("timeline_removed", 0)
@@ -1926,10 +1926,11 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
                 _conv_chains_cache[str(ck)] = cur_c[-4:]
 
     stickers_in = payload.get("stickers") or {}
-    if isinstance(stickers_in, dict):
+    if payload.get("stickers_v") == 2 and isinstance(stickers_in, dict):
         for fid, m_tag in list(stickers_in.items())[:150]:
-            if fid:
-                await save_sticker(str(fid), client=None, mood=str(m_tag or "general"))
+            m_clean = str(m_tag or "general").strip().lower()
+            if fid and m_clean != "love":
+                await save_sticker(str(fid), client=None, mood=m_clean)
 
     biz_in = payload.get("biz_connections") or {}
     if isinstance(biz_in, dict):
@@ -4108,7 +4109,12 @@ async def offload_ram_to_telegram(
             "qa": _qa_cache,
             "profiles": captured_profiles[:300],
             "chains": dict(list(_conv_chains_cache.items())[:250]),
-            "stickers": {fid: _sticker_mood_map.get(fid, "general") for fid in _stickers_cache[-80:]},
+            "stickers_v": 2,
+            "stickers": {
+                fid: _sticker_mood_map.get(fid, "general")
+                for fid in _stickers_cache[-80:]
+                if _sticker_mood_map.get(fid, "general") != "love"
+            },
             "biz_connections": dict(list(_business_connections.items())[:100]),
             "sec_modes": {str(k): v for k, v in list(_secretary_modes.items())[:100]},
         }
@@ -4118,7 +4124,7 @@ async def offload_ram_to_telegram(
     # Always back up in-memory caches to zero-RAM local disk SQLite before shrinking Koyeb RAM
     if shrink_caches and (_replies_cache or _qa_cache):
         try:
-            flush_to_cold_store(_replies_cache, _qa_cache, _qa_priority)
+            await asyncio.to_thread(flush_to_cold_store, _replies_cache, _qa_cache, _qa_priority)
         except Exception:
             pass
 

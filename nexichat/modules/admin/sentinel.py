@@ -725,11 +725,13 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
             count_cold_entries,
             count_cold_timeline,
             get_cold_db_path,
+            get_rolling_archive_stats,
             is_fts5_enabled,
         )
         idx_info = get_master_index_summary()
-        cold_r, cold_q = count_cold_entries()
-        tl_dm, tl_grp, tl_dig = count_cold_timeline()
+        cold_r, cold_q = await asyncio.to_thread(count_cold_entries)
+        tl_dm, tl_grp, tl_dig = await asyncio.to_thread(count_cold_timeline)
+        arc_st = await asyncio.to_thread(get_rolling_archive_stats)
         db_path = get_cold_db_path()
         def _file_mb(path_str: str) -> float:
             return round(os.path.getsize(path_str) / (1024 * 1024), 2) if (path_str != ":memory:" and os.path.exists(path_str)) else 0.0
@@ -743,7 +745,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
             )
         tg_index_line += (
             f"\n• **sǫʟɪᴛᴇ ᴄᴏʟᴅ sᴛᴏʀᴇ:** `{cold_r} replies | {cold_q} Q&A | FTS5: {fts_badge}` (`{db_mb} MB` + `{wal_mb} MB WAL`)"
-            f"\n• **14-ᴅᴀʏ ᴛɪᴍᴇʟɪɴᴇ:** `{tl_dm} DM | {tl_grp} Group | {tl_dig} Digests`"
+            f"\n• **14-ᴅᴀʏ ᴛɪᴍᴇʟɪɴᴇ:** `{tl_dm} DM | {tl_grp} Group | {tl_dig} Digests | {arc_st.get('archived_days', 0)} Archive days`"
         )
     except Exception:
         pass

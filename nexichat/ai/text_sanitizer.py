@@ -173,8 +173,25 @@ def _fix_glued_and_duplicate_phrases(text: str) -> str:
     return t
 
 
-def _sanitize_gender_and_script_slips(text: str, *, prefer_roman_hinglish: bool = False) -> str:
-    """Fix male self-reference verbs and accidental Devanagari slips in Roman Hinglish chats."""
+_HINGLISH_NATURAL_RULES = (
+    (re.compile(r"\bchill\s+(?:karte|karenge|kar\s+rahe|kar\s+rahi)\b", re.IGNORECASE), "aaram se baat karte"),
+    (re.compile(r"\bchill\s+karo?\b", re.IGNORECASE), "aaram karo"),
+    (re.compile(r"\bchill\b", re.IGNORECASE), "aaram"),
+    (re.compile(r"\bdinner\b", re.IGNORECASE), "raat ka khana"),
+    (re.compile(r"\blunch\b", re.IGNORECASE), "dopahar ka khana"),
+    (re.compile(r"\bbreakfast\b", re.IGNORECASE), "nashta"),
+    (re.compile(r"\bvibe(?:s)?\b", re.IGNORECASE), "mahaul"),
+    (re.compile(r"\bawesome\b", re.IGNORECASE), "zabardast"),
+)
+
+
+def _sanitize_gender_and_script_slips(
+    text: str,
+    *,
+    prefer_roman_hinglish: bool = False,
+    replace_cliches: bool = False,
+) -> str:
+    """Fix male self-reference verbs, AI-English buzzwords, and Devanagari slips in Roman Hinglish chats."""
     if not text:
         return text
     t = text.strip()
@@ -185,6 +202,9 @@ def _sanitize_gender_and_script_slips(text: str, *, prefer_roman_hinglish: bool 
             t = t.replace(dev, rom)
     for pat, repl in _FEMALE_SELF_VERB_RULES:
         t = pat.sub(repl, t)
+    if replace_cliches:
+        for pat, repl in _HINGLISH_NATURAL_RULES:
+            t = pat.sub(repl, t)
     t = _DOUBLE_NEG_RE.sub(r"hi \1", t)
     t = _DUP_NEG_WORD_RE.sub(r"\1", t)
     t = _WEIRD_MOON_EMOJI_RE.sub("", t).strip()

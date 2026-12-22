@@ -42,7 +42,10 @@ def get_relationship_stage(mem: Optional[Dict[str, Any]]) -> str:
         or (eng >= 8 and facts_cnt >= 1 and interactions >= 16)
     ):
         return "close_bestie"
-    if knows_user and (eng >= 2 or stored_stage in ("friendly", "close_bestie")) and (interactions >= 12 or (warmth_pts >= 22 and interactions >= 8)):
+    if knows_user and (eng >= 3 or stored_stage in ("friendly", "close_bestie")) and (
+        (interactions >= 16 and (facts_cnt >= 2 or topics_cnt >= 2 or age_days >= 0.5))
+        or (stored_stage in ("friendly", "close_bestie") and interactions >= 12)
+    ):
         return "friendly"
     if interactions >= 6 or (facts_cnt >= 1 and interactions >= 4) or eng >= 2:
         return "acquaintance"

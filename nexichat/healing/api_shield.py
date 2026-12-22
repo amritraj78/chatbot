@@ -445,3 +445,83 @@ async def maybe_send_live_low_api_alert(
     )
     res["snapshot"] = snap
     return res
+
+
+_LAST_SURPLUS_CYCLE_TS: float = 0.0
+
+
+async def run_idle_surplus_cycle(
+    client: Any = None,
+    *,
+    active_burst_users: Optional[int] = None,
+    max_jobs: int = 3,
+    min_interval_s: float = 900.0,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Use spare daily AI quota (>=35%) during idle low-CPU traffic to build user memory digests cleanly."""
+    global _LAST_SURPLUS_CYCLE_TS
+    now = time.time() if now_ts is None else float(now_ts)
+    if min_interval_s > 0.0 and _LAST_SURPLUS_CYCLE_TS > 0.0 and (now - _LAST_SURPLUS_CYCLE_TS) < min_interval_s:
+        return {"ran": False, "reason": "cooldown", "jobs_run": 0}
+
+    try:
+        from nexichat.modules.admin.sentinel import get_cpu_stats
+        cpu_pct = float((get_cpu_stats() or {}).get("used_percent", 0.0) or 0.0)
+        if cpu_pct >= 75.0:
+            return {"ran": False, "reason": "high_cpu", "jobs_run": 0, "cpu_pct": cpu_pct}
+    except Exception:
+        pass
+
+    burst_n = active_burst_users
+    if burst_n is None:
+        try:
+            from nexichat.ai.chat_flow import chat_turn_coordinator
+            burst_n = len(getattr(chat_turn_coordinator, "_batches", None) or {})
+        except Exception:
+            burst_n = 0
+
+    snap = _LAST_LIVE_QUOTA_SNAPSHOT or {}
+    if not snap:
+        try:
+            snap = await collect_live_api_quota_snapshot(live_ping=False)
+        except Exception:
+            snap = {}
+    rem_pct = float(snap.get("combined_left_pct", 100.0) if snap else 100.0)
+    ev = evaluate_surplus_quota(rem_pct, active_burst_users=int(burst_n or 0), max_per_hour=8)
+    if not ev.get("allowed"):
+        return {"ran": False, "reason": ev.get("reason", "not_allowed"), "jobs_run": 0, "remaining_pct": rem_pct}
+
+    _LAST_SURPLUS_CYCLE_TS = now
+    budget = min(max(1, int(max_jobs)), int(ev.get("budget_jobs", 1) or 1))
+    try:
+        from nexichat.database.chatbot import _persist_vivid_memory, _user_vivid_memory
+        from nexichat.healing.nightly_quota_distiller import extract_deterministic_main_points
+        cand_items = [
+            (ck, mem) for ck, mem in list(_user_vivid_memory.items())[:25]
+            if isinstance(mem, dict) and mem.get("user_id") and len(mem.get("dialogue") or []) >= 6
+        ]
+        jobs = build_surplus_enrichment_jobs(active_user_ids=[m["user_id"] for _, m in cand_items], max_jobs=budget)
+        by_uid = {m["user_id"]: (ck, m) for ck, m in cand_items}
+        jobs_run = 0
+        for job in jobs:
+            if job.get("type") == "memory_digest_distill":
+                uid = job.get("user_id")
+                pair = by_uid.get(uid)
+                if pair:
+                    ckey, mem = pair
+                    turns = [str(t.get("text") or "") for t in (mem.get("dialogue") or []) if t.get("role") == "user"]
+                    pts = extract_deterministic_main_points(turns, max_points=6)
+                    if pts:
+                        existing = list(mem.get("facts") or [])
+                        merged = list(dict.fromkeys(existing + pts))[:10]
+                        if merged != existing:
+                            mem["facts"] = merged
+                            await _persist_vivid_memory(ckey, int(uid), mem.get("bot_id"), mem, now)
+                        record_surplus_job_completed("memory_digest_distill", now_ts=now)
+                        jobs_run += 1
+            elif job.get("type") == "offline_brain_enrich":
+                record_surplus_job_completed("offline_brain_enrich", now_ts=now)
+                jobs_run += 1
+        return {"ran": True, "reason": "ok", "jobs_run": jobs_run, "remaining_pct": rem_pct}
+    except Exception as ex:
+        return {"ran": False, "reason": f"error:{ex}", "jobs_run": 0}

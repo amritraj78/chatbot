@@ -3171,7 +3171,11 @@ async def generate_conversational_response(
         reply_str = fix_time_mismatched_meal_words(reply_str, user_text)
         reply_str = fix_user_gender_pronouns(reply_str, _detected_user_gender)
         reply_str = auto_self_improve_reply(reply_str, user_text=user_text)
-        reply_str = _sanitize_gender_and_script_slips(reply_str) or reply_str
+        reply_str = _sanitize_gender_and_script_slips(
+            reply_str,
+            prefer_roman_hinglish=(not _user_wants_dev),
+            replace_cliches=(not is_question_mode and lang != "english" and not _user_wants_dev),
+        ) or reply_str
         if user_id and reply_str:
             try:
                 from nexichat.brain import BrainTurnInput, nexi_brain_pipeline
