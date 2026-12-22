@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 TIMELINE_RETENTION_DAYS = 14
 TIMELINE_RETENTION_SEC = TIMELINE_RETENTION_DAYS * 86400
@@ -3808,5 +3808,61 @@ def mark_sync_outbox_done(outbox_id: int, *, success: bool = True) -> bool:
             return False
         except Exception:
             return False
+        finally:
+            _maybe_close(conn)
+
+
+def invalidate_cold_memory_by_source(
+    user_id: int,
+    *,
+    source_msg_ids: Sequence[int] = (),
+    text_snippet: str = "",
+    bot_id: Optional[Any] = None,
+) -> Dict[str, int]:
+    """
+    Invalidate stale derived timeline/semantic memories after a user edits or deletes
+    source messages (V5 #22 Derived Memory Invalidation).
+    """
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return {"timeline_removed": 0, "semantic_removed": 0}
+    bkey = _tl_bot_key(bot_id)
+    ids = [int(mid) for mid in (source_msg_ids or ()) if int(mid or 0) > 0][:50]
+    snip = " ".join(str(text_snippet or "").split()).lower()[:80]
+    if not ids and not snip:
+        return {"timeline_removed": 0, "semantic_removed": 0}
+
+    tl_removed = 0
+    sem_removed = 0
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            if ids:
+                q_marks = ",".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"DELETE FROM cold_timeline WHERE user_id=? AND bot_id=? AND id IN ({q_marks})",
+                    [uid, bkey, *ids],
+                )
+                tl_removed += int(cur.rowcount or 0)
+            if snip:
+                cur_tl = conn.execute(
+                    "DELETE FROM cold_timeline WHERE id IN (SELECT id FROM cold_timeline WHERE user_id=? AND bot_id=? AND lower(text) LIKE ? LIMIT 50)",
+                    (uid, bkey, f"%{snip}%"),
+                )
+                tl_removed += int(cur_tl.rowcount or 0)
+                cur_sem = conn.execute(
+                    "DELETE FROM cold_semantic_memories WHERE id IN (SELECT id FROM cold_semantic_memories WHERE user_id=? AND lower(text) LIKE ? LIMIT 50)",
+                    (uid, f"%{snip}%"),
+                )
+                sem_removed += int(cur_sem.rowcount or 0)
+            if tl_removed or sem_removed:
+                conn.commit()
+            return {"timeline_removed": tl_removed, "semantic_removed": sem_removed}
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return {"timeline_removed": 0, "semantic_removed": 0}
+        except Exception:
+            return {"timeline_removed": 0, "semantic_removed": 0}
         finally:
             _maybe_close(conn)

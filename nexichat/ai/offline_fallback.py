@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from nexichat.ai.decision_engine import build_decision_state
-from nexichat.ai.reply_variation import pick_varied_reply
+from nexichat.ai.reply_variation import get_aged_natural_expression, pick_varied_reply
 
 _SAFE_RECALL_SNIPPET_RE = re.compile(r"(?:exam|paper|jee|neet|problem|issue|maths|physics|study|college|project|bug|error|office)", re.I)
 
@@ -54,6 +54,21 @@ def generate_grounded_offline_reply(
     is_hist_ref = bool(hist.get("is_historical_reference"))
     emotion = str(decision.get("emotion") or "neutral")
     length_cat = str(decision.get("reply_length") or "short")
+    pragmatics = decision.get("pragmatics") or {}
+
+    if pragmatics.get("correction_detected"):
+        repair = get_aged_natural_expression("repair", recent_replies=recent_bot_replies or ())
+        return {"text": f"{repair}, batao ab clear kya kehna chah rahe the", "decision": decision, "source": "correction_repair"}
+
+    if pragmatics.get("unfinished"):
+        return {
+            "text": pick_varied_reply(
+                ["koi baat nhi aaram se bata dena jab man ho", "theek hai no pressure jab share karna ho bolna"],
+                recent_replies=recent_bot_replies or (),
+            ),
+            "decision": decision,
+            "source": "unfinished_hesitation",
+        }
 
     # 1. Grounded recall when older days' records exist (Scenario A / Scenario C)
     if matches and (is_hist_ref or decision.get("topic") in ("studies_work",) or _SAFE_RECALL_SNIPPET_RE.search(user_text)):
@@ -83,9 +98,15 @@ def generate_grounded_offline_reply(
             "source": "ambiguous_neutral",
         }
 
-    # 3. Genuine explicit sadness/worry gets supportive depth matching length engine
+    # 3. Genuine explicit sadness/worry gets supportive depth matching listening-vs-advice mode
     if emotion in ("sad", "worried", "disappointed", "frustrated"):
         name_bit = user_name if (user_name and user_name.lower() != "friend") else "yaar"
+        if pragmatics.get("ask_before_advice"):
+            return {
+                "text": f"samajh sakti hu {name_bit} thoda heavy lag raha hoga, main sun rahi hu chaho toh bas share kar lo ya suggestion chahiye toh batao",
+                "decision": decision,
+                "source": "emotional_support",
+            }
         if length_cat in ("medium", "long"):
             return {
                 "text": (
@@ -99,6 +120,23 @@ def generate_grounded_offline_reply(
             "text": f"arey {name_bit} tension mat lo sab theek ho jayega bolo kya hua",
             "decision": decision,
             "source": "emotional_support",
+        }
+
+    # 4. Multi-question coverage fallback when external APIs are offline
+    cov_items = decision.get("coverage_items") or []
+    q_clauses = [c.get("clause", "") for c in cov_items if c.get("kind") == "question"]
+    if len(q_clauses) >= 2:
+        joined_q = " ".join(q_clauses).lower()
+        if any(k in joined_q for k in ("exam", "padhai", "notes", "study", "syllabus")):
+            return {
+                "text": "aapke exam schedule ka exact record abhi saved nhi hai par padhai ke liye pehle weak topics short notes me revise karo aur practice questions solve karo",
+                "decision": decision,
+                "source": "multi_topic_coverage",
+            }
+        return {
+            "text": f"dono baaton pe dhyan diya hai pehle part me exact detail saved nhi hai par second question ke hisab se aaram se step by step batao kya help chahiye",
+            "decision": decision,
+            "source": "multi_topic_coverage",
         }
 
     return None

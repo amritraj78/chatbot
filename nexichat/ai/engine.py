@@ -3248,6 +3248,7 @@ async def generate_conversational_response(
 
     reply_word_cap = max(reply_word_cap, 1)
     _decision_allow_followup = True
+    _decision_state_holder: List[Optional[Dict[str, Any]]] = [None]
 
     async def _finalize(
         reply_str: str,
@@ -3283,14 +3284,34 @@ async def generate_conversational_response(
         reply_str = auto_self_improve_reply(reply_str, user_text=user_text)
         try:
             from nexichat.ai.emotional_intelligence import sanitize_manipulative_empathy
+            from nexichat.ai.feature_flags import is_feature_enabled
+            from nexichat.ai.quality_evaluator import validate_reply_completeness
             from nexichat.ai.texting_style_engine import apply_natural_texting_style
             reply_str = sanitize_manipulative_empathy(reply_str)
+            _strict_ai = is_feature_enabled("strict_ai_transparency", True)
+            if not is_feature_enabled("allow_bubble_split", False) and "||" in reply_str:
+                reply_str = " ".join(p.strip() for p in reply_str.split("||") if p.strip())
             if not is_question_mode:
                 reply_str = apply_natural_texting_style(
                     reply_str,
                     language=lang,
                     allow_followup=_decision_allow_followup,
+                    recent_replies=recent_bot_replies or (),
+                    user_name=user_name,
+                    strict_ai_transparency=_strict_ai,
+                    phrase_aging=is_feature_enabled("phrase_aging_enabled", True),
+                    style_drift_guard=is_feature_enabled("style_drift_guard", True),
                 )
+            if is_feature_enabled("completeness_validation", True):
+                comp = validate_reply_completeness(
+                    reply_str,
+                    decision_state=_decision_state_holder[0],
+                    coverage_items=(_decision_state_holder[0] or {}).get("coverage_items"),
+                    recent_replies=recent_bot_replies or (),
+                    strict_ai_transparency=_strict_ai,
+                )
+                if "meta_or_schema_leak" in comp.get("issues", ()):
+                    reply_str = "haan samajh gayi boliye kya help chahiye"
         except Exception:
             pass
         reply_str = _sanitize_gender_and_script_slips(
@@ -3322,7 +3343,12 @@ async def generate_conversational_response(
                 record_user_goodnight_cooldown(user_id, bot_id=bot_id, duration_sec=_gn_sec)
         elif is_group_turn and chat_id and reply_str:
             record_group_bot_sent(bot_id or "main", chat_id, reply_str)
-        if apply_quirks:
+        try:
+            from nexichat.ai.feature_flags import is_feature_enabled
+            _runtime_quirks = is_feature_enabled("allow_typo_quirks", False)
+        except Exception:
+            _runtime_quirks = False
+        if apply_quirks and _runtime_quirks:
             reply_str = apply_human_texting_quirks(
                 reply_str,
                 is_question_mode=is_question_mode,
@@ -3704,12 +3730,19 @@ async def generate_conversational_response(
 
     if is_userbot:
         if re.search(r"\b(?:tera|tumhara|apka|your|koi)\s+(?:owner|creator|boss|admin|developer)\b|\b(?:kisne banaya|who made you|owner kaun|creator kaun)\b", cleaned):
-            userbot_owner_replies = [
-                "arey mera koi owner nhi hai real ladki hu mai",
-                "haha koi boss ya owner nhi hai mera apni marzi se chalti hu",
-                "mera koi malik nhi hai normal ladki hu mai",
-            ]
-            return await _finalize(random.choice(userbot_owner_replies))
+            from nexichat.ai.feature_flags import is_feature_enabled
+            if is_feature_enabled("strict_ai_transparency", True):
+                userbot_owner_replies = [
+                    "koi human malik ya boss nhi hai mera, main fictional AI character Anshika hu",
+                    "mera koi owner ya malik nhi hai, main Anshika fictional AI persona hu",
+                ]
+            else:
+                userbot_owner_replies = [
+                    "arey mera koi owner nhi hai real ladki hu mai",
+                    "haha koi boss ya owner nhi hai mera apni marzi se chalti hu",
+                    "mera koi malik nhi hai normal ladki hu mai",
+                ]
+            return await _finalize(random.choice(userbot_owner_replies), max_words=max(reply_word_cap, 18))
 
         if not has_active_chat and re.search(r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|what is your name)\b", cleaned):
             userbot_id_replies = (
@@ -3756,6 +3789,9 @@ async def generate_conversational_response(
     if user_id and cleaned and not is_question_mode and call_purpose != "background":
         try:
             from nexichat.ai.decision_engine import build_decision_state
+            _q_sender = ""
+            if quoted_context and ":" in str(quoted_context):
+                _q_sender = str(quoted_context).split(":", 1)[0].strip("[] ")[:32]
             _ds = await asyncio.to_thread(
                 build_decision_state,
                 int(user_id),
@@ -3767,7 +3803,11 @@ async def generate_conversational_response(
                 known_topics=(vivid_mem or {}).get("topics") if isinstance(vivid_mem, dict) else None,
                 known_facts=(vivid_mem or {}).get("facts") if isinstance(vivid_mem, dict) else None,
                 is_question_mode=is_question_mode,
+                is_group=is_group_turn,
+                sender_name=user_name or "User",
+                quoted_sender_name=_q_sender,
             )
+            _decision_state_holder[0] = _ds
             _decision_allow_followup = bool(_ds.get("allow_followup", True))
             if _ds.get("override_reply"):
                 return await _finalize(str(_ds["override_reply"]), apply_quirks=False, max_words=max(reply_word_cap, 24))
@@ -3785,6 +3825,9 @@ async def generate_conversational_response(
     # 5. Fast deterministic path ONLY in 'auto' / 'database' (NEVER bypass APIs in 'strict api' mode!)
     if not is_question_mode and not is_strict_api:
         if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
+            from nexichat.ai.feature_flags import is_feature_enabled
+            if is_feature_enabled("strict_ai_transparency", True):
+                return await _finalize("koi human owner ya malik nhi hai, main fictional AI character Anshika hu", max_words=max(reply_word_cap, 18))
             return await _finalize(random.choice([
                 "arey mera koi owner nhi hai khud ki marzi se chalti hu",
                 "koi owner ya malik nhi hai mera apni marzi se baat karti hu",
@@ -3968,8 +4011,8 @@ async def generate_conversational_response(
 
         if grounded_res and grounded_res.get("text"):
             src = str(grounded_res.get("source") or "")
-            if src in ("boundary_guard", "clarification", "14d_history_verified", "emotional_support"):
-                cap = max(reply_word_cap, 36) if src in ("14d_history_verified", "emotional_support") else None
+            if src in ("boundary_guard", "clarification", "14d_history_verified", "emotional_support", "correction_repair", "unfinished_hesitation", "multi_topic_coverage"):
+                cap = max(reply_word_cap, 36) if src in ("14d_history_verified", "emotional_support", "multi_topic_coverage") else None
                 return str(grounded_res["text"]), cap
 
         smart_res = _generate_smart_offline_reply(

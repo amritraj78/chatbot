@@ -17,6 +17,49 @@ _TOPIC_MAP = {
 _PREF_RE = re.compile(r"\b(?:i\s+prefer|mujhe\s+short|short\s+reply|mujhe\s+pasand|favorite|favourite)\b", re.I)
 
 
+_CAUSE_EFFECT_RE = re.compile(
+    r"\b(?:because|isliye|ki\s+wajah\s+se|so\s+that|after|tabhi|kyunki|since)\b",
+    re.I,
+)
+
+
+def extract_causality_links(turns: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Identify cause->outcome chains inside conversation turns (V6 #96 Causality Tracker)."""
+    links: List[Dict[str, str]] = []
+    for t in turns or ():
+        txt = " ".join(str(t.get("text") or "").split())
+        if not txt or len(txt.split()) < 4:
+            continue
+        m = _CAUSE_EFFECT_RE.search(txt)
+        if m:
+            left = txt[: m.start()].strip(" ,:-")
+            right = txt[m.end() :].strip(" ,:-")
+            if left and right:
+                links.append({"clause_a": left[:80], "connector": m.group(0).lower(), "clause_b": right[:80]})
+        if len(links) >= 4:
+            break
+    return links
+
+
+def validate_summary_fidelity(summary: Dict[str, Any], source_turns: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Verify compressed summary retains source topics cleanly without fabricating tokens (V6 #97)."""
+    src_text = " ".join(str(t.get("text") or "").lower() for t in (source_turns or ()))
+    src_words = {w for w in re.findall(r"[a-zA-Z0-9]{4,}", src_text)}
+    stmts = summary.get("important_statements") or ()
+    grounded = 0
+    for st in stmts:
+        st_words = {w for w in re.findall(r"[a-zA-Z0-9]{4,}", str(st).lower())}
+        if not st_words or len(st_words & src_words) >= max(1, len(st_words) // 2):
+            grounded += 1
+    ratio = (grounded / len(stmts)) if stmts else 1.0
+    return {
+        "valid": ratio >= 0.75,
+        "retention_ratio": round(ratio, 3),
+        "source_turn_count": len(source_turns or ()),
+        "source_id_count": len(summary.get("source_msg_ids") or ()),
+    }
+
+
 def summarize_user_day(
     user_id: int,
     day_key: Optional[str] = None,
@@ -28,7 +71,7 @@ def summarize_user_day(
 ) -> Dict[str, Any]:
     """
     Build a safe, verifiable daily conversation summary preserving topic tags,
-    unresolved questions, preferences, and source message IDs.
+    unresolved questions, preferences, causality links, and source message IDs.
     """
     from nexichat.database.cold_store import query_timeline_turns_with_ids
 
@@ -68,7 +111,7 @@ def summarize_user_day(
                 if not has_next_reply and len(unresolved_questions) < 4:
                     unresolved_questions.append(txt[:100])
 
-    return {
+    out = {
         "day_key": target_day,
         "scope": scope,
         "user_id": int(user_id or 0),
@@ -76,6 +119,9 @@ def summarize_user_day(
         "important_statements": statements[:5],
         "unresolved_questions": unresolved_questions[:3],
         "user_preferences": preferences[:3],
+        "causality_links": extract_causality_links(day_turns),
         "source_msg_ids": source_ids[-20:],
         "message_count": len(day_turns),
     }
+    out["compression_check"] = validate_summary_fidelity(out, day_turns)
+    return out

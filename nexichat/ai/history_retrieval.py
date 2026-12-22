@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from nexichat.ai.conversation_history import utc_and_local_day
 
@@ -35,6 +35,79 @@ def _extract_query_tokens(text: str) -> Set[str]:
     return {w for w in clean.split() if len(w) >= 3 and w not in _STOPWORDS}
 
 
+_EPHEMERAL_FACT_RE = re.compile(r"\b(?:abhi|aaj|kal|tonight|today|tomorrow|right\s+now|bukhar|headache|traffic|barish)\b", re.I)
+_IMPORTANT_EVENT_RE = re.compile(r"\b(?:exam|interview|result|hospital|birthday|salary|job|admission|fail|passed|selected)\b", re.I)
+
+
+def assess_memory_freshness(text: str, ts: float, *, now_ts: float) -> Dict[str, Any]:
+    """Compute fact freshness & confidence expiration for time-sensitive memories (V5 #21 / #24 / V6 #98)."""
+    age_s = max(0.0, float(now_ts) - float(ts or now_ts))
+    is_ephemeral = bool(_EPHEMERAL_FACT_RE.search(text or ""))
+    ttl_s = (36.0 * 3600.0) if is_ephemeral else (14.0 * 86400.0)
+    confidence = max(0.15, round(1.0 - (age_s / ttl_s), 3))
+    status = "expired" if (is_ephemeral and age_s > ttl_s) else ("aging" if age_s > (0.65 * ttl_s) else "fresh")
+    return {"ephemeral": is_ephemeral, "freshness": status, "confidence": confidence}
+
+
+def explain_memory_contradiction(
+    old_text: str,
+    new_text: str,
+    *,
+    old_ts: float = 0.0,
+    new_ts: float = 0.0,
+) -> Dict[str, Any]:
+    """Explain when a newer turn updates or supersedes an older conflicting statement (V6 #93)."""
+    o_toks = _extract_query_tokens(old_text)
+    n_toks = _extract_query_tokens(new_text)
+    neg_flip = bool(re.search(r"\b(?:nahi|not|never|ab\s+nhi|chhod\s+diya|changed|actually)\b", new_text or "", re.I))
+    overlap = len(o_toks & n_toks)
+    contradicts = bool(overlap >= 1 and neg_flip and float(new_ts) >= float(old_ts))
+    return {
+        "contradicts": contradicts,
+        "authoritative_text": new_text if float(new_ts) >= float(old_ts) else old_text,
+        "explanation": "Updated by newer explicit user statement" if contradicts else "Consistent timeline record",
+    }
+
+
+def invalidate_derived_memories(
+    user_id: int,
+    *,
+    source_msg_ids: Sequence[int] = (),
+    text_snippet: str = "",
+    bot_id: Optional[Any] = None,
+) -> Dict[str, int]:
+    """Invalidate derived memories when user edits/deletes an originating message (V5 #22)."""
+    from nexichat.database.cold_store import invalidate_cold_memory_by_source
+
+    return invalidate_cold_memory_by_source(
+        user_id,
+        source_msg_ids=source_msg_ids,
+        text_snippet=text_snippet,
+        bot_id=bot_id,
+    )
+
+
+def _select_diverse_matches(scored: List[Tuple[float, Dict[str, Any]]], max_matches: int) -> List[Tuple[float, Dict[str, Any]]]:
+    """Pick matches promoting diverse days and event importance rather than duplicate bursts (V6 #94-95)."""
+    chosen: List[Tuple[float, Dict[str, Any]]] = []
+    day_counts: Dict[str, int] = {}
+    overflow: List[Tuple[float, Dict[str, Any]]] = []
+    for sc, item in scored:
+        dk = str(item.get("day_key") or "")
+        if day_counts.get(dk, 0) < 2:
+            chosen.append((sc, item))
+            day_counts[dk] = day_counts.get(dk, 0) + 1
+        else:
+            overflow.append((sc, item))
+        if len(chosen) >= max_matches:
+            return chosen
+    for pair in overflow:
+        if len(chosen) >= max_matches:
+            break
+        chosen.append(pair)
+    return chosen
+
+
 def retrieve_14day_context(
     user_id: int,
     query_text: str,
@@ -47,7 +120,7 @@ def retrieve_14day_context(
 ) -> Dict[str, Any]:
     """
     Hybrid 14-day cross-date retrieval over raw timeline rows (with verified IDs),
-    daily digests, FTS5 flashbacks, and semantic vector memory.
+    daily digests, FTS5 flashbacks, importance/diversity ranking, and semantic vector memory.
     Handles indirect callbacks ('Wahi problem phir se ho gayi') cleanly without hallucinating.
     """
     from nexichat.ai.semantic_memory import recall_semantic_memories
@@ -99,7 +172,7 @@ def retrieve_14day_context(
         else []
     )
 
-    # Score raw turns by keyword relevance + problem continuity + recency
+    # Score raw turns by keyword relevance + event importance + freshness + recency
     scored_matches: List[Tuple[float, Dict[str, Any]]] = []
     q_low = raw_q.lower()
     for t in turns:
@@ -113,24 +186,30 @@ def retrieve_14day_context(
         anchor_overlap = len((_PROBLEM_ANCHOR_TOKENS & t_toks)) if is_indirect else 0
         if overlap == 0 and anchor_overlap == 0:
             continue
-        age_days = max(0.0, (ref_now - float(t.get("ts") or ref_now)) / 86400.0)
+        ts_val = float(t.get("ts") or ref_now)
+        fresh = assess_memory_freshness(txt, ts_val, now_ts=ref_now)
+        age_days = max(0.0, (ref_now - ts_val) / 86400.0)
         recency = max(0.05, 1.0 - (age_days / 16.0))
+        importance_boost = 0.65 if _IMPORTANT_EVENT_RE.search(txt) else 0.0
+        fresh_mult = 0.55 if fresh["freshness"] == "expired" else 1.0
         role_boost = 0.25 if t.get("role") == "user" else 0.0
-        score = overlap * 2.0 + anchor_overlap * 1.4 + recency + role_boost
-        scored_matches.append((score, t))
+        score = (overlap * 2.0 + anchor_overlap * 1.4 + recency + role_boost + importance_boost) * fresh_mult
+        scored_matches.append((score, {**t, "_freshness": fresh}))
 
     scored_matches.sort(key=lambda item: (item[0], float(item[1].get("ts") or 0.0)), reverse=True)
+    diverse_scored = _select_diverse_matches(scored_matches, max_matches)
 
     verified_matches: List[Dict[str, Any]] = []
     seen_ids: Set[int] = set()
     seen_texts: Set[str] = set()
-    for sc, item in scored_matches[:max_matches]:
+    for sc, item in diverse_scored:
         mid = int(item.get("id") or 0)
         sig = str(item.get("text") or "").strip().lower()[:80]
         if (mid and mid in seen_ids) or sig in seen_texts:
             continue
         seen_ids.add(mid)
         seen_texts.add(sig)
+        f_meta = item.get("_freshness") or {"freshness": "fresh", "confidence": 0.9}
         verified_matches.append({
             "msg_id": mid,
             "day_key": item.get("day_key") or today_key,
@@ -138,6 +217,8 @@ def retrieve_14day_context(
             "role": item.get("role") or "user",
             "text": str(item.get("text") or "")[:180],
             "score": round(sc, 2),
+            "freshness": f_meta["freshness"],
+            "confidence": f_meta["confidence"],
         })
 
     # Include any flashback entries not already represented

@@ -54,8 +54,11 @@ nexichat/
 │   ├── daily_situation_engine.py # Real-time IST daily context cues
 │   ├── adaptive_reply_length.py # 5-bucket adaptive response length planner
 │   ├── language_detector.py  # Hinglish/Hindi/English detection & script matching
-│   ├── texting_style_engine.py # Natural texting rhythm, punctuation & emoji budget
+│   ├── texting_style_engine.py # Natural texting rhythm, harmonizer & style drift guard
 │   ├── decision_engine.py    # Pre-reply structured reasoning & JSON validation envelope
+│   ├── feature_flags.py      # Central V3-V7 feature flag toggles & compatibility modes
+│   ├── pragmatics_engine.py  # Subtext, coverage matrix, threads, curiosity & social context
+│   ├── quality_evaluator.py  # Completeness validator, candidate ranker & benchmark suite
 │   ├── provider_manager.py   # Unified AIProvider ABC, backoff & circuit breaker manager
 │   ├── ollama_provider.py    # Lightweight HTTP Ollama client (no heavy local runtime)
 │   └── offline_fallback.py   # 14-day history-grounded & boundary-safe offline responder

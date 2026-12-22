@@ -20,3 +20,12 @@ All variables are read via `config.py` and engine modules with safe defaults.
 | `NVIDIA_API_KEY` | Optional | NVIDIA NIM fallback key |
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | `""` / `qwen2.5:1.5b` | Optional external HTTP Ollama server & model |
 | `PORT` | `8000` | HTTP health check (`/health`) and WebApp port |
+| `ANSHIKA_STRICT_AI_TRANSPARENCY` | `1` | Enforce fictional AI identity & strip deceptive human/real-girl claims |
+| `ANSHIKA_ALLOW_TYPO_QUIRKS` | `0` | Enable/disable synthetic typing errors (`0` recommended) |
+| `ANSHIKA_ALLOW_BUBBLE_SPLIT` | `0` | Split `\|\|` responses into multi-bubble messages (`0` joins coherently) |
+| `ANSHIKA_PRAGMATICS_ENABLED` | `1` | Enable subtext, unfinished-thought, and listening-vs-advice selection |
+| `ANSHIKA_MULTI_TOPIC_COVERAGE` | `1` | Extract multi-clause question coverage checklists |
+| `ANSHIKA_CURIOSITY_BUDGET` | `1` | Limit consecutive follow-up questions across rapid turns |
+| `ANSHIKA_PHRASE_AGING` | `1` | Prevent repeated signature openers across consecutive replies |
+| `ANSHIKA_STYLE_DRIFT_GUARD` | `1` | Strip cross-provider AI prefaces & emotional overstatements |
+| `ANSHIKA_COMPLETENESS_VALIDATION` | `1` | Validate replies pre-send against schema leaks & boundaries |

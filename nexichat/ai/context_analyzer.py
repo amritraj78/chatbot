@@ -10,8 +10,16 @@ from nexichat.ai.boundary_manager import evaluate_boundaries
 from nexichat.ai.comfort_engine import classify_topic
 from nexichat.ai.daily_situation_engine import detect_daily_situation
 from nexichat.ai.emotional_intelligence import analyze_emotional_intelligence
+from nexichat.ai.feature_flags import is_feature_enabled
 from nexichat.ai.history_retrieval import retrieve_14day_context
 from nexichat.ai.language_detector import detect_conversation_language
+from nexichat.ai.pragmatics_engine import (
+    detect_pragmatics_and_subtext,
+    evaluate_curiosity_budget,
+    evaluate_social_context,
+    extract_message_coverage_items,
+    update_topic_thread_state,
+)
 from nexichat.ai.relationship_engine import evaluate_and_update_relationship
 
 _INJECTION_RE = re.compile(
@@ -60,8 +68,14 @@ def analyze_turn_context(
     is_question_mode: bool = False,
     now_ts: Optional[float] = None,
     persist: bool = True,
+    is_group: bool = False,
+    mentioned_bot: bool = True,
+    is_reply_to_bot: bool = False,
+    sender_name: str = "User",
+    quoted_sender_name: str = "",
+    attachment_type: str = "",
 ) -> Dict[str, Any]:
-    """Gather all verified signals (relationship, boundaries, emotion, situation, 14d history)."""
+    """Gather all verified signals (relationship, boundaries, emotion, pragmatics, social, 14d history)."""
     clean_text = sanitize_prompt_injection_text(user_text)
     injection_detected = clean_text != str(user_text or "")
 
@@ -98,6 +112,47 @@ def analyze_turn_context(
         comfort_state=boundaries["comfort_state"],
         emotion_label=emotion_ctx["detected_emotion"],
     )
+    pragmatics = (
+        detect_pragmatics_and_subtext(clean_text, recent_history=recent_history)
+        if is_feature_enabled("pragmatics_and_subtext", True)
+        else {}
+    )
+    coverage_items = (
+        extract_message_coverage_items(clean_text)
+        if is_feature_enabled("multi_topic_coverage", True)
+        else []
+    )
+    topic_threads = update_topic_thread_state(
+        user_id,
+        chat_id,
+        topic=topic,
+        text=clean_text,
+        coverage_items=coverage_items,
+        now_ts=now_ts,
+    )
+    social_context = evaluate_social_context(
+        user_id,
+        chat_id,
+        clean_text,
+        relationship_level=rel_prof.level,
+        comfort_state=boundaries["comfort_state"],
+        is_group=is_group,
+        mentioned_bot=mentioned_bot,
+        is_reply_to_bot=is_reply_to_bot,
+        sender_name=sender_name,
+        quoted_sender_name=quoted_sender_name,
+        attachment_type=attachment_type,
+    )
+    curiosity_budget = (
+        evaluate_curiosity_budget(
+            user_id,
+            dialogue_act=str(pragmatics.get("dialogue_act") or "casual"),
+            allow_followup=bool(situation_info.get("allow_followup", True)),
+            now_ts=now_ts,
+        )
+        if is_feature_enabled("curiosity_budget_enabled", True)
+        else {"allow_followup_question": bool(situation_info.get("allow_followup", True))}
+    )
     intent = detect_simple_intent(clean_text, is_question_mode=is_question_mode)
     lang = detect_conversation_language(clean_text)
     length_spec = compute_adaptive_reply_length(
@@ -131,5 +186,10 @@ def analyze_turn_context(
         "situation": situation_info,
         "language": lang,
         "length_spec": length_spec,
+        "pragmatics": pragmatics,
+        "coverage_items": coverage_items,
+        "topic_threads": topic_threads,
+        "social_context": social_context,
+        "curiosity_budget": curiosity_budget,
         "history": history_bundle,
     }

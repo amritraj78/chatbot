@@ -16,10 +16,13 @@ Covers:
 
 Run with:
 ```bash
-TESTING=1 python3 -m unittest tests/test_master_intelligence_suite.py -v
+TESTING=1 python3 -m unittest tests/test_master_intelligence_suite.py tests/test_v3_v7_intelligence_suite.py -v
 ```
 
-## 3. Full Test Suite
+## 3. V3-V7 Pragmatics, Social & Benchmark Suite (`tests/test_v3_v7_intelligence_suite.py`)
+Covers feature flags, preference conflict resolution, subtext & unfinished cues, multi-topic coverage, group speaker attribution, ephemeral memory expiration, derived memory invalidation, candidate ranking, delivery confirmation accuracy, concurrent isolation, and latency/completeness/RSS benchmarks.
+
+## 4. Full Test Suite
 ```bash
 TESTING=1 python3 -m unittest discover -s tests -p "test_*.py" -q
 ```

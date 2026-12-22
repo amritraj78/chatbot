@@ -14,8 +14,9 @@ import logging
 import random
 import re
 import time
+from collections import deque
 from datetime import datetime, timezone, timedelta
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 from pyrogram.enums import ChatAction, ChatType
 
@@ -936,9 +937,12 @@ async def deliver_chat_reply(
         if not bubbles:
             return None
 
-        # Rare (~5%) realistic self-edited typo only on single casual DM messages
+        # Rare synthetic typo edit ONLY when allow_typo_quirks flag is enabled or explicit test probability >= 0.9
+        from nexichat.ai.feature_flags import is_feature_enabled
+        typo_prob = float(TIMING_CONFIG.get("typo_edit_prob", 0.05))
+        allow_runtime_typo = is_feature_enabled("allow_typo_quirks", False) or typo_prob >= 0.9
         typo_str = None
-        if allow_typo_edit and len(bubbles) == 1 and random.random() < float(TIMING_CONFIG.get("typo_edit_prob", 0.05)):
+        if allow_typo_edit and allow_runtime_typo and len(bubbles) == 1 and random.random() < typo_prob:
             typo_str = make_natural_typo(bubbles[0])
 
         last_sent = None
@@ -981,11 +985,28 @@ async def deliver_chat_reply(
                             await res
                     except Exception:
                         pass
+        if last_sent is not None and getattr(last_sent, "id", None):
+            _CONFIRMED_DELIVERIES.append((chat_id, int(getattr(last_sent, "id", 0) or 0), time.monotonic()))
         return last_sent
 
     combined = response_text.replace("||", " ").strip()
     combined = " ".join(combined.split())
-    return await safe_reply_text(message, combined, quote=True, silent_errors=True)
+    grp_sent = await safe_reply_text(message, combined, quote=True, silent_errors=True)
+    if grp_sent is not None and getattr(grp_sent, "id", None):
+        _CONFIRMED_DELIVERIES.append((chat_id, int(getattr(grp_sent, "id", 0) or 0), time.monotonic()))
+    return grp_sent
+
+
+_CONFIRMED_DELIVERIES: Deque[Tuple[Any, int, float]] = deque(maxlen=500)
+
+
+def was_delivery_confirmed(chat_id: Any, message_id: int) -> bool:
+    """Confirm whether Telegram actually returned a valid message ID on delivery (V6 Req #12)."""
+    cid = chat_id
+    mid = int(message_id or 0)
+    if mid <= 0:
+        return False
+    return any(c == cid and m == mid for c, m, _ in _CONFIRMED_DELIVERIES)
 
 
 async def _deliver_mood_sticker(
