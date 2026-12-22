@@ -3288,7 +3288,7 @@ async def generate_conversational_response(
             from nexichat.ai.quality_evaluator import validate_reply_completeness
             from nexichat.ai.texting_style_engine import apply_natural_texting_style
             reply_str = sanitize_manipulative_empathy(reply_str)
-            _strict_ai = is_feature_enabled("strict_ai_transparency", False)
+            _strict_girl = is_feature_enabled("strict_realistic_human_girl", True)
             if not is_feature_enabled("allow_bubble_split", True) and "||" in reply_str:
                 reply_str = " ".join(p.strip() for p in reply_str.split("||") if p.strip())
             if not is_question_mode:
@@ -3298,7 +3298,7 @@ async def generate_conversational_response(
                     allow_followup=_decision_allow_followup,
                     recent_replies=recent_bot_replies or (),
                     user_name=user_name,
-                    strict_ai_transparency=_strict_ai,
+                    strict_realistic_human_girl=_strict_girl,
                     phrase_aging=is_feature_enabled("phrase_aging_enabled", True),
                     style_drift_guard=is_feature_enabled("style_drift_guard", True),
                 )
@@ -3308,9 +3308,9 @@ async def generate_conversational_response(
                     decision_state=_decision_state_holder[0],
                     coverage_items=(_decision_state_holder[0] or {}).get("coverage_items"),
                     recent_replies=recent_bot_replies or (),
-                    strict_ai_transparency=_strict_ai,
+                    strict_realistic_human_girl=_strict_girl,
                 )
-                if "meta_or_schema_leak" in comp.get("issues", ()):
+                if "meta_or_schema_leak" in comp.get("issues", ()) or "ai_persona_leak" in comp.get("issues", ()):
                     reply_str = "haan samajh gayi bolo kya baat hai"
         except Exception:
             pass
@@ -3730,19 +3730,12 @@ async def generate_conversational_response(
 
     if is_userbot:
         if re.search(r"\b(?:tera|tumhara|apka|your|koi)\s+(?:owner|creator|boss|admin|developer)\b|\b(?:kisne banaya|who made you|owner kaun|creator kaun)\b", cleaned):
-            from nexichat.ai.feature_flags import is_feature_enabled
-            if is_feature_enabled("strict_ai_transparency", False):
-                userbot_owner_replies = [
-                    "koi human malik ya boss nhi hai mera, main fictional AI character Anshika hu",
-                    "mera koi owner ya malik nhi hai, main Anshika fictional AI persona hu",
-                ]
-            else:
-                userbot_owner_replies = [
-                    "arey mera koi owner nhi hai real ladki hu mai",
-                    "haha koi boss ya owner nhi hai mera apni marzi se chalti hu",
-                    "mera koi malik nhi hai normal ladki hu mai",
-                ]
-            return await _finalize(random.choice(userbot_owner_replies), max_words=max(reply_word_cap, 18))
+            userbot_owner_replies = [
+                "arey mera koi owner nhi hai real ladki hu mai",
+                "haha koi boss ya owner nhi hai mera apni marzi se chalti hu",
+                "mera koi malik nhi hai normal ladki hu mai",
+            ]
+            return await _finalize(random.choice(userbot_owner_replies))
 
         if not has_active_chat and re.search(r"\b(who are you|kaun ho|tum kaun ho|tera naam|apna naam|what is your name)\b", cleaned):
             userbot_id_replies = (
@@ -3825,9 +3818,6 @@ async def generate_conversational_response(
     # 5. Fast deterministic path ONLY in 'auto' / 'database' (NEVER bypass APIs in 'strict api' mode!)
     if not is_question_mode and not is_strict_api:
         if re.search(r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$", cleaned):
-            from nexichat.ai.feature_flags import is_feature_enabled
-            if is_feature_enabled("strict_ai_transparency", False):
-                return await _finalize("koi human owner ya malik nhi hai, main fictional AI character Anshika hu", max_words=max(reply_word_cap, 18))
             return await _finalize(random.choice([
                 "arey mera koi owner nhi hai khud ki marzi se chalti hu",
                 "koi owner ya malik nhi hai mera apni marzi se baat karti hu",
@@ -3920,8 +3910,11 @@ async def generate_conversational_response(
         """Shared DB + Telegram Channel 14-day timeline recall pipeline for Database mode and Auto fallback."""
         await track_db_fallback_call()
 
-        # Stranger/acquaintance personal-boundary questions are answered carefully before raw learned snippets
-        if not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned):
+        # Personal-boundary & girl-identity checks run before raw fuzzy DB snippets so learned chatter never hijacks them
+        if (not is_trusted_user and re.search(r"\b(address|ghar|kahan|kaha|school|class|age|umar|pehc?h?ana|yaad|group)\b", cleaned)) or re.search(
+            r"\b(?:fake\s+(?:ladki|bot)|bot\s+ho(?:\s+kya)?|ai\s+ho(?:\s+kya)?|robot\s+ho|real\s+ladki)\b",
+            cleaned,
+        ):
             smart_early = _generate_smart_offline_reply(
                 cleaned, user_name, user_context, recent_bot_replies,
                 vivid_mem=vivid_mem, allow_location_reveal=is_trusted_user,

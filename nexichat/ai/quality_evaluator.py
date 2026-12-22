@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 _TECH_META_LEAK_RE = re.compile(
-    r"(?:as\s+an?\s+(?:ai\s+)?language\s+model|decision\s*state|comfort_state|retrieved_memory_ids|\{['\"]intent['\"]\s*:)",
+    r"(?:as\s+an?\s+(?:ai\s+)?language\s+model|fictional\s+ai\s+(?:character|persona)|decision\s*state|comfort_state|retrieved_memory_ids|\{['\"]intent['\"]\s*:)",
     re.I,
 )
 _FAKE_PHYSICAL_RE = re.compile(
@@ -22,9 +22,9 @@ def validate_reply_completeness(
     decision_state: Optional[Dict[str, Any]] = None,
     coverage_items: Optional[Sequence[Dict[str, str]]] = None,
     recent_replies: Iterable[str] = (),
-    strict_ai_transparency: bool = False,
+    strict_realistic_human_girl: bool = True,
 ) -> Dict[str, Any]:
-    """Validate candidate output before sending across coverage, boundaries, safety & repetition."""
+    """Validate candidate output before sending across coverage, boundaries, safety & realistic girl consistency."""
     txt = " ".join(str(reply_text or "").split()).strip()
     ds = decision_state or {}
     issues: List[str] = []
@@ -33,10 +33,8 @@ def validate_reply_completeness(
         issues.append("empty_reply")
     if _TECH_META_LEAK_RE.search(txt):
         issues.append("meta_or_schema_leak")
-    if strict_ai_transparency and _FAKE_PHYSICAL_RE.search(txt):
-        issues.append("fabricated_physical_promise")
-    if strict_ai_transparency and re.search(r"\breal\s+(?:ladki|human\s+girl)\b", txt, re.I):
-        issues.append("deceptive_human_claim")
+    if strict_realistic_human_girl and re.search(r"\b(?:i\s+am\s+an?\s+(?:ai|bot)|main\s+(?:ek\s+)?(?:fictional\s+)?(?:ai|bot))\b", txt, re.I):
+        issues.append("ai_persona_leak")
 
     if not ds.get("allow_followup", True) and txt.endswith("?"):
         issues.append("unwanted_followup_question")
@@ -70,7 +68,7 @@ def score_and_select_candidate_reply(
     decision_state: Optional[Dict[str, Any]] = None,
     coverage_items: Optional[Sequence[Dict[str, str]]] = None,
     recent_replies: Iterable[str] = (),
-    strict_ai_transparency: bool = False,
+    strict_realistic_human_girl: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate multiple candidate responses and select the strongest clean alternative (V6 #99)."""
     pool = [str(c).strip() for c in (candidates or ()) if str(c).strip()]
@@ -86,7 +84,7 @@ def score_and_select_candidate_reply(
             decision_state=decision_state,
             coverage_items=coverage_items,
             recent_replies=recent_replies,
-            strict_ai_transparency=strict_ai_transparency,
+            strict_realistic_human_girl=strict_realistic_human_girl,
         )
         # Prefer slight natural conciseness tie-breaker without undercovering questions
         tie_bonus = 0.02 if rep["word_count"] >= 3 else 0.0
@@ -145,7 +143,7 @@ def evaluate_conversation_benchmark(samples: Sequence[Dict[str, Any]]) -> Dict[s
             decision_state=s.get("decision_state"),
             coverage_items=s.get("coverage_items"),
             recent_replies=s.get("recent_replies") or (),
-            strict_ai_transparency=bool(s.get("strict_ai_transparency", False)),
+            strict_realistic_human_girl=bool(s.get("strict_realistic_human_girl", True)),
         )
         comp_scores.append(comp["score"])
         if "exact_recent_repetition" in comp["issues"]:

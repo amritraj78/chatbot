@@ -45,17 +45,18 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         from nexichat.ai.texting_style_engine import apply_natural_texting_style
 
         flags = get_feature_flags()
-        self.assertFalse(flags["strict_ai_transparency"])
+        self.assertTrue(flags["strict_realistic_human_girl"])
         self.assertTrue(flags["allow_typo_quirks"])
         self.assertTrue(flags["allow_bubble_split"])
 
         scrubbed = apply_natural_texting_style(
-            "Certainly! As an AI language model, real ladki hu mai!",
-            strict_ai_transparency=True,
+            "Certainly! As an AI language model, main ek fictional AI character hu par real ladki hu!",
+            strict_realistic_human_girl=True,
             style_drift_guard=True,
         )
-        self.assertNotIn("real ladki hu", scrubbed.lower())
+        self.assertNotIn("fictional ai character", scrubbed.lower())
         self.assertNotIn("as an ai", scrubbed.lower())
+        self.assertIn("ladki", scrubbed.lower())
 
         with feature_flag_override(allow_typo_quirks=False):
             self.assertFalse(is_feature_enabled("allow_typo_quirks"))
@@ -73,7 +74,7 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
             is_humour_allowed_for_context,
             record_user_preference,
             resolve_preference_conflict,
-            separate_fictional_vs_user_facts,
+            separate_persona_vs_user_facts,
         )
 
         self.assertFalse(is_humour_allowed_for_context(topic="health_distress", emotion="sad"))
@@ -90,8 +91,8 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         self.assertEqual(resolved["value"], "short")
         self.assertTrue(resolved["had_conflict"])
 
-        sep = separate_fictional_vs_user_facts(["prefers short messages", "JEE 2027"])
-        self.assertTrue(sep["fictional_character"]["is_ai"])
+        sep = separate_persona_vs_user_facts(["prefers short messages", "JEE 2027"])
+        self.assertEqual(sep["persona_profile"]["persona_style"], "strict_realistic_human_girl")
         self.assertIn("JEE 2027", sep["user_verified_facts"])
 
     def test_03_pragmatics_subtext_coverage_curiosity_and_group_attribution(self):
@@ -185,15 +186,15 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
             score_and_select_candidate_reply,
         )
 
-        # Response candidate comparison & AI transparency enforcement
+        # Response candidate comparison & strict realistic girl voice preference
         ranked = score_and_select_candidate_reply(
             [
-                "As an AI language model real ladki hu mai",
+                "As an AI language model main ek ai hu",
                 "haan samajh gayi, aapke dono questions clear kar deti hu",
             ],
             coverage_items=[{"clause": "q1?", "kind": "question"}, {"clause": "q2?", "kind": "question"}],
             recent_replies=["kuch bhi"],
-            strict_ai_transparency=True,
+            strict_realistic_human_girl=True,
         )
         self.assertIn("questions clear", ranked["selected"])
 
@@ -227,11 +228,15 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         out_p = self.loop.run_until_complete(pm.generate_with_fallback([{"role": "user", "content": "hi"}], max_retries_per_provider=0))
         self.assertEqual(out_p["provider"], "backup")
 
-        # Concurrent multi-user isolation + latency benchmark measurement
-        # Check realistic girl default + optional strict AI transparency mode toggle
-        with feature_flag_override(strict_ai_transparency=True):
-            strict_reply = self.loop.run_until_complete(generate_conversational_response("owner kaun hai", "Aman", user_id=72012))
-            self.assertNotIn("real ladki hu", strict_reply.lower())
+        # Concurrent multi-user isolation + strict realistic human-girl verification
+        import nexichat.ai.engine as ai_eng
+        import nexichat.database.chatbot as cb_mod
+        cb_mod._replies_cache.clear()
+        cb_mod._qa_cache.clear()
+        with patch.object(ai_eng, "get_chatbot_mode", AsyncMock(return_value="database")):
+            strict_girl_reply = self.loop.run_until_complete(generate_conversational_response("fake bot ho kya", "Aman", user_id=72012))
+        self.assertTrue(any(w in strict_girl_reply.lower() for w in ("ladki", "real")))
+        self.assertNotIn("fictional ai", strict_girl_reply.lower())
 
         async def run_concurrent():
             t_start = time.perf_counter()
@@ -246,7 +251,8 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
         ra, rb, ms = self.loop.run_until_complete(run_concurrent())
         self.assertIsInstance(ra, str)
         self.assertIsInstance(rb, str)
-        self.assertNotIn("fictional ai character", ra.lower())
+        self.assertNotIn("fictional ai", ra.lower())
+        self.assertTrue(any(k in ra.lower() for k in ("owner", "malik", "ladki", "marzi")))
 
         integrity = check_conversation_state_integrity(
             user_id=72010,

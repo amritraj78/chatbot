@@ -2090,18 +2090,18 @@ async def handle_memory_status_command(
 
 
 async def handle_ai_info_command(client: Any, message: Any) -> None:
-    """Transparent /ai_info summary explaining personality profile, privacy & offline/online modes."""
+    """Show Anshika realistic personality profile, 14-day memory retention & privacy controls."""
     from nexichat.ai.personality_engine import get_personality_summary_dict
     from nexichat.database.chatbot import get_chatbot_mode
 
     p = get_personality_summary_dict()
     mode = await get_chatbot_mode()
     text = (
-        f"🤖 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀʀᴀᴄᴛᴇʀ & ᴘʀɪᴠᴀᴄʏ ɪɴғᴏ**\n"
+        f"🌸 **ᴀɴsʜɪᴋᴀ • ᴘᴇʀsᴏɴᴀʟɪᴛʏ & ᴘʀɪᴠᴀᴄʏ ɪɴғᴏ**\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🌸 **ᴄʜᴀʀᴀᴄᴛᴇʀ:** Fictional Hinglish/Hindi/English conversational AI (`{p['name']}`)\n"
+        f"💬 **ᴘᴇʀsᴏɴᴀ:** Strict Realistic Indian Human Girl (`{p['name']}` — Hinglish/Hindi/English)\n"
         f"🎭 **ᴘᴇʀsᴏɴᴀʟɪᴛʏ ᴘʀᴏғɪʟᴇ:** `{p['profile']}` | **ʟᴇɴɢᴛʜ:** `{p['typical_response_length']}`\n"
-        f"⚙️ **ᴀᴄᴛɪᴠᴇ ᴍᴏᴅᴇ:** `{mode}` (multi-provider online AI + local history-grounded fallback)\n"
+        f"⚙️ **ᴀᴄᴛɪᴠᴇ ᴍᴏᴅᴇ:** `{mode}`\n"
         f"🔒 **ᴘʀɪᴠᴀᴄʏ:** Data is isolated per user/chat with 14-day retention.\n"
         f"📜 **ᴄᴏᴍᴍᴀɴᴅs:** `/memory_status`, `/forget_memory`, `/clear_history`"
     )

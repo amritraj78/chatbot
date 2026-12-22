@@ -13,7 +13,11 @@ _AI_PREFACE_RE = re.compile(
     r"here(?:'s|\s+is)\s+(?:a|an|the)\s+(?:brief\s+)?(?:response|answer))[!.,:\s]*)+",
     re.I,
 )
-_REAL_HUMAN_CLAIM_RE = re.compile(r"\b(?:real\s+ladki\s+hu|insaan\s+hu\s+real|real\s+human\s+girl)\b", re.I)
+_AI_SELF_LEAK_RE = re.compile(
+    r"\b(?:fictional\s+ai\s+(?:character|persona)|i\s+am\s+an?\s+(?:ai(?:\s+language\s+model)?|bot|virtual\s+assistant)|"
+    r"main\s+(?:ek\s+)?(?:fictional\s+)?ai\s+(?:character|bot|persona))\b",
+    re.I,
+)
 _OVERSTATEMENT_RE = re.compile(r"\b(?:i\s+cannot\s+live\s+without|zindagi\s+bhar\s+tumhare\s+bina|always\s+and\s+forever\s+my\s+everything)\b", re.I)
 
 
@@ -50,18 +54,18 @@ def limit_name_mentions(reply_text: str, *, user_name: str = "", recent_replies:
 def harmonize_provider_output(
     reply_text: str,
     *,
-    strict_ai_transparency: bool = True,
+    strict_realistic_human_girl: bool = True,
     formatting_pref: str = "auto",
     answer_first: bool = False,
 ) -> str:
-    """Normalize provider tone/style drift, remove AI boilerplate & overstatements (V5 #10-12, #16)."""
+    """Normalize provider tone/style drift, strip AI boilerplate leaks & enforce natural girl voice."""
     txt = " ".join(str(reply_text or "").split()).strip()
     if not txt:
         return ""
     txt = _AI_PREFACE_RE.sub("", txt).strip()
     txt = _OVERSTATEMENT_RE.sub("sab theek ho jayega", txt)
-    if strict_ai_transparency:
-        txt = _REAL_HUMAN_CLAIM_RE.sub("fictional AI character Anshika hu", txt)
+    if strict_realistic_human_girl:
+        txt = _AI_SELF_LEAK_RE.sub("normal ladki hu", txt)
     if formatting_pref == "concise" and len(txt.split()) > 28:
         sents = re.split(r"(?<=[.?!])\s+", txt)
         txt = " ".join(sents[:2]).strip()
@@ -81,14 +85,14 @@ def apply_natural_texting_style(
     recent_replies: Iterable[str] = (),
     allow_followup: bool = True,
     user_name: str = "",
-    strict_ai_transparency: bool = False,
+    strict_realistic_human_girl: bool = True,
     phrase_aging: bool = True,
     style_drift_guard: bool = True,
 ) -> str:
-    """Refine cadence, avoid stiff opener repeats, enforce transparency/guardrails & clean punctuation."""
+    """Refine cadence, avoid stiff opener repeats, enforce realistic human-girl voice & clean punctuation."""
     out = strip_unnecessary_followup_question(reply_text, allow_followup=allow_followup)
     if style_drift_guard:
-        out = harmonize_provider_output(out, strict_ai_transparency=strict_ai_transparency)
+        out = harmonize_provider_output(out, strict_realistic_human_girl=strict_realistic_human_girl)
     if phrase_aging:
         out = strip_aged_signature_opener(out, recent_replies=recent_replies)
     if user_name:

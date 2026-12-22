@@ -4,7 +4,7 @@
 Both the main bot and cloned bots/userbots register:
 - `/memory_status`: Reports stored 14-day timeline turns, digests, semantic facts, current relationship tier, and opted-out topics for the requesting user.
 - `/forget` | `/forget_memory` | `/clear_history`: Clears that user's local 14-day timeline, digests, semantic memories, relationship profile, comfort boundaries, and emotional context (plus MongoDB vivid history when connected).
-- `/ai_info`: Discloses that Anshika is an AI character, active personality preset, current memory summary count, and privacy delete command.
+- `/ai_info`: Shows Anshika's active realistic human-girl personality profile, 14-day retention settings, and privacy delete commands.
 - `/resume`: Clears owner manual-reply pause in userbot DMs (`OWNER_MANUAL_PAUSE_SECONDS`).
 
 ## Userbot Safety Rules

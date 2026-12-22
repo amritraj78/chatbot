@@ -262,7 +262,7 @@ class TestMasterIntelligenceSuite(unittest.TestCase):
 
         msg.reply_text.reset_mock()
         self.loop.run_until_complete(handle_ai_info_command(bot_cli, msg))
-        self.assertIn("Fictional", msg.reply_text.call_args[0][0])
+        self.assertIn("Realistic Indian Human Girl", msg.reply_text.call_args[0][0])
 
         msg.reply_text.reset_mock()
         with patch("nexichat.database.chatbot.clear_dm_history", AsyncMock()), \

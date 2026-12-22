@@ -449,7 +449,7 @@ async def id_clone_txt(client, message):
             f"🌸 **Congratulations! Your ID Clone is LIVE!** ⚡\n\n"
             f"• **ᴀᴄᴄᴏᴜɴᴛ:** {user_tag}\n"
             f"• **ᴜsᴇʀ ɪᴅ:** `{me.id}`\n"
-            f"• **ᴘᴇʀsᴏɴᴀ:** Anshika AI Companion\n"
+            f"• **ᴘᴇʀsᴏɴᴀ:** Anshika Realistic Human Girl\n"
             f"• **ᴍᴏᴅᴇ:** DM & Group Mention/Reply Assistant\n"
             f"• **sᴛᴀᴛᴜs:** 🟢 Online & Active\n\n"
             f"⚙️ **ᴄᴏᴍᴍᴀɴᴅs:**\n"
