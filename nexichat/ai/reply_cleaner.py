@@ -10,6 +10,7 @@ from typing import List, Optional, Set, Tuple
 from nexichat.ai.knowledge_bank import GIRL_FALLBACK_REPLIES
 from nexichat.ai.safety_guards import (
     _DOUBLE_GREETING_RE,
+    _MONEY_SOLICIT_RE,
     _PHONE_LEAK_RE,
     _STRANGER_PERSONAL_LEAK_RE,
 )
@@ -66,6 +67,7 @@ _SINGLE_LINE_PHRASE_RULES = tuple((re.compile(pat, re.IGNORECASE), rep) for pat,
     (r"\bkariye\b", "karo"),
     (r"\baaiye\b", "aao"),
     (r"\bshukriya\b", "thank you"),
+    (r"\b10[- ]11\s*baje\s*tak\s*(?:toh\s*)?so\s*(?:hi\s*)?jaati\s*h[ou]+n?\b", "jab neend aaye tab soti hu koi fix time nhi"),
 ))
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?|])\s*")
@@ -125,6 +127,8 @@ def clean_modern_girl_reply(
         return "bas badhiya ap batao kya chal raha"
     if _EXPLICIT_DISCLAIMER_RE.search(t):
         return random.choice(["chhee yaar aisi baatein mat karo", "weird baatein kyu kar rahe ho", "ye sab mat bolo ajeeb lagta hai"])
+    if _MONEY_SOLICIT_RE.search(t):
+        return None if return_none_on_invalid else "aur sunao aaj din kaisa gaya"
     if block_phone_leaks and _PHONE_LEAK_RE.search(t):
         return random.choice(["main apna phone number ya whatsapp online kisi ko nhi deti samjha karo", "number share nhi karti main telegram pe hi normal baat karo"])
     if block_stranger_leaks and _STRANGER_PERSONAL_LEAK_RE.search(t):

@@ -2139,6 +2139,12 @@ async def handle_incoming_media_message(
         return False
 
     if getattr(message, "sticker", None):
+        ckey = (bot_id or 0, chat_id)
+        min_gap = float(TIMING_CONFIG.get("sticker_min_gap_s", 45.0))
+        prev_fid, prev_ts = _last_sent_sticker_by_chat.get(ckey, ("", 0.0))
+        if not is_private and chat_id is not None and min_gap > 0 and prev_ts > 0 and (time.monotonic() - prev_ts) < min_gap:
+            return True
+
         from nexichat.database.chatbot import detect_sticker_mood, get_mood_sticker, save_sticker
         reply_hint = (
             (getattr(getattr(message, "reply_to_message", None), "text", None)
@@ -2148,12 +2154,15 @@ async def handle_incoming_media_message(
         stk_emoji = getattr(message.sticker, "emoji", None) or ""
         stk_mood = detect_sticker_mood(reply_hint or stk_emoji)
         await save_sticker(message.sticker.file_id, client=log_client, bot_id=db_bot_id, mood=stk_mood)
+        excl_fid = prev_fid or message.sticker.file_id
         reply_stk = get_mood_sticker(
             reply_hint or stk_emoji,
             fallback=message.sticker.file_id,
             bot_id=db_bot_id,
-            exclude_file_id=message.sticker.file_id,
+            exclude_file_id=excl_fid,
         )
+        if not is_private and prev_fid and reply_stk == prev_fid:
+            reply_stk = None
 
         async def _handle_sticker():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
@@ -2183,6 +2192,8 @@ async def handle_incoming_media_message(
                 choose_s = 0.02 if float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5 else random.uniform(2.2, 4.0)
                 await asyncio.sleep(choose_s)
                 if await deliver_sticker_reply(client, message, reply_stk):
+                    if chat_id is not None:
+                        _last_sent_sticker_by_chat[ckey] = (reply_stk, time.monotonic())
                     return
                 if not bc_id:
                     try:
@@ -2190,6 +2201,8 @@ async def handle_incoming_media_message(
                             await message.copy(chat_id)
                         else:
                             await message.copy(chat_id, reply_to_message_id=message.id)
+                        if chat_id is not None:
+                            _last_sent_sticker_by_chat[ckey] = (message.sticker.file_id, time.monotonic())
                         return
                     except Exception:
                         pass

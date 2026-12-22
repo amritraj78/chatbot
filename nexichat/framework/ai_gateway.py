@@ -92,7 +92,7 @@ FREE_AI_PROVIDER_CATALOG: Tuple[FreeAIProviderSpec, ...] = (
     ),
     FreeAIProviderSpec(
         name="cloudflare_ai",
-        env_vars=("CF_WORKERS_AI_TOKEN",),
+        env_vars=("CLOUDFLARE_AI_ACCOUNTS", "CF_AI_ACCOUNTS", "CF_WORKERS_AI_TOKENS", "CF_WORKERS_AI_TOKEN", "CLOUDFLARE_API_TOKEN"),
         base_url="https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct-fast",
         default_model="@cf/meta/llama-3.1-8b-instruct-fast",
         protocol="cloudflare",
@@ -145,6 +145,8 @@ class FreeAIGatewayRegistry:
             raw = os.environ.get(env_key, "")
             for part in str(raw or "").split(","):
                 val = part.strip()
+                if spec.protocol == "cloudflare" and ":" in val:
+                    val = val.split(":", 1)[1].strip()
                 if val and val not in seen:
                     seen.add(val)
                     keys.append(val)

@@ -103,6 +103,29 @@ MISTRAL_API_KEYS = _collect_env_keys("MISTRAL_API_KEYS", "MISTRAL_API_KEY")
 MISTRAL_API_KEY = MISTRAL_API_KEYS[0] if MISTRAL_API_KEYS else None
 CEREBRAS_API_KEYS = _collect_env_keys("CEREBRAS_API_KEYS", "CEREBRAS_API_KEY")
 CEREBRAS_API_KEY = CEREBRAS_API_KEYS[0] if CEREBRAS_API_KEYS else None
+
+
+def _collect_cloudflare_accounts():
+    accounts = []
+    seen = set()
+    for entry in _collect_env_keys("CLOUDFLARE_AI_ACCOUNTS", "CF_AI_ACCOUNTS", "CF_WORKERS_AI_TOKENS"):
+        if ":" in entry:
+            acct, tok = entry.split(":", 1)
+            acct, tok = acct.strip(), tok.strip()
+            if acct and tok and (acct, tok) not in seen:
+                seen.add((acct, tok))
+                accounts.append((acct, tok))
+    single_acct = (getenv("CF_ACCOUNT_ID") or getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    for tok in _collect_env_keys("CF_WORKERS_AI_TOKEN", "CLOUDFLARE_API_TOKEN"):
+        if single_acct and tok and (single_acct, tok) not in seen:
+            seen.add((single_acct, tok))
+            accounts.append((single_acct, tok))
+    return accounts
+
+
+CLOUDFLARE_AI_ACCOUNTS = _collect_cloudflare_accounts()
+CF_WORKERS_AI_TOKENS = [tok for _, tok in CLOUDFLARE_AI_ACCOUNTS]
+CF_WORKERS_AI_TOKEN = CF_WORKERS_AI_TOKENS[0] if CF_WORKERS_AI_TOKENS else None
 KOYEB_PUBLIC_URL = (getenv("KOYEB_PUBLIC_URL") or getenv("PING_URL") or "").strip() or None
 STORAGE_THRESHOLD = _safe_int("STORAGE_THRESHOLD", 90)
 

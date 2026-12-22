@@ -55,11 +55,15 @@ _TOXIC_PHRASES = (
     "http 429",
     "rate limit reached",
     "traceback",
+    "paisa ka need",
+    "paise chahiye",
+    "paise bhej",
+    "send me money",
 )
 
 _QUALITY_SPAM_RE = re.compile(
     r"(https?://|t\.me/|www\.|@\w{3,}|usdt|crypto|binance|aviator|betting|"
-    r"join\s+channel|dm\s+for\s+paid|otp\s+send|\b\d{10,}\b)",
+    r"join\s+channel|dm\s+for\s+paid|otp\s+send|\b(?:gpay|phonepe|paytm|upi)\b|\b\d{10,}\b)",
     re.IGNORECASE,
 )
 

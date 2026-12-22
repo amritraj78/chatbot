@@ -1196,7 +1196,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 except Exception:
                     pass
             logger.error(f"Error generating conversational reply: {e}", exc_info=True)
-            return "hii kaise ho ap"
+            return ""
 
     await chat_turn_coordinator.process_text_turn(
         client,

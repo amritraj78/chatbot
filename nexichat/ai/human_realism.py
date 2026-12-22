@@ -161,6 +161,18 @@ _ANGRY_ESCALATION_VARIANTS = [
     "",  # Stage 4: true cold silence after 3 warnings
 ]
 
+_GREETING_LOOP_RE = re.compile(
+    r"^(?:h+i+|h+e+y+|h+e+l+o+)(?:\s+(?:kaise\s+ho(?:\s+ap)?|kya\s+haal|kya\s+chal\s+raha|bolo|sab\s+badhiya))?[!.,?\s]*$",
+    re.IGNORECASE,
+)
+
+_GREETING_LOOP_ROTATIONS = (
+    "heyy bolo kya haal hai",
+    "hii sab badhiya na",
+    "hello aaj kya scene hai",
+    "haanji boliye",
+)
+
 _REFUSAL_ROTATIONS = [
     "bola na yaar, is topic ko chhodo aur normal baat karte hain",
     "kitni baar bolu, main comfortable nhi hu isme please samjho",
@@ -217,6 +229,15 @@ def deduplicate_recent_bot_reply(
             for alt in _REFUSAL_ROTATIONS:
                 if all(_reply_token_similarity(alt, prev) < 0.65 for prev in recent_tail):
                     return alt
+
+    if _GREETING_LOOP_RE.search(cand) and is_near_dup:
+        for alt in _GREETING_LOOP_ROTATIONS:
+            if all(_reply_token_similarity(alt, prev) < 0.65 for prev in recent_tail):
+                return alt
+        return ""
+
+    if len(cand.split()) >= 3 and max_sim >= 0.90:
+        return ""
 
     return cand
 

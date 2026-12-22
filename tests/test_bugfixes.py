@@ -5935,6 +5935,94 @@ class TestBugfixRegressions(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_tier28_cloudflare_9key_failover_and_live_chat_screenshot_fixes(self):
+        """Verify Cloudflare multi-account rotation, group anti-repeat/sticker cooldown, money shield & typo fixes."""
+        import os
+        import time
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        import config
+        import nexichat.ai.chat_flow as cf
+        import nexichat.ai.engine as ai_mod
+        import nexichat.ai.human_realism as hr
+        import nexichat.database.hibiscus_lexicon as hl
+        from nexichat.framework.ai_gateway import FreeAIGatewayRegistry
+
+        root = Path(__file__).resolve().parents[1]
+
+        # 1. Verify all 15 refactored + modified micro-modules remain <= 270 lines
+        for rel in (
+            "nexichat/ai/safety_guards.py",
+            "nexichat/ai/text_sanitizer.py",
+            "nexichat/ai/reply_cleaner.py",
+            "nexichat/ai/persona_prompts.py",
+            "nexichat/database/hibiscus_lexicon.py",
+        ):
+            self.assertLessEqual(len((root / rel).read_text(encoding="utf-8").splitlines()), 270, rel)
+
+        # 2. Verify Cloudflare multi-account parsing & 429 account failover
+        with patch.dict(os.environ, {"CLOUDFLARE_AI_ACCOUNTS": "acct_one:tok_one,acct_two:tok_two"}, clear=False):
+            parsed = config._collect_cloudflare_accounts()
+            self.assertEqual(parsed, [("acct_one", "tok_one"), ("acct_two", "tok_two")])
+            gw = FreeAIGatewayRegistry()
+            self.assertEqual(gw.get_configured_keys("cloudflare_ai"), ["tok_one", "tok_two"])
+
+        calls = []
+
+        def _fake_cf_post(url, headers=None, json=None, timeout=8.0):
+            calls.append(url)
+            if "acct_one" in url:
+                return SimpleNamespace(status_code=429, json=lambda: {})
+            return SimpleNamespace(status_code=200, json=lambda: {"success": True, "result": {"response": "sab badhiya hai ap batao"}})
+
+        async def run():
+            with patch.object(config, "CLOUDFLARE_AI_ACCOUNTS", [("acct_one", "tok_cf_a"), ("acct_two", "tok_cf_b")]):
+                with patch.object(ai_mod._ai_session, "post", side_effect=_fake_cf_post):
+                    rep = await ai_mod.query_cloudflare_api("kaise ho", "Amrit")
+            self.assertTrue(rep and "badhiya" in rep.lower())
+            self.assertTrue(any("acct_one" in u for u in calls))
+            self.assertTrue(any("acct_two" in u for u in calls))
+
+            # 3. Group spam fixes: no hardcoded 'hii kaise ho ap' fallback, greeting rotation, exact loop silence & sticker cooldown
+            for rel in ("nexichat/mplugin/chat/chatbot.py", "nexichat/modules/chat/chatbot.py"):
+                self.assertNotIn('return "hii kaise ho ap"', (root / rel).read_text(encoding="utf-8"))
+
+            rot = hr.deduplicate_recent_bot_reply("hii kaise ho ap", ["hii kaise ho ap"])
+            self.assertNotEqual(rot.lower(), "hii kaise ho ap")
+            self.assertEqual(hr.deduplicate_recent_bot_reply("mast movie dekh rahi hu", ["mast movie dekh rahi hu"]), "")
+
+            # Group sticker cooldown stops 4x sticker flood
+            cf._last_sent_sticker_by_chat[(99001, -1007788)] = ("stk_old", time.monotonic())
+            stk_msg = MagicMock()
+            stk_msg.sticker = SimpleNamespace(file_id="stk_new", emoji="😂")
+            stk_msg.chat = SimpleNamespace(id=-1007788, type="supergroup", title="TestGrp")
+            stk_msg.from_user = SimpleNamespace(id=555111, first_name="Niraj")
+            stk_msg.reply_to_message = None
+            with patch.object(cf, "deliver_sticker_reply", AsyncMock(return_value=True)) as deliv_m:
+                handled = await cf.handle_incoming_media_message(MagicMock(), stk_msg, user_id=555111, user_name="Niraj", bot_id=99001, is_private=False)
+            self.assertTrue(handled)
+            deliv_m.assert_not_awaited()
+
+            # 4. Money-begging block, double-negation typo fix, moon emoji strip, stranger single guard & gf harassment
+            blocked_money = ai_mod.clean_modern_girl_reply("Suno nah mujhe abhi kuch paisa ka need hai please help kar do nah", max_words=25)
+            self.assertNotIn("paisa", blocked_money.lower())
+            self.assertFalse(hl.is_quality_db_reply("hello", "Suno mere help kar saktai mujhe kuch paisa ka need hai", "text"))
+
+            fixed_neg = ai_mod.clean_modern_girl_reply("oh sorry dekh nhi hi nahi tha 👍🏻🌚", max_words=25)
+            self.assertNotIn("nhi hi nahi", fixed_neg.lower())
+            self.assertNotIn("🌚", fixed_neg)
+
+            stranger_single = ai_mod.clean_modern_girl_reply("haan, single hi hu 🙈", max_words=25, block_stranger_leaks=True)
+            self.assertNotIn("single", stranger_single.lower())
+
+            bedtime_fix = ai_mod.clean_modern_girl_reply("raat ko 10-11 baje tak toh so hi jaati hu", max_words=25)
+            self.assertNotIn("10-11", bedtime_fix)
+
+            self.assertIsNotNone(ai_mod.detect_harassment_or_anger("Yrr ban jao girlfriend"))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

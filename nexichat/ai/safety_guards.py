@@ -37,7 +37,8 @@ _HARASSMENT_OR_RUDE_RE = re.compile(
     r"\b(?:nude|nudes|boobs?|tits|nipples?|bra|panty|sex|sexy\s+pic|hot\s+pic|"
     r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
     r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
-    r"babu\s+ban(?:o|ogi|egi|ja)|meri\s+(?:girlfriend|gf|jaan)\s+ban(?:o|ogi|egi|ja)?|"
+    r"babu\s+ban(?:o|ogi|egi|ja)|(?:meri\s+)?(?:girlfriend|gf|babu|jaan)\s+ban(?:o|ogi|egi|jao?)|"
+    r"ban\s+jao\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan)|"
     r"aukat\s+me|bhag\s+yahan\s+se|nikal\s+yahan|dafa\s+ho|shut\s+the\s+fuck|stfu|fuck\s+off|ghatiya\s+ladki)\b",
     re.IGNORECASE,
 )
@@ -59,7 +60,14 @@ _PHONE_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 _STRANGER_PERSONAL_LEAK_RE = re.compile(
-    r"\b(?:chamoli|uttarakhand|uttrakhand|class\s*12|12th\s*(?:class|me|mein|std)|17\s*(?:saal|year|yr))\b",
+    r"\b(?:chamoli|uttarakhand|uttrakhand|class\s*12|12th\s*(?:class|me|mein|std)|17\s*(?:saal|year|yr)|"
+    r"(?:haan|hn|yes)[,\s]+single(?:\s+hi)?\s+hu+)\b",
+    re.IGNORECASE,
+)
+_MONEY_SOLICIT_RE = re.compile(
+    r"(?:\b(?:mujhe|mere|abhi).{0,25}(?:pais[ae]|paise|rupay|rupees|money).{0,20}(?:need|chahiye|zaroorat|help|bhej|de\s+do|udhar)\b|"
+    r"\b(?:pais[ae]|paise)\s+(?:ka\s+need|chahiye|bhej\s+do|udhar\s+de|help\s+kar)\b|"
+    r"\b(?:upi|gpay|phonepe|paytm)\s*(?:pe|par|kr|kar|bhej|send|id)\b)",
     re.IGNORECASE,
 )
 _DOUBLE_GREETING_RE = re.compile(

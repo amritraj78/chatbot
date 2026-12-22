@@ -56,6 +56,9 @@ _BOT_GOODNIGHT_LOCK_RE = re.compile(
 
 _MULTI_WS_RE = re.compile(r"\s+")
 _PUNCT_SPACE_RE = re.compile(r"\s+([?.!,])")
+_DOUBLE_NEG_RE = re.compile(r"\b(?:nhi|nahi|nh)\s+hi\s+(nhi|nahi|nh)\b", re.IGNORECASE)
+_DUP_NEG_WORD_RE = re.compile(r"\b(nhi|nahi)\s+\1\b", re.IGNORECASE)
+_WEIRD_MOON_EMOJI_RE = re.compile(r"(?:👍🏻?\s*🌚+|🌚+)")
 _WORD_SCAN_RE = re.compile(r"\S+")
 _ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]")
 _ALNUM_INDIC_RE = re.compile(r"[^a-z0-9\u0900-\u097F]")
@@ -169,4 +172,7 @@ def _sanitize_gender_and_script_slips(text: str, *, prefer_roman_hinglish: bool 
             t = t.replace(dev, rom)
     for pat, repl in _FEMALE_SELF_VERB_RULES:
         t = pat.sub(repl, t)
+    t = _DOUBLE_NEG_RE.sub(r"hi \1", t)
+    t = _DUP_NEG_WORD_RE.sub(r"\1", t)
+    t = _WEIRD_MOON_EMOJI_RE.sub("", t).strip()
     return t

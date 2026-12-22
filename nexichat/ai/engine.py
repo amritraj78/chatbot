@@ -394,7 +394,7 @@ def _key_fingerprint(key: str) -> str:
 def _collect_configured_api_keys() -> List[str]:
     """Gather unique configured provider keys for fingerprint re-hydration on startup."""
     seen: List[str] = []
-    for attr in ("GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_API_KEY"):
+    for attr in ("GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_API_KEY", "CF_WORKERS_AI_TOKENS", "CF_WORKERS_AI_TOKEN"):
         raw = getattr(config, attr, None)
         items = raw if isinstance(raw, (list, tuple, set)) else [raw]
         for item in items:
@@ -2230,6 +2230,88 @@ async def query_nvidia_api(
     return res
 
 
+async def query_cloudflare_api(
+    prompt: str,
+    user_name: str = "Friend",
+    context_history: Optional[List[Dict[str, str]]] = None,
+    vivid_context: Optional[str] = None,
+    client: Optional[Any] = None,
+    is_question_mode: bool = False,
+    rate_limit_tracker: Optional[Dict[str, Any]] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
+) -> Optional[str]:
+    """Multi-account Cloudflare Workers AI rotation across all configured (account_id, token) pairs."""
+    pairs = [(str(a).strip(), str(t).strip()) for a, t in (getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None) or []) if a and t]
+    if not pairs:
+        return None
+    tok_to_acct = {tok: acct for acct, tok in pairs}
+    keys = [tok for _, tok in pairs if not is_key_cooling_down(tok)]
+    if not keys:
+        return None
+    system_prompt = get_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
+    if is_question_mode:
+        system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
+    messages = _build_llm_history_messages(system_prompt, prompt, context_history, max_turns=28, max_chars=280)
+    models = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast", "@cf/qwen/qwen2.5-72b-instruct"]
+    loop = asyncio.get_running_loop()
+
+    for _, api_key in _iter_rotated_keys("cloudflare_ai", keys):
+        acct_id = tok_to_acct.get(api_key, "")
+        if not acct_id:
+            continue
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        for model in rank_models("cloudflare_ai", models):
+            if is_model_dead("cloudflare_ai", model) or is_key_model_cooling_down(api_key, model):
+                continue
+            endpoint_url = f"https://api.cloudflare.com/client/v4/accounts/{acct_id}/ai/run/{model}"
+            payload = {
+                "messages": messages,
+                "temperature": _get_evolved_temperature(0.8),
+                "max_tokens": 300 if is_question_mode else (75 if (max_words is not None and int(max_words) <= 16) else 200),
+            }
+            payload_snap = dict(payload)
+            def _fetch(u=endpoint_url, m_payload=payload_snap, m_hdrs=headers):
+                return _ai_session.post(u, headers=m_hdrs, json=m_payload, timeout=8.0)
+            try:
+                t0 = time.monotonic()
+                resp = await loop.run_in_executor(None, _fetch)
+                if resp.status_code == 200:
+                    reset_key_strikes(api_key)
+                    record_model_latency("cloudflare_ai", model, time.monotonic() - t0)
+                    body = resp.json() or {}
+                    choices = body.get("choices") or []
+                    content = (choices[0].get("message", {}) or {}).get("content") if choices else (body.get("result") or {}).get("response")
+                    if content and len(str(content).strip()) > 1 and not is_abusive(str(content)):
+                        cap_words = int(max_words) if max_words is not None else (180 if is_question_mode else 26)
+                        use_single = bool(single_line) if single_line is not None else (not is_question_mode)
+                        cleaned = clean_modern_girl_reply(
+                            str(content), max_words=cap_words, single_line=use_single,
+                            apply_emoji_moderation=False, return_none_on_invalid=True,
+                            allow_casual_tum=(rel_stage == "close_bestie" or "Close Bestie" in (vivid_context or "")),
+                        )
+                        if cleaned:
+                            if rate_limit_tracker is not None:
+                                rate_limit_tracker["used_key"] = api_key
+                            return cleaned
+                elif resp.status_code in (401, 402, 403):
+                    set_key_cooldown(api_key, 86400.0)
+                    break
+                elif resp.status_code == 429:
+                    if rate_limit_tracker is not None:
+                        rate_limit_tracker["hit"] = True
+                    record_key_rate_limit(api_key, base_seconds=60.0)
+                    break
+                elif resp.status_code in (404, 410):
+                    mark_model_dead("cloudflare_ai", model)
+            except Exception as e:
+                logger.debug(f"cloudflare_ai ({model}) notice: {e}")
+    return None
+
+
 
 from nexichat.ai.media_vision import (
     react_to_image_via_gemini,
@@ -2808,6 +2890,11 @@ async def _resolve_live_ai_provider_reply(
         if ans:
             return ans
 
+    if getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None):
+        ans = await _accept("cloudflare_ai", await query_cloudflare_api(user_text, **common_kw), track_key=rate_limit_tracker.get("used_key"))
+        if ans:
+            return ans
+
     for pname, attr_name, url_str, model_tuple in _EXTRA_OPENAI_PROVIDERS:
         pkeys = list(getattr(config, attr_name, None) or [])
         if pkeys:
@@ -3134,6 +3221,7 @@ async def generate_conversational_response(
         if user_id
         else ""
     )
+    grp_recent = ""
     if is_group_turn:
         grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=12)
         if grp_recent:
@@ -3262,6 +3350,15 @@ async def generate_conversational_response(
         for t in (user_context or [])[-8:]
         if t.get("role") != "user" and t.get("text")
     ]
+    if is_group_turn and grp_recent:
+        _bot_label = (getattr(getattr(client, "me", None), "first_name", None) or "anshika").strip().lower()
+        for _gline in grp_recent.splitlines():
+            if ": " in _gline:
+                _gsender, _gtext = _gline.split(": ", 1)
+                _glow = _gsender.strip().lower()
+                if (_glow == _bot_label or "anshika" in _glow) and _gtext.strip():
+                    recent_bot_replies.append(_gtext.strip())
+        recent_bot_replies = recent_bot_replies[-8:]
     if user_id and not is_question_mode:
         learn_user_conversation_dna(user_id, user_text)
         detect_and_learn_user_correction(
