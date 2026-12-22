@@ -61,10 +61,10 @@ _KNOCK_KNOCK_REPLIES = (
 )
 
 _FRESH_SOFT_VARIATIONS = (
-    "theek hai yaar, ab chhodo us baat ko, aage badhte hain",
-    "chalo koi baat nahi, ab normal baat karte hain",
-    "samajh gayi, aaram se normal baat karte hain",
-    "haan theek hai, ab us topic ko yahin chhodte hain",
+    "theek hai yrr chhodo ab, aage batao",
+    "koi na chalo normal baat karte hain",
+    "haan samajh gayi",
+    "acha chalo ab kuch aur batao",
 )
 
 _FRESH_ANGRY_COOLDOWN_VARIATIONS = (
@@ -119,6 +119,21 @@ _CLICHE_RULES: Tuple[Tuple[re.Pattern[str], str, Tuple[str, ...]], ...] = (
         "dramatic_cliche",
         ("bakwas", "drama", "baatein"),
     ),
+    (
+        re.compile(r"(?i)\bmost\s+welcome(?:\s+koi\s+baat\s+nhi)?\b"),
+        "most_welcome",
+        ("koi na", "arey mention not", "chalta hai ji"),
+    ),
+    (
+        re.compile(r"(?i)\b(?:aur|ap)\s+batao\s+kya\s+chal\s+raha(?:\s+hai)?\b"),
+        "aur_batao_loop",
+        ("aaj kya scene h", "kya kar rahe ho abhi", "din kaisa gaya aaj"),
+    ),
+    (
+        re.compile(r"(?i)\b(?:cute\s+gif|nice\s+click|mast\s+video\s+hai)\b"),
+        "media_cliche",
+        ("hahaha sahi hai ye", "arey badiya h", "ye sahi bheja 😂"),
+    ),
 )
 
 
@@ -156,6 +171,13 @@ def normalize_hinglish_chat_input(text: str) -> str:
         (r"(?i)\bschl\b", "school"),
         (r"(?i)\bfrnd\b", "friend"),
         (r"(?i)\bidk\b", "mujhe nahi pata"),
+        (r"(?i)\bwyd\b", "kya kar rahe ho"),
+        (r"(?i)\bhyd\b", "kaise ho"),
+        (r"(?i)\bbta(?:o)?\b", "batao"),
+        (r"(?i)\bthk\b", "theek"),
+        (r"(?i)\bhm+\b", "hmm"),
+        (r"(?i)\bnh\b", "nhi"),
+        (r"(?i)\bt\.?c\.?\b", "take care"),
     )
     for pat, repl in replacements:
         new_out = re.sub(pat, repl, out)

@@ -94,6 +94,7 @@ from nexichat.database.chatbot import (
     record_group_observation,
     record_recent_group_message,
     record_timeline_event,
+    record_timeline_event_async,
     save_user_nickname,
     get_user_nickname,
     format_api_usage_dashboard
@@ -839,25 +840,28 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 bot_display = getattr(me, "first_name", None) or "Anshika"
                 record_recent_group_message(chat_id, bot_display, final_resp, bot_id=bot_id)
                 if user_id:
-                    record_timeline_event(
-                        "group",
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        bot_id=bot_id,
-                        role="user",
-                        sender_name=cur_name,
-                        chat_title=c_title or "",
-                        text=merged_text,
-                    )
-                    record_timeline_event(
-                        "group",
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        bot_id=bot_id,
-                        role="assistant",
-                        sender_name=bot_display,
-                        chat_title=c_title or "",
-                        text=final_resp,
+                    await asyncio.gather(
+                        record_timeline_event_async(
+                            "group",
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            bot_id=bot_id,
+                            role="user",
+                            sender_name=cur_name,
+                            chat_title=c_title or "",
+                            text=merged_text,
+                        ),
+                        record_timeline_event_async(
+                            "group",
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            bot_id=bot_id,
+                            role="assistant",
+                            sender_name=bot_display,
+                            chat_title=c_title or "",
+                            text=final_resp,
+                        ),
+                        return_exceptions=True,
                     )
             if user_id and merged_text:
                 try:

@@ -379,6 +379,7 @@ async def nightly_quota_distiller_loop(*, interval_seconds: int = 900) -> None:
                         user_name="SystemDistiller",
                         user_id=0,
                         chat_id=0,
+                        call_purpose="background",
                     )
                     return str(res_text or "")
 

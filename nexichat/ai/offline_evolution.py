@@ -100,6 +100,7 @@ _UNSAFE_OR_META_RE = re.compile(
     r"\(no\s+reply\)|\(कोई\s+जवाब\s+नहीं\)|tameez\s+se\s+baat|block\s+kar\s+dungi|"
     r"pais[ae]\s+ka\s+need|paise\s+chahiye|paise\s+bhej|help\s+kar\s+saktai|saktai|"
     r"dekh\s+nhi\s+hi\s+nahi|arey\s+beta|sochne\s+do\s+thoda|thoda\s+time\s+toh\s+do|"
+    r"most\s+welcome\s+koi\s+baat|support\s+group\s+ka\s+link|/help|"
     r"\b(?:gpay|phonepe|paytm|upi)\b|gandi\s+baat|gaali|matchmaker|http://|https://|@\w+)",
     re.I,
 )
@@ -455,9 +456,19 @@ def distill_online_reply_for_offline(
         return None
     _ensure_vault_loaded()
     u_txt = re.sub(r"\s+", " ", (user_text or "").strip())
-    r_txt = re.sub(r"\s+", " ", (ai_reply or "").strip())
+    r_txt = improve_offline_reply_quality(re.sub(r"\s+", " ", (ai_reply or "").strip()))
     if not u_txt or not r_txt:
         return None
+    norm_lang = (lang or "hinglish").strip().lower()
+    try:
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+        r_txt = _sanitize_gender_and_script_slips(
+            r_txt,
+            prefer_roman_hinglish=(norm_lang != "hindi"),
+            replace_cliches=(norm_lang != "english"),
+        ) or r_txt
+    except Exception:
+        pass
     u_words = u_txt.split()
     r_words = r_txt.split()
     if len(u_words) < 1 or len(u_words) > 28 or len(r_words) < 2 or len(r_words) > 22:
@@ -474,7 +485,6 @@ def distill_online_reply_for_offline(
     prev_intent = detect_offline_intent(prev_bot_reply) if prev_bot_reply else ""
     if prev_intent == "general":
         prev_intent = ""
-    norm_lang = (lang or "hinglish").strip().lower()
     eid = _entry_id(intent, u_txt, r_txt, prev_intent=prev_intent if qtype == "short_followup" else "")
     ts = float(now_ts if now_ts is not None else time.time())
     tokens = _extract_tokens(u_txt)

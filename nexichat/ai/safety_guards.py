@@ -212,6 +212,16 @@ def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
     return random.choice(["kisi ko prove karne ka theka nhi le rakha maine || vishwas karna ho toh karo warna koi baat nhi", "arey ajeeb ho yaar har kisi ko kya proof deti firu text pe hi normal baat karo"])
 
 
+_UNSAFE_STICKER_MOODS = frozenset({
+    "love", "kiss", "romance", "romantic", "nsfw", "18+", "adult", "flirt", "hot", "sexy",
+})
+
+
+def is_safe_sticker_mood(mood: str = "") -> bool:
+    """Return False if a sticker mood tag belongs to 18+/romantic/flirty categories."""
+    return (mood or "").strip().lower() not in _UNSAFE_STICKER_MOODS
+
+
 def is_safe_sticker(
     sticker_obj: object = None,
     *,

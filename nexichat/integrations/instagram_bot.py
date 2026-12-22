@@ -621,7 +621,12 @@ class InstagramUserbot:
                                         userbot_shield.mark_bot_sent("instagram", int(sender_id), bubble)
                                         from nexichat.ai.self_learning import learn_from_verified_exchange, record_served_exchange
                                         record_served_exchange(int(sender_id), user_text, bubble)
-                                        learn_from_verified_exchange(user_text, bubble, user_name=sender_name)
+                                        await asyncio.to_thread(
+                                            learn_from_verified_exchange,
+                                            user_text,
+                                            bubble,
+                                            user_name=sender_name,
+                                        )
                                 except Exception:
                                     pass
                                 LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{bubble}'")

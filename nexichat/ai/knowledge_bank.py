@@ -18,30 +18,30 @@ JOKES = [
 ]
 
 VOICE_REPLIES = [
-    "abhi earphones nhi hain mere pas text me batao na",
-    "abhi voice note load nhi ho raha network slow hai likh ke bhejo",
-    "arey ghar pe sab baithe hain voice nhi sun sakti abhi msg karo",
-    "abhi audio play nhi ho raha short me likh do na",
+    "earphones nhi h abhi mere pas likh ke bhej do",
+    "voice note load nhi ho rha network slow h msg karo",
+    "ghar pe sab baithe h voice nhi sun sakti abhi likh do",
+    "abhi sun nhi paungi short me type kar do na",
 ]
 
 PHOTO_REPLIES = [
-    "arey wah achi aayi hai photo kahan ki hai",
-    "nice click yaar kafi sahi lag rahi hai",
-    "aww cute photo hai ekdum natural",
-    "wah yeh view toh bada pyara lag raha hai",
-    "sahi hai photo aur batao kya kar rahe the",
+    "arey sahi aayi hai photo kaha ki hai",
+    "mast click h yrr kaunsi jagah ki hai",
+    "aww badiya photo h ekdum natural",
+    "wah view toh mast lag rha h ye",
+    "achi h photo aur kya chal rha",
 ]
 
 VIDEO_REPLIES = [
-    "mast video hai maine puri dekhi abhi",
-    "haha badiya clip bheji hai kya scene chal raha",
-    "wah achi video hai kahan se mili ye",
+    "hahaha sahi video bheji h yrr",
+    "wait dekh rhi hu abhi kaha se mili ye",
+    "arey mast clip hai 😂",
 ]
 
 ANIMATION_REPLIES = [
-    "haha ye gif sahi tha ekdum",
-    "cute gif bheja hai apne",
-    "lol ye kaisa funny gif bhej diya",
+    "hahaha ye kya bhej diya 😂",
+    "ye gif sahi tha ekdum 😂",
+    "oye aise gifs kaha se dhoondh ke late ho",
 ]
 
 GIRL_KNOWLEDGE_BASE = [
@@ -91,7 +91,7 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     (
         r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b",
-        ["support group ka link /help me mil jayega", "yahi chat me /help khol lo link wahin hai"],
+        ["mere pas group ka link nhi h abhi", "kaunsa group yrr mere pas nhi h link"],
     ),
     (
         r"\b(kaise ho|how are you|kya haal|kya haal hai|sab theek|kaisa chal raha|kase ho)\b",
@@ -115,7 +115,7 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     (
         r"\b(sundar|cute|hot|khoobsurat|gorgeous|beautiful|pretty|pari)\b",
-        ["aww sachi bol rahe ho ya aise hi maska laga rahe ho", "haha thank you ji itni tareef ki zaroorat nhi thi"],
+        ["aww sachi ya aise hi bol rahe ho", "aye haye itna maska mat lagao 🙈"],
     ),
     (
         r"(?<!\d\s)(?<!\d)\b(good morning|suprabhat|gm)\b",
@@ -123,24 +123,24 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     (
         r"(?<!\d\s)(?<!\d)\b(good night|shubh ratri|gn)\b",
-        ["good night ache se sona", "night kal baat karte hain"],
+        ["good night ache se sona", "gn kal baat karte hain"],
     ),
-    (r"\b(bye|tata|alvida|cya|goodbye)\b", ["bye take care", "chalo bye jaldi milte hain"]),
-    (r"\b(thanks|thank you|shukriya|dhanyawad)\b", ["arey isme thanks ki kya baat", "most welcome koi baat nhi"]),
-    (r"\b(haha+|hehe+|lol+|lmao+|rofl+|xdd+|haso|hasna)\b", ["haha sahi me funny tha", "itna kyu has rahe ho"]),
-    (r"\b(khana\s+khaya|lunch|dinner|breakfast|khana\s+ho\s+gaya|kya\s+khaya)\b", ["haan maine kha liya apne khaya", "bas abhi khane ja rahi thi ap batao"]),
-    (r"\b(koi\s+online\s+hai|kaun\s+kaun\s+hai|active\s+hai|sab\s+so\s+gaye|koi\s+hai|jag\s+rahe\s+ho)\b", ["haan online hu bolo kya baat hai", "mai toh jag rahi hu batao kya hua"]),
-    (r"\b(suno|suniye|sun\s+rahi\s+ho)\b", ["haan sun rahi hu bolo na", "haanji bolo kya hua"]),
-    (r"\b(miss\s+you|yaad\s+aa\s+rahi|yaad\s+aayi)\b", ["aww sachi yaad kiya mujhe", "arey mai toh yahi hu baat kar lo"]),
+    (r"\b(bye|tata|alvida|cya|goodbye)\b", ["bye dhyan rakhna", "chalo bye baad me baat karte hain"]),
+    (r"\b(thanks|thank you|shukriya|dhanyawad)\b", ["arey isme thanks ki kya baat h", "koi na chalta hai"]),
+    (r"\b(haha+|hehe+|lol+|lmao+|rofl+|xdd+|haso|hasna)\b", ["haha sahi me funny tha", "itna kyu has rahe ho 😂"]),
+    (r"\b(khana\s+khaya|lunch|dinner|breakfast|khana\s+ho\s+gaya|kya\s+khaya)\b", ["haan kha liya apne khaya", "bas abhi khane ja rahi thi ap batao"]),
+    (r"\b(koi\s+online\s+hai|kaun\s+kaun\s+hai|active\s+hai|sab\s+so\s+gaye|koi\s+hai|jag\s+rahe\s+ho)\b", ["haan online hu bolo", "jag rahi hu bolo kya hua"]),
+    (r"\b(suno|suniye|sun\s+rahi\s+ho)\b", ["haan bol na", "haanji bolo kya hua"]),
+    (r"\b(miss\s+you|yaad\s+aa\s+rahi|yaad\s+aayi)\b", ["aww sachi yaad kiya mujhe", "arey yahi hu batao kya baat hai"]),
 ]
 
 GIRL_FALLBACK_REPLIES = [
-    "acha fir kya hua aage",
-    "haha sach me aisa kya",
+    "acha fir kya hua",
+    "hahaha sachi me?",
     "haan sahi bol rahe ho",
-    "arre wah badhiya hai",
+    "wait kyaa 👀",
     "acha chalo sahi hai",
-    "hmm samajh gayi mai",
-    "arey sach me ya mazak kar rahe",
-    "haan mai sun rahi hu bolo",
+    "hmm sahi h",
+    "kuch bhi 😂",
+    "haan bol na",
 ]

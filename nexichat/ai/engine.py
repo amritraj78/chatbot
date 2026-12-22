@@ -946,11 +946,21 @@ def _generate_smart_offline_reply(
                         break
             if not steer_kw and mem_topics:
                 steer_kw = str(mem_topics[0])
-            if (dry_streak >= 2 or len(words) <= 2) and steer_kw and steer_kw != "general":
+            if steer_kw and steer_kw != "general" and (dry_streak >= 2 or (len(words) <= 2 and random.random() < 0.38)):
                 return _pick_unseen_candidate(
                     [
-                        f"itna shant kyu ho aaj || wo {steer_kw} wali baat ka kya update hai",
-                        f"waise ap {steer_kw} ke baare me baat kar rahe the na pehle kya hua uska",
+                        f"itna shant kyu ho aaj || waise wo {steer_kw} ka kya hua",
+                        f"ek hi word me reply 😅 || {steer_kw} wala scene kaha tak pahuncha",
+                    ],
+                    exclude_replies,
+                )
+            if dry_streak >= 2:
+                return _pick_unseen_candidate(
+                    [
+                        "bas hmm ok hi bologe kya aaj 😅",
+                        "itna chhota reply kyu de rahe ho",
+                        "lagta hai aaj bolne ka mood nhi hai apka",
+                        "kkrh fir abhi",
                     ],
                     exclude_replies,
                 )
@@ -959,7 +969,8 @@ def _generate_smart_offline_reply(
                     "hmm",
                     "achha",
                     "theek hai",
-                    "sahi hai",
+                    "sahi h",
+                    "kkrh fir",
                 ],
                 exclude_replies,
             )
@@ -971,7 +982,8 @@ def _generate_smart_offline_reply(
                     if kws:
                         steer_topic = kws[0]
                         break
-            if steer_topic:
+            dry_kuch = count_consecutive_dry_turns(user_context)
+            if steer_topic and (dry_kuch >= 2 or random.random() < 0.5):
                 return _pick_unseen_candidate(
                     [
                         f"achha || waise {steer_topic} wali baat ka kya hua",
@@ -981,9 +993,9 @@ def _generate_smart_offline_reply(
                 )
             return _pick_unseen_candidate(
                 [
-                    "achha koi nhi",
-                    "hmm aaram se baitho jab man ho tab baat kar lena",
-                    "theek hai thoda gaane sun lo mood fresh hoga",
+                    "achha koi na",
+                    "hmm theek hai jab man ho tab baat kar lena",
+                    "bore ho rahe ho kya",
                 ],
                 exclude_replies,
             )
@@ -1004,8 +1016,8 @@ def _generate_smart_offline_reply(
     if re.search(r"\b(bukhar|fever|tabiyat|bimar|beemar|sar\s+dard|headache|pet\s+dard|cold|khansi|jukham|chot|sick)\b", norm_text):
         return _pick_unseen_candidate(
             [
-                f"arey {mem_name if mem_name != 'Friend' else 'yaar'} dhyan rakho apna na || garam pani piyo aur time pe dawai le ke thoda aaram kar lo phone kam chalao abhi".strip(),
-                "uff apna dhyan kyu nhi rakhte || abhi aaram karo aur light khana khana jaldi theek ho jaoge",
+                f"arey {mem_name if mem_name != 'Friend' else 'yaar'} dhyan rakho na || dawai le kar aaram kar lo abhi".strip(),
+                "uff dhyan kyu nhi rakhte || garam pani piyo aur thoda aaram karo",
             ],
             exclude_replies,
         )
@@ -2471,72 +2483,141 @@ async def maybe_ai_distill_user_memory(
     )
     loop = asyncio.get_running_loop()
 
-    # Try fastest Groq key first, then Gemini
+    # Use free/surplus Cloudflare Workers AI & NVIDIA NIM first for background memory distillation
+    from nexichat.ai.quota_router import rank_distill_provider_order
+    cf_pairs = [(str(a).strip(), str(t).strip()) for a, t in (getattr(config, "CLOUDFLARE_AI_ACCOUNTS", None) or []) if a and t]
+    nvidia_keys = list(getattr(config, "NVIDIA_API_KEYS", []) or ([getattr(config, "NVIDIA_API_KEY", None)] if getattr(config, "NVIDIA_API_KEY", None) else []))
     groq_keys = getattr(config, "GROQ_API_KEYS", []) or ([getattr(config, "GROQ_API_KEY", "")] if getattr(config, "GROQ_API_KEY", None) else [])
-    for _, g_key in _iter_rotated_keys("groq", groq_keys):
-        if is_key_model_cooling_down(g_key, "openai/gpt-oss-20b"):
-            continue
-        try:
-            resp = await loop.run_in_executor(
-                None,
-                lambda k=g_key: _exec_post_guarded(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    {
-                        "model": "openai/gpt-oss-20b",
-                        "messages": [{"role": "user", "content": distill_prompt}],
-                        "temperature": 0.2,
-                        "max_tokens": 45,
-                        "reasoning_effort": "low",
-                    },
-                    {"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
-                    5.0,
-                ),
-            )
-            if resp.status_code == 200:
-                try:
-                    await track_api_call("groq", success=True, api_key=g_key)
-                except Exception:
-                    pass
-                txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
-                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
-                    clean_note = " ".join(txt.split())[:115]
-                    await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
-                    return clean_note
-                return None
-            if resp.status_code == 429:
-                cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
-                set_key_model_cooldown(g_key, "openai/gpt-oss-20b", cd_s)
-        except Exception:
-            break
-
     gem_keys = getattr(config, "GEMINI_API_KEYS", []) or ([getattr(config, "GEMINI_API_KEY", "")] if getattr(config, "GEMINI_API_KEY", None) else [])
-    for _, ak in _iter_rotated_keys("gemini", gem_keys):
-        if is_key_cooling_down(ak):
-            continue
-        try:
-            resp = await loop.run_in_executor(
-                None,
-                lambda k=ak: _exec_post_guarded(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
-                    {"contents": [{"role": "user", "parts": [{"text": distill_prompt}]}], "generationConfig": {"maxOutputTokens": 45, "thinkingConfig": {"thinkingBudget": 0}}},
-                    {"Content-Type": "application/json", "x-goog-api-key": k},
-                    5.0,
-                ),
-            )
-            if resp.status_code == 200:
+
+    def _save_distill_text(raw_txt: str) -> Optional[str]:
+        txt = str(raw_txt or "").strip()
+        if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
+            return " ".join(txt.split())[:115]
+        return None
+
+    for prov in rank_distill_provider_order("background"):
+        if prov == "cloudflare_ai":
+            for _, cf_tok in _iter_rotated_keys("cloudflare_ai", [t for _, t in cf_pairs]):
+                acct_id = next((a for a, t in cf_pairs if t == cf_tok), "")
+                if not acct_id or is_key_cooling_down(cf_tok):
+                    continue
                 try:
-                    await track_api_call("gemini", success=True, api_key=ak)
+                    resp = await loop.run_in_executor(
+                        None,
+                        lambda a=acct_id, k=cf_tok: _exec_post_guarded(
+                            f"https://api.cloudflare.com/client/v4/accounts/{a}/ai/run/@cf/meta/llama-3.1-8b-instruct-fast",
+                            {"messages": [{"role": "user", "content": distill_prompt}], "temperature": 0.2, "max_tokens": 45},
+                            {"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                            6.0,
+                        ),
+                    )
+                    if resp.status_code == 200:
+                        try:
+                            await track_api_call("cloudflare_ai", success=True, api_key=cf_tok)
+                        except Exception:
+                            pass
+                        body = resp.json() if hasattr(resp, "json") else {}
+                        res_obj = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else {}
+                        txt = str(res_obj.get("response") or res_obj.get("text") or "").strip()
+                        clean_note = _save_distill_text(txt)
+                        if clean_note:
+                            await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                            return clean_note
+                        return None
                 except Exception:
-                    pass
-                parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
-                txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-                if txt and "none" not in txt.lower() and len(txt.split()) >= 3:
-                    clean_note = " ".join(txt.split())[:115]
-                    await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
-                    return clean_note
-                return None
-        except Exception:
-            break
+                    break
+        elif prov == "nvidia":
+            for _, nk in _iter_rotated_keys("nvidia", nvidia_keys):
+                if not nk or is_key_cooling_down(nk):
+                    continue
+                try:
+                    resp = await loop.run_in_executor(
+                        None,
+                        lambda k=nk: _exec_post_guarded(
+                            "https://integrate.api.nvidia.com/v1/chat/completions",
+                            {"model": "google/gemma-3-4b-it", "messages": [{"role": "user", "content": distill_prompt}], "temperature": 0.2, "max_tokens": 45},
+                            {"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                            6.0,
+                        ),
+                    )
+                    if resp.status_code == 200:
+                        try:
+                            await track_api_call("nvidia", success=True, api_key=nk)
+                        except Exception:
+                            pass
+                        txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                        clean_note = _save_distill_text(txt)
+                        if clean_note:
+                            await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                            return clean_note
+                        return None
+                except Exception:
+                    break
+        elif prov == "groq":
+            for _, g_key in _iter_rotated_keys("groq", groq_keys):
+                if is_key_model_cooling_down(g_key, "openai/gpt-oss-20b"):
+                    continue
+                try:
+                    resp = await loop.run_in_executor(
+                        None,
+                        lambda k=g_key: _exec_post_guarded(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            {
+                                "model": "openai/gpt-oss-20b",
+                                "messages": [{"role": "user", "content": distill_prompt}],
+                                "temperature": 0.2,
+                                "max_tokens": 45,
+                                "reasoning_effort": "low",
+                            },
+                            {"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                            5.0,
+                        ),
+                    )
+                    if resp.status_code == 200:
+                        try:
+                            await track_api_call("groq", success=True, api_key=g_key)
+                        except Exception:
+                            pass
+                        txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                        clean_note = _save_distill_text(txt)
+                        if clean_note:
+                            await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                            return clean_note
+                        return None
+                    if resp.status_code == 429:
+                        cd_s, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
+                        set_key_model_cooldown(g_key, "openai/gpt-oss-20b", cd_s)
+                except Exception:
+                    break
+        elif prov == "gemini":
+            for _, ak in _iter_rotated_keys("gemini", gem_keys):
+                if is_key_cooling_down(ak):
+                    continue
+                try:
+                    resp = await loop.run_in_executor(
+                        None,
+                        lambda k=ak: _exec_post_guarded(
+                            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+                            {"contents": [{"role": "user", "parts": [{"text": distill_prompt}]}], "generationConfig": {"maxOutputTokens": 45, "thinkingConfig": {"thinkingBudget": 0}}},
+                            {"Content-Type": "application/json", "x-goog-api-key": k},
+                            5.0,
+                        ),
+                    )
+                    if resp.status_code == 200:
+                        try:
+                            await track_api_call("gemini", success=True, api_key=ak)
+                        except Exception:
+                            pass
+                        parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
+                        txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                        clean_note = _save_distill_text(txt)
+                        if clean_note:
+                            await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
+                            return clean_note
+                        return None
+                except Exception:
+                    break
     return None
 
 
@@ -2593,40 +2674,58 @@ def get_random_joke() -> str:
     return random.choice(JOKES)
 
 
+def _caption_matched_media_reply(kind: str, caption: str = "") -> Optional[str]:
+    """Return a caption-aware natural Hinglish girl reaction for shared media when caption gives context."""
+    low = re.sub(r"\s+", " ", (caption or "").strip().lower())
+    if not low:
+        return None
+    if re.search(r"\b(haha+|hehe+|funny|meme|comedy|joke|lol|haso)\b|😂|🤣", low):
+        return random.choice(["hahaha ye sahi tha 😂", "arey kya meme bheja h 😂", "hasi nhi ruk rhi ye dekh ke 🤣"])
+    if re.search(r"\b(sad|udaas|miss|broken|akela|dard|rona|alone|hurt)\b|🥺|💔", low):
+        return random.choice(["arey kya hua itna sad kyu post bhej rhe", "ye kya sad sa bhej diya sab theek h na 🥺"])
+    if re.search(r"\b(song|gaana|music|status|lyrics|arijit|vibing|sing)\b|🎵|🎶", low):
+        return random.choice(["wah gaana toh bada sahi h ye 🎶", "arey mera bhi fav type song hai ye", "mast lyrics hai badiya choice h"])
+    if re.search(r"\b(pahad|mountain|trip|travel|sunset|barish|rain|nature|view|weather|sky)\b", low):
+        return random.choice(["uff view kitna pyara hai kaha ki h ye", "wah jagah toh ekdum sukoon wali lag rhi h"])
+    if re.search(r"\b(khana|food|maggi|momos|pizza|biryani|chai|coffee|cake)\b", low):
+        return random.choice(["arey dekh ke bhookh lag gayi yrr 😋", "abhi aise khane ki photo mat bhejo man kar jata h"])
+    return None
+
+
 def get_voice_reply() -> str:
     """Get reply when a voice note is received."""
     return random.choice(VOICE_REPLIES)
 
 
-def get_photo_reply() -> str:
+def get_photo_reply(caption: str = "") -> str:
     """Get reply when a photo is received."""
-    return random.choice(PHOTO_REPLIES)
+    return _caption_matched_media_reply("photo", caption) or random.choice(PHOTO_REPLIES)
 
 
-def get_video_reply() -> str:
+def get_video_reply(caption: str = "") -> str:
     """Get reply when a video is received."""
-    return random.choice(VIDEO_REPLIES)
+    return _caption_matched_media_reply("video", caption) or random.choice(VIDEO_REPLIES)
 
 
-def get_animation_reply() -> str:
+def get_animation_reply(caption: str = "") -> str:
     """Get reply when an animation/GIF is received."""
-    return random.choice(ANIMATION_REPLIES)
+    return _caption_matched_media_reply("animation", caption) or random.choice(ANIMATION_REPLIES)
 
 
 VIDEO_NOTE_REPLIES = [
-    "hehe cute video note bheja hai",
-    "mast lag rahe ho is video note me",
-    "oye kya dikha rahe ho circle me",
+    "arey ye circle me kya dikha rahe 😂",
+    "mast lag rahe ho video note me",
+    "hehe sahi bheja h ye",
 ]
 
 DOCUMENT_REPLIES = [
-    "arey ye file bheji hai kya abhi phone pe khul nhi rahi",
-    "ye document me kya hai short me batao na",
+    "arey ye file phone pe khul nhi rhi abhi",
+    "isme kya h short me batao na open nhi ho rha",
 ]
 
 LOCATION_REPLIES = [
-    "ooh sahi jagah lag rahi hai ye toh",
-    "wah yahan ho kya abhi",
+    "wah sahi jagah lag rhi h ye toh",
+    "arey yaha ho kya abhi",
 ]
 
 CONTACT_REPLIES = [
@@ -2932,6 +3031,7 @@ async def _resolve_live_ai_provider_reply(
     allow_multiline: bool,
     is_userbot: bool,
     quoted_context: Optional[str],
+    call_purpose: str = "live",
 ) -> Optional[str]:
     """Balance requests across ALL configured AI providers (Gemini, Groq, NVIDIA, Cloudflare, Extras) by remaining daily quota %, then Pollinations."""
     try:
@@ -2981,7 +3081,7 @@ async def _resolve_live_ai_provider_reply(
             record_reply_quality_signal(user_text, ai_raw)
         except Exception:
             pass
-        if not quoted_context:
+        if not quoted_context and call_purpose != "background":
             if is_question_mode and _is_cacheable_qa(cleaned):
                 await save_qa_pair(cleaned, ai_raw, client=None if is_userbot else client, source="ai")
             elif not is_question_mode and _is_cacheable_chat(cleaned, ai_raw, user_name=user_name):
@@ -3001,24 +3101,29 @@ async def _resolve_live_ai_provider_reply(
         "single_line": not allow_multiline,
     }
 
-    # Build quota-balanced execution plan across ALL configured active providers.
-    # Tie-breaker prefers fast low-latency engines first, then fills least-used daily quota %.
-    ranked_providers: List[Tuple[float, int, str]] = []
-    if has_gemini:
-        ranked_providers.append((gemini_used if gemini_avail else 999.0, 0, "gemini"))
-    if has_groq:
-        ranked_providers.append((groq_used if groq_avail else 999.0, 1, "groq"))
-    if has_nvidia:
-        ranked_providers.append((nvidia_used, 2, "nvidia"))
-    if has_cf:
-        ranked_providers.append((cf_used, 3, "cloudflare_ai"))
-    for extra_idx, (pname, attr_name, _, _) in enumerate(_EXTRA_OPENAI_PROVIDERS, start=4):
+    # Build workload-aware & quota-balanced execution plan across ALL configured active providers.
+    from nexichat.ai.quota_router import rank_ai_providers
+    extra_providers: List[Tuple[str, float]] = []
+    for pname, attr_name, _, _ in _EXTRA_OPENAI_PROVIDERS:
         pkeys = [k for k in (getattr(config, attr_name, None) or []) if k and not is_key_cooling_down(k)]
         if pkeys:
             pcalls = int(stats.get(f"{pname}_calls", 0) or 0)
             pquota = max(len(pkeys) * 500, 1)
-            ranked_providers.append((round(min((pcalls / pquota) * 100.0, 100.0), 1), extra_idx, pname))
-    ranked_providers.sort(key=lambda item: (item[0], item[1]))
+            extra_providers.append((pname, round(min((pcalls / pquota) * 100.0, 100.0), 1)))
+    ranked_providers = rank_ai_providers(
+        has_gemini=has_gemini,
+        gemini_avail=gemini_avail,
+        gemini_used=gemini_used,
+        has_groq=has_groq,
+        groq_avail=groq_avail,
+        groq_used=groq_used,
+        has_nvidia=has_nvidia,
+        nvidia_used=nvidia_used,
+        has_cf=has_cf,
+        cf_used=cf_used,
+        extra_providers=extra_providers,
+        call_purpose=call_purpose,
+    )
 
     extra_map = {pname: (attr_name, url_str, model_tuple) for pname, attr_name, url_str, model_tuple in _EXTRA_OPENAI_PROVIDERS}
 
@@ -3096,6 +3201,8 @@ async def generate_conversational_response(
     quoted_context: Optional[str] = None,
     chat_title: Optional[str] = None,
     secretary_prompt: Optional[str] = None,
+    *,
+    call_purpose: str = "live",
 ) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
@@ -3452,8 +3559,9 @@ async def generate_conversational_response(
                 build_checklist_prompt_hint,
                 sync_checklist_from_history,
             )
-            sync_checklist_from_history(user_id, user_context, cleaned, bot_id=bot_id)
-            _cl_hint = build_checklist_prompt_hint(
+            await asyncio.to_thread(sync_checklist_from_history, user_id, user_context, cleaned, bot_id=bot_id)
+            _cl_hint = await asyncio.to_thread(
+                build_checklist_prompt_hint,
                 user_id,
                 bot_id=bot_id,
                 conversation_context=cleaned,
@@ -3494,7 +3602,9 @@ async def generate_conversational_response(
     if _raw_dm_history and len(_raw_dm_history) > 32:
         try:
             from nexichat.ai.deep_history import analyze_power_user_500_turn_history
-            user_context, _deep_500_ctx = analyze_power_user_500_turn_history(_raw_dm_history, user_text, live_window=32)
+            user_context, _deep_500_ctx = await asyncio.to_thread(
+                analyze_power_user_500_turn_history, _raw_dm_history, user_text, live_window=32
+            )
             if _deep_500_ctx:
                 vivid_context = f"{vivid_context}\n{_deep_500_ctx}".strip()
         except Exception:
@@ -3643,6 +3753,8 @@ async def generate_conversational_response(
                 return await _finalize("mera naam Anshika hai Uttarakhand se hu")
             return await _finalize("Anshika naam hai mera || pehle ap batao kaun ho aur kahan se ho")
         if re.search(r"\b(group\s+link|channel\s+link|support\s+group|group\s+ka\s+link)\b", cleaned):
+            if is_userbot:
+                return await _finalize(random.choice(["kaunsa group yrr mere pas link nhi hai abhi", "mere pas group ka link nhi h"]))
             return await _finalize("support group ka link /help me mil jayega")
         if re.match(r"^(hello|hi|hey|heyy|helo|hii+|hola|namaste|pranam|salam|sup|ram ram|radhe radhe)(?:\s+(?:anshika|ji|yaar|yrr|dear|bro))?[!.,?\s]*$", cleaned):
             recent_sad_active = bool(
@@ -3870,6 +3982,7 @@ async def generate_conversational_response(
             allow_multiline=allow_multiline,
             is_userbot=is_userbot,
             quoted_context=quoted_context,
+            call_purpose=call_purpose,
         )
         if live_ans:
             try:
@@ -3878,7 +3991,7 @@ async def generate_conversational_response(
                     record_api_recovery_event,
                 )
                 record_api_recovery_event()
-                if not is_question_mode:
+                if not is_question_mode and call_purpose != "background":
                     distill_online_reply_for_offline(cleaned, live_ans, lang=lang, prev_bot_reply=(recent_bot_replies[-1] if recent_bot_replies else ""))
                     from nexichat.brain import BrainTurnInput, nexi_brain_pipeline
                     nexi_brain_pipeline.run_post_reply(

@@ -472,6 +472,7 @@ async def load_replies_cache(client: Optional[Any] = None):
                                     pass
 
             # Load verified-safe learned stickers only (skip legacy scraped 18+/unverified pool)
+            from nexichat.ai.safety_guards import is_safe_sticker, is_safe_sticker_mood
             stk_cursor = stickers_db.find()
             stk_list = await stk_cursor.to_list(length=350)
             for doc in stk_list[-350:]:
@@ -480,20 +481,27 @@ async def load_replies_cache(client: Optional[Any] = None):
                 fid = doc.get("file_id")
                 bid = doc.get("bot_id")
                 mood = doc.get("mood")
-                if fid and str(mood or "").strip().lower() != "love":
-                    if mood:
-                        _sticker_mood_map[fid] = str(mood)
-                    if bid is not None:
-                        lst = _bot_stickers_cache.setdefault(bid, [])
-                        if fid not in lst:
-                            lst.append(fid)
-                            if len(lst) > 350:
-                                lst.pop(0)
-                    else:
-                        if fid not in _stickers_cache:
-                            _stickers_cache.append(fid)
-                            if len(_stickers_cache) > 350:
-                                _stickers_cache.pop(0)
+                if not fid or not is_safe_sticker_mood(str(mood or "")):
+                    continue
+                if not is_safe_sticker(
+                    emoji=str(doc.get("emoji") or ""),
+                    set_name=str(doc.get("set_name") or ""),
+                    mood=str(mood or ""),
+                ):
+                    continue
+                if mood:
+                    _sticker_mood_map[fid] = str(mood)
+                if bid is not None:
+                    lst = _bot_stickers_cache.setdefault(bid, [])
+                    if fid not in lst:
+                        lst.append(fid)
+                        if len(lst) > 350:
+                            lst.pop(0)
+                else:
+                    if fid not in _stickers_cache:
+                        _stickers_cache.append(fid)
+                        if len(_stickers_cache) > 350:
+                            _stickers_cache.pop(0)
 
             # Load nicknames (capped at 500 in Koyeb RAM)
             nick_cursor = user_nicknames_db.find()
@@ -1351,14 +1359,23 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
 
     # Purge legacy unverified/18+ scraped stickers from MongoDB & RAM caches
     try:
-        unverified_fids = {fid for fid, m in list(_sticker_mood_map.items()) if str(m or "").lower() == "love"}
+        from nexichat.ai.safety_guards import _UNSAFE_STICKER_MOODS, is_safe_sticker_mood
+        unverified_fids = {
+            fid for fid, m in list(_sticker_mood_map.items())
+            if not is_safe_sticker_mood(str(m or ""))
+        }
         if unverified_fids:
             _stickers_cache[:] = [fid for fid in _stickers_cache if fid not in unverified_fids]
             for _bid, _lst in list(_bot_stickers_cache.items()):
                 _bot_stickers_cache[_bid] = [fid for fid in _lst if fid not in unverified_fids]
             for fid in unverified_fids:
                 _sticker_mood_map.pop(fid, None)
-        res_stk = await stickers_db.delete_many({"verified_safe": {"$ne": True}})
+        res_stk = await stickers_db.delete_many({
+            "$or": [
+                {"verified_safe": {"$ne": True}},
+                {"mood": {"$in": list(_UNSAFE_STICKER_MOODS)}},
+            ]
+        })
         stats["stickers_removed"] = int(getattr(res_stk, "deleted_count", 0) or 0) + len(unverified_fids)
     except Exception:
         stats["stickers_removed"] = 0
@@ -1403,8 +1420,8 @@ async def save_sticker(
     if not file_id or not verified_safe:
         return
     try:
-        from nexichat.ai.safety_guards import is_safe_sticker
-        if not is_safe_sticker(emoji=emoji, set_name=set_name, mood=str(mood or "")):
+        from nexichat.ai.safety_guards import is_safe_sticker, is_safe_sticker_mood
+        if not is_safe_sticker_mood(str(mood or "")) or not is_safe_sticker(emoji=emoji, set_name=set_name, mood=str(mood or "")):
             return
     except Exception:
         pass
@@ -1695,6 +1712,33 @@ def record_timeline_event(
         except Exception:
             pass
     return added
+
+
+async def record_timeline_event_async(
+    scope: str,
+    *,
+    user_id: int = 0,
+    chat_id: int = 0,
+    bot_id: Optional[Any] = None,
+    role: str = "user",
+    sender_name: str = "",
+    chat_title: str = "",
+    text: str = "",
+    ts: Optional[float] = None,
+) -> bool:
+    """Async non-blocking wrapper for record_timeline_event on the asyncio event loop."""
+    return await asyncio.to_thread(
+        record_timeline_event,
+        scope,
+        user_id=user_id,
+        chat_id=chat_id,
+        bot_id=bot_id,
+        role=role,
+        sender_name=sender_name,
+        chat_title=chat_title,
+        text=text,
+        ts=ts,
+    )
 
 
 async def ensure_14d_timeline_hydrated_from_telegram(

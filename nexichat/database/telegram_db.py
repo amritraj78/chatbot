@@ -1565,12 +1565,13 @@ async def save_sticker_vault_to_telegram(
             await load_master_index_from_telegram(client)
         except Exception:
             pass
+    from nexichat.ai.safety_guards import is_safe_sticker_mood
     grouped: Dict[str, Any] = {"_v": 2}
     for fid in stickers_list[-60:]:
         if not fid:
             continue
         m = str(mood_map.get(fid) or "general").strip().lower()
-        if m == "love":
+        if not is_safe_sticker_mood(m):
             continue
         grouped.setdefault(m, []).append(fid)
 
@@ -1617,7 +1618,9 @@ async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -
         return 0
     msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
     added = 0
-    from nexichat.database.chatbot import save_sticker
+    saw_legacy_unsafe = False
+    from nexichat.ai.safety_guards import is_safe_sticker_mood
+    from nexichat.database.chatbot import _sticker_mood_map, _stickers_cache, save_sticker
     for m in msgs:
         txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
         match = re.search(r"\{[\s\S]*\}", txt)
@@ -1629,12 +1632,21 @@ async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -
             continue
         if isinstance(grouped, dict) and grouped.get("_v") == 2:
             for mood, fids in grouped.items():
-                if mood == "_v" or mood == "love" or not isinstance(fids, list):
+                if mood == "_v" or not isinstance(fids, list):
+                    continue
+                if not is_safe_sticker_mood(str(mood or "")):
+                    if fids:
+                        saw_legacy_unsafe = True
                     continue
                 for fid in fids:
                     if fid:
                         await save_sticker(str(fid), client=None, mood=str(mood or "general"))
                         added += 1
+    if saw_legacy_unsafe and client is not None and _stickers_cache:
+        try:
+            await save_sticker_vault_to_telegram(client, _stickers_cache, _sticker_mood_map)
+        except Exception:
+            pass
     return added
 
 

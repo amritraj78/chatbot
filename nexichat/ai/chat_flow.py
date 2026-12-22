@@ -219,7 +219,7 @@ async def handle_misc_media_turn(
 
     # Record shared misc media in 14d timeline safely (isolated per DM vs Group)
     try:
-        from nexichat.database.chatbot import record_timeline_event
+        from nexichat.database.chatbot import record_timeline_event_async
         from_u = getattr(message, "from_user", None)
         uid_val = getattr(from_u, "id", None)
         cid_val = getattr(getattr(message, "chat", None), "id", None)
@@ -228,7 +228,7 @@ async def handle_misc_media_turn(
             uname = getattr(from_u, "first_name", None)
             uname_s = uname if isinstance(uname, str) else "Friend"
             summary_tag = f"[{kind.title()}{(': ' + label[:32]) if label else ''}{( ' | ' + raw_text[:40]) if raw_text else ''}]"
-            record_timeline_event(
+            await record_timeline_event_async(
                 "dm" if is_priv else "group",
                 user_id=uid_val,
                 chat_id=0 if is_priv else cid_val,
@@ -506,7 +506,7 @@ def split_human_bubbles(response_text: str) -> List[str]:
 
 
 _DEAD_ACK_RE = re.compile(
-    r"^(?:ok+|okk+|okie+|kk|theek\s+hai|thik\s+hai|thk\s+h|acha\s+ok|👍+|❤️+|😂+|👌+|🫶+)$",
+    r"^(?:ok+|okk+|okie+|kk|theek\s+hai|thik\s+hai|thk\s+h|acha\s+ok|sahi\s+h(?:ai)?|👍+|❤️+|😂+|🤣+|👌+|🫶+|🔥+|🙏+)$",
     re.IGNORECASE,
 )
 
@@ -649,10 +649,12 @@ async def maybe_handle_dead_ack_dm(
         me = await safe_get_me(client)
         if not is_userbot_me(me):
             return False
-        if "😂" in stripped:
+        if "😂" in stripped or "🤣" in stripped:
             emoji = "😂"
         elif "❤️" in stripped or "🫶" in stripped:
             emoji = "❤️"
+        elif "🔥" in stripped:
+            emoji = "🔥"
         else:
             emoji = random.choice(["👍", "❤️", "👌"])
         await client.send_reaction(message.chat.id, message.id, emoji)
@@ -2227,9 +2229,9 @@ async def handle_incoming_media_message(
         async def _handle_sticker():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
             try:
-                from nexichat.database.chatbot import record_timeline_event
+                from nexichat.database.chatbot import record_timeline_event_async
                 if user_id:
-                    record_timeline_event(
+                    await record_timeline_event_async(
                         "dm" if is_private else "group",
                         user_id=user_id,
                         chat_id=0 if is_private else chat_id,
@@ -2304,7 +2306,7 @@ async def handle_incoming_media_message(
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(), bot_id=bot_id, caption_hint=raw_text),
+            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(raw_text), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
         return True
@@ -2324,7 +2326,7 @@ async def handle_incoming_media_message(
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(), bot_id=bot_id, caption_hint=raw_text),
+            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(raw_text), bot_id=bot_id, caption_hint=raw_text),
             bot_id=bot_id,
         )
         return True

@@ -99,6 +99,112 @@ class TestNewFeatures(unittest.TestCase):
         mock_msg.reply_text.assert_called_once()
         self.assertIn("sɪᴋᴋᴀ", mock_msg.reply_text.call_args[0][0])
 
+    def test_realistic_girl_banks_and_humanizer_upgrade(self):
+        from nexichat.ai.knowledge_bank import (
+            ANIMATION_REPLIES,
+            GIRL_FALLBACK_REPLIES,
+            GIRL_KNOWLEDGE_BASE,
+            PHOTO_REPLIES,
+            VIDEO_REPLIES,
+        )
+        from nexichat.ai.userbot_humanizer import (
+            clear_chat_humanizer_history,
+            diversify_overused_cliches,
+            normalize_hinglish_chat_input,
+        )
+
+        all_bank_txt = " ".join(
+            PHOTO_REPLIES
+            + VIDEO_REPLIES
+            + ANIMATION_REPLIES
+            + GIRL_FALLBACK_REPLIES
+            + [r for _, rs in GIRL_KNOWLEDGE_BASE for r in rs]
+        ).lower()
+        for robotic_phrase in ("nice click", "cute gif", "most welcome koi baat nhi", "/help"):
+            self.assertNotIn(robotic_phrase, all_bank_txt)
+
+        self.assertIn("kya kar rahe ho", normalize_hinglish_chat_input("wyd").lower())
+        self.assertIn("kaise ho", normalize_hinglish_chat_input("hyd").lower())
+        self.assertIn("theek", normalize_hinglish_chat_input("thk").lower())
+        self.assertIn("batao", normalize_hinglish_chat_input("bta").lower())
+        self.assertIn("take care", normalize_hinglish_chat_input("tc").lower())
+
+        clear_chat_humanizer_history(bot_id=955, chat_id=956)
+        first_w = diversify_overused_cliches("most welcome koi baat nhi")
+        second_w = diversify_overused_cliches("most welcome koi baat nhi")
+        self.assertNotEqual(first_w.lower(), second_w.lower())
+
+    def test_caption_media_replies_and_offline_distill_polish(self):
+        from nexichat.ai.engine import get_animation_reply, get_video_reply
+        from nexichat.ai.offline_evolution import _OFFLINE_VAULT, distill_online_reply_for_offline
+
+        vid_fun = get_video_reply("ye funny meme dekho 😂")
+        self.assertTrue(any(k in vid_fun.lower() for k in ("😂", "🤣", "meme", "hahaha", "hasi")))
+        gif_sad = get_animation_reply("sad miss")
+        self.assertTrue(any(k in gif_sad.lower() for k in ("sad", "theek", "🥺")))
+
+        self.assertIsNone(distill_online_reply_for_offline("support group link", "support group ka link /help me mil jayega"))
+        eid = distill_online_reply_for_offline("kal movie dekhi kya", "haan samajh gaya bahut mast thi")
+        self.assertIsNotNone(eid)
+        self.assertIn("samajh gayi", _OFFLINE_VAULT[eid]["reply"].lower())
+
+    def test_smart_quota_routing_live_vs_background(self):
+        from nexichat.ai.quota_router import rank_ai_providers
+
+        live_order = [
+            p
+            for _, _, p in rank_ai_providers(
+                has_gemini=True, gemini_avail=True, gemini_used=20.0,
+                has_groq=True, groq_avail=True, groq_used=22.0,
+                has_nvidia=True, nvidia_used=5.0,
+                has_cf=True, cf_used=0.0,
+                call_purpose="live",
+            )
+        ]
+        self.assertIn(live_order[0], ("gemini", "groq", "nvidia"))
+        self.assertEqual(live_order[-1], "cloudflare_ai")
+
+        bg_order = [
+            p
+            for _, _, p in rank_ai_providers(
+                has_gemini=True, gemini_avail=True, gemini_used=5.0,
+                has_groq=True, groq_avail=True, groq_used=5.0,
+                has_nvidia=True, nvidia_used=2.0,
+                has_cf=True, cf_used=1.0,
+                call_purpose="background",
+            )
+        ]
+        self.assertEqual(bg_order[0], "cloudflare_ai")
+        self.assertEqual(bg_order[1], "nvidia")
+
+    def test_legacy_unsafe_sticker_purge_and_async_timeline(self):
+        from nexichat.ai.safety_guards import is_safe_sticker_mood
+        from nexichat.database import chatbot
+
+        self.assertFalse(is_safe_sticker_mood("love"))
+        self.assertFalse(is_safe_sticker_mood("kiss"))
+        self.assertFalse(is_safe_sticker_mood("18+"))
+        self.assertTrue(is_safe_sticker_mood("funny"))
+
+        chatbot._stickers_cache.append("legacy_kiss_stk")
+        chatbot._sticker_mood_map["legacy_kiss_stk"] = "kiss"
+        self.loop.run_until_complete(chatbot.save_sticker("bad_stk_99", mood="romance", verified_safe=True))
+        self.assertNotIn("bad_stk_99", chatbot._stickers_cache)
+        res = self.loop.run_until_complete(chatbot.purge_low_quality_db_entries())
+        self.assertNotIn("legacy_kiss_stk", chatbot._stickers_cache)
+        self.assertGreaterEqual(res.get("stickers_removed", 0), 1)
+
+        tl_ok = self.loop.run_until_complete(
+            chatbot.record_timeline_event_async(
+                "dm",
+                user_id=987654,
+                role="user",
+                sender_name="Tester",
+                text="aaj momos khaye sham ko",
+            )
+        )
+        self.assertTrue(tl_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

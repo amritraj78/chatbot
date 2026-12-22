@@ -672,7 +672,7 @@ class SelfHealWatchdog:
     async def run_once(self, *, heavy: bool = True) -> Dict[str, Any]:
         """Execute a single self-healing cycle (heavy=False skips SQLite/disk/audit work to save CPU on 0.1 vCPU)."""
         _HEAL_STATS["cycles"] += 1
-        ram = heal_ram_pressure(threshold_mb=self.ram_threshold_mb)
+        ram = await asyncio.to_thread(heal_ram_pressure, threshold_mb=self.ram_threshold_mb)
         ai_c = heal_ai_provider_circuits()
         batches = heal_stuck_chat_locks_and_batches()
         models = heal_floodwait_and_dead_models()
