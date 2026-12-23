@@ -968,7 +968,7 @@ async def capture_owner_manual_dm_context(client: Client, message: Message):
             chat_turn_coordinator.cancel_chat_pending_burst(message.chat.id, bot_id=bot_me.id)
         except Exception:
             pass
-        from nexichat.database.chatbot import append_user_context, record_timeline_event, save_dm_message
+        from nexichat.database.chatbot import append_user_context, save_dm_message
         await save_dm_message(message.chat.id, "anshika", text, bot_id=bot_me.id)
         append_user_context(message.chat.id, "anshika", text, bot_id=bot_me.id)
         record_timeline_event(
@@ -1111,7 +1111,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     _TG_HISTORY_SYNC_TS.pop((bot_id, user_id), None)
                     if raw_text.strip():
                         try:
-                            from nexichat.database.chatbot import append_user_context, record_timeline_event, save_dm_message
+                            from nexichat.database.chatbot import append_user_context, save_dm_message
                             await save_dm_message(user_id, "user", raw_text.strip(), bot_id=bot_id)
                             append_user_context(user_id, "user", raw_text.strip(), bot_id=bot_id)
                             record_timeline_event(
@@ -1782,7 +1782,6 @@ async def catchup_userbot_unread_dms(
         from nexichat.ai.chat_flow import (
             deliver_chat_reply,
             mark_as_read,
-            resolve_business_secretary_prompt,
             split_human_bubbles,
         )
         from nexichat.ai.safety_guards import detect_disinterest_or_signoff

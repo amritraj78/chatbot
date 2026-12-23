@@ -51,13 +51,14 @@ class PendingMessageStore:
             cold_store.set_cold_db_path(db_path)
 
     def _ensure_tables(self, conn: Any) -> None:
-        cid = id(conn)
-        if self._schema_conn_id == cid:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_message_batches'"
+        ).fetchone()
+        if row is not None:
             return
         for stmt in _SCHEMA_SQL:
             conn.execute(stmt)
         conn.commit()
-        self._schema_conn_id = cid
 
     def close(self) -> None:
         self._schema_conn_id = 0

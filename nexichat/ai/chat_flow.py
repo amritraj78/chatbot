@@ -2342,6 +2342,12 @@ async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[A
         reply_structure_tracker.clear_user(uid)
         from nexichat.ai.social_intelligence_v4 import user_formality_memory
         user_formality_memory.clear_user(uid)
+        from nexichat.brain.memory.vector_index import semantic_vector_index
+        semantic_vector_index.clear_user(uid)
+        from nexichat.ai.offline_evolution import clear_user_offline_state
+        clear_user_offline_state(uid)
+        from nexichat.database.cold_store import delete_user_proactive_checkins
+        await asyncio.wait_for(asyncio.to_thread(delete_user_proactive_checkins, uid), timeout=6.0)
     except Exception:
         pass
     await safe_reply_text(

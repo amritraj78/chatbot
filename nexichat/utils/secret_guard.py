@@ -84,7 +84,7 @@ def _collect_live_secrets() -> List[str]:
         return _LIVE_SECRETS_CACHE
     secrets: List[str] = []
     seen = set()
-    for env_name, raw in zip(_SENSITIVE_ENV_VARS, snap):
+    for env_name, raw in zip(_SENSITIVE_ENV_VARS, snap, strict=False):
         if not raw:
             continue
         for part in _RE_SECRET_SPLIT.split(raw):

@@ -1,3 +1,4 @@
+# ruff: noqa: E701, E702
 """NexiCore v4.0 Storage Engine — Slim Unified UserGraph Store & 12s Async Write-Behind Flusher."""
 
 from __future__ import annotations

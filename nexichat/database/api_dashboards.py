@@ -66,7 +66,7 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     groq_key_count = len([k for k in groq_keys if k])
     gemini_keys = getattr(config, "GEMINI_API_KEYS", [])
     gemini_key_count = len([k for k in gemini_keys if k])
-    cf_accounts = getattr(_cb, "_get_cloudflare_account_pairs", lambda: [])()
+    cf_accounts = getattr(_cb, "_get_cloudflare_account_pairs", list)()
     cf_account_count = len(cf_accounts)
 
     gemini_status = gemini_info.get("status", f"🟢 {_sc('online')}")

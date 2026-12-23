@@ -3184,6 +3184,28 @@ def mark_proactive_checkin_sent(row_id: int, user_id: int, *, sent_ts: float = 0
             _maybe_close(conn)
 
 
+
+def delete_user_proactive_checkins(user_id: int) -> int:
+    """Delete all scheduled proactive check-ins for a user on /forget_memory."""
+    if not user_id:
+        return 0
+    with _lock:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _connect()
+            cur = conn.execute(
+                "DELETE FROM cold_proactive_checkins WHERE user_id = ?",
+                (int(user_id),),
+            )
+            deleted = int(cur.rowcount or 0)
+            conn.commit()
+            return deleted
+        except sqlite3.Error:
+            _invalidate_conn(conn)
+            return 0
+        finally:
+            _maybe_close(conn)
+
 def get_lifetime_summary(scope: str, entity_id: int, *, bot_id: Optional[Any] = None) -> str:
     """Return permanent compressed lifetime summary rolled up from expired 14-day digests."""
     if not entity_id:

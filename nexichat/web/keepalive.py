@@ -485,11 +485,37 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
         )
 
     async def _do_clear():
+        from nexichat.ai.memory_manager import memory_manager
         from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
         from nexichat.storage_engine.user_graph import user_graph_store
         await clear_dm_history(verified_uid)
         await clear_vivid_user_memory(verified_uid)
+        await asyncio.wait_for(asyncio.to_thread(memory_manager.delete_user_local_memory, verified_uid), timeout=6.0)
         user_graph_store.clear_user(verified_uid)
+        try:
+            from nexichat.database.annotation_store import annotation_store
+            from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
+            from nexichat.ai.natural_expression_engine import natural_expression_engine
+            from nexichat.ai.shared_reference_engine import shared_reference_engine
+            from nexichat.ai.epistemic_temporal_v4 import conversation_focus_manager, user_format_preferences
+            from nexichat.ai.conversational_polish_v5 import reply_structure_tracker
+            from nexichat.ai.social_intelligence_v4 import user_formality_memory
+            from nexichat.brain.memory.vector_index import semantic_vector_index
+            from nexichat.ai.offline_evolution import clear_user_offline_state
+            from nexichat.database.cold_store import delete_user_proactive_checkins
+            annotation_store.delete_user_annotations(verified_uid)
+            contextual_reaction_engine.clear_user_state(verified_uid)
+            natural_expression_engine.clear_user(verified_uid)
+            shared_reference_engine.clear_user(verified_uid)
+            conversation_focus_manager.clear_user(verified_uid)
+            user_format_preferences.clear_user(verified_uid)
+            reply_structure_tracker.clear_user(verified_uid)
+            user_formality_memory.clear_user(verified_uid)
+            semantic_vector_index.clear_user(verified_uid)
+            clear_user_offline_state(verified_uid)
+            await asyncio.wait_for(asyncio.to_thread(delete_user_proactive_checkins, verified_uid), timeout=6.0)
+        except Exception as _ex:
+            logger.debug(f"WebApp /api/forget extended cleanup notice: {_ex}")
 
     def _run_fresh_loop():
         new_loop = asyncio.new_event_loop()

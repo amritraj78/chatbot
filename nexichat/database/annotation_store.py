@@ -92,7 +92,7 @@ class AnnotationStore:
 
     def _ensure_tables(self, conn: Any) -> None:
         row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_events'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_conversation_prefs'"
         ).fetchone()
         if row is not None:
             return

@@ -2789,7 +2789,7 @@ class TestDeepAuditFixes(unittest.TestCase):
         async def _run():
             test_key = "or-test-key-pass46-401"
             ai_eng.reset_key_strikes(test_key)
-            fake_resp = SimpleNamespace(status_code=401, headers={}, text="unauthorized", json=lambda: {})
+            fake_resp = SimpleNamespace(status_code=401, headers={}, text="unauthorized", json=dict)
             post_calls = []
 
             def _fake_post(url, payload, headers, timeout):
@@ -4301,6 +4301,7 @@ class TestDeepAuditFixes(unittest.TestCase):
 
         res = subprocess.run(
             ["ruff", "check", "--select", "B023,B006,F601,F602,F821,F822,F823,E722", "nexichat/"],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -5246,6 +5247,149 @@ class TestDeepAuditFixes(unittest.TestCase):
              patch("nexichat.ai.engine._exec_post_guarded", return_value=fake_resp):
             res = asyncio.run(react_to_image_via_gemini(b"\xff\xd8\xff\xe0fakejpg"))
         self.assertIsNone(res)
+
+
+class TestPass102ClosureShadowingGuard(unittest.TestCase):
+    """Pass 102 (Bug #210): Prevent Python closure free-variable NameError from conditional local imports."""
+
+    def test_no_conditional_local_import_shadowing_in_handlers(self):
+        import ast
+        import pathlib
+
+        offenders = []
+        for folder in ("nexichat/mplugin", "nexichat/modules"):
+            for fp in sorted(pathlib.Path(folder).rglob("*.py")):
+                tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+                mod_names = set()
+                for node in tree.body:
+                    if isinstance(node, ast.Import):
+                        for a in node.names:
+                            mod_names.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(node, ast.ImportFrom):
+                        for a in node.names:
+                            if a.name != "*":
+                                mod_names.add(a.asname or a.name)
+                for func in ast.walk(tree):
+                    if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    def _walk(n, in_cond=False, _fp=fp, _func=func, _mod=mod_names):
+                        for ch in ast.iter_child_nodes(n):
+                            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                continue
+                            cond = in_cond or isinstance(
+                                ch, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)
+                            )
+                            if isinstance(ch, ast.ImportFrom) and cond:
+                                for a in ch.names:
+                                    nm = a.asname or a.name
+                                    if nm in _mod and nm not in ("nexichat",):
+                                        offenders.append(f"{_fp}:{ch.lineno} in {_func.name}() shadows {nm}")
+                            _walk(ch, cond)
+                    _walk(func)
+        self.assertEqual(offenders, [], f"Conditional local imports shadowing module globals: {offenders}")
+
+
+
+class TestPass103BrainOfflineProactiveForget(unittest.TestCase):
+    """Pass 103 (Bugs #212-#214): Verify /forget_memory wipes Brain vector index, offline state & proactive check-ins."""
+
+    def test_brain_offline_and_proactive_cleared_on_forget(self):
+        from nexichat.brain.memory.vector_index import semantic_vector_index
+        from nexichat.ai.offline_evolution import (
+            _LAST_OFFLINE_SERVED,
+            clear_user_offline_state,
+            record_offline_reply_served,
+        )
+        from nexichat.database.cold_store import (
+            delete_user_proactive_checkins,
+            fetch_due_proactive_checkins,
+            schedule_proactive_checkin_row,
+        )
+
+        uid = 999103212
+        # 1. Seed Brain vector memory + user-attributed QA
+        semantic_vector_index.add_memory(uid, "mera jee exam kal hai kota me")
+        semantic_vector_index.learn_qa_pair(uid, "mera exam kal hai", "all the best exam ke liye", rel_stage="friendly")
+        self.assertTrue(semantic_vector_index.search_similar(uid, "jee exam kota"))
+        removed_vec = semantic_vector_index.clear_user(uid)
+        self.assertGreaterEqual(removed_vec, 2)
+        self.assertEqual(semantic_vector_index.search_similar(uid, "jee exam kota"), [])
+
+        # 2. Seed Offline serving state
+        record_offline_reply_served(uid, "vault_103", "haan sab theek hai")
+        self.assertIn(uid, _LAST_OFFLINE_SERVED)
+        self.assertTrue(clear_user_offline_state(uid))
+        self.assertNotIn(uid, _LAST_OFFLINE_SERVED)
+
+        # 3. Seed Proactive check-in in SQLite
+        schedule_proactive_checkin_row(
+            user_id=uid,
+            bot_id=103,
+            user_name="TestUser",
+            event_type="exam",
+            event_text="kal mera exam hai",
+            due_ts=1.0,
+        )
+        deleted_rows = delete_user_proactive_checkins(uid)
+        self.assertGreaterEqual(deleted_rows, 1)
+        due = [r for r in fetch_due_proactive_checkins(now_ts=10.0, limit=50) if int(r.get("user_id") or 0) == uid]
+        self.assertEqual(due, [])
+
+
+
+class TestPass104WebAppForgetAndCancelSafety(unittest.TestCase):
+    """Pass 104 (Bugs #217-#218): WebApp /api/forget full parity & _delete_later CancelledError re-raise."""
+
+    def test_webapp_forget_clears_all_extended_stores(self):
+        from unittest.mock import patch
+        from nexichat.web import keepalive
+        from nexichat.brain.memory.vector_index import semantic_vector_index
+        from nexichat.ai.offline_evolution import _LAST_OFFLINE_SERVED, record_offline_reply_served
+        from nexichat.ai.social_intelligence_v4 import user_formality_memory
+        from nexichat.database.cold_store import fetch_due_proactive_checkins, schedule_proactive_checkin_row
+
+        uid = 999104217
+        semantic_vector_index.add_memory(uid, "mera interview kal hai")
+        record_offline_reply_served(uid, "vault_104", "best of luck")
+        user_formality_memory.detect_and_update(uid, "aap kaise ho ji")
+        schedule_proactive_checkin_row(
+            user_id=uid, bot_id=104, user_name="Test", event_type="interview",
+            event_text="kal mera interview hai", due_ts=1.0,
+        )
+
+        with patch.object(keepalive, "_verify_telegram_webapp_user", return_value=(uid, {})),              patch.object(keepalive, "_main_event_loop", None):
+            payload, code = keepalive._build_webapp_forget_payload("fake_init", "123:tok")
+
+        self.assertEqual(code, 200)
+        self.assertTrue(payload.get("cleared"))
+        self.assertEqual(semantic_vector_index.search_similar(uid, "interview"), [])
+        self.assertNotIn(uid, _LAST_OFFLINE_SERVED)
+        due = [r for r in fetch_due_proactive_checkins(now_ts=10.0, limit=50) if int(r.get("user_id") or 0) == uid]
+        self.assertEqual(due, [])
+
+    def test_delete_later_reraises_cancelled_error_and_handles_none(self):
+        import asyncio
+        from nexichat.modules.admin import security as mod_sec
+        from nexichat.mplugin.admin import security as mpl_sec
+
+        async def _run():
+            # None guard
+            await mod_sec._delete_later(None, delay=0)
+            await mpl_sec._delete_later(None, delay=0)
+            # Cancellation must propagate (not be swallowed)
+            class _SlowMsg:
+                async def delete(self):
+                    pass
+            for fn in (mod_sec._delete_later, mpl_sec._delete_later):
+                t = asyncio.create_task(fn(_SlowMsg(), delay=10))
+                await asyncio.sleep(0.01)
+                t.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t
+                self.assertTrue(t.cancelled())
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -604,6 +604,13 @@ def record_offline_reply_served(
             pass
 
 
+def clear_user_offline_state(user_id: Optional[int]) -> bool:
+    """Clear per-user offline serving/feedback state on /forget_memory."""
+    if not user_id:
+        return False
+    return _LAST_OFFLINE_SERVED.pop(int(user_id), None) is not None
+
+
 def evaluate_offline_turn_feedback(
     user_id: Optional[int],
     next_user_text: str,

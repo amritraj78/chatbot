@@ -194,6 +194,14 @@ class SemanticVectorIndex:
                 added += 1
         return added
 
+    def clear_user(self, user_id: int) -> int:
+        """Remove all per-user vector memories and user-attributed learned Q&A pairs on /forget_memory."""
+        uid = int(user_id or 0)
+        removed = len(self._store.pop(uid, None) or [])
+        before_qa = len(self._qa_pairs)
+        self._qa_pairs = [it for it in self._qa_pairs if int(it.get("user_id") or 0) != uid]
+        return removed + (before_qa - len(self._qa_pairs))
+
     def get_snapshot(self) -> Dict[str, Any]:
         return {
             "indexed_users": len(self._store),

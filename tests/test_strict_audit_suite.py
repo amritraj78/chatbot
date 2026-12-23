@@ -5057,7 +5057,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertIsInstance(_DM_UPLOAD_BUFFERS, BoundedDict)
 
         class _DummyReq:
-            headers = {"X-Forwarded-For": "203.0.113.143"}
+            headers = {"X-Forwarded-For": "203.0.113.143"}  # noqa: RUF012
             remote_addr = "203.0.113.143"
 
         req = _DummyReq()
@@ -5379,7 +5379,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                     in_loop = True
                 if in_loop and isinstance(node, ast.Call) and ast.unparse(node.func) == "re.compile":
-                    loop_re_offenders.append(f"{f}:{node.lineno}")
+                    loop_re_offenders.append(f"{f}:{node.lineno}")  # noqa: B023
                 for ch in ast.iter_child_nodes(node):
                     _check_loops(ch, in_loop)
             _check_loops(tree)
@@ -5491,7 +5491,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                         _visit(ch, in_try)
                     return
                 if isinstance(node, ast.Call) and "b64decode" in ast.unparse(node.func) and not in_try:
-                    untry_b64.append(f"{f}:{node.lineno}")
+                    untry_b64.append(f"{f}:{node.lineno}")  # noqa: B023
                 for ch in ast.iter_child_nodes(node):
                     _visit(ch, in_try)
             _visit(tree)

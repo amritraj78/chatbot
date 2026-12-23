@@ -328,7 +328,9 @@ async def _delete_later(msg: Message, delay: int = 5) -> None:
     try:
         await asyncio.sleep(delay)
         await msg.delete()
-    except (asyncio.CancelledError, Exception):
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         pass
 
 

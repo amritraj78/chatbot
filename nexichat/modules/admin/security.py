@@ -295,10 +295,14 @@ async def antiscam_cmd(client: Client, message: Message):
 
 
 async def _delete_later(msg: Message, delay: int = 5) -> None:
+    if not msg:
+        return
     try:
         await asyncio.sleep(delay)
         await msg.delete()
-    except (asyncio.CancelledError, Exception):
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         pass
 
 

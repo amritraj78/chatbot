@@ -1,3 +1,4 @@
+# ruff: noqa: E701, E702
 """NexiCore v4.0 Storage Engine — Live Multi-Cluster MongoDB Shard Router (user_id % N + Lazy Koyeb Pool)."""
 
 from __future__ import annotations

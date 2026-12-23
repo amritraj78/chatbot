@@ -1439,7 +1439,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier3_hygiene_cold_sqlite_aliases_distiller_quote_and_voice(self):
         import io
-        import tempfile
+
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
@@ -1656,7 +1656,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier4_group_focus_slow_timing_quarantine_skeleton_friends_and_opener_guard(self):
         import time
-        import tempfile
+
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
@@ -1861,7 +1861,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier5_situational_dm_tag_reactions_multi_page_cold_and_mood_arc(self):
         import time
-        import tempfile
+
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
@@ -2007,7 +2007,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier6_clone_cleanup_media_cadence_bot_range_scanner_and_silent_group_react(self):
         import time
-        import tempfile
+
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
         import nexichat.database.cold_store as cs
@@ -3084,7 +3084,7 @@ class TestBugfixRegressions(unittest.TestCase):
         import time
         import json
         import sqlite3
-        import tempfile
+
         import pyrogram
         from pyrogram.enums import ChatType
         from pyrogram.errors import UserNotParticipant
@@ -4500,7 +4500,7 @@ class TestBugfixRegressions(unittest.TestCase):
             for expected_cmd in ("setname", "forget", "dbstats", "panel", "syncdb", "inspect", "teach"):
                 self.assertIn(expected_cmd, clone_cmd_names)
 
-            main_py_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("nexichat", "__main__.py").read_text(encoding="utf-8")
+            main_py_src = pathlib.Path(__file__).resolve().parent.parent.joinpath("nexichat", "__main__.py").read_text(encoding="utf-8")  # noqa: ASYNC240
             self.assertIn('BotCommand("inspect"', main_py_src)
             self.assertIn('BotCommand("teach"', main_py_src)
 
@@ -5982,7 +5982,7 @@ class TestBugfixRegressions(unittest.TestCase):
         def _fake_cf_post(url, headers=None, json=None, timeout=8.0):
             calls.append(url)
             if "acct_one" in url:
-                return SimpleNamespace(status_code=429, json=lambda: {})
+                return SimpleNamespace(status_code=429, json=dict)
             return SimpleNamespace(status_code=200, json=lambda: {"success": True, "result": {"response": "sab badhiya hai ap batao"}})
 
         async def run():
@@ -6339,7 +6339,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     "nvidia_calls": 0,
                     "cloudflare_calls": 0,
                 })
-                picked_prov = []
+
                 with patch.object(config, "GEMINI_API_KEYS", ["gem_k1"]), \
                      patch.object(config, "GROQ_API_KEYS", ["groq_k1"]), \
                      patch.object(config, "NVIDIA_API_KEY", "nvapi_k1"), \

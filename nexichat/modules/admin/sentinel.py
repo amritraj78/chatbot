@@ -2328,7 +2328,7 @@ async def owner_userbot_pending_command(client: Client, message: Message):
 
     header = "🚀 **Userbot Catch-Up Started**" if cmd == "catchup" else "📊 **Live Userbot Pending DM Queue**"
     footer = f"\n\n✨ Started catch-up sweep on `{triggered}` live userbot(s)." if cmd == "catchup" else "\n\n💡 Run `/catchup` to reply to pending DMs now."
-    markup = None if is_userbot_me(await safe_get_me(client)) else None
+    markup = None
     await safe_reply_text(
         message,
         f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + f"\n\n📌 **Total Eligible Pending:** `{total_elig}`{footer}",
