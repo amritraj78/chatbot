@@ -14,11 +14,7 @@ from nexichat.brain.config.env_tuning import _env_int
 class MongoShardRouter:
     """Routes users evenly across N free MongoDB Atlas clusters using user_id % N.
 
-    Koyeb 512MB RAM Safe:
-    - Connects lazily on-demand per shard with maxPoolSize=2, minPoolSize=0, maxIdleTimeMS=30000.
-    - Automatic circuit-breaker failover to next healthy shard or primary DB if any shard is down.
-    - Zero-loss fallback lookup when scaling cluster count (e.g. 7 -> 8 clusters).
-    """
+    Koyeb 512MB safe: lazy pool (maxPoolSize=2), circuit-breaker failover & zero-loss lookup."""
 
     def __init__(self, *, cooldown_seconds: float = 120.0) -> None:
         self._uris: List[str] = []
@@ -53,9 +49,13 @@ class MongoShardRouter:
         prebuilt_async_dbs: Optional[Dict[int, Any]] = None,
     ) -> None:
         clean_uris = [str(u).strip() for u in (uris or []) if str(u).strip()]
-        self._uris = clean_uris
-        self._dbs = dict(prebuilt_dbs or {})
-        self._async_dbs = dict(prebuilt_async_dbs or {})
+        for _c in (*self._sync_clients.values(), *self._async_clients.values()):
+            try:
+                _c.close()
+            except Exception:
+                pass
+        self._sync_clients.clear(); self._async_clients.clear()
+        self._uris = clean_uris; self._dbs = dict(prebuilt_dbs or {}); self._async_dbs = dict(prebuilt_async_dbs or {})
         self._failed_until.clear()
         self._last_warmup = {"ran": False, "total": len(clean_uris), "warmed": 0, "failed": 0}
         self._primary_db = primary_db
@@ -93,6 +93,7 @@ class MongoShardRouter:
         now = time.time()
         if self._failed_until.get(idx, 0.0) > now:
             return None
+        client = None
         try:
             self._ensure_dns_resolver()
             from pymongo import MongoClient
@@ -100,18 +101,17 @@ class MongoShardRouter:
             client.admin.command("ping")
             shard_db = client.Anonymous
             for _col, _spec in (("user_graph", "user_id"), ("user_memory_profiles", "user_id"), ("dm_history", [("user_id", 1), ("bot_id", 1)]), ("user_vivid_memory", [("user_id", 1), ("bot_id", 1)]), ("tg_archive", [("user_id", 1), ("bot_id", 1)])):
-                try:
-                    shard_db[_col].create_index(_spec, background=True)
-                except Exception:
-                    pass
-            try:
-                ensure_ttl_indexes(shard_db)
-            except Exception:
-                pass
+                try: shard_db[_col].create_index(_spec, background=True)
+                except Exception: pass
+            try: ensure_ttl_indexes(shard_db)
+            except Exception: pass
             self._sync_clients[idx] = client
             self._dbs[idx] = shard_db
             return shard_db
         except Exception:
+            if client is not None:
+                try: client.close()
+                except Exception: pass
             self._failed_until[idx] = now + self._cooldown_s
             return None
 
@@ -227,11 +227,16 @@ class MongoShardRouter:
                     err_s = f"{type(exc).__name__}: {str(exc)[:45]}"
                     errors[f"mongo_{idx + 1}"] = err_s
                     self._async_dbs.pop(idx, None)
+                    _bad_ac = self._async_clients.pop(idx, None)
+                    if _bad_ac is not None:
+                        try: _bad_ac.close()
+                        except Exception: pass
                     self.mark_shard_failed(idx)
                     self._sync_pool_status(idx, ok=False, error_text=err_s, pool=pool)
                     return False
                 if ensure_indexes and idx > 0:
-                    await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
+                    try: await asyncio.wait_for(asyncio.gather(*(async_db[c].create_index([("user_id", 1), ("bot_id", 1)], background=True) for c in ("dm_history", "user_vivid_memory", "tg_archive")), return_exceptions=True), timeout=8.0)
+                    except Exception: pass
                 self._sync_pool_status(idx, ok=True, used_mb=used_mb, pool=pool)
                 return True
         results = await asyncio.gather(*(_warm_one(i) for i in range(total)), return_exceptions=True)
@@ -261,6 +266,5 @@ class MongoShardRouter:
             "strategy": "user_id_mod_n_with_zero_loss_fallback",
             "warmup": dict(self._last_warmup),
         }
-
 
 mongo_shard_router = MongoShardRouter()
