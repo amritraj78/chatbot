@@ -31,12 +31,12 @@ class UserbotSafetyShield:
         self._min_windows: Dict[str, Deque[float]] = register_bounded_cache(BoundedDict(max_size=500))
         self._hour_windows: Dict[str, Deque[float]] = register_bounded_cache(BoundedDict(max_size=500))
         self._stranger_hour_windows: Dict[str, Deque[float]] = register_bounded_cache(BoundedDict(max_size=500))
-        self._paused_until: Dict[str, Tuple[float, str]] = {}
+        self._paused_until: Dict[str, Tuple[float, str]] = register_bounded_cache(BoundedDict(max_size=500))
         self._bot_sent_fps: Dict[Tuple[str, str], float] = register_bounded_cache(BoundedDict(max_size=2000))
         self._bot_sent_msg_ids: Dict[Tuple[str, str, int], float] = register_bounded_cache(BoundedDict(max_size=4000))
         self._afk_notes: Dict[str, List[Dict[str, Any]]] = register_bounded_cache(BoundedDict(max_size=200))
-        self._error_streaks: Dict[str, int] = {}
-        self._degraded_until: Dict[str, float] = {}
+        self._error_streaks: Dict[str, int] = register_bounded_cache(BoundedDict(max_size=500))
+        self._degraded_until: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
 
     @staticmethod
     def _cid(clone_id: Any) -> str:
@@ -100,6 +100,22 @@ class UserbotSafetyShield:
         if should_pause:
             self.pause_clone(clone_id, reason, duration_s=duration, now=now)
         return {"paused": should_pause, "duration_s": int(duration), "reason": reason}
+
+    def record_flood_wait(
+        self,
+        clone_id: Any,
+        wait_seconds: int,
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Record a Telegram FloodWait on a Userbot clone and auto-pause on severe waits."""
+        secs = max(1, int(wait_seconds or 1))
+        return self.record_safety_event(
+            clone_id,
+            f"FloodWait({secs}s)",
+            wait_seconds=secs,
+            now=now,
+        )
 
     def allow_reply(
         self,
