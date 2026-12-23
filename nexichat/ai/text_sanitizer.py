@@ -64,6 +64,14 @@ _PUNCT_SPACE_RE = re.compile(r"\s+([?.!,])")
 _DOUBLE_NEG_RE = re.compile(r"\b(?:nhi|nahi|nh)\s+hi\s+(nhi|nahi|nh)\b", re.IGNORECASE)
 _DUP_NEG_WORD_RE = re.compile(r"\b(nhi|nahi)\s+\1\b", re.IGNORECASE)
 _WEIRD_MOON_EMOJI_RE = re.compile(r"(?:👍🏻?\s*🌚+|🌚+)")
+_LLM_META_TAIL_RE = re.compile(r"(?:[\.\!\?\s]*(?:oops,?\s*i'?m\s+done|end\s+of\s+response|\[end\]|<\|eot_id\|>))[\.\!\s]*$", re.IGNORECASE)
+_ROBOTIC_ASSISTANT_RULES = (
+    (re.compile(r"\bhow\s+can\s+i\s+(?:assist|help)\s+you(?:\s+today)?\??", re.IGNORECASE), "batao kya baat hai"),
+    (re.compile(r"\b(?:please\s+)?feel\s+free\s+to\s+(?:ask|reach\s+out|let\s+me\s+know)[^.!?]*[.!?]?", re.IGNORECASE), ""),
+    (re.compile(r"\blet\s+me\s+know\s+if\s+you\s+(?:need|have)\s+(?:anything\s+else|any\s+other\s+questions?)[^.!?]*[.!?]?", re.IGNORECASE), ""),
+    (re.compile(r"^(?:certainly|absolutely|of\s+course)[!,.\s]+", re.IGNORECASE), "haan "),
+    (re.compile(r"\bi\s+understand\s+your\s+(?:concern|frustration)[,.\s]*", re.IGNORECASE), "samajh sakti hu yaar "),
+)
 _WORD_SCAN_RE = re.compile(r"\S+")
 _ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]")
 _ALNUM_INDIC_RE = re.compile(r"[^a-z0-9\u0900-\u097F]")
@@ -202,10 +210,12 @@ def _sanitize_gender_and_script_slips(
             t = t.replace(dev, rom)
     for pat, repl in _FEMALE_SELF_VERB_RULES:
         t = pat.sub(repl, t)
+    for pat, repl in _ROBOTIC_ASSISTANT_RULES:
+        t = pat.sub(repl, t)
     if replace_cliches:
         for pat, repl in _HINGLISH_NATURAL_RULES:
             t = pat.sub(repl, t)
     t = _DOUBLE_NEG_RE.sub(r"hi \1", t)
     t = _DUP_NEG_WORD_RE.sub(r"\1", t)
-    t = _WEIRD_MOON_EMOJI_RE.sub("", t).strip()
+    t = _LLM_META_TAIL_RE.sub("", _WEIRD_MOON_EMOJI_RE.sub("", t)).strip()
     return t

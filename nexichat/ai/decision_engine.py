@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, Optional
 
@@ -82,6 +83,9 @@ def build_decision_state(
     threads = ctx.get("topic_threads") or {}
     curiosity = ctx.get("curiosity_budget") or {}
     coverage_items = ctx.get("coverage_items") or []
+    v4 = ctx.get("v4_signals") or {}
+    v5 = ctx.get("v5_signals") or {}
+    v6 = ctx.get("v6_signals") or {}
 
     history_required = bool(
         history_bundle.get("matches")
@@ -96,17 +100,23 @@ def build_decision_state(
             and len((ctx["clean_text"] or "").split()) >= 4
             and "?" in ctx["clean_text"]
         )
-        or (pragmatics.get("micro", {}).get("kind") == "confusion_ping")
+        or (isinstance(pragmatics.get("micro"), dict) and pragmatics["micro"].get("kind") == "confusion_ping")
+        or bool((v4.get("ambiguity") or {}).get("is_ambiguous"))
     )
 
     allow_followup = bool(situation.get("allow_followup", True)) and bool(
         curiosity.get("allow_followup_question", True)
     )
     empathy_mode = str(pragmatics.get("empathy_mode") or "casual_dialogue")
+    _v4_k_status = str((v4.get("knowledge") or {}).get("status") or "")
     knowledge_conf = (
         "verified"
         if history_bundle.get("matches")
-        else ("uncertain" if pragmatics.get("delayed_callback") or pragmatics.get("unfinished") else "general")
+        else (
+            "unknown"
+            if _v4_k_status == "unknown"
+            else ("uncertain" if _v4_k_status == "uncertain" or pragmatics.get("delayed_callback") or pragmatics.get("unfinished") else "general")
+        )
     )
 
     directive_parts = [
@@ -132,6 +142,60 @@ def build_decision_state(
         directive_parts.append("[Rule: Do NOT tack on follow-up questions; keep response concise and respectful.]")
     if boundaries.get("comfort_state") in ("cautious", "uncomfortable"):
         directive_parts.append(f"[Boundary Guard: topic '{boundaries['topic']}' is '{boundaries['comfort_state']}' — stay polite/neutral and never press.]")
+    _v4_idioms = v4.get("indian_idioms") or []
+    if _v4_idioms:
+        _idiom_txt = "; ".join(f"{x['phrase']}={x['meaning']}" for x in _v4_idioms[:3])
+        directive_parts.append(f"[Idiom Context: {_idiom_txt}]")
+    _v4_sarc = v4.get("sarcasm") or {}
+    if _v4_sarc.get("possible_sarcasm"):
+        directive_parts.append(f"[Sarcasm Cue: possible sarcasm ({_v4_sarc.get('confidence', 0.6):.2f}); stay light and do not overreact.]")
+    _v4_temp = v4.get("temporal") or {}
+    if _v4_temp.get("resolved"):
+        directive_parts.append(f"[Temporal Anchor IST: {_v4_temp['label']}={_v4_temp['target_date_ist']} (today={_v4_temp['anchor_date_ist']})]")
+    _v4_cue = v4.get("social_cue") or {}
+    if _v4_cue.get("cue") == "low_engagement_or_busy":
+        directive_parts.append("[Social Cue: user seems brief or busy; keep reply short and zero-pressure.]")
+    _v4_etq = v4.get("etiquette") or {}
+    if _v4_etq.get("cue"):
+        directive_parts.append(f"[Etiquette: {_v4_etq['act']} -> {_v4_etq['response_style']}]")
+    _v4_tease = v4.get("teasing") or {}
+    if _v4_tease and not _v4_tease.get("allowed") and _v4_tease.get("reason") == "serious_or_boundary":
+        directive_parts.append("[Teasing Guard: serious or boundary context — zero teasing, keep tone gentle.]")
+    _v4_route = (v4.get("expertise_route") or {}).get("route")
+    if _v4_route and _v4_route != "casual_conversational":
+        directive_parts.append(f"[Expertise Route: {_v4_route}; answer clearly and accurately in a natural friendly tone.]")
+    _v4_focus = v4.get("focus_topic")
+    if isinstance(_v4_focus, dict) and _v4_focus.get("topic"):
+        directive_parts.append(f"[Focus Mode: stay anchored on '{_v4_focus['topic']}' unless user shifts.]")
+    if v4.get("topic_transition"):
+        directive_parts.append(f"[Topic Transition Hint: {v4['topic_transition']}]")
+    if v4.get("summary_requested"):
+        directive_parts.append("[Summary Request: user asked for a recap — summarize only grounded 14-day history/recent turns concisely without inventing facts.]")
+    _v4_fmt = str(v4.get("format_pref") or "default")
+    if _v4_fmt != "default":
+        directive_parts.append(f"[Format Preference: {_v4_fmt}]")
+    _v5_energy = (v5.get("energy") or {}).get("level")
+    if _v5_energy and _v5_energy != "balanced":
+        directive_parts.append(f"[Energy: {_v5_energy}]")
+    _v5_dir = v5.get("directness")
+    if _v5_dir:
+        directive_parts.append(f"[Directness: {_v5_dir}]")
+    _v5_exit = v5.get("graceful_exit") or {}
+    if _v5_exit.get("is_exit"):
+        directive_parts.append("[Graceful Exit: user is wrapping up — send a warm brief goodbye with zero pressure.]")
+    _v5_stale = v5.get("staleness") or {}
+    if _v5_stale.get("is_stale"):
+        directive_parts.append("[Topic Staleness: same topic repeated — keep brief or gently offer a fresh angle.]")
+    _v6_neut = v6.get("neutrality") or {}
+    if _v6_neut.get("require_neutrality"):
+        directive_parts.append("[Neutrality Guard: keep calm, balanced, non-judgmental without taking sides.]")
+    _v6_rec = v6.get("reciprocity") or {}
+    if _v6_rec.get("balance") == "low_effort_match":
+        directive_parts.append("[Reciprocity: match brief low-effort energy; avoid interrogating.]")
+    _v6_form = str(v6.get("formality_memory") or "auto")
+    if _v6_form != "auto":
+        directive_parts.append(f"[Formality Memory: {_v6_form}]")
+    directive_parts.append("[Human Voice: Talk like a real relatable Indian girl texting on Telegram — natural Hinglish/Hindi/English, zero robotic AI phrasing.]")
     if history_bundle.get("compact_context"):
         directive_parts.append(sanitize_prompt_injection_text(history_bundle["compact_context"]))
 
@@ -158,6 +222,9 @@ def build_decision_state(
         "coverage_items": coverage_items,
         "topic_threads": threads,
         "knowledge_confidence": knowledge_conf,
+        "v4_signals": v4,
+        "v5_signals": v5,
+        "v6_signals": v6,
         "override_reply": boundaries.get("override_reply"),
         "injection_detected": bool(ctx.get("injection_detected")),
         "history": history_bundle,
@@ -206,15 +273,31 @@ def validate_structured_ai_output(
                 if isinstance(parsed, dict) and str(parsed.get("response") or "").strip():
                     for k in _REQUIRED_ENVELOPE_FIELDS:
                         if k in parsed and parsed[k] is not None:
-                            if k == "emotion" and isinstance(parsed[k], dict):
-                                envelope["emotion"] = {
-                                    "label": str(parsed[k].get("label") or envelope["emotion"]["label"]),
-                                    "confidence": float(parsed[k].get("confidence") or envelope["emotion"]["confidence"]),
-                                }
+                            if k == "emotion":
+                                if isinstance(parsed[k], dict):
+                                    raw_conf = parsed[k].get("confidence")
+                                    conf_val = envelope["emotion"]["confidence"]
+                                    if raw_conf is not None:
+                                        try:
+                                            parsed_conf = float(raw_conf)
+                                            if math.isfinite(parsed_conf):
+                                                conf_val = max(0.0, min(1.0, parsed_conf))
+                                        except (TypeError, ValueError):
+                                            pass
+                                    envelope["emotion"] = {
+                                        "label": str(parsed[k].get("label") or envelope["emotion"]["label"]),
+                                        "confidence": conf_val,
+                                    }
+                                elif isinstance(parsed[k], str) and parsed[k].strip():
+                                    envelope["emotion"] = {
+                                        "label": parsed[k].strip(),
+                                        "confidence": envelope["emotion"]["confidence"],
+                                    }
                             elif k == "response":
                                 envelope["response"] = sanitize_prompt_injection_text(str(parsed[k]).strip())
-                            elif k == "retrieved_memory_ids" and isinstance(parsed[k], list):
-                                envelope["retrieved_memory_ids"] = list(parsed[k])
+                            elif k == "retrieved_memory_ids":
+                                if isinstance(parsed[k], list):
+                                    envelope["retrieved_memory_ids"] = list(parsed[k])
                             else:
                                 envelope[k] = parsed[k]
                     return envelope

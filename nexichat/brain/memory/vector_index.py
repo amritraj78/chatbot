@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import time
+
+_UNSAFE_QA_LEARN_RE = re.compile(
+    r"(?:as\s+an\s+ai|language\s+model|i\s+am\s+a\s+bot|oops,?\s*i'?m\s+done|"
+    r"(?:terrace|chhat)\s+pe\s+(?:chill|mil)\w*|(?:saari|sari|best)\s+jagah\s+ghuma?ungi|"
+    r"(?:bus|auto|cab)\s+se\s+aati\s+hu|\b(?:pic|photo)\s+(?:baad\s+me|kal)\s+(?:pakka\s+)?(?:send|bhej))",
+    re.I,
+)
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from nexichat.brain.config.patterns import _PRIVATE_STRANGER_LEAK_RE, _STAGE_RANK
@@ -55,7 +63,7 @@ class SemanticVectorIndex:
         """Teach the offline brain from a verified online AI reply with strict stranger-privacy gating."""
         p_clean = str(prompt_text or "").strip()[:200]
         r_clean = str(reply_text or "").strip()[:240]
-        if len(p_clean) < 3 or len(r_clean) < 3:
+        if len(p_clean) < 3 or len(r_clean) < 3 or _UNSAFE_QA_LEARN_RE.search(r_clean):
             return None
 
         stage = str(rel_stage or "new").lower()
@@ -171,12 +179,16 @@ class SemanticVectorIndex:
         for it in items or []:
             if not isinstance(it, dict):
                 continue
+            try:
+                uid = int(it.get("u", 0) or 0)
+            except (TypeError, ValueError):
+                continue
             res = self.learn_qa_pair(
-                int(it.get("u", 0)),
-                str(it.get("p", "")),
-                str(it.get("r", "")),
-                rel_stage=str(it.get("s", "new")),
-                lang=str(it.get("l", "hinglish")),
+                uid,
+                str(it.get("p") or ""),
+                str(it.get("r") or ""),
+                rel_stage=str(it.get("s") or "new"),
+                lang=str(it.get("l") or "hinglish"),
             )
             if res is not None:
                 added += 1

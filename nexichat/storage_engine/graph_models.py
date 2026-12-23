@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -56,27 +57,46 @@ class UserGraphRecord:
 
     @classmethod
     def from_doc(cls, doc: Dict[str, Any]) -> "UserGraphRecord":
+        def _s_int(val: Any, default: int = 0) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        def _s_float(val: Any, default: float = 0.0) -> float:
+            try:
+                f = float(val)
+                return f if math.isfinite(f) else default
+            except (TypeError, ValueError):
+                return default
+
+        def _s_dict(val: Any) -> Dict[str, Any]:
+            return dict(val) if isinstance(val, dict) else {}
+
+        def _s_list(val: Any) -> List[Any]:
+            return list(val) if isinstance(val, (list, tuple)) else []
+
         return cls(
-            user_id=int(doc.get("user_id", 0)),
-            name=str(doc.get("name", "")),
-            trust_score=int(doc.get("trust_score", 0)),
-            rel_stage=str(doc.get("rel_stage", "new")),
-            family_graph=dict(doc.get("family_graph") or {}),
-            seen_groups=list(doc.get("seen_groups") or []),
-            dm_summary=str(doc.get("dm_summary", "")),
-            last_mood=str(doc.get("last_mood", "neutral")),
-            distilled_facts=list(doc.get("distilled_facts") or []),
-            asked_topics={str(k): float(v) for k, v in (doc.get("asked_topics") or {}).items()},
-            known_slots={str(k): str(v) for k, v in (doc.get("known_slots") or {}).items()},
-            pending_followups=list(doc.get("pending_followups") or []),
-            user_style=str(doc.get("user_style", "")),
-            recent_clean_turns=list(doc.get("recent_clean_turns") or []),
-            episode_summaries=list(doc.get("episode_summaries") or []),
-            master_profile=str(doc.get("master_profile", "")),
-            daily_routine={str(k): str(v) for k, v in (doc.get("daily_routine") or {}).items()},
-            active_time_counts={str(k): int(v) for k, v in (doc.get("active_time_counts") or {}).items()},
-            archived_blob=doc.get("archived_blob"),
-            updated_at=float(doc.get("updated_at", time.time())),
+            user_id=_s_int(doc.get("user_id", 0), 0),
+            name=str(doc.get("name") or ""),
+            trust_score=max(0, min(100, _s_int(doc.get("trust_score", 0), 0))),
+            rel_stage=str(doc.get("rel_stage") or "new"),
+            family_graph={str(k): str(v) for k, v in _s_dict(doc.get("family_graph")).items()},
+            seen_groups=_s_list(doc.get("seen_groups")),
+            dm_summary=str(doc.get("dm_summary") or ""),
+            last_mood=str(doc.get("last_mood") or "neutral"),
+            distilled_facts=_s_list(doc.get("distilled_facts")),
+            asked_topics={str(k): _s_float(v, 0.0) for k, v in _s_dict(doc.get("asked_topics")).items()},
+            known_slots={str(k): str(v) for k, v in _s_dict(doc.get("known_slots")).items()},
+            pending_followups=_s_list(doc.get("pending_followups")),
+            user_style=str(doc.get("user_style") or ""),
+            recent_clean_turns=_s_list(doc.get("recent_clean_turns")),
+            episode_summaries=_s_list(doc.get("episode_summaries")),
+            master_profile=str(doc.get("master_profile") or ""),
+            daily_routine={str(k): str(v) for k, v in _s_dict(doc.get("daily_routine")).items()},
+            active_time_counts={str(k): _s_int(v, 0) for k, v in _s_dict(doc.get("active_time_counts")).items()},
+            archived_blob=doc.get("archived_blob") if isinstance(doc.get("archived_blob"), dict) else None,
+            updated_at=_s_float(doc.get("updated_at"), time.time()),
         )
 
 

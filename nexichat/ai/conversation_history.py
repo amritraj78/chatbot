@@ -11,7 +11,14 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
-DEFAULT_SHORT_TERM_WINDOW = max(10, int(os.getenv("SHORT_TERM_MEMORY_WINDOW", "30") or 30))
+def _safe_short_term_window(default: int = 30) -> int:
+    try:
+        return max(10, int(float(os.getenv("SHORT_TERM_MEMORY_WINDOW", str(default)) or default)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+DEFAULT_SHORT_TERM_WINDOW = _safe_short_term_window(30)
 
 
 def get_app_timezone() -> timezone:

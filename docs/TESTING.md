@@ -1,28 +1,14 @@
-# Testing & Verification Guide
+# Automated Testing & Verification
 
-## 1. Syntax & Bytecode Check
+Run the full syntax + unit + integration + security + batching test suite:
 ```bash
-python3 -m compileall -q nexichat tests config.py
+python3 scripts/safe_check.py
 ```
-
-## 2. Targeted Intelligence Suite (`tests/test_master_intelligence_suite.py`)
-Covers:
-- All 8 personality presets
-- 5-level relationship progression & anti-spam guard
-- Topic comfort opt-out independence for `best_friend`
-- Confidence-scored emotion (`"Haan theek hai."` -> `uncertain`) & temporal decay
-- 14-day cross-date retrieval (Scenarios A–E), daily `source_msg_ids`, anti-hallucination clarification, and adaptive length (`very_short`..`long`)
-- Unified `ProviderManager`, Ollama unavailable handling, SQLite `cold_sync_outbox`, prompt-injection sanitization, and privacy commands
-
-Run with:
+Run strict 28-rule static analysis:
 ```bash
-TESTING=1 python3 -m unittest tests/test_master_intelligence_suite.py tests/test_v3_v7_intelligence_suite.py -v
+ruff check nexichat --select F821,F811,F822,F823,E722,B006,B008,B015,B018,B023,B033,E711,E713,E714,F601,F602,F622,F631,F632,F633,F634,F701,F702,F704,F706,F707,F841,F901
 ```
-
-## 3. V3-V7 Pragmatics, Social & Benchmark Suite (`tests/test_v3_v7_intelligence_suite.py`)
-Covers feature flags, preference conflict resolution, subtext & unfinished cues, multi-topic coverage, group speaker attribution, ephemeral memory expiration, derived memory invalidation, candidate ranking, delivery confirmation accuracy, concurrent isolation, and latency/completeness/RSS benchmarks.
-
-## 4. Full Test Suite
-```bash
-TESTING=1 python3 -m unittest discover -s tests -p "test_*.py" -q
-```
+Key test suites in `tests/`:
+- `test_message_batching_and_master.py`: Consecutive bursts, mid-generation regeneration, duplicate updates, multi-user isolation, SQLite crash recovery, semantic chunking, config validation.
+- `test_deep_audit_fixes.py`: 189+ regression tests covering userbot, clones, DB codecs, offline fallback, brain engine, and security.
+- `test_master_intelligence_suite.py` & `test_v3_v7_intelligence_suite.py`: Personality, relationship levels, emotion detection, comfort boundaries, and 14-day memory.

@@ -116,8 +116,9 @@ async def react_to_image_via_gemini(
                     _eng.reset_key_strikes(api_key)
                     _eng.record_model_latency("gemini", model, time.monotonic() - t0)
                     cands = (resp.json() or {}).get("candidates", [])
-                    if cands:
-                        parts = cands[0].get("content", {}).get("parts", [])
+                    if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+                        _content = cands[0].get("content")
+                        parts = _content.get("parts") if isinstance(_content, dict) and isinstance(_content.get("parts"), list) else []
                         raw_out = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
                         if raw_out and not _eng.is_abusive(raw_out):
                             cleaned = _eng.clean_modern_girl_reply(

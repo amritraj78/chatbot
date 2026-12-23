@@ -63,7 +63,8 @@ def rebuild_master_profile(rec: Any) -> str:
     if rec.distilled_facts:
         chunks.append("Facts:" + "; ".join(rec.distilled_facts[-3:]))
     if rec.episode_summaries:
-        last_ep = rec.episode_summaries[-1].get("summary", "")
+        last_raw = rec.episode_summaries[-1]
+        last_ep = last_raw.get("summary", "") if isinstance(last_raw, dict) else str(last_raw or "")
         if last_ep:
             chunks.append("Recent:" + str(last_ep)[:110])
     return " | ".join(chunks)[:320]

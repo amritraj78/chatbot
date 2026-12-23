@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import List, Optional
 
@@ -36,7 +37,11 @@ def get_active_locked_topics(rec: Optional[UserGraphRecord], *, now_ts: Optional
     active: List[str] = []
     for topic_key, last_asked in rec.asked_topics.items():
         cooldown = _ROUTINE_TOPIC_COOLDOWNS.get(topic_key, 3.0 * 3600.0)
-        if (ts - float(last_asked)) < cooldown:
+        try:
+            last_f = float(last_asked)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(last_f) and (ts - last_f) < cooldown:
             active.append(topic_key)
     return sorted(active)
 

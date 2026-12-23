@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 
@@ -11,7 +12,8 @@ def _env_float(name: str, default: float, *, low: float, high: float) -> float:
     if raw is None or not str(raw).strip():
         return default
     try:
-        return max(low, min(high, float(str(raw).strip())))
+        val = float(str(raw).strip())
+        return max(low, min(high, val)) if math.isfinite(val) else default
     except Exception:
         return default
 
@@ -22,6 +24,7 @@ def _env_int(name: str, default: int, *, low: int, high: int) -> int:
     if raw is None or not str(raw).strip():
         return default
     try:
-        return max(low, min(high, int(float(str(raw).strip()))))
+        val = float(str(raw).strip())
+        return max(low, min(high, int(val))) if math.isfinite(val) else default
     except Exception:
         return default

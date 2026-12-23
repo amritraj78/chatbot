@@ -37,6 +37,11 @@ class UserbotSafetyShield:
         self._afk_notes: Dict[str, List[Dict[str, Any]]] = register_bounded_cache(BoundedDict(max_size=200))
         self._error_streaks: Dict[str, int] = register_bounded_cache(BoundedDict(max_size=500))
         self._degraded_until: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
+        self._session_started_at: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
+        self._flood_wait_counts: Dict[str, int] = register_bounded_cache(BoundedDict(max_size=500))
+        self._last_flood_wait_ts: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
+        self._user_hour_windows: Dict[Tuple[str, str], List[float]] = register_bounded_cache(BoundedDict(max_size=2000))
+        self.max_per_user_busy_hour: int = max(8, min(30, int(self.max_per_hour // 12) or 20))
 
     @staticmethod
     def _cid(clone_id: Any) -> str:
@@ -58,7 +63,10 @@ class UserbotSafetyShield:
         self._paused_until[self._cid(clone_id)] = (ts + max(30.0, float(duration_s)), str(reason)[:120])
 
     def resume_clone(self, clone_id: Any) -> bool:
-        return self._paused_until.pop(self._cid(clone_id), None) is not None
+        cid = self._cid(clone_id)
+        self._flood_wait_counts.pop(cid, None)
+        self._last_flood_wait_ts.pop(cid, None)
+        return self._paused_until.pop(cid, None) is not None
 
     def record_safety_event(
         self,
@@ -108,14 +116,21 @@ class UserbotSafetyShield:
         *,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Record a Telegram FloodWait on a Userbot clone and auto-pause on severe waits."""
+        """Record a Telegram FloodWait on a Userbot clone, track repeat hits, and auto-pause on severe waits."""
         secs = max(1, int(wait_seconds or 1))
-        return self.record_safety_event(
+        cid = self._cid(clone_id)
+        ts_fw = time.time() if now is None else float(now)
+        hits = int(self._flood_wait_counts.get(cid, 0)) + 1
+        self._flood_wait_counts[cid] = hits
+        self._last_flood_wait_ts[cid] = ts_fw
+        res = self.record_safety_event(
             clone_id,
             f"FloodWait({secs}s)",
             wait_seconds=secs,
             now=now,
         )
+        res["flood_wait_count"] = hits
+        return res
 
     def allow_reply(
         self,
@@ -123,9 +138,10 @@ class UserbotSafetyShield:
         *,
         is_vip: bool = False,
         is_stranger: bool = False,
+        user_id: Optional[Any] = None,
         now: Optional[float] = None,
     ) -> Tuple[bool, str]:
-        """Check pause state + sliding per-minute and per-hour reply caps."""
+        """Check pause state + sliding per-minute, per-hour, and per-user fair-share caps."""
         ts = time.time() if now is None else float(now)
         paused, reason, rem = self.is_paused(clone_id, now=ts)
         if paused:
@@ -139,12 +155,25 @@ class UserbotSafetyShield:
         while hw and (ts - hw[0]) > 3600.0:
             hw.popleft()
 
-        min_cap = self.max_per_min + (4 if is_vip else 0)
-        hour_cap = self.max_per_hour + (40 if is_vip else 0)
+        warmup_start = self._session_started_at.get(cid, 0.0)
+        in_warmup = warmup_start > 0.0 and (ts - warmup_start) < 600.0
+        base_min = max(3, self.max_per_min // 2) if in_warmup else self.max_per_min
+        base_hour = max(20, self.max_per_hour // 2) if in_warmup else self.max_per_hour
+        min_cap = base_min + (4 if is_vip else 0)
+        hour_cap = base_hour + (40 if is_vip else 0)
         if len(mw) >= min_cap:
             return (False, "minute_rate_limit")
         if len(hw) >= hour_cap:
             return (False, "hour_rate_limit")
+
+        ukey = (cid, str(user_id)) if (user_id is not None and not is_vip) else None
+        uw: Optional[List[float]] = None
+        if ukey is not None:
+            raw_uw = self._user_hour_windows.get(ukey) or []
+            uw = [t for t in raw_uw if (ts - t) <= 3600.0]
+            if len(hw) >= int(hour_cap * 0.60) and len(uw) >= self.max_per_user_busy_hour:
+                self._user_hour_windows[ukey] = uw
+                return (False, "user_fair_share_cap")
 
         if is_stranger and not is_vip:
             sw = self._stranger_hour_windows.setdefault(cid, deque(maxlen=300))
@@ -156,6 +185,11 @@ class UserbotSafetyShield:
 
         mw.append(ts)
         hw.append(ts)
+        if ukey is not None and uw is not None:
+            uw.append(ts)
+            if len(uw) > self.max_per_user_busy_hour + 10:
+                del uw[:-(self.max_per_user_busy_hour + 10)]
+            self._user_hour_windows[ukey] = uw
         return (True, "ok")
 
     def get_minute_retry_wait_s(
@@ -284,6 +318,48 @@ class UserbotSafetyShield:
             "degraded_clones": [c for c, u in self._degraded_until.items() if u > now],
             "tracked_bot_msg_ids": len(self._bot_sent_msg_ids),
         }
+
+    def register_session_start(self, clone_id: Any, *, now: Optional[float] = None) -> None:
+        """Start a 10-minute gentle warmup ramp for newly started userbot sessions to avoid sudden burst bans."""
+        ts = time.time() if now is None else float(now)
+        self._session_started_at[self._cid(clone_id)] = ts
+
+    def get_adaptive_safety_status(self, clone_id: Any, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """Return GREEN/YELLOW/RED anti-ban health score and recommended human delay multiplier."""
+        ts = time.time() if now is None else float(now)
+        cid = self._cid(clone_id)
+        paused, reason, rem = self.is_paused(clone_id, now=ts)
+        mw = self._min_windows.get(cid) or ()
+        hw = self._hour_windows.get(cid) or ()
+        min_used = sum(1 for t in mw if (ts - t) <= 60.0)
+        hour_used = sum(1 for t in hw if (ts - t) <= 3600.0)
+        warmup_start = self._session_started_at.get(cid, 0.0)
+        warmup_active = warmup_start > 0.0 and (ts - warmup_start) < 600.0
+
+        last_fw = float(self._last_flood_wait_ts.get(cid, 0.0))
+        if last_fw > 0.0 and (ts - last_fw) >= 3600.0:
+            self._flood_wait_counts.pop(cid, None)
+            self._last_flood_wait_ts.pop(cid, None)
+        flood_hits = int(self._flood_wait_counts.get(cid, 0))
+        hour_ratio = hour_used / max(1, self.max_per_hour)
+        if paused or hour_ratio >= 0.85 or flood_hits >= 3:
+            level, mult = "RED", 2.5
+        elif warmup_active or flood_hits >= 1 or hour_ratio >= 0.60 or min_used >= max(2, int(self.max_per_min * 0.7)):
+            level, mult = "YELLOW", 1.5
+        else:
+            level, mult = "GREEN", 1.0
+        return {
+            "level": level,
+            "paused": paused,
+            "pause_reason": reason,
+            "pause_remaining_s": rem,
+            "warmup_active": warmup_active,
+            "flood_wait_count": flood_hits,
+            "minute_used": min_used,
+            "hour_used": hour_used,
+            "recommended_delay_mult": mult,
+        }
+
 
 
 def enhance_typing_delay(base_delay_s: float, reply_text: str = "") -> float:

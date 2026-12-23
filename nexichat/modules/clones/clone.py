@@ -432,6 +432,11 @@ async def delete_cloned_bot(client, message):
                 await asyncio.wait_for(clonebotdb.delete_one({"bot_id": bid}), timeout=8.0)
             CLONES.discard(bid)
             CLONE_STATS.pop(("bot", bid), None)
+            try:
+                from nexichat.healing.clone_brain import clone_brain
+                clone_brain._profiles.pop(("bot", bid), None)
+            except Exception:
+                pass
             if bid:
                 await delete_clone_owner(bid)
 
@@ -562,6 +567,11 @@ async def id_clone_txt(client, message):
         USER_CLONES[me.id] = user_client
         registered_uid = me.id
         mark_clone_online("id", me.id)
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            userbot_shield.register_session_start(me.id)
+        except Exception:
+            pass
         _schedule_userbot_unread_catchup(user_client, str(me.id))
 
         cloned_users_list = await asyncio.wait_for(cloneuserdb.find().to_list(length=1000), timeout=10.0)
@@ -682,6 +692,22 @@ async def del_id_clone_txt(client, message):
         await asyncio.wait_for(cloneuserdb.delete_one({"user_id": uid}), timeout=8.0)
         CLONE_STATS.pop(("id", uid), None)
         try:
+            from nexichat import CLONE_OWNERS
+            CLONE_OWNERS.pop(uid, None)
+        except Exception:
+            pass
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            userbot_shield.resume_clone(uid)
+            userbot_shield._session_started_at.pop(str(uid), None)
+        except Exception:
+            pass
+        try:
+            from nexichat.healing.clone_brain import clone_brain
+            clone_brain._profiles.pop(("id", uid), None)
+        except Exception:
+            pass
+        try:
             await asyncio.wait_for(cloneownerdb.delete_one({"clone_id": uid}), timeout=8.0)
         except Exception:
             pass
@@ -751,9 +777,29 @@ async def delete_all_user_clones_cmd(client, message):
                 await asyncio.wait_for(uc.stop(), timeout=5.0)
             except Exception:
                 pass
+        _removed_id_uids = list(USER_CLONES.keys())
         USER_CLONES.clear()
         for _k in [k for k in list(CLONE_STATS.keys()) if isinstance(k, tuple) and k[0] == "id"]:
             CLONE_STATS.pop(_k, None)
+        try:
+            from nexichat import CLONE_OWNERS
+            for _ruid in _removed_id_uids:
+                CLONE_OWNERS.pop(_ruid, None)
+        except Exception:
+            pass
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            for _ruid in _removed_id_uids:
+                userbot_shield.resume_clone(_ruid)
+                userbot_shield._session_started_at.pop(str(_ruid), None)
+        except Exception:
+            pass
+        try:
+            from nexichat.healing.clone_brain import clone_brain
+            for _pk in [k for k in list(clone_brain._profiles.keys()) if isinstance(k, tuple) and k[0] == "id"]:
+                clone_brain._profiles.pop(_pk, None)
+        except Exception:
+            pass
         await asyncio.wait_for(cloneuserdb.delete_many({}), timeout=8.0)
         try:
             await asyncio.wait_for(cloneownerdb.delete_many({"clone_id": {"$exists": True}}), timeout=8.0)
@@ -834,6 +880,11 @@ async def restart_user_clones():
                     await asyncio.wait_for(uc.start(), timeout=25.0)
                     USER_CLONES[uid] = uc
                     mark_clone_online("id", uid)
+                    try:
+                        from nexichat.healing.userbot_shield import userbot_shield
+                        userbot_shield.register_session_start(uid)
+                    except Exception:
+                        pass
                     _schedule_userbot_unread_catchup(uc, str(uid))
                     logging.info(f"ID Clone user {uid} successfully restarted.")
                 except Exception as e:
@@ -956,9 +1007,22 @@ async def delete_all_cloned_bots(client, message):
                 await asyncio.wait_for(running_cli.stop(), timeout=5.0)
             except Exception:
                 pass
+        _removed_bot_ids = list(CLONE_CLIENTS.keys())
         CLONE_CLIENTS.clear()
         for _k in [k for k in list(CLONE_STATS.keys()) if isinstance(k, tuple) and k[0] == "bot"]:
             CLONE_STATS.pop(_k, None)
+        try:
+            from nexichat import CLONE_OWNERS
+            for _rbid in _removed_bot_ids:
+                CLONE_OWNERS.pop(_rbid, None)
+        except Exception:
+            pass
+        try:
+            from nexichat.healing.clone_brain import clone_brain
+            for _pk in [k for k in list(clone_brain._profiles.keys()) if isinstance(k, tuple) and k[0] == "bot"]:
+                clone_brain._profiles.pop(_pk, None)
+        except Exception:
+            pass
         await asyncio.wait_for(clonebotdb.delete_many({}), timeout=8.0)
         await asyncio.wait_for(cloneownerdb.delete_many({"bot_id": {"$exists": True}}), timeout=8.0)
         CLONES.clear()
@@ -1125,6 +1189,11 @@ async def heal_disconnected_clones(
             await asyncio.wait_for(uc.start(), timeout=25.0)
             USER_CLONES[uid] = uc
             mark_clone_online("id", uid, is_reconnect=True)
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                userbot_shield.register_session_start(uid)
+            except Exception:
+                pass
             _schedule_userbot_unread_catchup(uc, f"heal_{uid}")
             summary["reconnected"] += 1
             logging.info(f"Watchdog auto-reconnected ID clone {uid}")
@@ -1186,6 +1255,22 @@ async def clone_health_dashboard_cmd(client, message):
                 f"⚡ `{int(item['ema_latency_ms'])}ms` | 💬 `{item['replies_ok']}` ok / `{item['replies_err']}` err | "
                 f"🎯 `{item['learned_vibe']}`"
             )
+    if USER_CLONES:
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            lines.append("\n🛡️ **Userbot Anti-Ban Safety Shield:**")
+            _lvl_icon = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}
+            for _uid in list(USER_CLONES.keys())[:10]:
+                st = userbot_shield.get_adaptive_safety_status(_uid)
+                icon = _lvl_icon.get(st["level"], "🟢")
+                warm_tag = " • Warmup" if st.get("warmup_active") else ""
+                lines.append(
+                    f"{icon} `ID:{_uid}` — `{st['level']}{warm_tag}` | "
+                    f"1m:`{st['minute_used']}` 1h:`{st['hour_used']}` | "
+                    f"Delay:`{st['recommended_delay_mult']}x`"
+                )
+        except Exception:
+            pass
     await safe_reply_text(message, "\n".join(lines))
 
 

@@ -1688,9 +1688,10 @@ async def query_pollinations_free_ai(
             )
             if resp2.status_code == 200:
                 data = resp2.json()
-                choices = data.get("choices", [])
-                if choices:
-                    txt2 = (choices[0].get("message", {}).get("content") or "").strip()
+                choices = data.get("choices") if isinstance(data, dict) else None
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    _msg2 = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+                    txt2 = str(_msg2.get("content") or "").strip()
                     if txt2 and not _is_banner(txt2):
                         return txt2, False
             saw_failure = True
@@ -2068,9 +2069,10 @@ async def query_gemini_api(
                     reset_key_strikes(api_key)
                     record_model_latency("gemini", model, time.monotonic() - t0)
                     data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
+                    candidates = data.get("candidates") if isinstance(data, dict) else None
+                    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                        _c0 = candidates[0].get("content")
+                        parts = _c0.get("parts") if isinstance(_c0, dict) and isinstance(_c0.get("parts"), list) else []
                         text = "".join(
                             str(p.get("text") or "")
                             for p in parts
@@ -2555,7 +2557,10 @@ async def maybe_ai_distill_user_memory(
                             await track_api_call("nvidia", success=True, api_key=nk)
                         except Exception:
                             pass
-                        txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                        _rjson = resp.json()
+                        _ch = _rjson.get("choices") if isinstance(_rjson, dict) else None
+                        _m0 = _ch[0].get("message") if isinstance(_ch, list) and _ch and isinstance(_ch[0], dict) and isinstance(_ch[0].get("message"), dict) else {}
+                        txt = str(_m0.get("content") or "").strip()
                         clean_note = _save_distill_text(txt)
                         if clean_note:
                             await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
@@ -2588,7 +2593,10 @@ async def maybe_ai_distill_user_memory(
                             await track_api_call("groq", success=True, api_key=g_key)
                         except Exception:
                             pass
-                        txt = str((resp.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+                        _rjson = resp.json()
+                        _ch = _rjson.get("choices") if isinstance(_rjson, dict) else None
+                        _m0 = _ch[0].get("message") if isinstance(_ch, list) and _ch and isinstance(_ch[0], dict) and isinstance(_ch[0].get("message"), dict) else {}
+                        txt = str(_m0.get("content") or "").strip()
                         clean_note = _save_distill_text(txt)
                         if clean_note:
                             await save_ai_life_note(user_id, clean_note, bot_id=bot_id)
@@ -2618,7 +2626,10 @@ async def maybe_ai_distill_user_memory(
                             await track_api_call("gemini", success=True, api_key=ak)
                         except Exception:
                             pass
-                        parts = ((resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
+                        _rjson = resp.json()
+                        _cands = _rjson.get("candidates") if isinstance(_rjson, dict) else None
+                        _c0 = _cands[0].get("content") if isinstance(_cands, list) and _cands and isinstance(_cands[0], dict) else None
+                        parts = _c0.get("parts") if isinstance(_c0, dict) and isinstance(_c0.get("parts"), list) else []
                         txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
                         clean_note = _save_distill_text(txt)
                         if clean_note:
@@ -4281,4 +4292,14 @@ async def generate_conversational_response(
     else:
         fallback_res = _pick_unseen_candidate(GIRL_FALLBACK_REPLIES, recent_bot_replies)
 
+    if not fallback_res:
+        try:
+            from nexichat.ai.conversational_polish_v5 import build_provider_failure_fallback
+            fallback_res = build_provider_failure_fallback(
+                cleaned,
+                lang="english" if lang == "english" else "hinglish",
+                is_question=("?" in cleaned),
+            )
+        except Exception:
+            fallback_res = None
     return await _finalize(fallback_res or GIRL_FALLBACK_REPLIES[0])

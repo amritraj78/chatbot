@@ -81,3 +81,36 @@ def stable_method_id(obj, attr: str = "find_one") -> int:
     if isinstance(inst_dict, dict) and attr in inst_dict:
         return id(inst_dict[attr])
     return id(getattr(type(obj), attr, None))
+
+
+def close_if_awaitable(res):
+    """If a sync caller accidentally received a coroutine/awaitable from an async DB, close it cleanly."""
+    import inspect as _inspect
+    if _inspect.isawaitable(res):
+        if hasattr(res, "close"):
+            try:
+                res.close()
+            except Exception:
+                pass
+        return None
+    return res
+
+
+def dispatch_sync_or_async_db_write(res, *, timeout: float = 6.0) -> bool:
+    """Handle both sync PyMongo results and async Motor/InMemory coroutines without leaking unawaited coroutines."""
+    import asyncio as _asyncio
+    import inspect as _inspect
+    if not _inspect.isawaitable(res):
+        return True
+    try:
+        loop = _asyncio.get_running_loop()
+        task = loop.create_task(_asyncio.wait_for(res, timeout=timeout))
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        return True
+    except RuntimeError:
+        if hasattr(res, "close"):
+            try:
+                res.close()
+            except Exception:
+                pass
+        return False

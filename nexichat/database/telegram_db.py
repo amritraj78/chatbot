@@ -348,13 +348,18 @@ async def _edit_or_send_db_message(
     chat_target: Any,
     existing_msg_id: int,
     text: str,
+    *,
+    allow_fallback_other_chats: bool = True,
 ) -> Optional[Tuple[Any, int]]:
-    """Edit an existing Telegram DB message in place (falling back to sending a new one)."""
+    """Edit an existing Telegram DB message in place, or send directly to peer before optional fallback."""
     from nexichat import nexichat as main_app
+
+    from nexichat.database.tg_db_schema import enforce_tg_db_payload_limit
 
     peer = normalize_peer(chat_target)
     if not peer or not text:
         return None
+    text = enforce_tg_db_payload_limit(text)
 
     clients: List[Client] = []
     if main_app and getattr(main_app, "is_connected", False):
@@ -384,6 +389,34 @@ async def _edit_or_send_db_message(
                 if "MESSAGE_NOT_MODIFIED" in str(err).upper():
                     return (peer, existing_msg_id)
 
+    # First try sending directly to the requested peer so secondary mirrors never duplicate into primary
+    for cli in clients:
+        send_fn = getattr(cli, "send_message", None)
+        if not send_fn:
+            continue
+        try:
+            res = send_fn(peer, text, disable_web_page_preview=True)
+            sent = await res if inspect.isawaitable(res) else res
+            mid = int(getattr(sent, "id", 0) or 0)
+            if mid > 0:
+                return (peer, mid)
+        except TypeError:
+            try:
+                res = send_fn(peer, text)
+                sent = await res if inspect.isawaitable(res) else res
+                mid = int(getattr(sent, "id", 0) or 0)
+                if mid > 0:
+                    return (peer, mid)
+            except Exception:
+                pass
+        except FloodWait as fw:
+            _note_telegram_floodwait(fw)
+            return None
+        except Exception:
+            continue
+
+    if not allow_fallback_other_chats:
+        return None
     ref = await send_to_telegram_db(client, text)
     return ref
 
@@ -423,7 +456,8 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(m.group(0))
         if isinstance(data, dict):
-            return data
+            from nexichat.database.tg_db_schema import validate_master_index_schema
+            return validate_master_index_schema(data)
     except Exception:
         pass
     return None
@@ -440,6 +474,7 @@ def format_master_index_block(index_data: Dict[str, Any]) -> str:
         "tl": index_data.get("tl") or {},
         "stk": index_data.get("stk") or {},
         "grp": index_data.get("grp") or {},
+        "sl_vault": index_data.get("sl_vault") or {},
         "users": dict(sorted(
             (index_data.get("users") or {}).items(),
             key=lambda kv: float((kv[1] or {}).get("ts", 0)),
@@ -1910,6 +1945,7 @@ async def _upload_sl_vault_to_peer(
     sha12: str,
     users_count: int,
     use_doc: bool,
+    allow_fallback_other_chats: bool = True,
 ) -> Optional[Tuple[Any, int]]:
     if use_doc and client is not None and hasattr(client, "send_document"):
         bio = io.BytesIO(gz_bytes)
@@ -1936,7 +1972,16 @@ async def _upload_sl_vault_to_peer(
         f"🧠 `users={users_count}` | `mode=text` | `sha256={sha12}`\n"
         f"```b64\n{b64_blob}\n```"
     )
-    return await _edit_or_send_db_message(client, target_peer, existing_mid, text)
+    try:
+        return await _edit_or_send_db_message(
+            client,
+            target_peer,
+            existing_mid,
+            text,
+            allow_fallback_other_chats=allow_fallback_other_chats,
+        )
+    except TypeError:
+        return await _edit_or_send_db_message(client, target_peer, existing_mid, text)
 
 
 async def save_self_learning_vault_to_telegram(
@@ -1951,7 +1996,7 @@ async def save_self_learning_vault_to_telegram(
     - Auto-cleanup of old superseded document backups (keeps latest + 1 backup safe)
     - SQLite FloodWait retry queue fallback (zero data loss)
     """
-    global _TG_SL_VAULT_SYNCS, _TG_SL_LAST_HASH, _TG_SL_LAST_SYNC_TS
+    global _TG_SL_VAULT_SYNCS, _TG_SL_LAST_HASH, _TG_SL_LAST_SYNC_TS, _MASTER_INDEX_DIRTY
     if is_telegram_channel_cooling_down():
         tune_telegram_sync_interval(hit_floodwait=True)
         try:
@@ -1965,7 +2010,7 @@ async def save_self_learning_vault_to_telegram(
         state = export_self_learning_state(max_users=10000)
     except Exception:
         return None
-    if not state.get("users") and not state.get("metrics"):
+    if not state.get("users") and (not force or not state.get("metrics")):
         return None
 
     raw_json = json.dumps(state, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
@@ -2032,6 +2077,7 @@ async def save_self_learning_vault_to_telegram(
                 sha12=sha12,
                 users_count=len(state.get("users") or []),
                 use_doc=use_doc,
+                allow_fallback_other_chats=False,
             )
             if m_res and m_res[1] > 0:
                 prev_m_docs = [int(x) for x in ((mirror_ref or {}).get("prev_doc_ids") or []) if int(x) > 0]
@@ -2048,6 +2094,7 @@ async def save_self_learning_vault_to_telegram(
     _TG_SL_LAST_HASH = sha12
     _TG_SL_LAST_SYNC_TS = time.time()
     tune_telegram_sync_interval(hit_floodwait=False)
+    _MASTER_INDEX_DIRTY = True
     _MASTER_INDEX_CACHE["sl_vault"] = {
         "peer": str(ref[0]),
         "msg_id": ref[1],
@@ -2658,6 +2705,8 @@ from nexichat.database.tg_transcript_codec import (
     _DM_FILLER_SUMMARY_RE,
     _format_dm_transcript_block,
     _parse_multiline_fields,
+    sanitize_facts_list,
+    sanitize_topics_list,
     _sanitize_tg_backup_text,
     _strip_header_md,
     build_smart_dm_summary,
@@ -3004,14 +3053,14 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
                 parsed_turns.append({"role": "anshika", "text": val})
     if not parsed_turns:
         return None
-    topics_list = [
+    topics_list = sanitize_topics_list([
         t.strip() for t in (fields.get("topics") or "").split(",")
         if t.strip() and t.strip().lower() != "general"
-    ]
-    facts_list = [
+    ])
+    facts_list = sanitize_facts_list([
         f.strip() for f in (fields.get("facts") or "").split(";")
         if f.strip() and f.strip().lower() != "none"
-    ]
+    ])
     return {
         "user_id": int(raw_uid),
         "bot_id": parsed_bid,

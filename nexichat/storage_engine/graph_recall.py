@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Iterable, List, Optional, Tuple
 
@@ -36,7 +37,12 @@ def pick_trusted_followup(
         cur_act = rec.daily_routine.get(cur_bucket)
         if cur_act and cur_act in _ROUTINE_CHECKIN_TEMPLATES:
             r_key = f"routine_{cur_bucket}_{cur_act}"
-            last_rt = float(rec.asked_topics.get(r_key, 0.0) or 0.0)
+            try:
+                last_rt = float(rec.asked_topics.get(r_key, 0.0) or 0.0)
+                if not math.isfinite(last_rt):
+                    last_rt = 0.0
+            except (TypeError, ValueError):
+                last_rt = 0.0
             if not last_rt or (ts - last_rt) >= 6.0 * 3600.0:
                 rec.asked_topics[r_key] = ts
                 return _ROUTINE_CHECKIN_TEMPLATES[cur_act], True
@@ -45,7 +51,12 @@ def pick_trusted_followup(
         if q_key in locked:
             continue
         if rec is not None:
-            last_t = float(rec.asked_topics.get(q_key, 0.0) or 0.0)
+            try:
+                last_t = float(rec.asked_topics.get(q_key, 0.0) or 0.0)
+                if not math.isfinite(last_t):
+                    last_t = 0.0
+            except (TypeError, ValueError):
+                last_t = 0.0
             if last_t and (ts - last_t) < 6.0 * 3600.0:
                 continue
             rec.asked_topics[q_key] = ts
@@ -70,7 +81,7 @@ def recall_pyramid_reply(
     best_sim = 0.0
     best_ep_summary = ""
     for ep in rec.episode_summaries[-10:]:
-        ep_sum = str(ep.get("summary") or "").strip()
+        ep_sum = str((ep.get("summary") if isinstance(ep, dict) else ep) or "").strip()
         if not ep_sum:
             continue
         sim = cosine_sim(qvec, compute_lightweight_embedding(ep_sum))
@@ -131,7 +142,11 @@ def build_user_context_hint(
         if rec.distilled_facts:
             parts.append(f"facts={'; '.join(rec.distilled_facts[-3:])}")
         if rec.episode_summaries:
-            ep_lines = "; ".join(str(e.get("summary", ""))[:75] for e in rec.episode_summaries[-2:] if e.get("summary"))
+            ep_lines = "; ".join(
+                str((e.get("summary") if isinstance(e, dict) else e) or "")[:75]
+                for e in rec.episode_summaries[-2:]
+                if (e.get("summary") if isinstance(e, dict) else e)
+            )
             if ep_lines:
                 parts.append(f"episodes={ep_lines}")
     return "[UserGraph: " + " | ".join(parts) + "]"

@@ -17,6 +17,7 @@ def _fnv1a_32(token: str) -> int:
 
 def compute_lightweight_embedding(text: str, *, dims: int = 48) -> List[float]:
     """Zero-dependency normalized word + char-trigram embedding (tolerant to Hinglish spelling variants)."""
+    dims = int(dims) if (dims is not None and int(dims) > 0) else 48
     vec = [0.0] * dims
     cleaned = re.sub(r"[^a-z0-9\u0900-\u097f\s]", " ", str(text or "").lower())
     tokens = [t for t in cleaned.split() if len(t) >= 2]
@@ -37,9 +38,15 @@ def compute_lightweight_embedding(text: str, *, dims: int = 48) -> List[float]:
 def cosine_sim(a: List[float], b: List[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na <= 0.0 or nb <= 0.0:
+    try:
+        if not all(math.isfinite(x) for x in a) or not all(math.isfinite(y) for y in b):
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+    except (TypeError, ValueError):
         return 0.0
-    return dot / (na * nb)
+    if not (math.isfinite(na) and math.isfinite(nb)) or na <= 0.0 or nb <= 0.0:
+        return 0.0
+    res = dot / (na * nb)
+    return res if math.isfinite(res) else 0.0

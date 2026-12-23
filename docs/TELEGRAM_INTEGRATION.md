@@ -1,13 +1,6 @@
-# Telegram Bot, Clone & Userbot Integration
+# Telegram Bot & Userbot Integration
 
-## Command Handlers (`nexichat/modules/chat/chatbot.py` & `nexichat/mplugin/chat/chatbot.py`)
-Both the main bot and cloned bots/userbots register:
-- `/memory_status`: Reports stored 14-day timeline turns, digests, semantic facts, current relationship tier, and opted-out topics for the requesting user.
-- `/forget` | `/forget_memory` | `/clear_history`: Clears that user's local 14-day timeline, digests, semantic memories, relationship profile, comfort boundaries, and emotional context (plus MongoDB vivid history when connected).
-- `/ai_info`: Shows Anshika's active realistic human-girl personality profile, 14-day retention settings, and privacy delete commands.
-- `/resume`: Clears owner manual-reply pause in userbot DMs (`OWNER_MANUAL_PAUSE_SECONDS`).
-
-## Userbot Safety Rules
-- Userbots (`idclone`) never attach inline keyboards (`reply_markup=None`).
-- All per-user DB reads/writes are isolated by `(scope, user_id, bot_id)`.
-- Non-blocking `asyncio.to_thread(...)` wraps SQLite decision/offline queries inside async handlers.
+- **Framework**: Pyrogram (`nexichat/modules/` for main bot, `nexichat/mplugin/` for bot & userbot clones).
+- **Commands**: 200 main-bot commands, 207 clone/userbot commands, including user memory controls (`/memory_status`, `/forget_memory`, `/clear_history`, `/ai_info`).
+- **Response Splitting**: `nexichat/ai/reply_chunker.py` (`chunk_natural_reply`) keeps simple replies as 1 message and splits long structured replies into 1–3 natural chunks without repeating greetings.
+- **Userbot Shield**: `nexichat/healing/userbot_shield.py` enforces per-user fair-share pacing, flood-wait protection, and session warmup tracking.

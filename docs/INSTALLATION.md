@@ -1,31 +1,21 @@
-# Installation Guide
+# Installation & Deployment Guide
 
 ## Prerequisites
-- Python 3.10+ (tested with Python 3.12 on Linux / Termux / Docker)
-- `pip` or Docker
-- Optional: MongoDB Atlas URI and AI provider keys (works zero-config with SQLite + Telegram Cloud DB too)
+- Python 3.11+ (Docker image uses `python:3.12-slim` with non-root `appuser` uid `10001`).
+- Telegram API credentials (`API_ID`, `API_HASH`, `BOT_TOKEN`).
+- Optional: MongoDB Atlas URI (`MONGO_URL`) for multi-shard persistence, and at least one AI provider key (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`) or local Ollama (`OLLAMA_BASE_URL`).
 
-## 1. Clone & Environment Setup
+## Local Setup
 ```bash
 git clone https://github.com/amritraj78/chatbot.git
 cd chatbot
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-## 2. Configure Variables
-```bash
 cp .env.example .env
-# Edit .env with BOT_TOKEN and OWNER_ID at minimum
+pip install -r requirements.txt
+python3 scripts/safe_check.py
+python3 -m nexichat
 ```
 
-## 3. Verify & Run
-```bash
-python3 -m compileall -q nexichat tests config.py
-TESTING=1 python3 -m unittest discover -s tests -p "test_*.py" -q
-bash start
-```
-
-## 4. Docker / Koyeb Deployment
-See [DEPLOYMENT.md](DEPLOYMENT.md) for `Dockerfile`, health check (`/health` on port `8000`), and 512MB RAM deployment settings.
+## Koyeb 512 MB Deployment
+- Uses `Dockerfile` (`MALLOC_ARENA_MAX=2`, `/health` `HEALTHCHECK`).
+- Set all secrets in Koyeb Environment Variables—never commit `.env`.
+- Monitor runtime health via `/health`, `/clonehealth`, `/dbhealth`, and `/api/admin/status`.

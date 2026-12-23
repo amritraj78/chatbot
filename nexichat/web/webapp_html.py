@@ -657,7 +657,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
           `• <b>Mode:</b> ${escapeHtml(d.chatbot_mode)}<br>` +
           `• <b>Secretary:</b> ${escapeHtml(d.secretary_mode)} (${escapeHtml(d.business_connections || 0)} conn)<br>` +
           `• <b>DB Priority:</b> ${escapeHtml(d.db_priority)}<br>` +
-          `• <b>RAM:</b> ${escapeHtml(d.ram_mb || 0)} MB | FTS5: ${d.fts5_enabled ? 'ON' : 'OFF'}`;
+          `• <b>RAM:</b> ${escapeHtml(d.ram_mb || 0)} MB | FTS5: ${d.fts5_enabled ? 'ON' : 'OFF'}<br>` +
+                    `• <b>Leader Lease:</b> ${d.leader_lease && d.leader_lease.is_leader ? 'ACTIVE' : 'STANDBY'} | ``<b>Shield:</b> ${escapeHtml((d.userbot_shield && d.userbot_shield.tracked_clones) || 0)} tracked / ${escapeHtml((d.userbot_shield && d.userbot_shield.paused_count) || 0)} paused`;
       } catch (_) {
         statsEl.textContent = 'Could not load owner status.';
       }

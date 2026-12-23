@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List
 
 from nexichat.storage_engine.graph_models import UserGraphRecord
@@ -46,11 +47,19 @@ def import_user_docs(cache: Dict[int, UserGraphRecord], docs: List[Dict[str, Any
     for doc in docs or []:
         if not isinstance(doc, dict) or not doc.get("user_id"):
             continue
-        uid = int(doc["user_id"])
-        existing = cache.get(uid)
-        incoming_ts = float(doc.get("updated_at", 0.0) or 0.0)
-        if existing is not None and float(existing.updated_at or 0.0) >= incoming_ts:
+        try:
+            uid = int(doc["user_id"])
+            incoming_ts = float(doc.get("updated_at", 0.0) or 0.0)
+            if not math.isfinite(incoming_ts):
+                incoming_ts = 0.0
+            existing = cache.get(uid)
+            existing_ts = float(existing.updated_at or 0.0) if existing is not None else -1.0
+            if not math.isfinite(existing_ts):
+                existing_ts = 0.0
+            if existing is not None and existing_ts >= incoming_ts:
+                continue
+            cache[uid] = UserGraphRecord.from_doc(doc)
+            restored += 1
+        except (TypeError, ValueError):
             continue
-        cache[uid] = UserGraphRecord.from_doc(doc)
-        restored += 1
     return restored

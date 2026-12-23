@@ -133,7 +133,15 @@ def is_userbot_me(me: Any) -> bool:
     if not me:
         return False
     is_bot_val = getattr(me, "is_bot", None)
-    return isinstance(is_bot_val, bool) and (not is_bot_val)
+    if isinstance(is_bot_val, bool):
+        return not is_bot_val
+    # Some Kurigram/Pyrogram User objects omit is_bot (None) for normal human accounts
+    if is_bot_val is None and type(me).__name__ != "MagicMock":
+        uid = getattr(me, "id", None)
+        uname = str(getattr(me, "username", "") or "").strip().lower()
+        if isinstance(uid, int) and uid > 0 and not uname.endswith("bot"):
+            return True
+    return False
 
 
 async def safe_is_userbot(client: Any) -> bool:

@@ -1,31 +1,17 @@
-# Configuration Reference
+# Centralized Configuration Guide
 
-All variables are read via `config.py` and engine modules with safe defaults.
+Configuration is centralized and validated at startup via `nexichat/ai/master_config.py` (`get_master_config()`, `validate_master_config()`).
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `BOT_TOKEN` | Required | Main Telegram bot token from `@BotFather` |
-| `OWNER_ID` | Required | Numeric Telegram user ID of the bot owner |
-| `API_ID` / `API_HASH` | Built-in / Recommended | Telegram API credentials for Kurigram / userbot sessions |
-| `MONGO_URL` / `MONGO_URLS` | Optional | Primary/multi-cluster MongoDB Atlas connection string(s) |
-| `DATABASE_GROUP` | `-1004415957871` | Telegram backup group ID for Cloud DB |
-| `DATABASE_CHANNEL` | `Yaarwinprofits` | Telegram backup channel username |
-| `ANSHIKA_PERSONALITY_PROFILE` | `friendly` | Preset: `friendly`, `cheerful`, `calm`, `introverted`, `confident`, `playful`, `thoughtful`, `reserved` |
-| `SHORT_TERM_MEMORY_WINDOW` | `30` | Bounded short-term turn count per conversation (minimum `10`) |
-| `APP_TIMEZONE` | `Asia/Kolkata` | Timezone used for `day_key` daily summaries and greetings |
-| `OWNER_MANUAL_PAUSE_SECONDS` | `180` | Auto-pause seconds after Owner manually replies in userbot DM |
-| `GROQ_API_KEY` / `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq inference credentials and model |
-| `GEMINI_API_KEY` | Optional | Google Gemini API key(s) |
-| `OPENAI_API_KEY` / `OPENAI_MODEL` | `gpt-4o-mini` | Optional OpenAI API credentials & model |
-| `NVIDIA_API_KEY` | Optional | NVIDIA NIM fallback key |
-| `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | `""` / `qwen2.5:1.5b` | Optional external HTTP Ollama server & model |
-| `PORT` | `8000` | HTTP health check (`/health`) and WebApp port |
-| `ANSHIKA_STRICT_REALISTIC_HUMAN_GIRL` | `1` | Enforce strict realistic Indian human-girl identity & block leaked AI/bot phrasing |
-| `ANSHIKA_ALLOW_TYPO_QUIRKS` | `1` | Enable natural casual texting quirks & rare self-edited typos |
-| `ANSHIKA_ALLOW_BUBBLE_SPLIT` | `1` | Split `\|\|` responses into multi-bubble DM messages (`0` joins coherently) |
-| `ANSHIKA_PRAGMATICS_ENABLED` | `1` | Enable subtext, unfinished-thought, and listening-vs-advice selection |
-| `ANSHIKA_MULTI_TOPIC_COVERAGE` | `1` | Extract multi-clause question coverage checklists |
-| `ANSHIKA_CURIOSITY_BUDGET` | `1` | Limit consecutive follow-up questions across rapid turns |
-| `ANSHIKA_PHRASE_AGING` | `1` | Prevent repeated signature openers across consecutive replies |
-| `ANSHIKA_STYLE_DRIFT_GUARD` | `1` | Strip cross-provider AI prefaces & emotional overstatements |
-| `ANSHIKA_COMPLETENESS_VALIDATION` | `1` | Validate replies pre-send against schema leaks & boundaries |
+| Env Variable | Default | Range / Notes |
+|---|---|---|
+| `APP_TIMEZONE` | `Asia/Kolkata` | Local day-key timezone for 14-day memory |
+| `MEMORY_ROLLING_DAYS` | `14` | `1..90` rolling daily memory retention |
+| `SHORT_TERM_MEMORY_WINDOW` | `30` | `10..200` recent turns kept in Layer 1 |
+| `DEBOUNCE_SECONDS` | `2.0` | `0.0..30.0` quiet period before batch flush |
+| `MAX_BATCH_WAIT_SECONDS` | `6.0` | `>= DEBOUNCE_SECONDS..60.0` max wait cap |
+| `MAX_BATCH_MESSAGES` | `12` | `1..50` messages per burst before forced flush |
+| `BATCH_REGENERATION_LIMIT` | `2` | `0..5` max mid-generation regenerations |
+| `ALLOW_SEMANTIC_SPLITTING` | `true` | Enables 1-to-3 chunk splitting via `reply_chunker.py` |
+| `MAX_RESPONSE_CHUNKS` | `3` | `1..4` max Telegram messages per reply |
+| `AI_PRIMARY_PROVIDER` | `auto` | `auto`, `gemini`, `groq`, `openai`, `ollama` |
+| `AI_OFFLINE_FALLBACK` | `true` | Enables local SQLite/pyramid/Ollama fallback |

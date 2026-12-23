@@ -56,11 +56,14 @@ class OpenAIProvider(AIProvider):
                     self._post_sync,
                     {"model": self.model, "messages": messages, "temperature": 0.7, "max_tokens": max_tokens},
                 ),
-                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+                timeout=max(1.0, float(getattr(self, "timeout_s", getattr(self, "timeout", 15.0)) or 15.0)) + 5.0,
             )
         except asyncio.TimeoutError as exc:
             raise ProviderNormalizedError(self.name, "timeout", "OpenAI-compatible request timed out") from exc
-        txt = str((body.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+        choices = body.get("choices") if isinstance(body, dict) else None
+        first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        txt = str(msg.get("content") or "").strip()
         if not txt:
             raise ProviderNormalizedError(self.name, "empty_response", "no content")
         return txt

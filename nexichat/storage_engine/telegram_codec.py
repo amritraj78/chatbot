@@ -60,6 +60,8 @@ def decode_and_restore_nextgen_brain_chunks(
         if not m:
             continue
         idx, total = int(m.group(1)), int(m.group(2))
+        if total < 1 or total > 200 or idx < 1 or idx > total:
+            continue
         expected_total = max(expected_total, total)
         indexed_parts[idx] = "".join(lines[1:]).strip()
     if not indexed_parts or (expected_total and len(indexed_parts) < expected_total):
@@ -139,28 +141,35 @@ def decode_and_restore_nextgen_bucket_chunks(
     *,
     graph_store: Optional[UnifiedUserGraphStore] = None,
 ) -> int:
-    """Reassemble single-part or multi-part #NEXTGEN_BRAIN_B<id> P1/N chunks directly into live searchable RAM."""
+    """Reassemble single-part or multi-part #NEXTGEN_BRAIN_B<id> P1/N chunks per bucket into live RAM."""
     gs = graph_store if graph_store is not None else user_graph_store
-    indexed: Dict[int, str] = {}
-    expected_total = 1
+    buckets: Dict[str, Dict[int, str]] = {}
+    expected_totals: Dict[str, int] = {}
     for raw in chunks or []:
         lines = str(raw or "").strip().splitlines()
         if len(lines) < 2 or not lines[0].startswith("#NEXTGEN_BRAIN_B"):
             continue
+        bm = re.match(r"#NEXTGEN_BRAIN_B(\d+)", lines[0])
+        bkey = bm.group(1) if bm else "0"
         m = re.search(r"P(\d+)/(\d+)", lines[0])
         if m:
             idx, total = int(m.group(1)), int(m.group(2))
-            expected_total = max(expected_total, total)
-            indexed[idx] = "".join(lines[1:]).strip()
+            if total < 1 or total > 200 or idx < 1 or idx > total:
+                continue
+            expected_totals[bkey] = max(expected_totals.get(bkey, 1), total)
+            buckets.setdefault(bkey, {})[idx] = "".join(lines[1:]).strip()
         else:
-            indexed[1] = "".join(lines[1:]).strip()
-    if not indexed or len(indexed) < expected_total:
-        return 0
-    combined_b64 = "".join(indexed[i] for i in sorted(indexed.keys()))
-    decoded = decompress_chat_blob({"codec": "zlib+b64", "data": combined_b64})
-    if not isinstance(decoded, dict):
-        return 0
-    return gs.import_compact_snapshot(decoded.get("users") or [])
+            expected_totals.setdefault(bkey, 1)
+            buckets.setdefault(bkey, {})[1] = "".join(lines[1:]).strip()
+    restored_total = 0
+    for bkey, indexed in buckets.items():
+        if not indexed or len(indexed) < expected_totals.get(bkey, 1):
+            continue
+        combined_b64 = "".join(indexed[i] for i in sorted(indexed.keys()))
+        decoded = decompress_chat_blob({"codec": "zlib+b64", "data": combined_b64})
+        if isinstance(decoded, dict):
+            restored_total += gs.import_compact_snapshot(decoded.get("users") or [])
+    return restored_total
 
 
 def decode_and_restore_nextgen_bucket_chunk(

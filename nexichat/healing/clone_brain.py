@@ -303,6 +303,12 @@ class CloneFleetBrain:
                             entry["backoff_level"] = 0
                             entry["zombies_healed"] = int(entry.get("zombies_healed", 0)) + 1
                             self._fleet_stats["zombies_recovered"] += 1
+                            if str(kind or "bot") == "id":
+                                try:
+                                    from nexichat.healing.userbot_shield import userbot_shield
+                                    userbot_shield.register_session_start(cid, now=now)
+                                except Exception:
+                                    pass
                             zombies_healed.append(cid)
                             reconnected.append(cid)
                             continue
@@ -365,6 +371,12 @@ class CloneFleetBrain:
                 entry["backoff_level"] = 0
                 entry["next_reconnect_ts"] = 0.0
                 entry["zombie_strikes"] = 0
+                if str(kind or "bot") == "id":
+                    try:
+                        from nexichat.healing.userbot_shield import userbot_shield
+                        userbot_shield.register_session_start(cid, now=now)
+                    except Exception:
+                        pass
                 reconnected.append(cid)
             except Exception as ex:
                 err_up = str(ex).upper()

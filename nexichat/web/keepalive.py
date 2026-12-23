@@ -651,6 +651,8 @@ def _build_webapp_admin_status_payload(init_data: str, bot_token: str) -> Tuple[
             "fts5_enabled": is_fts5_enabled(),
             "business_connections": len(_business_connections),
             "ram_mb": metrics.get("ram_mb", 0),
+            "leader_lease": _safe_leader_lease_health(),
+            "userbot_shield": _safe_userbot_shield_health(),
         }
 
     try:
@@ -870,6 +872,32 @@ def _build_db_framework_health() -> dict:
         return {"version": "2.0.0", "tiers_total": 3, "grade": "A+"}
 
 
+def _safe_leader_lease_health() -> dict:
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        snap = instance_leader_lease.snapshot()
+        return {
+            "is_leader": bool(snap.get("is_leader", True)),
+            "instance_id": str(snap.get("instance_id", ""))[-16:],
+            "ttl_s": float(snap.get("ttl_s", 90.0)),
+        }
+    except Exception:
+        return {"is_leader": True, "instance_id": "local", "ttl_s": 90.0}
+
+
+def _safe_userbot_shield_health() -> dict:
+    try:
+        from nexichat.healing.userbot_shield import userbot_shield
+        st = userbot_shield.get_stats()
+        return {
+            "tracked_clones": int(st.get("tracked_clones", 0)),
+            "paused_count": len(st.get("paused_clones") or {}),
+            "degraded_count": len(st.get("degraded_clones") or []),
+        }
+    except Exception:
+        return {"tracked_clones": 0, "paused_count": 0, "degraded_count": 0}
+
+
 def _build_health_payload() -> dict:
     bot_connected = False
     try:
@@ -936,6 +964,8 @@ def _build_health_payload() -> dict:
         "offline_framework": _build_offline_framework_health(),
         "codebase_framework_v3": _build_codebase_v3_health(),
         "performance": _build_performance_health(),
+        "leader_lease": _safe_leader_lease_health(),
+        "userbot_shield": _safe_userbot_shield_health(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         **metrics,
     }

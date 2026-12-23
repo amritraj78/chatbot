@@ -429,58 +429,39 @@ async def ask_ai_command(client: Client, message: Message):
     await deliver_ask_response(client, message, query_text, ai_fn=generate_conversational_response, bot_id=bot_id)
 
 
+from nexichat.utils.shared_chat_commands import (
+    build_chat_fun_kb as _chat_fun_kb,
+    run_fun_text_command as _run_fun_text_command,
+    run_love_command as _run_love_command,
+    run_setname_command as _run_setname_command,
+    safe_chat_fun_kb as _safe_chat_fun_kb,
+)
+
+
 @Client.on_message(filters.command(["love", "crush"]))
 async def love_command(client: Client, message: Message):
     """Calculate love compatibility percentage with typing animation."""
     me_pre = await safe_get_me(client)
     if me_pre and is_userbot_me(me_pre) and not _is_userbot_privileged_caller(me_pre, message):
         return
-    if len(message.command) < 3:
-        return await safe_reply_text(
-            message,
-            "❤️ **Usage:** `/love <Name1> <Name2>`\n\n"
-            "**Example:** `/love Rahul Anshika`",
-            quote=True,
-        )
-
+    if len(getattr(message, "command", []) or []) < 3:
+        await _run_love_command(client, message, calc_fn=calculate_love, me_pre=me_pre)
+        return
     name1 = escape_md(message.command[1])
     name2 = escape_md(message.command[2])
-
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "❤️ **ᴄᴀʟᴄᴜʟᴀᴛɪɴɢ ʟᴏᴠᴇ...** 🔮", quote=True)
-    await asyncio.sleep(0.7)
-    result = calculate_love(name1, name2)
-    _lv_kb = None if (me_pre and is_userbot_me(me_pre)) else InlineKeyboardMarkup([[InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")]])
-    if status_msg:
-        await safe_edit_text(status_msg, result, reply_markup=_lv_kb, fallback_message=message)
-    else:
-        await safe_reply_text(message, result, reply_markup=_lv_kb, quote=True)
-
-
-
-def _chat_fun_kb(kind: str) -> InlineKeyboardMarkup:
-    lbl = "🔁 Next Shayari" if kind == "shayari" else "😂 Next Joke"
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(lbl, callback_data=f"chat_fun_{kind}"),
-                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
-            ]
-        ]
+    _lv_kb = None if (me_pre and is_userbot_me(me_pre)) else InlineKeyboardMarkup(
+        [[InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")]]
+    )
+    await _run_love_command(
+        client,
+        message,
+        calc_fn=calculate_love,
+        me_pre=me_pre,
+        name1=name1,
+        name2=name2,
+        reply_markup=_lv_kb,
     )
 
-
-async def _safe_chat_fun_kb(client: Client, kind: str):
-    from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
-    try:
-        if is_userbot_me(await safe_get_me(client)):
-            return None
-    except Exception:
-        pass
-    return _chat_fun_kb(kind)
 
 @Client.on_message(filters.command(["shayri", "shayari"]))
 async def shayari_command(client: Client, message: Message):
@@ -488,17 +469,13 @@ async def shayari_command(client: Client, message: Message):
     me_pre = await safe_get_me(client)
     if me_pre and is_userbot_me(me_pre) and not _is_userbot_privileged_caller(me_pre, message):
         return
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸", quote=True)
-    await asyncio.sleep(0.6)
-    shayari = get_random_shayari()
-    if status_msg:
-        await safe_edit_text(status_msg, shayari, reply_markup=await _safe_chat_fun_kb(client, "shayari"), fallback_message=message)
-    else:
-        await safe_reply_text(message, shayari, reply_markup=await _safe_chat_fun_kb(client, "shayari"), quote=True)
+    await _run_fun_text_command(
+        client,
+        message,
+        kind="shayari",
+        status_text="✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸",
+        fetch_fn=get_random_shayari,
+    )
 
 
 @Client.on_message(filters.command(["joke", "jokes"]))
@@ -507,17 +484,13 @@ async def joke_command(client: Client, message: Message):
     me_pre = await safe_get_me(client)
     if me_pre and is_userbot_me(me_pre) and not _is_userbot_privileged_caller(me_pre, message):
         return
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂", quote=True)
-    await asyncio.sleep(0.6)
-    joke = get_random_joke()
-    if status_msg:
-        await safe_edit_text(status_msg, joke, reply_markup=await _safe_chat_fun_kb(client, "joke"), fallback_message=message)
-    else:
-        await safe_reply_text(message, joke, reply_markup=await _safe_chat_fun_kb(client, "joke"), quote=True)
+    await _run_fun_text_command(
+        client,
+        message,
+        kind="joke",
+        status_text="✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂",
+        fetch_fn=get_random_joke,
+    )
 
 
 @Client.on_message(filters.command(["draw", "imagine", "art", "gen"]))
@@ -601,9 +574,7 @@ async def draw_command(client: Client, message: Message):
                 pass
 
 
-_TEXT_ONLY_VOICE_NOTICE = (
-    "abhi strict text-only mode ON hai ji — main voice notes ya calls nahi karti, yahi text me baat kar lete hain 🌸"
-)
+from nexichat.utils.shared_chat_commands import TEXT_ONLY_VOICE_NOTICE as _TEXT_ONLY_VOICE_NOTICE
 _NICK_LINK_RE = re.compile(r"(https?://|t\.me/|telegram\.me|www\.|@)", re.IGNORECASE)
 
 
@@ -629,28 +600,15 @@ async def setname_command(client: Client, message: Message):
     me_pre = await safe_get_me(client)
     if me_pre and is_userbot_me(me_pre) and not _is_userbot_privileged_caller(me_pre, message):
         return
-    new_name = get_msg_arg(message)
-    if not new_name:
-        return await safe_reply_text(
-            message,
-            "🏷️ **Usage:** `/setname <your nickname>`\n\n"
-            "**Example:** `/setname Vicky`",
-        )
-
-    if not message.from_user:
-        return await safe_reply_text(message, "❌ **Only personal users can set a nickname.**")
-
-    clean_nick = " ".join(str(new_name).split()).strip()
-    if len(clean_nick) < 2 or len(clean_nick) > 25 or is_abusive(clean_nick) or _NICK_LINK_RE.search(clean_nick):
-        return await safe_reply_text(
-            message,
-            "❌ **Please enter a clean, short nickname (2-25 characters, without links or inappropriate words).**",
-        )
-
-    me = await safe_get_me(client)
-    bot_id = getattr(me, "id", None)
-    await save_user_nickname(message.from_user.id, clean_nick, bot_id=bot_id)
-    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(clean_nick)}** bulaungi! ✨")
+    bot_id = getattr(me_pre, "id", None)
+    await _run_setname_command(
+        message,
+        get_arg_fn=get_msg_arg,
+        is_abusive_fn=is_abusive,
+        nick_link_re=_NICK_LINK_RE,
+        save_fn=save_user_nickname,
+        bot_id=bot_id,
+    )
 
 
 @Client.on_message(filters.command(["forget", "newchat", "clearmem", "forget_memory", "clear_history"]))
@@ -1101,6 +1059,30 @@ async def auto_chatbot_listener(client: Client, message: Message):
     if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
         return
 
+    bot_username = (getattr(bot_me, "username", None) or "").lower()
+    is_private = message.chat.type == ChatType.PRIVATE
+    is_reply_to_bot = bool(
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.id == bot_id
+    )
+    is_mentioned = is_message_mentioning_bot(message, bot_me, raw_text)
+
+    if not is_private and is_group_directed_to_other_bot(
+        message,
+        bot_id=bot_id,
+        bot_username=bot_username,
+        raw_text=raw_text,
+        is_reply_to_bot=is_reply_to_bot,
+        is_mentioned=is_mentioned,
+    ):
+        return
+
+    # Userbot ID Clones: In groups, ONLY reply when directly replied to or tagged/mentioned by a real member!
+    # Check BEFORE userbot_shield.allow_reply so random unmentioned group chatter never burns reply quota.
+    if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
+        return
+
     # Persistent Ignore ACL & Anti-Ban Safety Shield for Telegram Userbots
     try:
         from nexichat.database.cold_store import has_userbot_acl
@@ -1109,14 +1091,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
         if is_userbot:
             from nexichat.healing.userbot_shield import userbot_shield
             _is_vip = has_userbot_acl(bot_id, user_id, "vip")
-            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id)
             if not _allowed and _reason == "minute_rate_limit":
                 for _ in range(2):
                     _wait_s = min(15.0, userbot_shield.get_minute_retry_wait_s(bot_id, is_vip=_is_vip))
                     if _wait_s <= 0.0:
                         break
                     await asyncio.sleep(_wait_s)
-                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id)
                     if _allowed or _reason != "minute_rate_limit":
                         break
             if not _allowed:
@@ -1159,29 +1141,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 )
     except Exception:
         pass
-
-    bot_username = (getattr(bot_me, "username", None) or "").lower()
-    is_private = message.chat.type == ChatType.PRIVATE
-    is_reply_to_bot = bool(
-        message.reply_to_message
-        and message.reply_to_message.from_user
-        and message.reply_to_message.from_user.id == bot_id
-    )
-    is_mentioned = is_message_mentioning_bot(message, bot_me, raw_text)
-
-    if not is_private and is_group_directed_to_other_bot(
-        message,
-        bot_id=bot_id,
-        bot_username=bot_username,
-        raw_text=raw_text,
-        is_reply_to_bot=is_reply_to_bot,
-        is_mentioned=is_mentioned,
-    ):
-        return
-
-    # Userbot ID Clones: In groups, ONLY reply when directly replied to or tagged/mentioned by a real member!
-    if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
-        return
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:
@@ -1987,12 +1946,12 @@ async def catchup_userbot_unread_dms(
                 continue
 
             _is_vip = has_userbot_acl(bot_id, chat_id, "vip")
-            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=chat_id)
             if not _allowed and _reason == "minute_rate_limit":
                 _w = min(16.0, userbot_shield.get_minute_retry_wait_s(bot_id, is_vip=_is_vip))
                 if _w > 0:
                     await asyncio.sleep(_w)
-                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False)
+                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=chat_id)
             if not _allowed:
                 skipped["rate_limited"] += 1
                 if str(_reason).startswith("paused:") or _reason == "hour_rate_limit":

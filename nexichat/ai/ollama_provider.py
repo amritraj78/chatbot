@@ -53,7 +53,8 @@ class OllamaProvider(AIProvider):
         if resp.status_code >= 400:
             raise ProviderNormalizedError(self.name, f"http_{resp.status_code}", "Ollama endpoint error")
         body = resp.json()
-        txt = str((body.get("message") or {}).get("content") or "").strip()
+        msg = body.get("message") if isinstance(body, dict) and isinstance(body.get("message"), dict) else {}
+        txt = str(msg.get("content") or "").strip()
         if not txt:
             raise ProviderNormalizedError(self.name, "empty_response", "empty Ollama output")
         return txt
@@ -64,7 +65,7 @@ class OllamaProvider(AIProvider):
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(self._chat_sync, messages),
-                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+                timeout=max(1.0, float(getattr(self, "timeout_s", getattr(self, "timeout", 15.0)) or 15.0)) + 5.0,
             )
         except asyncio.TimeoutError as exc:
             raise ProviderNormalizedError(self.name, "timeout", "Ollama request timed out") from exc

@@ -29,6 +29,7 @@ _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _THOUGHT_RE = re.compile(r"<thought>.*?(?:</thought>|$)", re.DOTALL | re.IGNORECASE)
 _DEV_CHAR_RE = re.compile(r"[\u0900-\u097F]")
 _LAT_CHAR_RE = re.compile(r"[A-Za-z]")
+_FAKE_PROMISE_RE = re.compile(r"(?:\b(?:pic|photo|selfie)\s+(?:baad\s+me(?:in)?|kal|shaam|sham|pakka)\s+(?:pakka\s+)?(?:send|bhej)\w*|\b(?:video\s*call|vc)\s+(?:kar\s+sakte|karenge|karungi|kr\s+sakte|krungi)\b|\b(?:kal|weekend|aaj)\s+(?:(?:shaam|sham)\s+)?(?:ko\s+)?(?:\d{1,2}\s*baje\s+)?(?:milte\s+hain|milenge|coffee\s+pe\s+mil)\b|\b(?:bus|auto|cab)\s+se\s+aati\s+hu\b|\b(?:terrace|chhat)\s+pe\s+(?:chill|mil)\w*|\b(?:saari|sari|best)\s+jagah\s+ghuma?ungi\b)", re.I)
 _AI_CLAIM_RE = re.compile(r"\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", re.IGNORECASE)
 _PRIYA_CLAIM_RE = re.compile(r"\b(mera naam priya|main priya|i am priya)\b", re.IGNORECASE)
 _HELP_DESK_RE = re.compile(r"\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", re.IGNORECASE)
@@ -142,6 +143,8 @@ def clean_modern_girl_reply(
         return "oye mazak me bhi aisi filmy lines mat bolo || normal dost ki tarah baat karo"
     if block_phone_leaks and _PHONE_LEAK_RE.search(t):
         return random.choice(["main apna phone number ya whatsapp online kisi ko nhi deti samjha karo", "number share nhi karti main telegram pe hi normal baat karo"])
+    if _FAKE_PROMISE_RE.search(t):
+        return random.choice(["nahi yaar photo, video call ya milne ka plan nahi kar sakti — yahin text pe normal baat kar lete hain", "arey main online kisi se video call, photo ya meetup ka promise nahi karti — yahin chat pe hi theek hai"])
     if block_stranger_leaks and _STRANGER_PERSONAL_LEAK_RE.search(t):
         if "anshika" in t.lower():
             return "mera naam Anshika hai abhi bas yahin baat karte hain personal details baad me"

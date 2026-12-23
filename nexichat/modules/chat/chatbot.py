@@ -407,81 +407,55 @@ async def ask_ai_command(client: Client, message: Message):
     await deliver_ask_response(client, message, query, ai_fn=generate_conversational_response)
 
 
+from nexichat.utils.shared_chat_commands import (
+    build_chat_fun_kb as _chat_fun_kb,
+    prepare_love_result as _prepare_love_result,
+    run_fun_text_command as _run_fun_text_command,
+    run_love_command as _run_love_command,
+    run_setname_command as _run_setname_command,
+    safe_chat_fun_kb as _safe_chat_fun_kb,
+)
+
+
 @nexichat.on_message(filters.command(["love", "crush"]))
 async def love_command(client: Client, message: Message):
     """Calculate love compatibility percentage with typing animation."""
-    if len(message.command) < 3:
-        return await safe_reply_text(
-            message,
-            "❤️ **Usage:** `/love <Name1> <Name2>`\n\n"
-            "**Example:** `/love Rahul Anshika`",
-            quote=True
-        )
-
+    if len(getattr(message, "command", []) or []) < 3:
+        await _run_love_command(client, message, calc_fn=calculate_love)
+        return
     name1 = escape_md(message.command[1])
     name2 = escape_md(message.command[2])
-
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "❤️ **ᴄᴀʟᴄᴜʟᴀᴛɪɴɢ ʟᴏᴠᴇ...** 🔮", quote=True)
-    await asyncio.sleep(0.7)
-    result = calculate_love(name1, name2)
-    from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
-    _lv_kb = None if is_userbot_me(await safe_get_me(client)) else InlineKeyboardMarkup([[InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE")]])
+    status_msg, result, _lv_kb = await _prepare_love_result(
+        client, message, name1=name1, name2=name2, calc_fn=calculate_love
+    )
     if status_msg:
         await safe_edit_text(status_msg, result, reply_markup=_lv_kb, fallback_message=message)
     else:
         await safe_reply_text(message, result, reply_markup=_lv_kb, quote=True)
 
 
-
-def _chat_fun_kb(kind: str) -> InlineKeyboardMarkup:
-    lbl = "🔁 Next Shayari" if kind == "shayari" else "😂 Next Joke"
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(lbl, callback_data=f"chat_fun_{kind}"),
-                InlineKeyboardButton("⦿ ᴄʟᴏsᴇ ⦿", callback_data="CLOSE"),
-            ]
-        ]
-    )
-
-
-async def _safe_chat_fun_kb(client: Client, kind: str):
-    from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
-    try:
-        if is_userbot_me(await safe_get_me(client)):
-            return None
-    except Exception:
-        pass
-    return _chat_fun_kb(kind)
-
 @nexichat.on_message(filters.command(["shayri", "shayari"]))
 async def shayari_command(client: Client, message: Message):
     """Get a random poetic shayari with typing animation."""
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸", quote=True)
-    await asyncio.sleep(0.6)
-    shayari = get_random_shayari()
-    await safe_edit_text(status_msg, shayari, reply_markup=await _safe_chat_fun_kb(client, "shayari"), fallback_message=message)
+    await _run_fun_text_command(
+        client,
+        message,
+        kind="shayari",
+        status_text="✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸",
+        fetch_fn=get_random_shayari,
+    )
 
 
 @nexichat.on_message(filters.command(["joke", "jokes"]))
 async def joke_command(client: Client, message: Message):
     """Get a random funny joke with typing animation."""
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂", quote=True)
-    await asyncio.sleep(0.6)
-    joke = get_random_joke()
-    await safe_edit_text(status_msg, joke, reply_markup=await _safe_chat_fun_kb(client, "joke"), fallback_message=message)
+    await _run_fun_text_command(
+        client,
+        message,
+        kind="joke",
+        status_text="✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂",
+        fetch_fn=get_random_joke,
+    )
 
 
 @nexichat.on_message(filters.command(["draw", "imagine", "art", "gen"]))
@@ -545,9 +519,7 @@ async def draw_command(client: Client, message: Message):
                 pass
 
 
-_TEXT_ONLY_VOICE_NOTICE = (
-    "abhi strict text-only mode ON hai ji — main voice notes ya calls nahi karti, yahi text me baat kar lete hain 🌸"
-)
+from nexichat.utils.shared_chat_commands import TEXT_ONLY_VOICE_NOTICE as _TEXT_ONLY_VOICE_NOTICE
 _NICK_LINK_RE = re.compile(r"(https?://|t\.me/|telegram\.me|www\.|@)", re.IGNORECASE)
 
 
@@ -560,26 +532,13 @@ async def voice_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["setname", "nickname", "myname"]))
 async def setname_command(client: Client, message: Message):
     """Set custom nickname so the bot addresses the user by this name."""
-    new_name = get_msg_arg(message)
-    if not new_name:
-        return await safe_reply_text(
-            message,
-            "🏷️ **Usage:** `/setname <your nickname>`\n\n"
-            "**Example:** `/setname Vicky`"
-        )
-
-    if not message.from_user:
-        return await safe_reply_text(message, "❌ **Only personal users can set a nickname.**")
-
-    clean_nick = " ".join(str(new_name).split()).strip()
-    if len(clean_nick) < 2 or len(clean_nick) > 25 or is_abusive(clean_nick) or _NICK_LINK_RE.search(clean_nick):
-        return await safe_reply_text(
-            message,
-            "❌ **Please enter a clean, short nickname (2-25 characters, without links or inappropriate words).**",
-        )
-
-    await save_user_nickname(message.from_user.id, clean_nick)
-    await safe_reply_text(message, f"🌸 **Maine yaad kar liya ji!** 🥰\nAb se main aapko **{escape_md(clean_nick)}** bulaungi! ✨")
+    await _run_setname_command(
+        message,
+        get_arg_fn=get_msg_arg,
+        is_abusive_fn=is_abusive,
+        nick_link_re=_NICK_LINK_RE,
+        save_fn=save_user_nickname,
+    )
 
 
 @nexichat.on_message(filters.command(["forget", "newchat", "clearmem", "forget_memory", "clear_history"]))

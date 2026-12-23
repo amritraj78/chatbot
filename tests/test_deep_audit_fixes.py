@@ -4299,10 +4299,6 @@ class TestDeepAuditFixes(unittest.TestCase):
         self.assertIn("async def _collect_history(peer: Any)", tg_src)
         self.assertIn("await asyncio.wait_for(_collect_history(chat_target), timeout=25.0)", tg_src)
 
-        import shutil
-
-        if shutil.which("ruff") is None:
-            self.skipTest("ruff not installed; B023 check runs in CI (ci_guard/tests workflows)")
         res = subprocess.run(
             ["ruff", "check", "--select", "B023,B006,F601,F602,F821,F822,F823,E722", "nexichat/"],
             capture_output=True,
@@ -4408,6 +4404,848 @@ class TestDeepAuditFixes(unittest.TestCase):
         self.assertEqual([p.name for p in reg.ordered_providers()], ["dummy_p"])
         reg.record_hit("dummy_p")
         self.assertFalse(reg._stats["dummy_p"]["quarantined"])
+
+    def test_144_pass74_user_graph_handles_async_motor_db_without_unawaited_coroutine(self):
+        """Pass 74 #164: UnifiedUserGraphStore executes async Motor/InMemory writes cleanly without leaking coroutines."""
+        import asyncio
+        import warnings
+        from nexichat.storage_engine.user_graph import UnifiedUserGraphStore
+
+        writes = []
+
+        class _AsyncColl:
+            async def find_one(self, q):
+                return None
+
+            async def update_one(self, q, u, upsert=False):
+                writes.append((q, u, upsert))
+
+            async def delete_one(self, q):
+                writes.append(("del", q))
+
+        class _AsyncDB(dict):
+            def __getitem__(self, name):
+                return _AsyncColl()
+
+        async def _run():
+            store = UnifiedUserGraphStore()
+            with warnings.catch_warnings(record=True) as wlist:
+                warnings.simplefilter("always", RuntimeWarning)
+                store.upsert_user(77001, name="Amrit", mongo_db=_AsyncDB(), immediate_write=True)
+                await asyncio.sleep(0.05)
+                unawaited = [w for w in wlist if "was never awaited" in str(w.message)]
+                self.assertEqual(unawaited, [], f"Leaked unawaited coroutine warnings: {unawaited}")
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0][0]["user_id"], 77001)
+
+        asyncio.run(_run())
+
+    def test_145_pass74_shard_router_thread_safe_lazy_connect_and_redacts_errors(self):
+        """Pass 74 #165: MongoShardRouter guards lazy client init with _connect_lock and redacts warmup errors."""
+        sr_src = Path("nexichat/storage_engine/shard_router.py").read_text(encoding="utf-8")
+        self.assertIn("self._connect_lock = threading.RLock()", sr_src)
+        self.assertIn("with self._connect_lock:", sr_src)
+        self.assertIn("redact_secrets(str(exc))", sr_src)
+        self.assertLessEqual(len(sr_src.splitlines()), 270)
+
+    def test_146_pass75_mark_as_read_fallbacks_and_pre_typing_sync(self):
+        """Pass 75 #166: is_userbot_me handles real User(is_bot=None), mark_as_read falls back to max_id=0, and mid-gen burst is marked read BEFORE TYPING."""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from nexichat.utils.tg_compat import is_userbot_me
+        from nexichat.ai import chat_flow as cf
+
+        # Real non-mock User with is_bot=None should be recognized as userbot; MagicMock() stays False
+        self.assertFalse(is_userbot_me(MagicMock()))
+        self.assertFalse(is_userbot_me(SimpleNamespace(id=123, is_bot=True, username="anshika_bot")))
+        self.assertTrue(is_userbot_me(SimpleNamespace(id=9247778930, is_bot=None, username="yaur_lav")))
+
+        # mark_as_read retries without max_id when targeted max_id returns False
+        calls = []
+
+        async def fake_read(chat_id, max_id=None):
+            calls.append((chat_id, max_id))
+            return False if max_id else True
+
+        cli = SimpleNamespace(
+            me=SimpleNamespace(id=9247778930, is_bot=False, username="yaur_lav"),
+            read_chat_history=fake_read,
+        )
+        msg = SimpleNamespace(id=555, chat=SimpleNamespace(id=5423666218))
+        ok = asyncio.run(cf.mark_as_read(cli, msg, max_id=555))
+        self.assertTrue(ok)
+        self.assertEqual(calls, [(5423666218, 555), (5423666218, None)])
+
+        # Verify process_text_turn marks mid-generation burst as read BEFORE run_typing_indicator
+        events = []
+        coord = cf.ChatTurnCoordinator()
+        m1 = SimpleNamespace(id=101, chat=SimpleNamespace(id=5423666218, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=5423666218, first_name="Amrit"))
+        m2 = SimpleNamespace(id=102, chat=SimpleNamespace(id=5423666218, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=5423666218, first_name="Amrit"))
+
+        async def fake_mark(c, m, max_id=None):
+            events.append(("read", max_id or getattr(m, "id", 0)))
+            return True
+
+        async def fake_typing(c, cid, dur, **kw):
+            events.append(("typing", cid))
+
+        async def fake_factory(txt, lm):
+            # Simulate second user message arriving during AI generation
+            coord._batches[(9247778930, 5423666218)] = {"items": [(102, "Yeah chatbot ho batao", m2)], "seq": 2, "started_at": 0.0}
+            return "yaar main real hoon"
+
+        orig_cfg = dict(cf.TIMING_CONFIG)
+        try:
+            cf.TIMING_CONFIG.update({"debounce_quiet_s": 0.0, "read_delay_min": 0.0, "read_delay_max": 0.0, "post_read_min": 0.0, "post_read_max": 0.0, "typing_min": 0.05, "typing_max": 0.05, "global_cross_chat_gap_s": 0.0})
+            with patch.object(cf, "mark_as_read", side_effect=fake_mark),                  patch.object(cf, "run_typing_indicator", side_effect=fake_typing),                  patch.object(cf, "deliver_chat_reply", AsyncMock(return_value=SimpleNamespace(id=200))),                  patch.object(cf, "maybe_handle_dead_ack_dm", AsyncMock(return_value=False)),                  patch.object(cf, "maybe_react_dm", AsyncMock(return_value=False)):
+                asyncio.run(coord.process_text_turn(cli, m1, "Kya tum ai ho nah", fake_factory, bot_id=9247778930))
+        finally:
+            cf.TIMING_CONFIG.clear()
+            cf.TIMING_CONFIG.update(orig_cfg)
+
+        read_102_idx = events.index(("read", 102))
+        typing_idx = events.index(("typing", 5423666218))
+        self.assertLess(read_102_idx, typing_idx, f"New burst msg 102 must be marked read BEFORE typing! events={events}")
+
+    def test_147_pass75_dm_transcript_codec_anchored_topics_and_facts_sanitization(self):
+        """Pass 75 #167: Summary line containing '| Topics:' never overwrites parsed['topics'], and legacy corrupted topics/facts self-heal."""
+        from nexichat.database.tg_transcript_codec import _parse_multiline_fields, sanitize_facts_list, sanitize_topics_list
+        from nexichat.database.telegram_db import parse_dm_chat_block
+
+        sample = (
+            "✦ **#DATABASE #DM_CHAT** ✦\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            "🤖 **Bot:** @yaur_lav\n"
+            "🆔 **BotID:** `9247778930`\n"
+            "👤 **User:** Shubham\n"
+            "🆔 **UserID:** `8808484025`\n"
+            "🏷️ **Topics:** mountains, studies, work | Talked: tumhara face dekhana hai, work | Talked: ham aaj school ja rahe hai\n"
+            "📌 **Facts:** sorry abhi mood off hai kya; sorry abhi mood off hai kya bio environment; aap apna ek photo bhej sakte hain; likes cricket\n"
+            "🧠 **Summary:** Facts: likes cricket | Topics: mountains, studies, work | Talked: Aur batao haal chaal\n"
+            "💬 **Transcript:**\n"
+            "User: Hii Good Afternoon\n"
+            "Anshika: hi good afternoon\n"
+            "📅 **Date:** 2026-12-23 15:16:22 IST\n"
+            "━━━━━━━━━━━━━━━━━━━━━"
+        )
+        fields = _parse_multiline_fields(
+            sample,
+            ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript", "date"],
+        )
+        self.assertIn("Aur batao haal chaal", fields.get("summary", ""))
+        self.assertNotIn("Aur batao haal chaal", fields.get("topics", ""))
+
+        parsed = parse_dm_chat_block(sample)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["topics"], ["mountains", "studies", "work"])
+        self.assertIn("likes cricket", parsed["facts"])
+        self.assertFalse(any("photo bhej" in f.lower() for f in parsed["facts"]))
+        self.assertEqual(sum(1 for f in parsed["facts"] if "mood off" in f.lower()), 1)
+        self.assertEqual(sanitize_topics_list(["music | Talked: Tum kya kr rhi ho", "music", "mountains"]), ["music", "mountains"])
+        self.assertEqual(sanitize_facts_list(["i love you", "studies B.Tech"]), ["studies B.Tech"])
+
+    def test_148_pass75_sl_vault_master_index_persistence_no_mirror_dup_and_skip_empty(self):
+        """Pass 75 #168: #MASTER_INDEX persists sl_vault, secondary mirror never falls back to primary channel, and empty users=0 vault skips non-forced upload."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from nexichat.database import telegram_db as tdb
+
+        # 1. format_master_index_block preserves sl_vault
+        idx_text = tdb.format_master_index_block({"sl_vault": {"peer": "Yaarwinprofits", "msg_id": 999, "mode": "text"}})
+        parsed_idx = tdb.parse_master_index_block(idx_text)
+        self.assertIsNotNone(parsed_idx)
+        self.assertEqual((parsed_idx.get("sl_vault") or {}).get("msg_id"), 999)
+
+        # 2. _edit_or_send_db_message with allow_fallback_other_chats=False never calls send_to_telegram_db
+        mock_fallback = AsyncMock(return_value=("Yaarwinprofits", 777))
+        cli = MagicMock(is_connected=True)
+        cli.send_message = AsyncMock(side_effect=RuntimeError("PEER_ID_INVALID"))
+        with patch.object(tdb, "send_to_telegram_db", mock_fallback):
+            res = asyncio.run(tdb._edit_or_send_db_message(cli, -1004415957871, 0, "mirror payload", allow_fallback_other_chats=False))
+        self.assertIsNone(res)
+        mock_fallback.assert_not_awaited()
+
+        # 3. save_self_learning_vault_to_telegram(force=False) skips empty users=0 snapshot
+        mock_upload = AsyncMock(return_value=("Yaarwinprofits", 888))
+        with patch("nexichat.database.cold_store.export_self_learning_state", return_value={"users": [], "metrics": {"turns": 1}}),              patch.object(tdb, "_upload_sl_vault_to_peer", mock_upload),              patch.object(tdb, "is_telegram_channel_cooling_down", return_value=False):
+            res_empty = asyncio.run(tdb.save_self_learning_vault_to_telegram(cli, force=False))
+        self.assertIsNone(res_empty)
+        mock_upload.assert_not_awaited()
+
+    def test_149_pass75_group_mention_checked_before_userbot_shield_quota(self):
+        """Pass 75 #169: Unmentioned group chatter returns BEFORE userbot_shield.allow_reply so @mentions never lose quota; CI installs ruff."""
+        cb_src = Path("nexichat/mplugin/chat/chatbot.py").read_text(encoding="utf-8")
+        idx_group_gate = cb_src.index("if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:")
+        idx_shield = cb_src.index("userbot_shield.allow_reply(bot_id")
+        self.assertLess(idx_group_gate, idx_shield)
+
+        wf_src = Path(".github/workflows/tests.yml").read_text(encoding="utf-8")
+        self.assertIn("pip install -r requirements.txt ruff", wf_src)
+
+    def test_150_pass76_shared_chat_commands_deduplicate_modules_and_mplugin(self):
+        """Pass 76: modules/chat/chatbot.py and mplugin/chat/chatbot.py delegate /love, /shayari, /joke to shared_chat_commands."""
+        mod_src = Path("nexichat/modules/chat/chatbot.py").read_text(encoding="utf-8")
+        mp_src = Path("nexichat/mplugin/chat/chatbot.py").read_text(encoding="utf-8")
+        self.assertIn("from nexichat.utils.shared_chat_commands import", mod_src)
+        self.assertIn("from nexichat.utils.shared_chat_commands import", mp_src)
+        self.assertIn("_run_love_command(", mod_src)
+        self.assertIn("_run_love_command(", mp_src)
+        self.assertIn("_run_fun_text_command(", mod_src)
+        self.assertIn("_run_fun_text_command(", mp_src)
+
+    def test_151_pass76_tg_db_schema_payload_limit_and_master_index_normalization(self):
+        """Pass 76: enforce_tg_db_payload_limit preserves code fences <= 4000 chars and validate_master_index_schema normalizes malformed fields."""
+        from nexichat.database.tg_db_schema import enforce_tg_db_payload_limit, validate_master_index_schema
+
+        oversized = "✦ **#DATABASE #DM_CHAT** ✦\n```json\n" + ("x" * 5000) + "\n```"
+        bounded = enforce_tg_db_payload_limit(oversized, max_len=4000)
+        self.assertLessEqual(len(bounded), 4000)
+        self.assertEqual(bounded.count("```") % 2, 0)
+
+        norm = validate_master_index_schema({"v": "bad", "snap": "corrupt", "sl_vault": {"msg_id": 42}})
+        self.assertEqual(norm["v"], 5)
+        self.assertEqual(norm["snap"], {})
+        self.assertEqual(norm["sl_vault"], {"msg_id": 42})
+        self.assertEqual(norm["users"], {})
+
+    def test_152_pass76_userbot_shield_warmup_and_adaptive_safety_status(self):
+        """Pass 76: UserbotSafetyShield enforces 10-min warmup cap and returns GREEN/YELLOW/RED adaptive health status."""
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+
+        sh = UserbotSafetyShield(max_per_min=10, max_per_hour=100)
+        t0 = 10000.0
+        st_green = sh.get_adaptive_safety_status(991, now=t0)
+        self.assertEqual(st_green["level"], "GREEN")
+        self.assertEqual(st_green["recommended_delay_mult"], 1.0)
+
+        sh.register_session_start(991, now=t0)
+        st_warm = sh.get_adaptive_safety_status(991, now=t0 + 60.0)
+        self.assertTrue(st_warm["warmup_active"])
+        self.assertEqual(st_warm["level"], "YELLOW")
+        self.assertEqual(st_warm["recommended_delay_mult"], 1.5)
+
+        # During warmup, cap is halved (10 // 2 = 5)
+        for i in range(5):
+            ok, _ = sh.allow_reply(991, now=t0 + 60.0 + i)
+            self.assertTrue(ok)
+        ok_over, reason = sh.allow_reply(991, now=t0 + 66.0)
+        self.assertFalse(ok_over)
+        self.assertEqual(reason, "minute_rate_limit")
+
+        sh.pause_clone(991, "PeerFlood", duration_s=300.0, now=t0 + 70.0)
+        st_red = sh.get_adaptive_safety_status(991, now=t0 + 75.0)
+        self.assertEqual(st_red["level"], "RED")
+        self.assertEqual(st_red["recommended_delay_mult"], 2.5)
+
+    def test_153_pass76_instance_leader_lease_prevents_split_brain_and_falls_back_offline(self):
+        """Pass 76: InstanceLeaderLease enforces single active leader across overlapping instances and stays <= 270 lines (Gate 141)."""
+        from nexichat.storage_engine.instance_lease import InstanceLeaderLease
+
+        src_lease = Path("nexichat/storage_engine/instance_lease.py").read_text(encoding="utf-8")
+        self.assertLessEqual(len(src_lease.splitlines()), 270)
+
+        # Offline fallback -> local leader
+        l1 = InstanceLeaderLease("worker", ttl_s=60.0, instance_id="inst-A")
+        self.assertTrue(l1.try_acquire_or_renew(None, now_ts=1000.0))
+        self.assertTrue(l1.is_leader)
+
+        # Mock atomic MongoDB lease store shared by two overlapping Koyeb instances
+        store = {}
+
+        class _MockLeaseColl:
+            def find_one_and_update(self, flt, upd, upsert=False, return_document=True):
+                key = flt["_id"]
+                existing = store.get(key)
+                if existing is not None:
+                    conds = flt.get("$or") or []
+                    matched = any(
+                        ("owner" in c and existing.get("owner") == c["owner"])
+                        or ("expires_at" in c and existing.get("expires_at", 0) <= c["expires_at"]["$lte"])
+                        for c in conds
+                    )
+                    if not matched:
+                        raise RuntimeError("E11000 duplicate key error")
+                doc = {"_id": key, **upd["$set"]}
+                store[key] = doc
+                return dict(doc)
+
+            def delete_one(self, flt):
+                existing = store.get(flt["_id"])
+                if existing and existing.get("owner") == flt.get("owner"):
+                    store.pop(flt["_id"], None)
+
+        db = {"instance_leases": _MockLeaseColl()}
+        l_a = InstanceLeaderLease("worker", ttl_s=60.0, instance_id="inst-A")
+        l_b = InstanceLeaderLease("worker", ttl_s=60.0, instance_id="inst-B")
+        self.assertTrue(l_a.try_acquire_or_renew(db, now_ts=2000.0))
+        self.assertFalse(l_b.try_acquire_or_renew(db, now_ts=2010.0))
+        self.assertTrue(l_a.release(db))
+        self.assertTrue(l_b.try_acquire_or_renew(db, now_ts=2011.0))
+
+    def test_154_adaptive_typing_duration_scales_with_userbot_shield_health(self):
+        """Pass 77 (#174): Adaptive typing duration scales smoothly during userbot warmup/busy windows."""
+        from nexichat.ai.chat_flow import _compute_typing_duration, TIMING_CONFIG
+        from nexichat.healing.userbot_shield import userbot_shield
+
+        orig_min, orig_max = TIMING_CONFIG["typing_min"], TIMING_CONFIG["typing_max"]
+        try:
+            TIMING_CONFIG["typing_min"] = 2.0
+            TIMING_CONFIG["typing_max"] = 6.0
+            cid = 99977154
+            base = _compute_typing_duration("hello ji kaise ho", bot_id=cid)
+            userbot_shield.register_session_start(cid)
+            warm = _compute_typing_duration("hello ji kaise ho", bot_id=cid)
+            self.assertGreater(warm, base)
+            self.assertLessEqual(warm, TIMING_CONFIG["typing_max"] * 1.5)
+        finally:
+            TIMING_CONFIG["typing_min"] = orig_min
+            TIMING_CONFIG["typing_max"] = orig_max
+
+    def test_155_anti_repetition_ring_detects_recent_duplicates_and_evicts_old(self):
+        """Pass 77 (#177): Bounded 5-turn anti-repetition ring catches loops without RAM growth."""
+        from nexichat.ai.chat_flow import is_recent_duplicate_reply, record_sent_reply
+
+        bot_id, chat_id, user_id = 7701, 8801, 9901
+        self.assertFalse(is_recent_duplicate_reply(bot_id, chat_id, user_id, "haan main theek hoon"))
+        record_sent_reply(bot_id, chat_id, user_id, "Haan  main theek hoon ")
+        self.assertTrue(is_recent_duplicate_reply(bot_id, chat_id, user_id, "haan main theek hoon"))
+        for i in range(5):
+            record_sent_reply(bot_id, chat_id, user_id, f"distinct reply number {i}")
+        self.assertFalse(is_recent_duplicate_reply(bot_id, chat_id, user_id, "haan main theek hoon"))
+
+    def test_156_shared_setname_command_deduplicates_and_validates(self):
+        """Pass 77 (#176): Shared run_setname_command validates links/abuse and saves cleanly."""
+        import re
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from nexichat.utils.shared_chat_commands import run_setname_command
+
+        saved = []
+
+        async def _save(uid, nick, bot_id=None):
+            saved.append((uid, nick, bot_id))
+
+        msg = SimpleNamespace(
+            from_user=SimpleNamespace(id=55501),
+            reply_text=AsyncMock(),
+            chat=SimpleNamespace(id=55501),
+        )
+        link_re = re.compile(r"(https?://|t\.me/|@)", re.I)
+
+        async def _run():
+            # Rejects link
+            await run_setname_command(
+                msg,
+                get_arg_fn=lambda _m: "https://evil.test",
+                is_abusive_fn=lambda _s: False,
+                nick_link_re=link_re,
+                save_fn=_save,
+            )
+            self.assertEqual(saved, [])
+            # Accepts clean name with bot_id
+            await run_setname_command(
+                msg,
+                get_arg_fn=lambda _m: "Vicky",
+                is_abusive_fn=lambda _s: False,
+                nick_link_re=link_re,
+                save_fn=_save,
+                bot_id=12345,
+            )
+            self.assertEqual(saved, [(55501, "Vicky", 12345)])
+
+        asyncio.run(_run())
+
+    def test_157_leader_lease_wired_into_main_and_dbhealth(self):
+        """Pass 77 (#175): InstanceLeaderLease is wired into __main__.py lifecycle and /dbhealth output."""
+        from nexichat.modules.admin.sentinel import format_dbhealth_text
+
+        main_src = Path("nexichat/__main__.py").read_text(encoding="utf-8")
+        self.assertIn("instance_leader_lease.try_acquire_or_renew", main_src)
+        self.assertIn("instance_leader_lease.release", main_src)
+        clone_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        self.assertIn("userbot_shield.register_session_start", clone_src)
+        self.assertIn("get_adaptive_safety_status", clone_src)
+
+        report = asyncio.run(format_dbhealth_text())
+        self.assertIn("Leader Lease", report)
+
+    def test_158_diversify_if_repeated_reply_breaks_robotic_loops(self):
+        """Pass 78 (#178): Repeated normalized replies get a subtle natural Hinglish variation."""
+        from nexichat.ai.chat_flow import diversify_if_repeated_reply, record_sent_reply
+
+        b, c, u = 7801, 7802, 7803
+        first = diversify_if_repeated_reply(b, c, u, "sab theek hai")
+        self.assertEqual(first, "sab theek hai")
+        record_sent_reply(b, c, u, first)
+        second = diversify_if_repeated_reply(b, c, u, "sab theek hai")
+        self.assertNotEqual(second, "sab theek hai")
+        self.assertTrue(second.startswith("sab theek hai "))
+
+    def test_159_health_payload_includes_leader_lease_and_userbot_shield(self):
+        """Pass 78 (#179): /health payload exposes live leader_lease and userbot_shield telemetry."""
+        from nexichat.web.keepalive import _build_health_payload
+
+        payload = _build_health_payload()
+        self.assertIn("leader_lease", payload)
+        self.assertIn("is_leader", payload["leader_lease"])
+        self.assertIn("userbot_shield", payload)
+        self.assertIn("tracked_clones", payload["userbot_shield"])
+
+    def test_160_group_games_expanded_variety(self):
+        """Pass 78 (#180): Group games include expanded Hinglish truth/dare/flirt/roast/quote banks."""
+        from nexichat.modules.chat.games import TRUTHS, DARES, FLIRTS, ROASTS, QUOTES
+
+        self.assertGreaterEqual(len(TRUTHS), 12)
+        self.assertGreaterEqual(len(DARES), 11)
+        self.assertGreaterEqual(len(FLIRTS), 9)
+        self.assertGreaterEqual(len(ROASTS), 9)
+        self.assertGreaterEqual(len(QUOTES), 8)
+
+    def test_161_shared_game_prompts_single_source_of_truth(self):
+        """Pass 79 (#181): Main bot and clones import the exact same game prompt objects."""
+        from nexichat.modules.chat import games as m_games
+        from nexichat.mplugin.chat import games as mp_games
+        from nexichat.utils import game_prompts as gp
+
+        self.assertIs(m_games.TRUTHS, gp.TRUTHS)
+        self.assertIs(mp_games.TRUTHS, gp.TRUTHS)
+        self.assertIs(m_games.DARES, gp.DARES)
+        self.assertIs(mp_games.ROASTS, gp.ROASTS)
+
+    def test_162_userbot_shield_record_flood_wait_escalates_health(self):
+        """Pass 79 (#183): Repeated FloodWait hits escalate adaptive health from YELLOW to RED."""
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+
+        shield = UserbotSafetyShield()
+        r1 = shield.record_flood_wait("ub_79", 25, now=1000.0)
+        self.assertEqual(r1["flood_wait_count"], 1)
+        st1 = shield.get_adaptive_safety_status("ub_79", now=1005.0)
+        self.assertEqual(st1["level"], "YELLOW")
+        shield.record_flood_wait("ub_79", 25, now=1010.0)
+        shield.record_flood_wait("ub_79", 25, now=1020.0)
+        st3 = shield.get_adaptive_safety_status("ub_79", now=1025.0)
+        self.assertEqual(st3["level"], "RED")
+        self.assertEqual(st3["flood_wait_count"], 3)
+        self.assertEqual(st3["recommended_delay_mult"], 2.5)
+
+    def test_163_compact_dm_transcript_lines_bounds_turns_and_length(self):
+        """Pass 79 (#184): compact_dm_transcript_lines trims oversized walls and caps turn count."""
+        from nexichat.database.tg_db_schema import compact_dm_transcript_lines
+
+        raw = [f"User: line {i} " + ("x" * 400) for i in range(40)]
+        out = compact_dm_transcript_lines(raw, max_turns=24, max_line_chars=120)
+        self.assertEqual(len(out), 24)
+        self.assertTrue(all(len(line) <= 120 for line in out))
+        self.assertIn("line 39", out[-1])
+
+    def test_164_webapp_admin_status_includes_lease_and_shield(self):
+        """Pass 79 (#182): /api/admin/status source wires leader_lease and userbot_shield telemetry."""
+        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        idx = ka_src.find("def _build_webapp_admin_status_payload")
+        block = ka_src[idx : idx + 1500]
+        self.assertIn('"leader_lease": _safe_leader_lease_health()', block)
+        self.assertIn('"userbot_shield": _safe_userbot_shield_health()', block)
+
+    def test_165_webapp_html_renders_leader_lease_and_shield_metrics(self):
+        """Pass 80 (#185): Mini App HTML displays escaped Leader Lease & Shield stats in Admin tab."""
+        wh = Path("nexichat/web/webapp_html.py").read_text(encoding="utf-8")
+        self.assertIn("Leader Lease:", wh)
+        self.assertIn("d.leader_lease", wh)
+        self.assertIn("d.userbot_shield", wh)
+
+    def test_166_dm_transcript_block_uses_compact_dm_transcript_lines(self):
+        """Pass 80 (#186): _format_dm_transcript_block compacts oversized pasted walls cleanly."""
+        from nexichat.database.tg_transcript_codec import _format_dm_transcript_block
+
+        turns = [{"role": "user", "text": f"turn {i} " + ("a" * 300)} for i in range(30)]
+        block = _format_dm_transcript_block(12345, "TestUser", turns, bot_id=999)
+        self.assertIn("turn 29", block)
+        self.assertLessEqual(len(block), 3800)
+
+    def test_167_userbot_shield_flood_wait_count_decays_after_60min_and_on_resume(self):
+        """Pass 80 (#187): FloodWait escalation decays after 60m quiet window and resets on resume_clone."""
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+
+        shield = UserbotSafetyShield()
+        for t in (1000.0, 1010.0, 1020.0):
+            shield.record_flood_wait("ub_80", 20, now=t)
+        self.assertEqual(shield.get_adaptive_safety_status("ub_80", now=1030.0)["level"], "RED")
+        # After 60 minutes without new FloodWaits -> auto-decays back to GREEN
+        decayed = shield.get_adaptive_safety_status("ub_80", now=1020.0 + 3605.0)
+        self.assertEqual(decayed["level"], "GREEN")
+        self.assertEqual(decayed["flood_wait_count"], 0)
+        # Resume also clears flood counter immediately
+        shield.record_flood_wait("ub_80b", 20, now=2000.0)
+        shield.resume_clone("ub_80b")
+        self.assertEqual(shield.get_adaptive_safety_status("ub_80b", now=2005.0)["flood_wait_count"], 0)
+
+    def test_168_shared_text_only_voice_notice_single_source(self):
+        """Pass 80 (#188): Main bot and clone chatbot share canonical TEXT_ONLY_VOICE_NOTICE."""
+        from nexichat.utils.shared_chat_commands import TEXT_ONLY_VOICE_NOTICE
+
+        self.assertIn("strict text-only mode", TEXT_ONLY_VOICE_NOTICE)
+        m_src = Path("nexichat/modules/chat/chatbot.py").read_text(encoding="utf-8")
+        mp_src = Path("nexichat/mplugin/chat/chatbot.py").read_text(encoding="utf-8")
+        self.assertIn("TEXT_ONLY_VOICE_NOTICE", m_src)
+        self.assertIn("TEXT_ONLY_VOICE_NOTICE", mp_src)
+
+    def test_169_reply_cleaner_blocks_fake_pic_vc_meetup_promises(self):
+        """Pass 81 (#189): Deterministic guardrail blocks fake pic/video-call/meetup promises."""
+        from nexichat.ai.reply_cleaner import clean_modern_girl_reply
+
+        for bad in (
+            "pic baad mein pakka send karungi promise",
+            "toh phir video call kar sakte hain 5 baje",
+            "kal sham ko 5 baje milte hain",
+            "main bus se aati hu 5 baje tak",
+        ):
+            cleaned = clean_modern_girl_reply(bad, single_line=False)
+            self.assertNotIn("pakka send", cleaned.lower())
+            self.assertNotIn("5 baje", cleaned.lower())
+            self.assertNotIn("bus se aati", cleaned.lower())
+            self.assertIn("nahi", cleaned.lower())
+
+    def test_170_pass82_safe_neutral_gif_replies_never_praise_blindly(self):
+        """Pass 82 (#190): Uninspected GIF replies stay neutral and never praise inappropriate GIFs."""
+        from nexichat.ai.knowledge_bank import ANIMATION_REPLIES
+
+        self.assertGreaterEqual(len(ANIMATION_REPLIES), 3)
+        joined = " ".join(ANIMATION_REPLIES).lower()
+        for bad in ("sahi tha", "cute gif", "funny gif", "hahaha", "mast"):
+            self.assertNotIn(bad, joined)
+
+    def test_171_pass82_per_user_fair_share_quota_prevents_dm_starvation(self):
+        """Pass 82 (#191): One hyper-chatty non-VIP user cannot starve other DMs when clone is busy."""
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+
+        shield = UserbotSafetyShield(max_per_min=100, max_per_hour=100)
+        t0 = 10000.0
+        # Fill 60% of hourly quota across other users so clone enters busy fair-share mode
+        for i in range(60):
+            ok, _ = shield.allow_reply("ub_fair", user_id=f"other_{i}", now=t0 + i * 2.0)
+            self.assertTrue(ok)
+        # One hyper-chatty user gets up to max_per_user_busy_hour replies, then gets fair-share capped
+        for j in range(shield.max_per_user_busy_hour):
+            ok, _ = shield.allow_reply("ub_fair", user_id="chatty_1", now=t0 + 200.0 + j * 2.0)
+            self.assertTrue(ok)
+        ok_cap, reason_cap = shield.allow_reply("ub_fair", user_id="chatty_1", now=t0 + 300.0)
+        self.assertFalse(ok_cap)
+        self.assertEqual(reason_cap, "user_fair_share_cap")
+        # Meanwhile another waiting DM user is STILL allowed immediately
+        ok_other, reason_other = shield.allow_reply("ub_fair", user_id="waiting_user_2", now=t0 + 301.0)
+        self.assertTrue(ok_other)
+        self.assertEqual(reason_other, "ok")
+        # And VIP bypasses fair-share cap
+        ok_vip, _ = shield.allow_reply("ub_fair", user_id="chatty_1", is_vip=True, now=t0 + 302.0)
+        self.assertTrue(ok_vip)
+
+    def test_172_pass82_strip_llm_meta_tail_and_block_terrace_meetup_promises(self):
+        """Pass 82 (#192): Strip '.Oops, I'm done.' meta-tail and block terrace/tour meetup promises."""
+        from nexichat.ai.reply_cleaner import clean_modern_girl_reply
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+
+        stripped = _sanitize_gender_and_script_slips("wah thank you yaar! .Oops, I'm done.")
+        self.assertNotIn("oops", stripped.lower())
+        self.assertNotIn("i'm done", stripped.lower())
+        self.assertIn("thank you", stripped.lower())
+
+        for bad in (
+            "butterscotch le aana, aur hum dono terrace pe chill karenge.Oops, I'm done.",
+            "main tumhe saari best jagah ghumungi pakka",
+        ):
+            cleaned = clean_modern_girl_reply(bad, single_line=False)
+            self.assertNotIn("oops", cleaned.lower())
+            self.assertNotIn("terrace pe chill", cleaned.lower())
+            self.assertNotIn("best jagah", cleaned.lower())
+            self.assertIn("nahi", cleaned.lower())
+
+    def test_173_pass83_offline_vault_and_vector_index_reject_polluted_replies(self):
+        """Pass 83 (#193): Offline vault & SemanticVectorIndex reject meta-artifacts and fake meetup promises."""
+        from nexichat.ai.offline_evolution import distill_online_reply_for_offline
+        from nexichat.brain.memory.vector_index import SemanticVectorIndex
+
+        idx = SemanticVectorIndex()
+        for bad in (
+            "butterscotch le aana terrace pe chill karenge.Oops, I'm done.",
+            "main tumhe saari best jagah ghumungi pakka",
+            "main bus se aati hu 5 baje",
+        ):
+            self.assertIsNone(distill_online_reply_for_offline("kal milte hain kya", bad))
+            self.assertIsNone(idx.learn_qa_pair(9911, "kal milte hain kya", bad))
+
+    def test_174_pass83_brain_embeddings_nan_safety_and_corrupt_snapshot_resilience(self):
+        """Pass 83 (#194): Embeddings guard dims<=0 & NaN/Inf; import_qa_snapshot skips malformed rows."""
+        import math
+        from nexichat.brain.embeddings import compute_lightweight_embedding, cosine_sim
+        from nexichat.brain.memory.vector_index import SemanticVectorIndex
+
+        self.assertEqual(len(compute_lightweight_embedding("hello", dims=0)), 48)
+        self.assertEqual(len(compute_lightweight_embedding("hello", dims=-5)), 48)
+        self.assertEqual(cosine_sim([float("nan"), 1.0], [1.0, 1.0]), 0.0)
+        self.assertEqual(cosine_sim([float("inf"), 1.0], [1.0, 1.0]), 0.0)
+        self.assertTrue(math.isfinite(cosine_sim([0.5, 0.5], [0.5, 0.5])))
+
+        idx = SemanticVectorIndex()
+        restored = idx.import_qa_snapshot([
+            {"u": "corrupt_id", "p": "hi", "r": "hello"},
+            {"u": 42, "p": "kaise ho yaar", "r": "ekdum mast hu ap batao", "s": "new", "l": "hinglish"},
+        ])
+        self.assertEqual(restored, 1)
+
+    def test_175_pass83_user_graph_import_skips_corrupted_rows(self):
+        """Pass 83 (#195): import_user_docs skips corrupt rows instead of aborting full DB restore."""
+        from nexichat.storage_engine.graph_snapshots import import_user_docs
+
+        cache = {}
+        restored = import_user_docs(cache, [
+            {"user_id": "not_an_int", "updated_at": 100.0},
+            {"user_id": 7001, "updated_at": "bad_ts"},
+            {"user_id": 7002, "updated_at": float("nan"), "name": "Aarav"},
+            {"user_id": 7003, "updated_at": 1234.5, "name": "Riya"},
+        ])
+        self.assertEqual(restored, 2)
+        self.assertIn(7002, cache)
+        self.assertIn(7003, cache)
+
+    def test_176_pass83_clone_brain_re_registers_userbot_warmup_on_heal(self):
+        """Pass 83 (#196): Zombie/disconnected ID clone recovery re-triggers userbot_shield warmup."""
+        from unittest.mock import AsyncMock, MagicMock
+        from nexichat.healing.clone_brain import CloneFleetBrain
+        from nexichat.healing.userbot_shield import userbot_shield
+
+        brain = CloneFleetBrain()
+        cid = "ub_heal_83"
+        userbot_shield._session_started_at.pop(cid, None)
+        fake_cli = MagicMock()
+        fake_cli.is_connected = False
+        fake_cli.start = AsyncMock(return_value=None)
+
+        res = asyncio.run(
+            brain.probe_and_heal_clones({cid: fake_cli}, kind="id", now_ts=50000.0, force_probe=True)
+        )
+        self.assertIn(cid, res["reconnected"])
+        self.assertEqual(userbot_shield._session_started_at.get(cid), 50000.0)
+
+    def test_177_pass84_ensure_ttl_indexes_handles_async_motor_safely(self):
+        """Pass 84 (#197): ensure_ttl_indexes schedules/closes Motor async create_index without coroutine leak."""
+        from nexichat.brain.compression import ensure_ttl_indexes
+
+        called = []
+        class _FakeAsyncCol:
+            async def create_index(self, field, **kwargs):
+                called.append((field, kwargs.get("expireAfterSeconds")))
+                return f"{field}_1"
+
+        class _FakeAsyncDB:
+            def __getitem__(self, name):
+                return _FakeAsyncCol()
+
+        async def _run():
+            cnt = ensure_ttl_indexes(_FakeAsyncDB())
+            await asyncio.sleep(0.02)
+            return cnt
+
+        self.assertEqual(asyncio.run(_run()), 2)
+        self.assertEqual(len(called), 2)
+
+    def test_178_pass84_pyramid_and_routine_resilient_to_malformed_inputs(self):
+        """Pass 84 (#198): rebuild_master_profile handles non-dict episodes; get_ist_time_bucket guards NaN/overflow."""
+        from types import SimpleNamespace
+        from nexichat.brain.memory.pyramid import rebuild_master_profile
+        from nexichat.brain.routine import get_ist_time_bucket
+
+        rec = SimpleNamespace(
+            name="Aarav", rel_stage="friendly", known_slots={}, family_graph={},
+            daily_routine={}, user_style="casual", distilled_facts=[],
+            episode_summaries=["legacy string summary"],
+        )
+        profile = rebuild_master_profile(rec)
+        self.assertIn("legacy string summary", profile)
+
+        for bad_ts in (float("nan"), float("inf"), 1e20):
+            self.assertIn(get_ist_time_bucket(bad_ts), ("morning", "afternoon", "evening", "night"))
+
+    def test_179_pass84_del_id_clone_purges_stale_ram_state(self):
+        """Pass 84 (#199): del_id_clone_txt cleans CLONE_OWNERS, userbot_shield, and clone_fleet_brain."""
+        src_cl = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        self.assertIn("CLONE_OWNERS.pop(uid, None)", src_cl)
+        self.assertIn("userbot_shield.resume_clone(uid)", src_cl)
+        self.assertIn('clone_brain._profiles.pop(("id", uid), None)', src_cl)
+
+    def test_180_pass85_clone_bulk_delete_purges_clone_brain_and_owners(self):
+        """Pass 85 (#200): /delclone, /delallclone, and /delallidclone purge clone_brain, CLONE_OWNERS, and shield."""
+        src_cl = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        self.assertIn('clone_brain._profiles.pop(("bot", bid), None)', src_cl)
+        self.assertIn("_removed_id_uids = list(USER_CLONES.keys())", src_cl)
+        self.assertIn("_removed_bot_ids = list(CLONE_CLIENTS.keys())", src_cl)
+
+    def test_181_pass85_user_graph_from_doc_tolerates_corrupted_nested_fields(self):
+        """Pass 85 (#201): UserGraphRecord.from_doc survives None/corrupt nested dicts, lists, and NaN timestamps."""
+        from nexichat.storage_engine.graph_models import UserGraphRecord
+
+        rec = UserGraphRecord.from_doc({
+            "user_id": 8821,
+            "name": "Kabir",
+            "trust_score": "bad_int",
+            "family_graph": ["not_a_dict"],
+            "asked_topics": {"lunch": "bad_ts", "dinner": 1000.0},
+            "active_time_counts": {"morning": "bad_cnt", "night": 3},
+            "updated_at": float("nan"),
+        })
+        self.assertEqual(rec.user_id, 8821)
+        self.assertEqual(rec.trust_score, 0)
+        self.assertEqual(rec.family_graph, {})
+        self.assertEqual(rec.asked_topics["lunch"], 0.0)
+        self.assertEqual(rec.active_time_counts["night"], 3)
+
+    def test_182_pass85_graph_cooldowns_skips_malformed_timestamps(self):
+        """Pass 85 (#202): get_active_locked_topics ignores malformed/NaN asked_topics entries without crashing."""
+        from nexichat.storage_engine.graph_cooldowns import get_active_locked_topics
+        from nexichat.storage_engine.graph_models import UserGraphRecord
+
+        rec = UserGraphRecord(user_id=9001, asked_topics={"dinner": "bad", "lunch": float("nan"), "sleep": 5000.0})
+        active = get_active_locked_topics(rec, now_ts=5060.0)
+        self.assertEqual(active, ["sleep"])
+
+    def test_183_pass86_telegram_codec_isolates_mixed_buckets_and_rejects_p0(self):
+        """Pass 86 (#203): Bucket decoder isolates mixed-bucket chunks and ignores malformed P0/0 headers."""
+        from nexichat.storage_engine.telegram_codec import (
+            decode_and_restore_nextgen_brain_chunks,
+            decode_and_restore_nextgen_bucket_chunks,
+            encode_nextgen_bucket_chunks,
+        )
+        from nexichat.storage_engine.user_graph import UnifiedUserGraphStore
+
+        gs_src = UnifiedUserGraphStore()
+        gs_src.upsert_user(16, name="BucketZero")
+        gs_src.upsert_user(17, name="BucketOne")
+        c0 = encode_nextgen_bucket_chunks(0, graph_store=gs_src)
+        c1 = encode_nextgen_bucket_chunks(1, graph_store=gs_src)
+
+        gs_dst = UnifiedUserGraphStore()
+        restored = decode_and_restore_nextgen_bucket_chunks(
+            c0 + c1 + ["#NEXTGEN_BRAIN_B0 P0/0 U=1\nAAAA"],
+            graph_store=gs_dst,
+        )
+        self.assertEqual(restored, 2)
+        self.assertEqual(decode_and_restore_nextgen_brain_chunks(["#NEXTGEN_BRAIN_V1 P0/0\nAAAA"]), {"users_restored": 0, "qa_restored": 0})
+
+    def test_184_pass86_graph_recall_handles_legacy_episodes_and_bad_asked_topics(self):
+        """Pass 86 (#204): recall_pyramid_reply & build_user_context_hint handle legacy string episodes & bad timestamps."""
+        from nexichat.storage_engine.graph_models import UserGraphRecord
+        from nexichat.storage_engine.graph_recall import build_user_context_hint, recall_pyramid_reply
+
+        rec = UserGraphRecord(
+            user_id=7712,
+            rel_stage="friendly",
+            trust_score=60,
+            asked_topics={"routine_morning_school": "corrupt_ts"},
+            episode_summaries=["kal math exam tha aur bahut achha gaya"],
+        )
+        hint = build_user_context_hint(rec)
+        self.assertIn("kal math exam", hint)
+        reply, _ = recall_pyramid_reply(rec, "kal math exam achha gaya", rel_stage="friendly")
+        self.assertIsNotNone(reply)
+
+    def test_185_pass86_env_tuning_rejects_nan_and_inf_env_vars(self):
+        """Pass 86 (#205): _env_float and _env_int fall back to default on NaN or Inf Koyeb env vars."""
+        from unittest.mock import patch
+        from nexichat.brain.config.env_tuning import _env_float, _env_int
+
+        for bad in ("nan", "inf", "-inf", "NaN"):
+            with patch.dict("os.environ", {"TEST_TUNING_VAR": bad}):
+                self.assertEqual(_env_float("TEST_TUNING_VAR", 2.5, low=0.1, high=10.0), 2.5)
+                self.assertEqual(_env_int("TEST_TUNING_VAR", 7, low=1, high=20), 7)
+
+    def test_186_pass87_providers_use_timeout_s_and_survive_null_payloads(self):
+        """Pass 87 (#206): Gemini/OpenAI/Ollama providers honor timeout_s & handle safety-null payloads cleanly."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from nexichat.ai.gemini_provider import GeminiProvider
+        from nexichat.ai.openai_provider import OpenAIProvider
+        from nexichat.ai.ollama_provider import OllamaProvider
+        from nexichat.ai.provider_manager import ProviderNormalizedError
+
+        gp = GeminiProvider(api_key="test-key", timeout_s=3.5)
+        fake_resp = MagicMock(status_code=200)
+        fake_resp.json.return_value = {"candidates": [{"content": None, "finishReason": "SAFETY"}]}
+        with patch("nexichat.ai.gemini_provider._GEMINI_SESSION.post", return_value=fake_resp):
+            self.assertEqual(gp._call_sync("hi", 20), "")
+
+        op = OpenAIProvider(api_key="test-key", timeout_s=2.5)
+        with patch.object(op, "_post_sync", return_value={"choices": [{"message": None}]}):
+            with self.assertRaises(ProviderNormalizedError) as ctx:
+                asyncio.run(op.generate_reply([{"role": "user", "content": "hi"}]))
+            self.assertEqual(ctx.exception.code, "empty_response")
+
+        ol = OllamaProvider(base_url="http://127.0.0.1:11434", timeout_s=2.0)
+        fake_ol = MagicMock(status_code=200)
+        fake_ol.json.return_value = {"message": None}
+        with patch("nexichat.ai.ollama_provider._OLLAMA_SESSION.post", return_value=fake_ol):
+            with self.assertRaises(ProviderNormalizedError) as ctx2:
+                ol._chat_sync([{"role": "user", "content": "hi"}])
+            self.assertEqual(ctx2.exception.code, "empty_response")
+
+    def test_187_pass87_decision_engine_and_quality_evaluator_null_safety(self):
+        """Pass 87 (#207): validate_structured_ai_output preserves valid response on malformed emotion & quality_evaluator handles None history."""
+        import json
+        from nexichat.ai.decision_engine import validate_structured_ai_output
+        from nexichat.ai.quality_evaluator import check_conversation_state_integrity
+
+        raw_bad_conf = json.dumps({
+            "response": "haan kal exam ki taiyari kar lena",
+            "emotion": {"label": "supportive", "confidence": "high"},
+        })
+        out1 = validate_structured_ai_output(raw_bad_conf)
+        self.assertEqual(out1["response"], "haan kal exam ki taiyari kar lena")
+        self.assertEqual(out1["emotion"]["label"], "supportive")
+        self.assertIsInstance(out1["emotion"]["confidence"], float)
+
+        raw_str_emo = json.dumps({
+            "response": "mast din tha aaj",
+            "emotion": "happy",
+        })
+        out2 = validate_structured_ai_output(raw_str_emo)
+        self.assertIsInstance(out2["emotion"], dict)
+        self.assertEqual(out2["emotion"]["label"], "happy")
+
+        raw_zero_conf = json.dumps({
+            "response": "theek hai",
+            "emotion": {"label": "neutral", "confidence": 0.0},
+        })
+        out3 = validate_structured_ai_output(raw_zero_conf)
+        self.assertEqual(out3["emotion"]["confidence"], 0.0)
+
+        res = check_conversation_state_integrity(
+            user_id=99,
+            turns=["legacy_bad_turn", {"user_id": 99, "ts": "bad_ts"}],
+            decision_state={"retrieved_memory_ids": ["m1"], "clarification_required": True, "history": None},
+        )
+        self.assertTrue(res["healthy"])
+
+    def test_188_pass87_safe_env_parsing_in_conversation_history_and_voice_policy(self):
+        """Pass 87 (#208): Malformed SHORT_TERM_MEMORY_WINDOW and TESTING_FAST env vars do not crash."""
+        from unittest.mock import patch
+        from nexichat.ai.conversation_history import _safe_short_term_window
+
+        with patch.dict("os.environ", {"SHORT_TERM_MEMORY_WINDOW": "not_an_int"}):
+            self.assertEqual(_safe_short_term_window(30), 30)
+        with patch.dict("os.environ", {"SHORT_TERM_MEMORY_WINDOW": "50"}):
+            self.assertEqual(_safe_short_term_window(30), 50)
+
+    def test_189_pass87_media_vision_handles_null_gemini_content(self):
+        """Pass 87 (#209): react_to_image_via_gemini cleanly handles safety-filtered null content without AttributeError."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from nexichat.ai.media_vision import react_to_image_via_gemini
+
+        fake_resp = MagicMock(status_code=200)
+        fake_resp.json.return_value = {"candidates": [{"content": None, "finishReason": "SAFETY"}]}
+        with patch("config.GEMINI_API_KEYS", ["fake-key"]), \
+             patch("nexichat.ai.engine._exec_post_guarded", return_value=fake_resp):
+            res = asyncio.run(react_to_image_via_gemini(b"\xff\xd8\xff\xe0fakejpg"))
+        self.assertIsNone(res)
 
 if __name__ == "__main__":
     unittest.main()

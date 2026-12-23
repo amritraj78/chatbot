@@ -27,6 +27,61 @@ def _sanitize_tg_backup_text(raw: str) -> str:
     return cleaned.strip()
 
 
+_FACT_SPAM_BLOCK_RE = re.compile(
+    r"(?:apna\s+ek\s+photo|pic\s+bhej|photo\s+bhej|photo\s+nahi\s+dikhaogi|do\s+me\s+dp|standing\s+pill|i\s+love\s+you)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_topics_list(topics: Optional[List[str]], *, max_items: int = 8) -> List[str]:
+    """Strip legacy '| Talked:' / Summary bleed from topic tags and deduplicate cleanly."""
+    out: List[str] = []
+    seen = set()
+    for raw in topics or []:
+        if not raw:
+            continue
+        # Strip any legacy corruption like 'work | Talked: ...' or 'music | Facts: ...'
+        base = re.split(r"\s*\|\s*(?:talked|facts|topics|summary)\s*:", str(raw), maxsplit=1, flags=re.IGNORECASE)[0]
+        for piece in base.split(","):
+            tok = _sanitize_tg_backup_text(piece).strip(" |,.;:-")
+            low = tok.lower()
+            if not tok or low in ("general", "none", "n/a") or "|" in tok:
+                continue
+            if len(tok) > 24 or len(tok.split()) > 2:
+                continue
+            if low not in seen:
+                seen.add(low)
+                out.append(tok)
+                if len(out) >= max_items:
+                    return out
+    return out
+
+
+def sanitize_facts_list(facts: Optional[List[str]], *, max_items: int = 6) -> List[str]:
+    """Deduplicate exact/prefix-overlapping facts and filter out raw spam/photo-begging dumps."""
+    cleaned: List[str] = []
+    seen = set()
+    for raw in facts or []:
+        if not raw:
+            continue
+        f = _sanitize_tg_backup_text(str(raw)).strip(" ;,.-")
+        low = f.lower()
+        if not f or low in ("none", "n/a") or len(f) > 105:
+            continue
+        if _FACT_SPAM_BLOCK_RE.search(f):
+            continue
+        if low in seen:
+            continue
+        # Drop near-duplicate prefix overlaps (e.g. 'sorry abhi mood off hai kya' + 'sorry abhi mood off hai kya bio...')
+        if any(low.startswith(prev + " ") or prev.startswith(low + " ") for prev in seen):
+            continue
+        seen.add(low)
+        cleaned.append(f)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
 def build_smart_dm_summary(
     turns: List[Dict[str, Any]],
     *,
@@ -36,10 +91,10 @@ def build_smart_dm_summary(
 ) -> str:
     """Build a crisp, informative 1-line DM session summary instead of copying 'Haan'/'Ok'."""
     parts: List[str] = []
-    clean_facts = [_sanitize_tg_backup_text(f) for f in (facts or [])[:2] if f and f.lower() != "none"]
+    clean_facts = sanitize_facts_list(facts, max_items=2)
     if clean_facts:
         parts.append("Facts: " + ", ".join(clean_facts))
-    clean_topics = [t for t in (topics or [])[:3] if t and t.lower() != "general"]
+    clean_topics = sanitize_topics_list(topics, max_items=3)
     if clean_topics:
         parts.append("Topics: " + ", ".join(clean_topics))
 
@@ -77,9 +132,11 @@ def _format_dm_transcript_block(
     """Format a compact, parseable DM transcript entry for Telegram DB channel backup."""
     safe_name = _sanitize_tg_backup_text(user_name or "Friend")[:60]
     bot_id_str = str(bot_id) if bot_id is not None else "main"
-    topics_str = ", ".join(topics[:6]) if topics else "general"
-    facts_str = "; ".join(_sanitize_tg_backup_text(f) for f in (facts or [])[:5]) or "none"
-    summary_str = build_smart_dm_summary(turns, facts=facts, topics=topics, fallback_summary=summary or "")
+    clean_topics = sanitize_topics_list(topics, max_items=6)
+    clean_facts = sanitize_facts_list(facts, max_items=5)
+    topics_str = ", ".join(clean_topics) if clean_topics else "general"
+    facts_str = "; ".join(clean_facts) or "none"
+    summary_str = build_smart_dm_summary(turns, facts=clean_facts, topics=clean_topics, fallback_summary=summary or "")
 
     lines = []
     for turn in turns[-24:]:
@@ -88,6 +145,8 @@ def _format_dm_transcript_block(
         if raw_t:
             lines.append(f"{speaker}: {raw_t}")
 
+    from nexichat.database.tg_db_schema import compact_dm_transcript_lines
+    lines = compact_dm_transcript_lines(lines, max_turns=24, max_line_chars=240)
     transcript_body = "\n".join(lines)
     if len(transcript_body) > 2600:
         transcript_body = transcript_body[-2600:]
@@ -122,7 +181,7 @@ def _strip_header_md(val: str) -> str:
 
 
 _COMMON_FIELD_PATTERNS: Dict[str, re.Pattern[str]] = {
-    fname: re.compile(rf"(?:^|\*\*|\s){re.escape(fname)}:", re.IGNORECASE)
+    fname: re.compile(rf"^[^A-Za-z0-9_]*{re.escape(fname)}\s*:", re.IGNORECASE)
     for fname in (
         "bot", "botid", "user", "userid", "topics", "facts", "summary",
         "transcript", "date", "question", "q", "answer", "a", "trigger",
@@ -158,10 +217,10 @@ def _parse_multiline_fields(text: str, field_names: List[str]) -> dict:
                     parsed[matched_key] = _strip_header_md(line_s[m.end():])
                     break
             else:
-                idx = line_s.lower().find(f"{fkey}:")
-                if idx == 0 or (idx > 0 and line_s[idx - 1].isspace()) or (idx >= 2 and line_s[idx - 2 : idx] == "**"):
+                m_dyn = re.match(rf"^[^A-Za-z0-9_]*{re.escape(fkey)}\s*:", line_s, re.IGNORECASE)
+                if m_dyn:
                     matched_key = fkey
-                    parsed[matched_key] = _strip_header_md(line_s[idx + len(fkey) + 1 :])
+                    parsed[matched_key] = _strip_header_md(line_s[m_dyn.end():])
                     break
         if matched_key:
             current_key = matched_key

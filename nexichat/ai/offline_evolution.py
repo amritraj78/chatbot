@@ -101,12 +101,14 @@ _UNSAFE_OR_META_RE = re.compile(
     r"pais[ae]\s+ka\s+need|paise\s+chahiye|paise\s+bhej|help\s+kar\s+saktai|saktai|"
     r"dekh\s+nhi\s+hi\s+nahi|arey\s+beta|sochne\s+do\s+thoda|thoda\s+time\s+toh\s+do|"
     r"most\s+welcome\s+koi\s+baat|support\s+group\s+ka\s+link|/help|"
-    r"\b(?:gpay|phonepe|paytm|upi)\b|gandi\s+baat|gaali|matchmaker|http://|https://|@\w+)",
+    r"\b(?:gpay|phonepe|paytm|upi)\b|gandi\s+baat|gaali|matchmaker|http://|https://|@\w+|"
+    r"oops,?\s*i'?m\s+done|end\s+of\s+response|\[end\]|<\|eot_id\|>|mere\s+pas+\s+koi\s+gf\s+nhi|i\s+love\s+you\s+too)",
     re.I,
 )
 _HALLUCINATION_OR_PERSONA_SLIP_RE = re.compile(
     r"\b(?:aashika|anshika\s+sharma|rohit\s+sharma\s+ki\s+behen|kal\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)\s+tha|"
-    r"photo\s+bhej\s+dungi|pic\s+bhej\s+dungi|vc\s+kar\s+lungi|video\s+call\s+karungi|milne\s+aa\s+jaungi)\b",
+    r"photo\s+bhej\s+dungi|pic\s+bhej\s+dungi|vc\s+kar\s+lungi|video\s+call\s+karungi|milne\s+aa\s+jaungi|"
+    r"(?:terrace|chhat)\s+pe\s+(?:chill|mil)\w*|(?:saari|sari|best)\s+jagah\s+ghuma?ungi|(?:bus|auto|cab)\s+se\s+aati\s+hu)\b",
     re.I,
 )
 _MORNING_REPLY_RE = re.compile(r"\b(?:good\s*morning|subah\s+ho\s+gayi|gm\b|suprabhat)\b", re.I)
@@ -456,7 +458,10 @@ def distill_online_reply_for_offline(
         return None
     _ensure_vault_loaded()
     u_txt = re.sub(r"\s+", " ", (user_text or "").strip())
-    r_txt = improve_offline_reply_quality(re.sub(r"\s+", " ", (ai_reply or "").strip()))
+    raw_reply = re.sub(r"\s+", " ", (ai_reply or "").strip())
+    if _UNSAFE_OR_META_RE.search(raw_reply) or _HALLUCINATION_OR_PERSONA_SLIP_RE.search(raw_reply):
+        return None
+    r_txt = improve_offline_reply_quality(raw_reply)
     if not u_txt or not r_txt:
         return None
     norm_lang = (lang or "hinglish").strip().lower()

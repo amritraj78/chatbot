@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 from nexichat.brain.compression import ensure_ttl_indexes
 from nexichat.brain.config.env_tuning import _env_int
+from nexichat.utils.tg_compat import redact_secrets
 
 
 class MongoShardRouter:
@@ -17,7 +19,7 @@ class MongoShardRouter:
     Koyeb 512MB safe: lazy pool (maxPoolSize=2), circuit-breaker failover & zero-loss lookup."""
 
     def __init__(self, *, cooldown_seconds: float = 120.0) -> None:
-        self._uris: List[str] = []
+        self._connect_lock = threading.RLock(); self._uris: List[str] = []
         self._dbs: Dict[int, Any] = {}
         self._async_dbs: Dict[int, Any] = {}
         self._sync_clients: Dict[int, Any] = {}
@@ -86,54 +88,49 @@ class MongoShardRouter:
         return abs(int(user_id)) % total
 
     def _connect_shard_lazy(self, idx: int) -> Any:
-        if idx in self._dbs and self._dbs[idx] is not None:
-            return self._dbs[idx]
-        if idx < 0 or idx >= len(self._uris):
-            return None
-        now = time.time()
-        if self._failed_until.get(idx, 0.0) > now:
-            return None
-        client = None
-        try:
-            self._ensure_dns_resolver()
-            from pymongo import MongoClient
-            client = MongoClient(self._uris[idx], **self._pool_opts)
-            client.admin.command("ping")
-            shard_db = client.Anonymous
-            for _col, _spec in (("user_graph", "user_id"), ("user_memory_profiles", "user_id"), ("dm_history", [("user_id", 1), ("bot_id", 1)]), ("user_vivid_memory", [("user_id", 1), ("bot_id", 1)]), ("tg_archive", [("user_id", 1), ("bot_id", 1)])):
-                try: shard_db[_col].create_index(_spec, background=True)
+        if idx in self._dbs and self._dbs[idx] is not None: return self._dbs[idx]
+        if idx < 0 or idx >= len(self._uris): return None
+        with self._connect_lock:
+            if idx in self._dbs and self._dbs[idx] is not None: return self._dbs[idx]
+            now = time.time()
+            if self._failed_until.get(idx, 0.0) > now: return None
+            client = None
+            try:
+                self._ensure_dns_resolver()
+                from pymongo import MongoClient
+                client = MongoClient(self._uris[idx], **self._pool_opts)
+                client.admin.command("ping")
+                shard_db = client.Anonymous
+                for _col, _spec in (("user_graph", "user_id"), ("user_memory_profiles", "user_id"), ("dm_history", [("user_id", 1), ("bot_id", 1)]), ("user_vivid_memory", [("user_id", 1), ("bot_id", 1)]), ("tg_archive", [("user_id", 1), ("bot_id", 1)])):
+                    try: shard_db[_col].create_index(_spec, background=True)
+                    except Exception: pass
+                try: ensure_ttl_indexes(shard_db)
                 except Exception: pass
-            try: ensure_ttl_indexes(shard_db)
-            except Exception: pass
-            self._sync_clients[idx] = client
-            self._dbs[idx] = shard_db
-            return shard_db
-        except Exception:
-            if client is not None:
-                try: client.close()
-                except Exception: pass
-            self._failed_until[idx] = now + self._cooldown_s
-            return None
+                self._sync_clients[idx] = client; self._dbs[idx] = shard_db
+                return shard_db
+            except Exception:
+                if client is not None:
+                    try: client.close()
+                    except Exception: pass
+                self._failed_until[idx] = now + self._cooldown_s
+                return None
 
     def _connect_async_shard_lazy(self, idx: int) -> Any:
-        if idx in self._async_dbs and self._async_dbs[idx] is not None:
-            return self._async_dbs[idx]
-        if idx < 0 or idx >= len(self._uris):
-            return None
-        now = time.time()
-        if self._failed_until.get(idx, 0.0) > now:
-            return None
-        self._ensure_dns_resolver()
-        try:
-            from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
-            async_cli = MongoCli(self._uris[idx], **self._pool_opts)
-            shard_async_db = async_cli.Anonymous
-            self._async_clients[idx] = async_cli
-            self._async_dbs[idx] = shard_async_db
-            return shard_async_db
-        except Exception:
-            self._failed_until[idx] = now + self._cooldown_s
-            return None
+        if idx in self._async_dbs and self._async_dbs[idx] is not None: return self._async_dbs[idx]
+        if idx < 0 or idx >= len(self._uris): return None
+        with self._connect_lock:
+            if idx in self._async_dbs and self._async_dbs[idx] is not None: return self._async_dbs[idx]
+            now = time.time()
+            if self._failed_until.get(idx, 0.0) > now: return None
+            self._ensure_dns_resolver()
+            try:
+                from motor.motor_asyncio import AsyncIOMotorClient as MongoCli
+                async_cli = MongoCli(self._uris[idx], **self._pool_opts)
+                self._async_clients[idx] = async_cli; self._async_dbs[idx] = async_cli.Anonymous
+                return async_cli.Anonymous
+            except Exception:
+                self._failed_until[idx] = now + self._cooldown_s
+                return None
 
     def mark_shard_failed(self, idx: int) -> None:
         self._failed_until[idx] = time.time() + self._cooldown_s
@@ -224,7 +221,7 @@ class MongoShardRouter:
                     used_b = float((stats or {}).get("dataSize", 0.0) or 0.0) + float((stats or {}).get("indexSize", 0.0) or 0.0)
                     used_mb: Optional[float] = round(used_b / (1024.0 * 1024.0), 3)
                 except Exception as exc:
-                    err_s = f"{type(exc).__name__}: {str(exc)[:45]}"
+                    err_s = f"{type(exc).__name__}: {redact_secrets(str(exc))[:45]}"
                     errors[f"mongo_{idx + 1}"] = err_s
                     self._async_dbs.pop(idx, None)
                     _bad_ac = self._async_clients.pop(idx, None)

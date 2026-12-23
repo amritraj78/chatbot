@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -107,16 +108,28 @@ def check_conversation_state_integrity(
     issues: List[str] = []
     last_ts = -1.0
     for t in turns or ():
+        if not isinstance(t, dict):
+            continue
         uid_row = t.get("user_id")
-        if uid_row is not None and int(uid_row or 0) not in (0, int(user_id or 0)):
-            issues.append(f"cross_user_leak:{uid_row}!={user_id}")
-        cur_ts = float(t.get("ts") or 0.0)
+        if uid_row is not None:
+            try:
+                if int(uid_row or 0) not in (0, int(user_id or 0)):
+                    issues.append(f"cross_user_leak:{uid_row}!={user_id}")
+            except (TypeError, ValueError):
+                pass
+        try:
+            cur_ts = float(t.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            cur_ts = 0.0
+        if not math.isfinite(cur_ts):
+            cur_ts = 0.0
         if cur_ts and last_ts > cur_ts + 0.001:
             issues.append("non_monotonic_timestamp")
         last_ts = max(last_ts, cur_ts)
 
     ds = decision_state or {}
-    if ds.get("retrieved_memory_ids") and ds.get("clarification_required") and ds.get("history", {}).get("matches"):
+    hist = ds.get("history")
+    if ds.get("retrieved_memory_ids") and ds.get("clarification_required") and isinstance(hist, dict) and hist.get("matches"):
         issues.append("contradictory_clarification_flag")
 
     return {"healthy": len(issues) == 0, "issues": issues}

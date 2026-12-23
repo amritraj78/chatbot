@@ -20,7 +20,38 @@ from nexichat.ai.pragmatics_engine import (
     extract_message_coverage_items,
     update_topic_thread_state,
 )
+from nexichat.ai.conversational_polish_v5 import (
+    calibrate_acknowledgement,
+    calibrate_conversation_energy,
+    detect_graceful_exit,
+    detect_topic_staleness,
+    get_habit_signature,
+    resolve_reply_target,
+    select_directness,
+)
+from nexichat.ai.epistemic_temporal_v4 import (
+    conversation_focus_manager,
+    detect_focus_mode_command,
+    detect_summary_request,
+    user_format_preferences,
+    evaluate_knowledge_confidence,
+    resolve_temporal_reference,
+    route_topic_expertise,
+)
 from nexichat.ai.relationship_engine import evaluate_and_update_relationship
+from nexichat.ai.social_intelligence_v4 import (
+    build_topic_transition,
+    calibrate_teasing,
+    detect_ambiguity,
+    evaluate_conversational_etiquette,
+    evaluate_conversational_neutrality,
+    evaluate_conversational_reciprocity,
+    user_formality_memory,
+    interpret_indian_idioms,
+    interpret_social_cues,
+    score_sarcasm_confidence,
+    select_social_register,
+)
 
 _INJECTION_RE = re.compile(
     r"(?:ignore\s+(?:all\s+|previous\s+)?instructions|system\s+prompt|reveal\s+prompt|"
@@ -173,6 +204,86 @@ def analyze_turn_context(
         now_ts=now_ts,
     )
 
+    _sit_name = str(situation_info.get("situation") or "casual")
+    _focus_cmd = detect_focus_mode_command(clean_text)
+    if _focus_cmd:
+        if _focus_cmd["action"] == "clear":
+            conversation_focus_manager.clear_user(user_id)
+        elif _focus_cmd["action"] == "set" and _focus_cmd.get("topic"):
+            conversation_focus_manager.set_focus(user_id, _focus_cmd["topic"], now_ts=now_ts)
+    _fmt_pref = user_format_preferences.detect_and_update(user_id, clean_text)
+    _prev_topic = str(topic_threads.get("previous_topic") or "")
+    _topic_trans = build_topic_transition(_prev_topic, topic) if _prev_topic and _prev_topic != topic else ""
+    _v4_signals = {
+        "social_register": select_social_register(
+            rel_prof.level,
+            situation_tags=[_sit_name],
+            is_group=is_group,
+        ),
+        "etiquette": evaluate_conversational_etiquette(
+            [intent, str(pragmatics.get("dialogue_act") or "")],
+            clean_text,
+        ),
+        "social_cue": interpret_social_cues(clean_text, recent_history=recent_history),
+        "teasing": calibrate_teasing(
+            rel_prof.level,
+            comfort_state=boundaries["comfort_state"],
+            serious=_sit_name in ("serious_discussion", "problem_discussion", "emotional_support"),
+        ),
+        "ambiguity": detect_ambiguity(
+            clean_text,
+            has_context=bool(recent_history or history_bundle.get("matches")),
+        ),
+        "indian_idioms": interpret_indian_idioms(clean_text),
+        "sarcasm": score_sarcasm_confidence(
+            clean_text,
+            context_negative=emotion_ctx["detected_emotion"] in ("sad", "angry", "frustrated", "anxious"),
+        ),
+        "knowledge": evaluate_knowledge_confidence(
+            clean_text,
+            retrieved_facts=history_bundle.get("matches"),
+        ),
+        "temporal": resolve_temporal_reference(clean_text, anchor_ts=now_ts),
+        "expertise_route": route_topic_expertise(clean_text, intent_tags=[intent]),
+        "focus_topic": conversation_focus_manager.get_focus(user_id),
+        "format_pref": _fmt_pref,
+        "summary_requested": detect_summary_request(clean_text),
+        "topic_transition": _topic_trans,
+    }
+
+    _recent_topics = [str(t.get("topic") or "") for t in (recent_history or ()) if isinstance(t, dict) and t.get("topic")]
+    _v5_signals = {
+        "acknowledgement_hint": calibrate_acknowledgement(
+            [str(t.get("text") or "") for t in (recent_history or ()) if isinstance(t, dict) and t.get("role") == "assistant"],
+            preferred_lang=str(lang or "hinglish"),
+        ),
+        "energy": calibrate_conversation_energy(
+            clean_text,
+            emotion_label=emotion_ctx["detected_emotion"],
+            recent_history=recent_history,
+        ),
+        "habit_signature": get_habit_signature("default"),
+        "reply_target": resolve_reply_target(
+            is_group=is_group,
+            mentioned_bot=mentioned_bot,
+            is_reply_to_bot=is_reply_to_bot,
+            quoted_sender_name=quoted_sender_name,
+        ),
+        "directness": select_directness(
+            intent,
+            emotion_label=emotion_ctx["detected_emotion"],
+            comfort_state=boundaries["comfort_state"],
+        ),
+        "graceful_exit": detect_graceful_exit(clean_text),
+        "staleness": detect_topic_staleness(topic, _recent_topics),
+    }
+
+    _v6_signals = {
+        "reciprocity": evaluate_conversational_reciprocity(clean_text, recent_history=recent_history),
+        "neutrality": evaluate_conversational_neutrality(clean_text),
+        "formality_memory": user_formality_memory.detect_and_update(user_id, clean_text),
+    }
+
     return {
         "user_id": int(user_id or 0),
         "clean_text": clean_text,
@@ -191,5 +302,8 @@ def analyze_turn_context(
         "topic_threads": topic_threads,
         "social_context": social_context,
         "curiosity_budget": curiosity_budget,
+        "v4_signals": _v4_signals,
+        "v5_signals": _v5_signals,
+        "v6_signals": _v6_signals,
         "history": history_bundle,
     }

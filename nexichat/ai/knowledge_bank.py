@@ -39,9 +39,10 @@ VIDEO_REPLIES = [
 ]
 
 ANIMATION_REPLIES = [
-    "hahaha ye kya bhej diya 😂",
-    "ye gif sahi tha ekdum 😂",
-    "oye aise gifs kaha se dhoondh ke late ho",
+    "ye kya bhej rahe ho, normal text me baat karo na",
+    "gif chhodo, seedhe text me batao kya chal raha hai",
+    "arey random gif mat bhejo, seedhe baat karo na",
+    "gif load nhi ho rha, likh ke batao kya bolna tha",
 ]
 
 GIRL_KNOWLEDGE_BASE = [

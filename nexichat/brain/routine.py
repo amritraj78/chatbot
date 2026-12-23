@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Dict, Optional, Tuple
@@ -40,8 +41,13 @@ ROUTINE_CHECKIN_TEMPLATES: Dict[str, str] = {
 
 def get_ist_time_bucket(ts: Optional[float] = None) -> str:
     """Return IST time-of-day bucket: morning (5-11), afternoon (12-16), evening (17-20), night (21-4)."""
-    t = time.time() if ts is None else float(ts)
-    ist_hour = time.gmtime(t + _IST_OFFSET_SECONDS).tm_hour
+    try:
+        t = time.time() if ts is None else float(ts)
+        if not math.isfinite(t):
+            t = time.time()
+        ist_hour = time.gmtime(t + _IST_OFFSET_SECONDS).tm_hour
+    except (OverflowError, OSError, TypeError, ValueError):
+        ist_hour = time.gmtime(time.time() + _IST_OFFSET_SECONDS).tm_hour
     if 5 <= ist_hour <= 11:
         return "morning"
     if 12 <= ist_hour <= 16:

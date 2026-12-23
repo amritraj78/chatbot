@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import json
 import zlib
 from typing import Any, Dict, Tuple
@@ -54,7 +56,15 @@ def ensure_ttl_indexes(mongo_db: Any) -> int:
         try:
             col = mongo_db[col_name]
             if hasattr(col, "create_index"):
-                col.create_index(field_name, expireAfterSeconds=int(expire_s), background=True)
+                res = col.create_index(field_name, expireAfterSeconds=int(expire_s), background=True)
+                if inspect.isawaitable(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        task = loop.create_task(asyncio.wait_for(res, timeout=6.0))
+                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                    except RuntimeError:
+                        if hasattr(res, "close"):
+                            res.close()
                 created += 1
         except Exception:
             pass

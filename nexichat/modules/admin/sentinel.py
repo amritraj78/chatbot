@@ -1163,6 +1163,12 @@ async def format_dbhealth_text() -> str:
     now_t = time.time()
     active_sleep = sum(1 for ts in _USER_GOODNIGHT_COOLDOWN.values() if ts > now_t)
     hr_stats = get_human_realism_stats()
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        _ls = instance_leader_lease.snapshot()
+        _lease_state = f"{'ACTIVE' if _ls.get('is_leader') else 'STANDBY'} ({str(_ls.get('instance_id', ''))[-12:]})"
+    except Exception:
+        _lease_state = "LOCAL"
     return (
         "🩺 **Database & Realism Health Report**\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1172,6 +1178,7 @@ async def format_dbhealth_text() -> str:
         f"🌙 **Per-User Sleep Cooldowns:** `{active_sleep}` (global 24/7 active)\n"
         f"🤝 **Tracked Bot DM Sigs:** `{hr_stats['tracked_bot_dm_sigs']}`\n"
         f"⏸️ **Owner Takeovers Active:** `{hr_stats.get('active_owner_takeovers', 0)}` (Resume Watch: `{hr_stats.get('pending_owner_resumes', 0)}`)\n"
+        f"👑 **Leader Lease:** `{_lease_state}`\n"
         "🛡️ **Active Guards:** `777000-block` • `IST-DB` • `MD-escape` • `Gender-Fix` • `Anti-Repeat`"
     )
 

@@ -53,7 +53,14 @@ async def maybe_send_explicit_voice_reply(
         if chat_id and hasattr(client, "send_chat_action"):
             try:
                 await asyncio.wait_for(client.send_chat_action(chat_id, ChatAction.RECORD_AUDIO), timeout=5.0)
-                await asyncio.sleep(0.02 if float(os.getenv("TESTING_FAST", "0") or 0) else 0.8)
+                _fast_raw = (os.getenv("TESTING_FAST", "0") or "0").strip().lower()
+                _is_fast = _fast_raw in ("1", "true", "yes", "on")
+                if not _is_fast:
+                    try:
+                        _is_fast = float(_fast_raw) > 0.0
+                    except (TypeError, ValueError):
+                        _is_fast = False
+                await asyncio.sleep(0.02 if _is_fast else 0.8)
             except Exception:
                 pass
         if is_private and chat_id and hasattr(client, "send_voice"):

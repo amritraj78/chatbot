@@ -19,6 +19,7 @@ from nexichat.storage_engine.graph_recall import (
 from nexichat.storage_engine.graph_signals import apply_interaction_signals, detect_mood_and_family
 from nexichat.storage_engine.graph_snapshots import export_recent_users, export_user_bucket, import_user_docs
 from nexichat.storage_engine.shard_router import mongo_shard_router
+from nexichat.utils.cache_utils import close_if_awaitable, dispatch_sync_or_async_db_write
 
 
 class UnifiedUserGraphStore:
@@ -76,9 +77,9 @@ class UnifiedUserGraphStore:
         self._cache[uid] = rec
         if (mongo_db is not None or immediate_write) and target_db is not None:
             try:
-                target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)
+                ok_w = dispatch_sync_or_async_db_write(target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True))
                 mongo_shard_router.record_shard_io(uid, is_write=True)
-                self._dirty_ids.discard(uid)
+                self._dirty_ids.discard(uid) if ok_w else self._mark_dirty(uid)
             except Exception:
                 self._mark_dirty(uid)
         elif mongo_db is None and not immediate_write:
@@ -96,9 +97,10 @@ class UnifiedUserGraphStore:
             if rec is None or target_db is None:
                 continue
             try:
-                target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)
-                mongo_shard_router.record_shard_io(uid, is_write=True)
-                flushed += 1
+                if dispatch_sync_or_async_db_write(target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)):
+                    mongo_shard_router.record_shard_io(uid, is_write=True); flushed += 1
+                else:
+                    self._mark_dirty(uid)
             except Exception:
                 self._mark_dirty(uid)
         if flushed > 0:
@@ -149,13 +151,13 @@ class UnifiedUserGraphStore:
             if db is None or (should_migrate and db is target_db):
                 continue
             try:
-                doc = db["user_graph"].find_one({"user_id": uid})
+                doc = close_if_awaitable(db["user_graph"].find_one({"user_id": uid}))
                 if isinstance(doc, dict):
                     rec = UserGraphRecord.from_doc(doc)
                     self._cache[uid] = rec
                     if should_migrate and target_db is not None:
                         try:
-                            target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)
+                            dispatch_sync_or_async_db_write(target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True))
                         except Exception:
                             pass
                     return rec
@@ -241,7 +243,7 @@ class UnifiedUserGraphStore:
         db = mongo_shard_router.get_db_for_user(uid)
         if db is not None:
             try:
-                db["user_graph"].delete_one({"user_id": uid})
+                dispatch_sync_or_async_db_write(db["user_graph"].delete_one({"user_id": uid}))
             except Exception:
                 pass
 

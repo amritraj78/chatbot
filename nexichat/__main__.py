@@ -82,6 +82,22 @@ async def anony_boot():
     except RuntimeError:
         pass
 
+    # Acquire distributed rolling-deploy leader lease (safe local fallback if MongoDB offline)
+    try:
+        from nexichat import db as _lease_mongo_db
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        _won_lease = await asyncio.wait_for(
+            asyncio.to_thread(instance_leader_lease.try_acquire_or_renew, _lease_mongo_db),
+            timeout=3.0,
+        )
+        LOGGER.info(
+            "👑 Instance Leader Lease: %s (id=%s)",
+            "ACTIVE" if _won_lease else "STANDBY",
+            instance_leader_lease.instance_id,
+        )
+    except Exception as _lease_err:
+        LOGGER.debug("Leader lease init notice: %s", _lease_err)
+
     # 1. Pre-Flight Diagnostic Check
     is_valid, report = validate_environment(config)
     if not is_valid:
@@ -364,6 +380,15 @@ async def anony_boot():
         LOGGER.info("Shutdown signal received.")
     finally:
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
+        try:
+            from nexichat import db as _lease_mongo_db
+            from nexichat.storage_engine.instance_lease import instance_leader_lease
+            await asyncio.wait_for(
+                asyncio.to_thread(instance_leader_lease.release, _lease_mongo_db),
+                timeout=2.0,
+            )
+        except Exception:
+            pass
         try:
             if _self_heal_wd is not None:
                 await asyncio.wait_for(_self_heal_wd.stop(), timeout=3.0)

@@ -39,7 +39,12 @@ class GeminiProvider(AIProvider):
         if resp.status_code >= 400:
             raise ProviderNormalizedError(self.name, f"http_{resp.status_code}", "Gemini upstream error")
         body = resp.json()
-        parts = ((body.get("candidates") or [{}])[0].get("content", {}).get("parts") or [])
+        if not isinstance(body, dict):
+            return ""
+        cands = body.get("candidates")
+        first = cands[0] if isinstance(cands, list) and cands and isinstance(cands[0], dict) else {}
+        content = first.get("content")
+        parts = content.get("parts") if isinstance(content, dict) and isinstance(content.get("parts"), list) else []
         return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
 
     async def generate_reply(self, messages: List[Dict[str, str]], context: Optional[Dict[str, Any]] = None) -> str:
@@ -50,7 +55,7 @@ class GeminiProvider(AIProvider):
         try:
             txt = await asyncio.wait_for(
                 asyncio.to_thread(self._call_sync, joined, max_tokens),
-                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+                timeout=max(1.0, float(getattr(self, "timeout_s", getattr(self, "timeout", 15.0)) or 15.0)) + 5.0,
             )
         except asyncio.TimeoutError as exc:
             raise ProviderNormalizedError(self.name, "timeout", "Gemini request timed out") from exc
