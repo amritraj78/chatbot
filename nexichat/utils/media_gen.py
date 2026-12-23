@@ -40,6 +40,72 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+def _safe_download_bytes(
+    url: str,
+    *,
+    headers: Optional[dict] = None,
+    timeout: float = 10.0,
+    min_bytes: int = 500,
+    max_bytes: int = 5_000_000,
+    allow_redirects: bool = True,
+    reject_text_types: bool = False,
+) -> Optional[bytes]:
+    """Stream-download HTTP response with strict RAM cap and optional redirect blocking."""
+    resp = _media_session.get(
+        url,
+        headers=headers or {},
+        timeout=timeout,
+        stream=True,
+        allow_redirects=allow_redirects,
+    )
+    try:
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        raw_headers = getattr(resp, "headers", None)
+        if hasattr(raw_headers, "get"):
+            if reject_text_types:
+                ctype = raw_headers.get("content-type", "")
+                if isinstance(ctype, str) and any(
+                    bad in ctype.lower() for bad in ("text/html", "application/json", "text/plain")
+                ):
+                    logger.warning(f"Media endpoint returned non-binary content-type: {ctype}")
+                    return None
+            clen_raw = raw_headers.get("content-length")
+            if clen_raw is not None:
+                try:
+                    if int(clen_raw) > max_bytes:
+                        return None
+                except (TypeError, ValueError):
+                    pass
+        data = b""
+        if hasattr(resp, "iter_content"):
+            buf = bytearray()
+            saw_chunk = False
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                saw_chunk = True
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    return None
+            if saw_chunk:
+                data = bytes(buf)
+        if not data:
+            raw_content = getattr(resp, "content", b"")
+            if isinstance(raw_content, (bytes, bytearray)):
+                data = bytes(raw_content)
+        if min_bytes < len(data) <= max_bytes:
+            return data
+        return None
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
 
 def clean_tts_text(text: str) -> str:
     """
@@ -134,19 +200,22 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
                                 continue
                         except ValueError:
                             pass
-                        audio_r = _media_session.get(
+                        audio_bytes = _safe_download_bytes(
                             speak_url,
                             headers={
                                 "User-Agent": polly_headers["User-Agent"],
                                 "Referer": "https://streamlabs.com",
                             },
                             timeout=10,
+                            min_bytes=500,
+                            max_bytes=5_000_000,
+                            allow_redirects=False,
                         )
-                        if audio_r.status_code == 200 and 500 < len(audio_r.content) <= 5_000_000:
+                        if audio_bytes and 500 < len(audio_bytes) <= 5_000_000:
                             file_name = f"voice_{uuid.uuid4().hex[:8]}.mp3"
                             file_path = os.path.join(CACHE_DIR, file_name)
                             with open(file_path, "wb") as f:
-                                f.write(audio_r.content)
+                                f.write(audio_bytes)
                             return file_path
             except Exception as pe:
                 logger.debug(f"Polly voice ({polly_voice}) attempt: {pe}")
@@ -159,12 +228,19 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        response = _media_session.get(url, headers=headers, timeout=8)
-        if response.status_code == 200 and 500 < len(response.content) <= 5_000_000:
+        audio_bytes = _safe_download_bytes(
+            url,
+            headers=headers,
+            timeout=8,
+            min_bytes=500,
+            max_bytes=5_000_000,
+            allow_redirects=True,
+        )
+        if audio_bytes:
             file_name = f"voice_{uuid.uuid4().hex[:8]}.mp3"
             file_path = os.path.join(CACHE_DIR, file_name)
             with open(file_path, "wb") as f:
-                f.write(response.content)
+                f.write(audio_bytes)
             return file_path
     except Exception as e:
         logger.error(f"Fallback TTS generation error: {e}")
@@ -184,17 +260,20 @@ def generate_ai_image(prompt: str) -> Optional[str]:
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=768&nologo=true&seed={uuid.uuid4().int % 100000}"
 
     try:
-        response = _media_session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
-        raw_headers = getattr(response, "headers", None)
-        content_type = raw_headers.get("content-type", "") if hasattr(raw_headers, "get") else ""
-        if isinstance(content_type, str) and any(bad in content_type.lower() for bad in ("text/html", "application/json", "text/plain")):
-            logger.warning(f"AI image endpoint returned non-image content-type: {content_type}")
-            return None
-        if response.status_code == 200 and 2000 < len(response.content) <= 10_000_000:
+        img_bytes = _safe_download_bytes(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=25,
+            min_bytes=2000,
+            max_bytes=10_000_000,
+            allow_redirects=True,
+            reject_text_types=True,
+        )
+        if img_bytes and 2000 < len(img_bytes) <= 10_000_000:
             file_name = f"image_{uuid.uuid4().hex[:8]}.jpg"
             file_path = os.path.join(CACHE_DIR, file_name)
             with open(file_path, "wb") as f:
-                f.write(response.content)
+                f.write(img_bytes)
             return file_path
     except Exception as e:
         logger.error(f"AI image generation error: {e}")
