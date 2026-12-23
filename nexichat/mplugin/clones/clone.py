@@ -22,6 +22,7 @@ from nexichat import db as mongodb
 from nexichat.utils.tg_compat import (
     clean_handle,
     escape_code,
+    redact_secrets,
     escape_md,
     get_msg_arg,
     get_msg_text,
@@ -35,6 +36,7 @@ from nexichat.utils.tg_compat import (
 from nexichat.modules.clones.clone import (
     CLONES,
     CLONE_CLIENTS,
+    CLONE_STATS,
     _clone_commands,
     _schedule_userbot_unread_catchup,
     get_clone_stat_summary,
@@ -44,9 +46,25 @@ cloneownerdb = mongodb.clone_owners
 clonebotdb = mongodb.clonebotdb
 cloneuserdb = mongodb.cloneuserdb
 
+async def _userbot_clone_cmd_blocked(client, message) -> bool:
+    """Return True (and stay silent) when a non-owner sends clone management commands to a Userbot."""
+    bot_me = await safe_get_me(client)
+    if not bot_me or not is_userbot_me(bot_me):
+        return False
+    uid = message.from_user.id if message.from_user else 0
+    if not uid:
+        return True
+    if uid == bot_me.id or uid == int(OWNER_ID) or uid in SUDOERS:
+        return False
+    from nexichat.mplugin.helpers import is_owner
+    return not await is_owner(bot_me.id, uid)
+
+
 
 @Client.on_message(filters.command(["clone", "host", "deploy"]))
 async def clone_txt(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous or channel accounts cannot clone bots.**")
 
@@ -73,7 +91,7 @@ async def clone_txt(client, message):
         return
     user_id = message.from_user.id
     mi = await safe_reply_text(message, "⏳ **Please wait while I check the bot token...**")
-    existing_bot = await clonebotdb.find_one({"token": bot_token})
+    existing_bot = await asyncio.wait_for(clonebotdb.find_one({"token": bot_token}), timeout=8.0)
     if existing_bot and existing_bot.get("bot_id") in CLONE_CLIENTS:
         return await safe_edit_text(mi, "**🤖 Your bot is already cloned and running ✅**", fallback_message=message)
 
@@ -90,11 +108,11 @@ async def clone_txt(client, message):
             workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
-        await ai.start()
+        await asyncio.wait_for(ai.start(), timeout=25.0)
         bot = await safe_get_me(ai)
         if not bot or not getattr(bot, "is_bot", True):
             try:
-                await ai.stop()
+                await asyncio.wait_for(ai.stop(), timeout=5.0)
             except Exception:
                 pass
             return await safe_edit_text(mi, "❌ **Invalid bot account. Only Telegram bot tokens are allowed here.**", fallback_message=message)
@@ -102,27 +120,27 @@ async def clone_txt(client, message):
         bot_id = bot.id
         await save_clonebot_owner(bot_id, user_id)
         try:
-            await ai.set_bot_commands(_clone_commands())
+            await asyncio.wait_for(ai.set_bot_commands(_clone_commands()), timeout=10.0)
         except Exception as cmd_err:
             logging.debug(f"set_bot_commands skipped for @{getattr(bot, 'username', None)}: {cmd_err}")
     except (AccessTokenExpired, AccessTokenInvalid):
         if ai:
             try:
-                await ai.stop()
+                await asyncio.wait_for(ai.stop(), timeout=5.0)
             except Exception:
                 pass
         return await safe_edit_text(mi, "**Invalid bot token. Please provide a valid one.**", fallback_message=message)
     except Exception as e:
         if ai:
             try:
-                await ai.stop()
+                await asyncio.wait_for(ai.stop(), timeout=5.0)
             except Exception:
                 pass
         if existing_bot:
             return await safe_edit_text(mi, "**🤖 Your bot is already cloned ✅**", fallback_message=message)
         return await safe_edit_text(
             mi,
-            f"⚠️ **Error starting bot:**\n\n`{escape_code(e)}`\n\n**Forward this message to @Villanns for assistance**",
+            f"⚠️ **Error starting bot:**\n\n`{escape_code(redact_secrets(str(e)))}`\n\n**Forward this message to @Villanns for assistance**",
             fallback_message=message,
         )
 
@@ -137,11 +155,17 @@ async def clone_txt(client, message):
             "token": bot_token,
             "username": getattr(bot, "username", None) or "",
         }
-        await clonebotdb.update_one({"bot_id": bot.id}, {"$set": details}, upsert=True)
+        await asyncio.wait_for(clonebotdb.update_one({"bot_id": bot.id}, {"$set": details}, upsert=True), timeout=8.0)
+        old_bot_cli = CLONE_CLIENTS.get(bot.id)
+        if old_bot_cli and old_bot_cli is not ai:
+            try:
+                await asyncio.wait_for(old_bot_cli.stop(), timeout=5.0)
+            except Exception:
+                pass
         CLONES.add(bot.id)
         CLONE_CLIENTS[bot.id] = ai
         mark_clone_online("bot", bot.id)
-        cloned_bots_list = await clonebotdb.find().to_list(length=1000)
+        cloned_bots_list = await asyncio.wait_for(clonebotdb.find().to_list(length=1000), timeout=10.0)
         total_clones = len(cloned_bots_list)
 
         await safe_send_message(
@@ -184,20 +208,22 @@ async def clone_txt(client, message):
         logging.exception("Error while cloning bot.")
         await safe_edit_text(
             mi,
-            f"⚠️ **Error:**\n\n`{escape_code(e)}`\n\n**Forward this message to @Villanns for assistance**",
+            f"⚠️ **Error:**\n\n`{escape_code(redact_secrets(str(e)))}`\n\n**Forward this message to @Villanns for assistance**",
             fallback_message=message,
         )
 
 
 @Client.on_message(filters.command("cloned"))
 async def list_cloned_bots(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous accounts cannot list cloned bots.**")
     try:
         requester_id = message.from_user.id
         is_host_privileged = (requester_id == int(OWNER_ID) or requester_id in SUDOERS)
         query_filter = {} if is_host_privileged else {"user_id": requester_id}
-        cloned_bots_list = await clonebotdb.find(query_filter).to_list(length=1000)
+        cloned_bots_list = await asyncio.wait_for(clonebotdb.find(query_filter).to_list(length=1000), timeout=10.0)
         if not cloned_bots_list:
             return await safe_reply_text(message, "No cloned bots found for your account.")
 
@@ -228,6 +254,8 @@ async def list_cloned_bots(client, message):
     filters.command(["deletecloned", "delcloned", "delclone", "deleteclone", "removeclone", "cancelclone"])
 )
 async def delete_cloned_bot(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous accounts cannot delete cloned bots.**")
     try:
@@ -246,12 +274,12 @@ async def delete_cloned_bot(client, message):
 
         ok = await safe_reply_text(message, "**Checking the cloned bot...**")
 
-        cloned_bot = await clonebotdb.find_one({"token": bot_token})
+        cloned_bot = await asyncio.wait_for(clonebotdb.find_one({"token": bot_token}), timeout=8.0)
         if not cloned_bot and bot_token.lstrip("-").isdigit():
-            cloned_bot = await clonebotdb.find_one({"bot_id": int(bot_token)})
+            cloned_bot = await asyncio.wait_for(clonebotdb.find_one({"bot_id": int(bot_token)}), timeout=8.0)
         if not cloned_bot:
             uname = bot_token.lstrip("@").lower()
-            all_bots = await clonebotdb.find().to_list(length=1000)
+            all_bots = await asyncio.wait_for(clonebotdb.find().to_list(length=1000), timeout=10.0)
             for b in all_bots:
                 if str(b.get("username", "")).lower() == uname:
                     cloned_bot = b
@@ -267,13 +295,14 @@ async def delete_cloned_bot(client, message):
             running_cli = CLONE_CLIENTS.pop(bid, None)
             if running_cli:
                 try:
-                    await running_cli.stop()
+                    await asyncio.wait_for(running_cli.stop(), timeout=5.0)
                 except Exception:
                     pass
-            await clonebotdb.delete_one({"token": cloned_bot["token"]}) if cloned_bot.get("token") else None
+            await asyncio.wait_for(clonebotdb.delete_one({"token": cloned_bot["token"]}), timeout=8.0) if cloned_bot.get("token") else None
             if bid:
-                await clonebotdb.delete_many({"bot_id": bid})
+                await asyncio.wait_for(clonebotdb.delete_many({"bot_id": bid}), timeout=8.0)
                 CLONES.discard(bid)
+                CLONE_STATS.pop(("bot", bid), None)
                 await delete_clone_owner(bid)
 
             await safe_edit_text(
@@ -285,7 +314,7 @@ async def delete_cloned_bot(client, message):
             await safe_edit_text(ok, "**⚠️ The provided bot token is not in the cloned list.**", fallback_message=message)
     except Exception as e:
         logging.exception(e)
-        await safe_reply_text(message, f"**An error occurred while deleting the cloned bot:** `{escape_code(e)}`")
+        await safe_reply_text(message, f"**An error occurred while deleting the cloned bot:** `{escape_code(redact_secrets(str(e)))}`")
 
 
 @Client.on_message(filters.command("delallclone") & filters.user(int(OWNER_ID)))
@@ -297,20 +326,22 @@ async def delete_all_cloned_bots(client, message):
         a = await safe_reply_text(message, "**Stopping and deleting all cloned bots...**")
         for _bid, running_cli in list(CLONE_CLIENTS.items()):
             try:
-                await running_cli.stop()
+                await asyncio.wait_for(running_cli.stop(), timeout=5.0)
             except Exception:
                 pass
         CLONE_CLIENTS.clear()
-        await clonebotdb.delete_many({})
-        await cloneownerdb.delete_many({})
+        for _k in [k for k in list(CLONE_STATS.keys()) if isinstance(k, tuple) and k[0] == "bot"]:
+            CLONE_STATS.pop(_k, None)
+        await asyncio.wait_for(clonebotdb.delete_many({}), timeout=8.0)
+        await asyncio.wait_for(cloneownerdb.delete_many({"bot_id": {"$exists": True}}), timeout=8.0)
         CLONES.clear()
         await safe_edit_text(a, "**All cloned bots have been stopped and deleted successfully ✅**", fallback_message=message)
     except Exception as e:
         logging.exception(e)
         if a:
-            await safe_edit_text(a, f"**An error occurred while deleting all cloned bots.** `{escape_code(e)}`", fallback_message=message)
+            await safe_edit_text(a, f"**An error occurred while deleting all cloned bots.** `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
         else:
-            await safe_reply_text(message, f"**An error occurred while deleting all cloned bots.** `{escape_code(e)}`")
+            await safe_reply_text(message, f"**An error occurred while deleting all cloned bots.** `{escape_code(redact_secrets(str(e)))}`")
 
 
 # ==============================================================================
@@ -319,6 +350,8 @@ async def delete_all_cloned_bots(client, message):
 
 @Client.on_message(filters.command(["idclone", "cloneid", "userclone"]))
 async def id_clone_txt(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     """Clone a Telegram user account using a Pyrogram v2 string session."""
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous or channel accounts cannot create an ID clone.**")
@@ -363,17 +396,18 @@ async def id_clone_txt(client, message):
     user_id = message.from_user.id
 
     user_client = None
+    user_client_registered = False
     try:
         from nexichat.modules.clones.clone import USER_CLONES
 
         # Stop existing client with same session BEFORE calling start() to avoid AuthKeyDuplicated
-        existing_session_doc = await cloneuserdb.find_one({"session": session_string})
+        existing_session_doc = await asyncio.wait_for(cloneuserdb.find_one({"session": session_string}), timeout=8.0)
         if existing_session_doc:
             old_uid = existing_session_doc.get("user_id")
             old_cli = USER_CLONES.pop(old_uid, None)
             if old_cli:
                 try:
-                    await old_cli.stop()
+                    await asyncio.wait_for(old_cli.stop(), timeout=5.0)
                 except Exception:
                     pass
 
@@ -386,14 +420,14 @@ async def id_clone_txt(client, message):
             workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
             in_memory=True,
         )
-        await user_client.start()
+        await asyncio.wait_for(user_client.start(), timeout=25.0)
         me = await safe_get_me(user_client)
         if not me:
-            await user_client.stop()
+            await asyncio.wait_for(user_client.stop(), timeout=5.0)
             return await safe_edit_text(mi, "❌ **Could not fetch account details for this session.**", fallback_message=message)
 
         if me.is_bot:
-            await user_client.stop()
+            await asyncio.wait_for(user_client.stop(), timeout=5.0)
             bot_uname = clean_handle(me.username, "bot")
             return await safe_edit_text(
                 mi,
@@ -405,7 +439,7 @@ async def id_clone_txt(client, message):
         old_client = USER_CLONES.pop(me.id, None)
         if old_client and old_client is not user_client:
             try:
-                await old_client.stop()
+                await asyncio.wait_for(old_client.stop(), timeout=5.0)
             except Exception:
                 pass
 
@@ -419,13 +453,14 @@ async def id_clone_txt(client, message):
             "cloned_at": datetime.now(_IST_CLONE).strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-        await cloneuserdb.update_one({"user_id": me.id}, {"$set": details}, upsert=True)
+        await asyncio.wait_for(cloneuserdb.update_one({"user_id": me.id}, {"$set": details}, upsert=True), timeout=8.0)
         await save_idclonebot_owner(me.id, user_id)
         USER_CLONES[me.id] = user_client
+        user_client_registered = True
         mark_clone_online("id", me.id)
         _schedule_userbot_unread_catchup(user_client, str(me.id))
 
-        cloned_users_list = await cloneuserdb.find().to_list(length=1000)
+        cloned_users_list = await asyncio.wait_for(cloneuserdb.find().to_list(length=1000), timeout=10.0)
         total_users = len(cloned_users_list)
 
         try:
@@ -463,10 +498,10 @@ async def id_clone_txt(client, message):
         )
 
     except Exception as e:
-        logging.exception(f"Error while ID cloning: {e}")
-        if user_client:
+        logging.error("Error while ID cloning: %s", type(e).__name__)
+        if user_client and not user_client_registered:
             try:
-                await user_client.stop()
+                await asyncio.wait_for(user_client.stop(), timeout=5.0)
             except Exception:
                 pass
         err_msg = str(e)
@@ -474,13 +509,15 @@ async def id_clone_txt(client, message):
             err_msg = "Invalid Pyrogram v2 string session format. Ensure you generated a Pyrogram v2 session."
         await safe_edit_text(
             mi,
-            f"❌ **Failed to start ID Clone:**\n`{escape_code(err_msg)}`\n\n**Contact @Villanns for support.**",
+            f"❌ **Failed to start ID Clone:**\n`{escape_code(redact_secrets(err_msg))}`\n\n**Contact @Villanns for support.**",
             fallback_message=message,
         )
 
 
 @Client.on_message(filters.command(["delidclone", "deleteidclone", "delid", "removeidclone"]))
 async def del_id_clone_txt(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     """Stop and delete a user ID clone."""
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous accounts cannot delete ID clones.**")
@@ -494,15 +531,27 @@ async def del_id_clone_txt(client, message):
             if arg.isdigit():
                 target_uid = int(arg)
             else:
-                doc = await cloneuserdb.find_one({"session": arg})
+                if len(arg) > 50:
+                    try:
+                        await message.delete()
+                    except Exception:
+                        pass
+                doc = await asyncio.wait_for(cloneuserdb.find_one({"session": arg}), timeout=8.0)
+                if not doc:
+                    uname = arg.lstrip("@").lower()
+                    all_u = await asyncio.wait_for(cloneuserdb.find().to_list(length=1000), timeout=10.0)
+                    for u in all_u:
+                        if str(u.get("username", "")).lower() == uname:
+                            doc = u
+                            break
                 if doc:
                     target_uid = doc.get("user_id")
         else:
             target_uid = user_id
 
-        clone_doc = await cloneuserdb.find_one({"user_id": target_uid}) if target_uid else None
+        clone_doc = await asyncio.wait_for(cloneuserdb.find_one({"user_id": target_uid}), timeout=8.0) if target_uid else None
         if not clone_doc and target_uid:
-            clone_doc = await cloneuserdb.find_one({"cloned_by": target_uid})
+            clone_doc = await asyncio.wait_for(cloneuserdb.find_one({"cloned_by": target_uid}), timeout=8.0)
 
         if not clone_doc:
             return await safe_reply_text(message, "⚠️ **No active ID clone found for that account.**")
@@ -513,25 +562,28 @@ async def del_id_clone_txt(client, message):
         uid = clone_doc["user_id"]
         if uid in USER_CLONES:
             try:
-                await USER_CLONES[uid].stop()
+                await asyncio.wait_for(USER_CLONES[uid].stop(), timeout=5.0)
             except Exception:
                 pass
             USER_CLONES.pop(uid, None)
 
-        await cloneuserdb.delete_one({"user_id": uid})
-        await cloneownerdb.delete_one({"clone_id": uid})
+        CLONE_STATS.pop(("id", uid), None)
+        await asyncio.wait_for(cloneuserdb.delete_one({"user_id": uid}), timeout=8.0)
+        await asyncio.wait_for(cloneownerdb.delete_one({"clone_id": uid}), timeout=8.0)
 
         await safe_reply_text(
             message,
             f"✅ **ID Clone for {escape_md(clone_doc.get('name', str(uid)))} (`{uid}`) has been successfully stopped and removed!**",
         )
     except Exception as e:
-        logging.exception(f"Error deleting ID clone: {e}")
-        await safe_reply_text(message, f"❌ **Error while deleting ID clone:** `{escape_code(e)}`")
+        logging.error("Error deleting ID clone: %s", redact_secrets(str(e)))
+        await safe_reply_text(message, f"❌ **Error while deleting ID clone:** `{escape_code(redact_secrets(str(e)))}`")
 
 
 @Client.on_message(filters.command(["idclones", "idcloned", "myidclones"]))
 async def list_id_clones(client, message):
+    if await _userbot_clone_cmd_blocked(client, message):
+        return
     """List all registered user ID clones."""
     if not message.from_user:
         return await safe_reply_text(message, "❌ **Anonymous accounts cannot list ID clones.**")
@@ -545,7 +597,7 @@ async def list_id_clones(client, message):
         else:
             clones_cursor = cloneuserdb.find({"cloned_by": user_id})
 
-        clones_list = await clones_cursor.to_list(length=1000)
+        clones_list = await asyncio.wait_for(clones_cursor.to_list(length=1000), timeout=10.0)
         if not clones_list:
             return await safe_reply_text(
                 message,
@@ -594,17 +646,19 @@ async def delete_all_user_clones_cmd(client, message):
         msg = await safe_reply_text(message, "⏳ **Stopping and deleting all ID clones...**")
         for _uid, uc in list(USER_CLONES.items()):
             try:
-                await uc.stop()
+                await asyncio.wait_for(uc.stop(), timeout=5.0)
             except Exception:
                 pass
         USER_CLONES.clear()
-        await cloneuserdb.delete_many({})
-        await cloneownerdb.delete_many({"clone_id": {"$exists": True}})
+        for _k in [k for k in list(CLONE_STATS.keys()) if isinstance(k, tuple) and k[0] == "id"]:
+            CLONE_STATS.pop(_k, None)
+        await asyncio.wait_for(cloneuserdb.delete_many({}), timeout=8.0)
+        await asyncio.wait_for(cloneownerdb.delete_many({"clone_id": {"$exists": True}}), timeout=8.0)
         await safe_edit_text(msg, "✅ **All ID clones have been stopped and deleted successfully!**", fallback_message=message)
     except Exception as e:
         logging.exception(e)
         if msg:
-            await safe_edit_text(msg, f"❌ **Error deleting all ID clones:** `{escape_code(e)}`", fallback_message=message)
+            await safe_edit_text(msg, f"❌ **Error deleting all ID clones:** `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
         else:
-            await safe_reply_text(message, f"❌ **Error deleting all ID clones:** `{escape_code(e)}`")
+            await safe_reply_text(message, f"❌ **Error deleting all ID clones:** `{escape_code(redact_secrets(str(e)))}`")
 
