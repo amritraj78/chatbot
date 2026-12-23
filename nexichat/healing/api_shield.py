@@ -12,6 +12,7 @@ Features:
    Offline Hinglish Brain Enrichment and 14-day Memory Digest Distillation.
 """
 
+import asyncio
 import random
 import re
 import time
@@ -208,6 +209,8 @@ def record_surplus_job_completed(job_type: str, *, now_ts: Optional[float] = Non
     """Record a completed surplus-quota background enrichment job."""
     now = time.time() if now_ts is None else float(now_ts)
     _SURPLUS_JOB_TIMESTAMPS.append(now)
+    if len(_SURPLUS_JOB_TIMESTAMPS) > 200:
+        _SURPLUS_JOB_TIMESTAMPS[:] = [t for t in _SURPLUS_JOB_TIMESTAMPS if (now - t) < 3600.0][-100:]
     _SHIELD_STATS["surplus_jobs_completed"] += 1
     if job_type == "offline_brain_enrich":
         _SHIELD_STATS["surplus_offline_enriched"] += 1
@@ -320,7 +323,12 @@ async def maybe_send_low_api_quota_alert(
     if client is not None and target_owner and hasattr(client, "send_message"):
         try:
             from nexichat.utils.tg_compat import safe_send_message
-            await safe_send_message(client, target_owner, text, silent_errors=True)
+            sent_res = await asyncio.wait_for(
+                safe_send_message(client, target_owner, text, silent_errors=True),
+                timeout=8.0,
+            )
+            if not sent_res:
+                return {"sent": False, "reason": "send_failed", "alert_level": level}
             _LOW_API_ALERT_LAST_TS[level] = now
             return {"sent": True, "reason": "alert_sent", "alert_level": level, "text": text}
         except Exception:
@@ -516,7 +524,11 @@ async def run_idle_surplus_cycle(
                         merged = list(dict.fromkeys(existing + pts))[:10]
                         if merged != existing:
                             mem["facts"] = merged
-                            await _persist_vivid_memory(ckey, int(uid), mem.get("bot_id"), mem, now)
+                            uid_key = int(uid) if str(uid).lstrip("-").isdigit() else str(uid)
+                            await asyncio.wait_for(
+                                _persist_vivid_memory(ckey, uid_key, mem.get("bot_id"), mem, now),
+                                timeout=6.0,
+                            )
                         record_surplus_job_completed("memory_digest_distill", now_ts=now)
                         jobs_run += 1
             elif job.get("type") == "offline_brain_enrich":

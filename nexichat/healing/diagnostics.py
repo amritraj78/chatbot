@@ -15,10 +15,12 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import asyncio
 import os
 import re
 import socket
 import logging
+from collections import OrderedDict
 from typing import Tuple, Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
@@ -165,8 +167,9 @@ def explain_telegram_login_error(ex: Exception) -> str:
     return f"Telegram Client startup notice: {ex}"
 
 
-# Rate limiting dictionary to prevent spamming owner with duplicate error reports
-_last_error_alerts: Dict[str, float] = {}
+# Bounded LRU rate-limiting map to prevent spamming owner with duplicate error reports
+_last_error_alerts: "OrderedDict[str, float]" = OrderedDict()
+_MAX_ERROR_ALERT_KEYS = 200
 
 
 async def report_exception_to_owner(client: Any, context: str, ex: Exception) -> bool:
@@ -183,11 +186,9 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
 
     err_key = f"{context}:{type(ex).__name__}"
     now = time.time()
-    if len(_last_error_alerts) > 200:
-        _last_error_alerts.clear()
-    if err_key in _last_error_alerts and (now - _last_error_alerts[err_key]) < 60:
+    prev_ts = _last_error_alerts.get(err_key)
+    if prev_ts is not None and (now - prev_ts) < 60:
         return False
-    _last_error_alerts[err_key] = now
 
     safe_detail = redact_secrets(str(ex))[:300]
     alert_text = (
@@ -205,9 +206,21 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
         pm = ParseMode.HTML if ParseMode is not None and not hasattr(ParseMode, "_mock_return_value") else None
         # Only pass real ParseMode enum values (skip MagicMock ParseMode in unit tests)
         if pm is not None and isinstance(getattr(pm, "value", None), str):
-            await safe_send_message(client, int(owner_id), alert_text, parse_mode=pm)
+            sent = await asyncio.wait_for(
+                safe_send_message(client, int(owner_id), alert_text, parse_mode=pm),
+                timeout=8.0,
+            )
         else:
-            await safe_send_message(client, int(owner_id), alert_text)
+            sent = await asyncio.wait_for(
+                safe_send_message(client, int(owner_id), alert_text),
+                timeout=8.0,
+            )
+        if not sent:
+            return False
+        _last_error_alerts[err_key] = now
+        _last_error_alerts.move_to_end(err_key)
+        while len(_last_error_alerts) > _MAX_ERROR_ALERT_KEYS:
+            _last_error_alerts.popitem(last=False)
         return True
     except Exception as e:
         logger.debug(f"Unable to send exception alert to owner {owner_id}: {e}")

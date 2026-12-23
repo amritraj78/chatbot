@@ -177,7 +177,7 @@ class NightlyQuotaDistiller:
             try:
                 res = ai_summarizer(prompt)
                 if asyncio.iscoroutine(res):
-                    res = await res
+                    res = await asyncio.wait_for(res, timeout=15.0)
                 raw_out = str(res or "").strip()
                 lines = [
                     re.sub(r"^[\-\*\d\.\)\s]+", "", ln).strip()
@@ -232,7 +232,10 @@ class NightlyQuotaDistiller:
                 break
             if target_db is not None and hasattr(target_db, "list_collection_names"):
                 try:
-                    col_names = await asyncio.to_thread(target_db.list_collection_names)
+                    col_names = await asyncio.wait_for(
+                        asyncio.to_thread(target_db.list_collection_names),
+                        timeout=8.0,
+                    )
                 except Exception:
                     col_names = []
                 for cname in ("user_memory_profiles", "dm_chat_history", "chat_history"):
@@ -240,8 +243,11 @@ class NightlyQuotaDistiller:
                         continue
                     col = target_db[cname]
                     try:
-                        docs = await asyncio.to_thread(
-                            lambda c=col: list(c.find({"messages": {"$exists": True}}).limit(self.max_users_per_run))
+                        docs = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                lambda c=col: list(c.find({"messages": {"$exists": True}}).limit(self.max_users_per_run))
+                            ),
+                            timeout=8.0,
                         )
                     except Exception:
                         docs = []
@@ -262,16 +268,19 @@ class NightlyQuotaDistiller:
                         existing_facts = doc.get("distilled_facts") if isinstance(doc.get("distilled_facts"), list) else []
                         merged_facts = list(dict.fromkeys([*existing_facts, *points]))[-25:]
                         try:
-                            await asyncio.to_thread(
-                                col.update_one,
-                                {"_id": doc["_id"]},
-                                {
-                                    "$set": {
-                                        "messages": kept,
-                                        "distilled_facts": merged_facts,
-                                        "last_distilled_at": time.time(),
-                                    }
-                                },
+                            await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    col.update_one,
+                                    {"_id": doc["_id"]},
+                                    {
+                                        "$set": {
+                                            "messages": kept,
+                                            "distilled_facts": merged_facts,
+                                            "last_distilled_at": time.time(),
+                                        }
+                                    },
+                                ),
+                                timeout=8.0,
                             )
                             facts_distilled += len(points)
                             junk_deleted += len(junk)
@@ -280,20 +289,40 @@ class NightlyQuotaDistiller:
                                 _uid_int = int(uid) if str(uid).lstrip("-").isdigit() else 0
                                 if _uid_int:
                                     _older_keep = kept[:-self.keep_recent_raw] if len(kept) > self.keep_recent_raw else []
-                                    user_graph_store.upsert_user(
-                                        _uid_int,
-                                        new_facts=merged_facts,
-                                        archive_messages=_older_keep or None,
-                                        mongo_db=target_db,
+                                    def _sync_graph_and_vec(
+                                        _u: int,
+                                        _facts: list,
+                                        _older: list,
+                                        _db,
+                                        _pts: list,
+                                        _dstr: str,
+                                    ):
+                                        user_graph_store.upsert_user(
+                                            _u,
+                                            new_facts=_facts,
+                                            archive_messages=_older or None,
+                                            mongo_db=_db,
+                                        )
+                                        user_graph_store.add_daily_summary_to_profile(
+                                            _u,
+                                            _pts,
+                                            date_str=_dstr,
+                                            mongo_db=_db,
+                                        )
+                                        for _pt in _pts:
+                                            semantic_vector_index.add_memory(_u, _pt)
+                                    await asyncio.wait_for(
+                                        asyncio.to_thread(
+                                            _sync_graph_and_vec,
+                                            _uid_int,
+                                            list(merged_facts),
+                                            list(_older_keep),
+                                            target_db,
+                                            list(points),
+                                            date_str,
+                                        ),
+                                        timeout=8.0,
                                     )
-                                    user_graph_store.add_daily_summary_to_profile(
-                                        _uid_int,
-                                        points,
-                                        date_str=date_str,
-                                        mongo_db=target_db,
-                                    )
-                                    for _pt in points:
-                                        semantic_vector_index.add_memory(_uid_int, _pt)
                             except Exception:
                                 pass
                         except Exception as up_ex:
