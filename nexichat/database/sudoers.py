@@ -20,36 +20,70 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+from nexichat.utils.cache_utils import stable_method_id
 import asyncio
 import inspect
+import time
+from collections import OrderedDict
 from typing import Optional
 from nexichat import mongodb
 
 sudoersdb = mongodb.sudoers
+_SUDOERS_CACHE: OrderedDict = OrderedDict()
+_SUDOERS_CACHE_TTL_S = 60.0
+_SUDOERS_CACHE_MAX = 500
+_DB_OP_TIMEOUT_S = 6.0
+
+
+def _sudo_cache_key(bot_id: Optional[int] = None) -> tuple:
+    return (id(sudoersdb), stable_method_id(sudoersdb, "find_one"), bot_id)
+
+
+def invalidate_sudoers_cache(bot_id: Optional[int] = None) -> None:
+    if bot_id is None:
+        _SUDOERS_CACHE.clear()
+        return
+    for k in [k for k in list(_SUDOERS_CACHE.keys()) if k[2] == bot_id]:
+        _SUDOERS_CACHE.pop(k, None)
 
 
 def _sudo_query(bot_id: Optional[int] = None) -> dict:
     return {"sudo": "sudo"} if bot_id is None else {"sudo": f"clone_{bot_id}"}
 
 
-async def _call_db(fn, *args, **kwargs):
-    if inspect.iscoroutinefunction(fn):
-        return await fn(*args, **kwargs)
-    if hasattr(sudoersdb, "_data") or "motor" in type(sudoersdb).__module__.lower():
-        res = fn(*args, **kwargs)
-    else:
-        res = await asyncio.to_thread(fn, *args, **kwargs)
-    if inspect.isawaitable(res):
-        return await res
-    return res
+async def _call_db(fn, *args, timeout_s: Optional[float] = None, **kwargs):
+    async def _exec():
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        if hasattr(sudoersdb, "_data") or "motor" in type(sudoersdb).__module__.lower():
+            res = fn(*args, **kwargs)
+        else:
+            res = await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=10.0)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    eff = _DB_OP_TIMEOUT_S if timeout_s is None else timeout_s
+    return await asyncio.wait_for(_exec(), timeout=max(0.2, float(eff)))
 
 
 async def get_sudoers(bot_id: Optional[int] = None) -> list:
+    ckey = _sudo_cache_key(bot_id)
+    now = time.monotonic()
+    cached = _SUDOERS_CACHE.get(ckey)
+    if cached is not None:
+        vals, exp = cached
+        if now < exp:
+            _SUDOERS_CACHE.move_to_end(ckey)
+            return list(vals)
+        _SUDOERS_CACHE.pop(ckey, None)
     try:
         sudoers = await _call_db(sudoersdb.find_one, _sudo_query(bot_id))
-        if not sudoers:
-            return []
-        return list(sudoers.get("sudoers", []))
+        result = list(sudoers.get("sudoers", [])) if sudoers else []
+        if len(_SUDOERS_CACHE) >= _SUDOERS_CACHE_MAX:
+            _SUDOERS_CACHE.popitem(last=False)
+        _SUDOERS_CACHE[ckey] = (tuple(result), now + _SUDOERS_CACHE_TTL_S)
+        return result
     except Exception:
         return []
 
@@ -64,6 +98,7 @@ async def add_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
             {"$addToSet": {"sudoers": user_id}},
             upsert=True,
         )
+        invalidate_sudoers_cache(bot_id)
         return True
     except Exception:
         return False
@@ -79,6 +114,7 @@ async def remove_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
             {"$pull": {"sudoers": user_id}},
             upsert=False,
         )
+        invalidate_sudoers_cache(bot_id)
         return True
     except Exception:
         return False

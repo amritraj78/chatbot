@@ -113,6 +113,7 @@ def get_db_chats() -> List[str]:
 
 
 _TG_FLOODWAIT_UNTIL: float = 0.0
+_ARCHIVE_TIP_MID_MAX = 256
 _ARCHIVE_TIP_MID: Dict[str, int] = {}
 
 
@@ -152,7 +153,7 @@ async def _dispatch_to_chat_ref(
     try:
         if sticker_file_id:
             try:
-                sent_stk = await client.send_sticker(chat_target, sticker_file_id)
+                sent_stk = await asyncio.wait_for(client.send_sticker(chat_target, sticker_file_id), timeout=15.0)
                 sid = getattr(sent_stk, "id", None)
                 if isinstance(sid, int) and sid > 0:
                     sent_id = sid
@@ -261,6 +262,11 @@ async def send_to_telegram_db(
         if ref is not None:
             if isinstance(ref[1], int) and ref[1] > 0:
                 peer_key = str(normalize_peer(ref[0]))
+                if len(_ARCHIVE_TIP_MID) >= _ARCHIVE_TIP_MID_MAX and peer_key not in _ARCHIVE_TIP_MID:
+                    try:
+                        _ARCHIVE_TIP_MID.pop(next(iter(_ARCHIVE_TIP_MID)), None)
+                    except Exception:
+                        pass
                 _ARCHIVE_TIP_MID[peer_key] = max(_ARCHIVE_TIP_MID.get(peer_key, 0), ref[1])
             return ref
     return None
@@ -294,7 +300,7 @@ async def fetch_telegram_messages_by_ids(
             fetched: List[Any] = []
             for start in range(0, len(clean_ids), 200):
                 chunk = clean_ids[start : start + 200]
-                res = await cli.get_messages(target_peer, message_ids=chunk)
+                res = await asyncio.wait_for(cli.get_messages(target_peer, message_ids=chunk), timeout=15.0)
                 if isinstance(res, list):
                     fetched.extend(m for m in res if m and getattr(m, "empty", False) is not True)
                 elif res and getattr(res, "empty", False) is not True:
@@ -482,6 +488,14 @@ def record_user_pointer_in_index(user_id: int, chat_target: Any, msg_id: int) ->
     if msg_id not in mids:
         mids.append(msg_id)
     users[key] = {"peer": str(chat_target), "msg_ids": mids[-12:], "ts": int(time.time())}
+    if len(users) > 250:
+        _recent = sorted(
+            users.items(),
+            key=lambda kv: float((kv[1] or {}).get("ts", 0)),
+            reverse=True,
+        )[:250]
+        users.clear()
+        users.update(_recent)
     _MASTER_INDEX_DIRTY = True
 
 
@@ -524,7 +538,7 @@ async def load_master_index_from_telegram(
     meta_peer = None
     meta_mid = 0
     try:
-        meta_doc = await tg_archive_db.find_one({"_meta": "master_index"})
+        meta_doc = await asyncio.wait_for(tg_archive_db.find_one({"_meta": "master_index"}), timeout=6.0)
         if meta_doc:
             meta_peer = meta_doc.get("chat_target")
             meta_mid = int(meta_doc.get("msg_id") or 0)
@@ -553,7 +567,7 @@ async def load_master_index_from_telegram(
                 continue
             for cli in candidates:
                 try:
-                    pinned_msg = await cli.get_messages(peer, pinned=True)
+                    pinned_msg = await asyncio.wait_for(cli.get_messages(peer, pinned=True), timeout=12.0)
                     if isinstance(pinned_msg, list):
                         pinned_msg = pinned_msg[0] if pinned_msg else None
                     if pinned_msg and getattr(pinned_msg, "empty", False) is not True:
@@ -574,11 +588,11 @@ async def load_master_index_from_telegram(
         _MASTER_INDEX_LOC = found_loc
         if found_loc[0] and found_loc[1] > 0:
             try:
-                await tg_archive_db.update_one(
+                await asyncio.wait_for(tg_archive_db.update_one(
                     {"_meta": "master_index"},
                     {"$set": {"chat_target": str(found_loc[0]), "msg_id": found_loc[1], "updated_at": time.time()}},
                     upsert=True,
-                )
+                ), timeout=6.0)
             except Exception:
                 pass
         for uid_str, uref in (found_data.get("users") or {}).items():
@@ -595,18 +609,17 @@ async def load_master_index_from_telegram(
     return found_data
 
 
-_MASTER_INDEX_LOCKS: Dict[int, asyncio.Lock] = {}
+import weakref as _weakref
+
+_MASTER_INDEX_LOCKS: "_weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = _weakref.WeakKeyDictionary()
 
 
 def _get_master_index_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    key = id(loop)
-    lock = _MASTER_INDEX_LOCKS.get(key)
+    lock = _MASTER_INDEX_LOCKS.get(loop)
     if lock is None:
         lock = asyncio.Lock()
-        if len(_MASTER_INDEX_LOCKS) > 16:
-            _MASTER_INDEX_LOCKS.clear()
-        _MASTER_INDEX_LOCKS[key] = lock
+        _MASTER_INDEX_LOCKS[loop] = lock
     return lock
 
 
@@ -716,6 +729,14 @@ async def _upsert_master_index_unlocked(
             if u_mid not in mids:
                 mids.append(u_mid)
             idx["users"][key] = {"peer": str(u_peer), "msg_ids": mids[-12:], "ts": int(time.time())}
+            if len(idx["users"]) > 250:
+                idx["users"] = dict(
+                    sorted(
+                        idx["users"].items(),
+                        key=lambda kv: float((kv[1] or {}).get("ts", 0)),
+                        reverse=True,
+                    )[:250]
+                )
 
     text = format_master_index_block(idx)
     peer, existing_mid = _MASTER_INDEX_LOC
@@ -742,18 +763,18 @@ async def _upsert_master_index_unlocked(
                 try:
                     pin_res = cli.pin_chat_message(ref[0], ref[1], disable_notification=True)
                     if inspect.isawaitable(pin_res):
-                        await pin_res
+                        await asyncio.wait_for(pin_res, timeout=10.0)
                     break
                 except Exception:
                     continue
 
     try:
         from nexichat.database.chatbot import tg_archive_db
-        await tg_archive_db.update_one(
+        await asyncio.wait_for(tg_archive_db.update_one(
             {"_meta": "master_index"},
             {"$set": {"chat_target": str(ref[0]), "msg_id": ref[1], "updated_at": time.time()}},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
     for obs_peer, obs_ids in obsolete_msgs.items():
@@ -943,7 +964,7 @@ async def _read_bucket_map_from_msg(
                 try:
                     dl = cli.download_media(msg, in_memory=True)
                     if inspect.isawaitable(dl):
-                        dl = await dl
+                        dl = await asyncio.wait_for(dl, timeout=25.0)
                     raw_b = dl.getvalue() if isinstance(dl, io.BytesIO) else (bytes(dl) if isinstance(dl, (bytes, bytearray)) else None)
                     if raw_b:
                         try:
@@ -1205,7 +1226,7 @@ async def save_user_buckets_to_telegram(
                     try:
                         bio = io.BytesIO(gz_bytes)
                         bio.name = f"anshika_bucket_{b_key}.json.gz"
-                        sent = await cli.send_document(normalize_peer(target_peer), document=bio, caption=caption)
+                        sent = await asyncio.wait_for(cli.send_document(normalize_peer(target_peer), document=bio, caption=caption), timeout=25.0)
                         mid = getattr(sent, "id", None)
                         if isinstance(mid, int) and mid > 0:
                             ref = (normalize_peer(target_peer), mid)
@@ -1510,13 +1531,13 @@ async def restore_snapshot_from_telegram(
 
     _doc2 = getattr(msg, "document", None)
     if _doc2 and not _doc_size_ok(_doc2):
-        return None
+        return result
     raw_bytes: Optional[bytes] = None
     for cli in download_clients:
         try:
             dl = cli.download_media(msg, in_memory=True)
             if inspect.isawaitable(dl):
-                dl = await dl
+                dl = await asyncio.wait_for(dl, timeout=25.0)
             if isinstance(dl, io.BytesIO):
                 raw_bytes = dl.getvalue()
             elif isinstance(dl, (bytes, bytearray)):
@@ -1866,7 +1887,7 @@ async def check_telegram_db_permissions(client: Optional[Client], *, force: bool
     for t in targets:
         peer = normalize_peer(t)
         try:
-            member = await client.get_chat_member(peer, "me")
+            member = await asyncio.wait_for(client.get_chat_member(peer, "me"), timeout=8.0)
             status_str = str(getattr(member, "status", "") or "").lower()
             priv = getattr(member, "privileges", None)
             can_post = True if priv is None else bool(getattr(priv, "can_post_messages", True) or getattr(priv, "can_manage_chat", True))
@@ -1898,7 +1919,7 @@ async def _upload_sl_vault_to_peer(
             f"🧠 `users={users_count}` | `mode=doc` | `sha256={sha12}`"
         )
         try:
-            sent = await client.send_document(normalize_peer(target_peer), document=bio, caption=caption)
+            sent = await asyncio.wait_for(client.send_document(normalize_peer(target_peer), document=bio, caption=caption), timeout=25.0)
             mid = int(getattr(sent, "id", 0) or 0)
             if mid > 0:
                 return (str(target_peer), mid)
@@ -2058,7 +2079,7 @@ async def _try_restore_sl_vault_from_ref(client: Optional[Client], peer: Any, mi
                 logger.debug(f"Self-learning vault b64 decode notice: {e}")
         elif getattr(m, "document", None) is not None and _doc_size_ok(m.document) and client is not None and hasattr(client, "download_media"):
             try:
-                dl = await client.download_media(m, in_memory=True)
+                dl = await asyncio.wait_for(client.download_media(m, in_memory=True), timeout=25.0)
                 wire_bytes = dl.getvalue() if hasattr(dl, "getvalue") else (bytes(dl) if dl else None)
             except Exception as e:
                 logger.debug(f"Self-learning vault doc download notice: {e}")
@@ -2337,7 +2358,7 @@ async def save_timeline_buckets_to_telegram(
                 try:
                     bio = io.BytesIO(gz_bytes)
                     bio.name = f"anshika_tl_14d_{b_key}.json.gz"
-                    sent = await cli.send_document(normalize_peer(target_peer), document=bio, caption=caption)
+                    sent = await asyncio.wait_for(cli.send_document(normalize_peer(target_peer), document=bio, caption=caption), timeout=25.0)
                     mid = getattr(sent, "id", None)
                     if isinstance(mid, int) and mid > 0:
                         sent_ref = (normalize_peer(target_peer), mid)
@@ -2431,7 +2452,7 @@ async def restore_timeline_bucket_from_telegram(
                     pass
             try:
                 cur_fg = tg_archive_db.find({"_meta": "dm_forget"})
-                for doc in await cur_fg.to_list(length=500):
+                for doc in await asyncio.wait_for(cur_fg.to_list(length=500), timeout=8.0):
                     skey = str(doc.get("scope_key") or "")
                     ts_v = float(doc.get("ts") or 0.0)
                     if ":" in skey and ts_v > 0:
@@ -2518,7 +2539,7 @@ async def upload_memory_snapshot_to_telegram(
             try:
                 bio = io.BytesIO(raw_bytes)
                 bio.name = f"anshika_memory_{ts}.json.gz"
-                sent = await cli.send_document(peer, document=bio, caption=caption)
+                sent = await asyncio.wait_for(cli.send_document(peer, document=bio, caption=caption), timeout=25.0)
                 mid = getattr(sent, "id", None)
                 mid_int = mid if isinstance(mid, int) else 0
                 if update_index and mid_int > 0:
@@ -2817,15 +2838,38 @@ async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
         cur["turns"] = (list(buf["turns"]) + cur["turns"])[-24:]
 
 
-async def flush_all_dm_chat_uploads(client: Optional[Client] = None) -> None:
-    """Flush all pending DM chat upload buffers and Master Index pointers cleanly."""
+async def flush_all_dm_chat_uploads(
+    client: Optional[Client] = None,
+    *,
+    max_total_seconds: float = 15.0,
+    per_upload_timeout: float = 5.0,
+) -> None:
+    """Flush all pending DM chat upload buffers and Master Index pointers within a bounded shutdown budget."""
     last_client = client
-    for key in list(_DM_UPLOAD_BUFFERS.keys()):
-        if last_client is None:
-            last_client = (_DM_UPLOAD_BUFFERS.get(key) or {}).get("client")
-        await flush_dm_chat_upload(key)
+    deadline = time.monotonic() + max(1.0, float(max_total_seconds or 15.0))
+    per_t = max(0.5, float(per_upload_timeout or 5.0))
     try:
-        await flush_master_index_if_dirty(last_client, force=True)
+        for key in list(_DM_UPLOAD_BUFFERS.keys()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                logger.warning("DM upload shutdown flush reached time budget; proceeding to Master Index flush.")
+                break
+            if last_client is None:
+                last_client = (_DM_UPLOAD_BUFFERS.get(key) or {}).get("client")
+            try:
+                await asyncio.wait_for(flush_dm_chat_upload(key), timeout=min(per_t, remaining))
+            except asyncio.TimeoutError:
+                logger.warning(f"DM upload flush timed out for {key} during shutdown.")
+            except Exception as e:
+                logger.debug(f"DM upload flush skipped for {key}: {e}")
+    finally:
+        cur_task = asyncio.current_task()
+        for tkey in list(_DM_UPLOAD_TIMERS.keys()):
+            tmr = _DM_UPLOAD_TIMERS.pop(tkey, None)
+            if tmr and not tmr.done() and tmr is not cur_task:
+                tmr.cancel()
+    try:
+        await asyncio.wait_for(flush_master_index_if_dirty(last_client, force=True), timeout=6.0)
     except Exception:
         pass
 
@@ -2869,13 +2913,13 @@ def queue_dm_chat_upload(
         buf["client"] = client
     buf["turns"].append({"role": role, "text": text.strip()})
 
-    if len(buf["turns"]) >= batch_limit:
-        track_task(flush_dm_chat_upload(key), name=f"dm_upload_{user_id}")
-        return
-
     prev_timer = _DM_UPLOAD_TIMERS.pop(key, None)
     if prev_timer and not prev_timer.done():
         prev_timer.cancel()
+
+    if len(buf["turns"]) >= batch_limit:
+        track_task(flush_dm_chat_upload(key), name=f"dm_upload_{user_id}")
+        return
 
     async def _delayed_flush(target_key=key, wait_s=idle_seconds):
         try:
@@ -2883,6 +2927,10 @@ def queue_dm_chat_upload(
             await flush_dm_chat_upload(target_key)
         except asyncio.CancelledError:
             return
+        finally:
+            cur = asyncio.current_task()
+            if _DM_UPLOAD_TIMERS.get(target_key) is cur:
+                _DM_UPLOAD_TIMERS.pop(target_key, None)
 
     try:
         _DM_UPLOAD_TIMERS[key] = track_task(_delayed_flush(), name=f"dm_idle_{user_id}")
@@ -3180,7 +3228,7 @@ async def scan_telegram_archive_by_ids(
     cur_mid = anchor_mid
     if not force:
         try:
-            cursor_doc = await tg_archive_db.find_one({"_meta": "scan_cursor", "peer": str(chat_target)})
+            cursor_doc = await asyncio.wait_for(tg_archive_db.find_one({"_meta": "scan_cursor", "peer": str(chat_target)}), timeout=6.0)
             if cursor_doc:
                 history_done = bool(cursor_doc.get("history_done", False))
                 high_water_mid = int(cursor_doc.get("high_water_mid") or 0)
@@ -3255,7 +3303,7 @@ async def scan_telegram_archive_by_ids(
             cur_mid = 0
 
     try:
-        await tg_archive_db.update_one(
+        await asyncio.wait_for(tg_archive_db.update_one(
             {"_meta": "scan_cursor", "peer": str(chat_target)},
             {
                 "$set": {
@@ -3269,7 +3317,7 @@ async def scan_telegram_archive_by_ids(
                 }
             },
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -3308,9 +3356,13 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
             if not chat_target:
                 continue
 
-            history_msgs = []
-            async for msg in sync_client.get_chat_history(chat_target, limit=limit):
-                history_msgs.append(msg)
+            async def _collect_history(peer: Any) -> List[Any]:
+                items: List[Any] = []
+                async for msg in sync_client.get_chat_history(peer, limit=limit):
+                    items.append(msg)
+                return items
+
+            history_msgs = await asyncio.wait_for(_collect_history(chat_target), timeout=25.0)
 
             # Process oldest-to-newest so latest entries take precedence
             for msg in reversed(history_msgs):
@@ -3319,7 +3371,13 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
                 replies_count += res["replies"]
                 stickers_count += res["stickers"]
                 dm_count += res["dm"]
+        except FloodWait as fw:
+            _note_telegram_floodwait(fw)
+            logger.debug(f"Sync from Telegram DB {target} hit FloodWait: {fw}")
+            break
         except Exception as e:
+            if _note_telegram_floodwait(e):
+                break
             logger.debug(f"Sync from Telegram DB {target} skipped: {e}")
 
     logger.info(

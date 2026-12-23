@@ -20,7 +20,9 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
 from nexichat import db
+from nexichat.utils.tg_compat import is_userbot_me
 
 usersdb = db.users
 _SEEN_SERVED_USERS: set = set()
@@ -36,7 +38,7 @@ async def is_served_user(user_id: int) -> bool:
     if (id(usersdb), user_id) in _SEEN_SERVED_USERS:
         return True
     try:
-        user = await usersdb.find_one({"user_id": user_id})
+        user = await asyncio.wait_for(usersdb.find_one({"user_id": user_id}), timeout=6.0)
         if user:
             _cap_seen_set(_SEEN_SERVED_USERS)
             _SEEN_SERVED_USERS.add((id(usersdb), user_id))
@@ -52,13 +54,27 @@ async def get_served_users(*, dm_only: bool = False) -> list:
     try:
         users_list = []
         filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
-        async for user in usersdb.find(filt):
-            users_list.append(user)
-            if len(users_list) >= 10000:
-                break
+        async def _drain_users():
+            async for user in usersdb.find(filt):
+                users_list.append(user)
+                if len(users_list) >= 10000:
+                    break
+
+        await asyncio.wait_for(_drain_users(), timeout=10.0)
         return users_list
     except Exception:
         return []
+
+
+async def count_served_users(*, dm_only: bool = False) -> int:
+    """Fast count of served users without loading up to 10,000 documents into RAM."""
+    try:
+        filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
+        if hasattr(usersdb, "count_documents"):
+            return int(await asyncio.wait_for(usersdb.count_documents(filt), timeout=8.0))
+        return len(await get_served_users(dm_only=dm_only))
+    except Exception:
+        return 0
 
 
 async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool = True):
@@ -75,20 +91,23 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
             "$set": {"user_id": user_id},
             "$setOnInsert": {"dm_started": False},
         }
-        res = await usersdb.update_one(
-            {"user_id": user_id},
-            update_doc,
-            upsert=True,
+        res = await asyncio.wait_for(
+            usersdb.update_one(
+                {"user_id": user_id},
+                update_doc,
+                upsert=True,
+            ),
+            timeout=6.0,
         )
         _cap_seen_set(_SEEN_SERVED_USERS)
         _SEEN_SERVED_USERS.add((db_tok, user_id))
         if is_dm:
             _cap_seen_set(_SEEN_DM_USERS)
             _SEEN_DM_USERS.add((db_tok, user_id))
-        if not is_served and client and user:
+        if not is_served and client and user and not is_userbot_me(getattr(client, "me", None)):
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
-                await log_user_to_telegram(client, user)
+                await asyncio.wait_for(log_user_to_telegram(client, user), timeout=5.0)
             except Exception:
                 pass
         return res
@@ -101,6 +120,6 @@ async def remove_served_user(user_id: int) -> None:
     _SEEN_SERVED_USERS.discard((id(usersdb), user_id))
     _SEEN_DM_USERS.discard((id(usersdb), user_id))
     try:
-        await usersdb.delete_one({"user_id": user_id})
+        await asyncio.wait_for(usersdb.delete_one({"user_id": user_id}), timeout=6.0)
     except Exception:
         pass
