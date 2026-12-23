@@ -58,6 +58,7 @@ except ImportError:
         return [parts[0], " ".join(parts[1:]).strip()] if len(parts) > 1 else [raw.replace("||", " ").strip()]
 
 import config
+from nexichat.utils.tg_compat import redact_secrets
 
 LOGGER = logging.getLogger("nexichat.instagram")
 
@@ -218,9 +219,9 @@ class InstagramUserbot:
         self.username = username or getattr(config, "INSTAGRAM_USERNAME", None)
         self.password = password or getattr(config, "INSTAGRAM_PASSWORD", None)
         if poll_interval is not None:
-            self.poll_interval = float(poll_interval)
+            self.poll_interval = max(0.01, float(poll_interval))
         else:
-            self.poll_interval = float(getattr(config, "INSTAGRAM_POLL_INTERVAL", 15))
+            self.poll_interval = max(5.0, float(getattr(config, "INSTAGRAM_POLL_INTERVAL", 15)))
         self.session_file = session_file
         self.client: Optional[InstagramChatbotClient] = None
         self.is_running = False
@@ -242,7 +243,13 @@ class InstagramUserbot:
         hist.append(now)
         self._sender_turn_times[sender_id] = hist
         if len(self._sender_turn_times) > 500:
-            self._sender_turn_times.clear()
+            stale = [k for k, ts_list in self._sender_turn_times.items() if not ts_list or (now - ts_list[-1]) >= window_s]
+            for k in stale:
+                self._sender_turn_times.pop(k, None)
+            if len(self._sender_turn_times) > 500:
+                oldest = sorted(self._sender_turn_times.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:100]
+                for k, _ in oldest:
+                    self._sender_turn_times.pop(k, None)
         return False
 
     def _mark_seen(self, item_id: str) -> None:
@@ -265,12 +272,24 @@ class InstagramUserbot:
         try:
             self._ensure_cache_dir()
             settings = client.settings
-            with open(self.session_file, "w", encoding="utf-8") as f:
-                json.dump(settings, f, indent=2, default=str)
+            tmp_path = f"{self.session_file}.tmp.{os.getpid()}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            fd = os.open(tmp_path, flags, 0o600)
             try:
-                os.chmod(self.session_file, 0o600)
-            except OSError:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(settings, f, indent=2, default=str)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, self.session_file)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
             LOGGER.info(f"💾 [Instagram] Session successfully cached to '{self.session_file}'.")
         except Exception as ex:
             LOGGER.warning(f"⚠️ [Instagram] Could not save session settings: {ex}")
@@ -316,7 +335,7 @@ class InstagramUserbot:
             except (ClientCookieExpiredError, ClientLoginRequiredError) as ex:
                 LOGGER.info(f"ℹ️ [Instagram] Cached session expired ({ex}). Proceeding with fresh login...")
             except Exception as ex:
-                LOGGER.warning(f"⚠️ [Instagram] Cached session login failed: {ex}. Retrying with fresh login...")
+                LOGGER.warning(f"⚠️ [Instagram] Cached session login failed: {redact_secrets(str(ex))}. Retrying with fresh login...")
 
         try:
             LOGGER.info(f"🔐 [Instagram] Logging in to Instagram as @{self.username}...")
@@ -333,19 +352,19 @@ class InstagramUserbot:
         except (ClientCheckpointRequiredError, ClientChallengeRequiredError) as cp_err:
             LOGGER.error(
                 "🚨 [Instagram CHECKPOINT REQUIRED]\n"
-                f"Instagram flagged this login from your IP: {cp_err}\n"
+                f"Instagram flagged this login from your IP: {redact_secrets(str(cp_err))}\n"
                 "👉 ACTION REQUIRED: Please open your Instagram mobile app or email/SMS "
                 "and approve 'This was me' or provide the verification code."
             )
             return False
         except ClientLoginError as login_err:
-            LOGGER.error(f"❌ [Instagram Login Failed] Incorrect username or password: {login_err}")
+            LOGGER.error(f"❌ [Instagram Login Failed] Incorrect username or password: {redact_secrets(str(login_err))}")
             return False
         except (ClientThrottledError, ClientSentryBlockError) as block_err:
-            LOGGER.error(f"⚠️ [Instagram Blocked] Rate limit or temporary block by Instagram: {block_err}")
+            LOGGER.error(f"⚠️ [Instagram Blocked] Rate limit or temporary block by Instagram: {redact_secrets(str(block_err))}")
             return False
         except Exception as general_err:
-            LOGGER.error(f"❌ [Instagram Login Error] Unexpected error during authentication: {general_err}")
+            LOGGER.error(f"❌ [Instagram Login Error] Unexpected error during authentication: {redact_secrets(str(general_err))}")
             return False
 
     def _safe_get_inbox_threads(self):
@@ -363,8 +382,8 @@ class InstagramUserbot:
         if not self.client:
             return
         try:
-            inbox_data = await asyncio.to_thread(self._safe_get_inbox_threads)
-            threads = inbox_data.get("inbox", {}).get("threads", [])
+            inbox_data = await asyncio.wait_for(asyncio.to_thread(self._safe_get_inbox_threads), timeout=15.0)
+            threads = (((inbox_data if isinstance(inbox_data, dict) else {}).get("inbox")) or {}).get("threads") or []
             for thread in threads:
                 for item in thread.get("items", []):
                     item_id = str(item.get("item_id", ""))
@@ -402,7 +421,7 @@ class InstagramUserbot:
                     break
 
                 inbox = await asyncio.wait_for(asyncio.to_thread(self._safe_get_inbox_threads), timeout=15.0)
-                threads = inbox.get("inbox", {}).get("threads", [])
+                threads = (((inbox if isinstance(inbox, dict) else {}).get("inbox")) or {}).get("threads") or []
 
                 my_id = str(getattr(self.client, "authenticated_user_id", ""))
 
@@ -610,10 +629,13 @@ class InstagramUserbot:
                             except Exception:
                                 pass
                             try:
-                                await asyncio.to_thread(
-                                    self.client.send_direct_text,
-                                    text=bubble,
-                                    thread_id=thread_id,
+                                await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self.client.send_direct_text,
+                                        text=bubble,
+                                        thread_id=thread_id,
+                                    ),
+                                    timeout=20.0,
                                 )
                                 try:
                                     from nexichat.healing.userbot_shield import userbot_shield
@@ -621,24 +643,38 @@ class InstagramUserbot:
                                         userbot_shield.mark_bot_sent("instagram", int(sender_id), bubble)
                                         from nexichat.ai.self_learning import learn_from_verified_exchange, record_served_exchange
                                         record_served_exchange(int(sender_id), user_text, bubble)
-                                        await asyncio.to_thread(
-                                            learn_from_verified_exchange,
-                                            user_text,
-                                            bubble,
-                                            user_name=sender_name,
+                                        await asyncio.wait_for(
+                                            asyncio.to_thread(
+                                                learn_from_verified_exchange,
+                                                user_text,
+                                                bubble,
+                                                user_name=sender_name,
+                                            ),
+                                            timeout=8.0,
                                         )
                                 except Exception:
                                     pass
                                 LOGGER.info(f"💌 [Instagram DM] Replied to {sender_name}: '{bubble}'")
-                            except (ClientCookieExpiredError, ClientLoginRequiredError, ClientThrottledError, ClientSentryBlockError):
+                            except (ClientCookieExpiredError, ClientLoginRequiredError, ClientThrottledError, ClientSentryBlockError, ClientCheckpointRequiredError, ClientChallengeRequiredError):
                                 raise
                             except Exception as send_err:
                                 LOGGER.error(f"❌ [Instagram DM Send Error] Failed to reply in thread {thread_id}: {send_err}")
 
             except (ClientCookieExpiredError, ClientLoginRequiredError) as auth_err:
                 LOGGER.warning(f"🔑 [Instagram] Session expired ({auth_err}). Attempting re-login...")
-                relogin_ok = await asyncio.to_thread(self.login)
+                try:
+                    relogin_ok = await asyncio.wait_for(asyncio.to_thread(self.login), timeout=30.0)
+                except asyncio.TimeoutError:
+                    relogin_ok = False
                 await asyncio.sleep(10.0 if relogin_ok else 60.0)
+            except (ClientCheckpointRequiredError, ClientChallengeRequiredError) as cp_err:
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    userbot_shield.record_safety_event("instagram", f"checkpoint challenge: {cp_err}")
+                except Exception:
+                    pass
+                LOGGER.error(f"🚨 [Instagram Checkpoint/Challenge] Pausing polling for 300s to protect account: {cp_err}")
+                await asyncio.sleep(300.0 if self.poll_interval >= 5 else 0.05)
             except (ClientThrottledError, ClientSentryBlockError) as throttle_err:
                 try:
                     from nexichat.healing.userbot_shield import userbot_shield
@@ -646,7 +682,7 @@ class InstagramUserbot:
                 except Exception:
                     pass
                 LOGGER.warning(f"⚠️ [Instagram Throttled] Backing off for 60s: {throttle_err}")
-                await asyncio.sleep(60.0)
+                await asyncio.sleep(60.0 if self.poll_interval >= 5 else 0.05)
             except (asyncio.CancelledError, KeyboardInterrupt):
                 break
             except Exception as loop_err:
@@ -663,7 +699,10 @@ class InstagramUserbot:
             return True
 
         self._stop_requested = False
-        login_success = await asyncio.to_thread(self.login)
+        try:
+            login_success = await asyncio.wait_for(asyncio.to_thread(self.login), timeout=30.0)
+        except asyncio.TimeoutError:
+            login_success = False
         if not login_success or self._stop_requested:
             return False
 
