@@ -15,6 +15,7 @@ Is file ka kya kaam hai?
 """
 
 import asyncio
+import time
 import logging
 from typing import Dict, Tuple
 from pyrogram import Client, filters
@@ -36,6 +37,9 @@ from nexichat.mplugin.helpers import is_owner
 logger = logging.getLogger(__name__)
 
 ACTIVE_TAGALL: Dict[Tuple[int, int], object] = {}
+MAX_USERBOT_TAGALL_MEMBERS = 100
+MAX_BOT_TAGALL_MEMBERS = 500
+MAX_CONSECUTIVE_SEND_FAILURES = 3
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -46,26 +50,45 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
 @Client.on_message(filters.command(["tagall", "mention", "all"]))
 async def tagall_command(client: Client, message: Message):
     """Mention all group members in safe batches of 5 with Anshika emojis."""
+    bot_me = await safe_get_me(client)
+    is_ub = bool(bot_me and is_userbot_me(bot_me))
+    if is_ub:
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or not await is_owner(bot_me.id, uid):
+            return
     if not is_group_chat(message.chat):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
 
     if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ **Only administrators can use tagall!** 😴")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", 0)
     chat_id = message.chat.id
     tag_key = (bot_id, chat_id)
+
+    if is_ub:
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            paused, _p_reason, rem_s = userbot_shield.is_paused(bot_id)
+            if paused:
+                return await safe_reply_text(
+                    message,
+                    f"🛡️ **Userbot Safety Shield active hai ({int(rem_s)}s baaki).**\n"
+                    "Account safety ke liye abhi `/tagall` nahi chalaya ja sakta.",
+                )
+        except Exception:
+            pass
 
     if ACTIVE_TAGALL.get(tag_key) is not None:
         return await safe_reply_text(message, "⚠️ **Ek tag-all process pehle se chal raha hai ji!**\nUse `/cancel` to stop it.")
 
     custom_text = get_msg_arg(message) or "Utho sabhi, gupshup ka time ho gaya! 🌸✨"
-    safe_custom_text = escape_md(custom_text)
+    safe_custom_text = escape_md(custom_text)[:1500]
     run_token = object()
     ACTIVE_TAGALL[tag_key] = run_token
-
-    is_ub = bool(bot_me and is_userbot_me(bot_me))
     stop_markup = (
         None
         if is_ub
@@ -87,6 +110,13 @@ async def tagall_command(client: Client, message: Message):
     emojis = ["🌸", "✨", "💖", "🦋", "💫"]
     batch = []
     total_tagged = 0
+    queued_members = 0
+    scanned_raw = 0
+    consecutive_failures = 0
+    max_members = MAX_USERBOT_TAGALL_MEMBERS if is_ub else MAX_BOT_TAGALL_MEMBERS
+    max_raw_scan = max_members * 4
+    tagall_started_ts = time.monotonic()
+    batch_delay = 5.0 if is_ub else 2.5
 
     async def _send_batch(text_payload: str, count: int) -> int:
         sent = await safe_send_message(client, chat_id, text_payload[:4096], silent_errors=True)
@@ -96,9 +126,15 @@ async def tagall_command(client: Client, message: Message):
         async for member in client.get_chat_members(chat_id):
             if ACTIVE_TAGALL.get(tag_key) is not run_token:
                 break
+            if queued_members >= max_members:
+                break
+            scanned_raw += 1
+            if scanned_raw > max_raw_scan or (time.monotonic() - tagall_started_ts) > 180.0:
+                break
 
             if member.user and not member.user.is_bot and not member.user.is_deleted:
                 batch.append(member.user)
+                queued_members += 1
                 if len(batch) >= 5:
                     lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
                     tag_text = (
@@ -106,11 +142,19 @@ async def tagall_command(client: Client, message: Message):
                         f"• **ᴍᴇssᴀɢᴇ:** {safe_custom_text}\n\n"
                         + "\n".join(lines)
                     )
-                    total_tagged += await _send_batch(tag_text, len(batch))
+                    sent_cnt = await _send_batch(tag_text, len(batch))
                     batch = []
-                    await asyncio.sleep(2.5)
+                    if sent_cnt > 0:
+                        total_tagged += sent_cnt
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= MAX_CONSECUTIVE_SEND_FAILURES:
+                            logger.warning(f"Aborting tagall in {chat_id} after {consecutive_failures} consecutive send failures.")
+                            break
+                    await asyncio.sleep(batch_delay)
 
-        if batch and ACTIVE_TAGALL.get(tag_key) is run_token:
+        if batch and consecutive_failures < MAX_CONSECUTIVE_SEND_FAILURES and ACTIVE_TAGALL.get(tag_key) is run_token:
             lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
             tag_text = (
                 f"📢 **ᴀɴsʜɪᴋᴀ ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ**\n\n"
@@ -140,10 +184,15 @@ async def cancel_tagall_command(client: Client, message: Message):
     if not is_group_chat(message.chat):
         return
 
+    bot_me = await safe_get_me(client)
+    is_ub = bool(bot_me and is_userbot_me(bot_me))
+    if is_ub:
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or not await is_owner(bot_me.id, uid):
+            return
+
     if not await is_admin_or_sudo(client, message):
         return await safe_reply_text(message, "❌ **Only administrators can cancel tagall!**")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", 0)
     chat_id = message.chat.id
     tag_key = (bot_id, chat_id)
