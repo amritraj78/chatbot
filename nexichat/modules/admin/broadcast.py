@@ -1,3 +1,4 @@
+import asyncio
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -64,6 +65,24 @@ def _parse_broadcast_flags(raw_args: str):
     return flags, cleaned_text
 
 
+def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
+    out = []
+    for doc in docs or []:
+        if not isinstance(doc, dict):
+            continue
+        raw = doc.get(field)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if exclude_id is not None and val == exclude_id:
+            continue
+        out.append(val)
+    return out
+
+
 @app.on_message(filters.command(["broadcast", "gcast"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def broadcast_message(client: Client, message: Message):
     global IS_BROADCASTING
@@ -99,15 +118,21 @@ async def broadcast_message(client: Client, message: Message):
 
             async def _send_target(target_id: int):
                 if broadcast_type == "reply":
-                    m = await client.forward_messages(
-                        target_id, message.chat.id, [broadcast_content.id]
+                    m = await asyncio.wait_for(
+                        client.forward_messages(
+                            target_id, message.chat.id, [broadcast_content.id]
+                        ),
+                        timeout=15.0,
                     )
                     return m[0] if isinstance(m, list) and m else m
-                return await client.send_message(target_id, text=broadcast_content)
+                return await asyncio.wait_for(
+                    client.send_message(target_id, text=broadcast_content),
+                    timeout=15.0,
+                )
 
             if not flags.get("-nogroup", False):
                 chats = await get_served_chats()
-                chat_ids = [int(c["chat_id"]) for c in chats if int(c["chat_id"]) != message.chat.id]
+                chat_ids = _extract_valid_ids(chats, "chat_id", exclude_id=message.chat.id)
                 sent, pin_count, pruned_c = await execute_broadcast_pass(
                     chat_ids,
                     _send_target,
@@ -126,7 +151,7 @@ async def broadcast_message(client: Client, message: Message):
                     users = await get_served_users(dm_only=True)
                 except TypeError:
                     users = await get_served_users()
-                user_ids = [int(u["user_id"]) for u in users]
+                user_ids = _extract_valid_ids(users, "user_id")
                 susr, _, pruned_u = await execute_broadcast_pass(
                     user_ids,
                     _send_target,
@@ -148,9 +173,9 @@ async def export_database(client, message):
         from nexichat.database.cold_store import count_cold_entries
         if not cb_mod._cache_loaded:
             await cb_mod.load_replies_cache()
-        served_users = await get_served_users()
-        served_chats = await get_served_chats()
-        cold_replies_cnt, cold_qa_cnt = count_cold_entries()
+        served_users = await asyncio.wait_for(get_served_users(), timeout=10.0)
+        served_chats = await asyncio.wait_for(get_served_chats(), timeout=10.0)
+        cold_replies_cnt, cold_qa_cnt = await asyncio.wait_for(asyncio.to_thread(count_cold_entries), timeout=8.0)
         vivid_profiles = {
             str(k): {
                 pk: pv for pk, pv in v.items()
@@ -192,21 +217,24 @@ async def export_database(client, message):
             "served_chats": [c.get("chat_id") for c in served_chats if isinstance(c, dict)],
         }
 
-        raw_bytes = json.dumps(backup_data, indent=2, ensure_ascii=False, default=str).encode("utf-8")
+        raw_bytes = await asyncio.wait_for(asyncio.to_thread(lambda: json.dumps(backup_data, indent=2, ensure_ascii=False, default=str).encode("utf-8")), timeout=15.0)
         buf = io.BytesIO(raw_bytes)
         buf.name = buf_name
 
-        await message.reply_document(
-            document=buf,
-            file_name=buf_name,
-            caption=(
-                f"📁 **VIP Database Backup**\n\n"
-                f"👥 Users: {len(served_users)}\n"
-                f"💬 Chats: {len(served_chats)}\n"
-                f"🧠 Q&A Learned: {len(cb_mod._qa_cache)} (Cold: {cold_qa_cnt})\n"
-                f"💖 Nicknames: {len(cb_mod._nicknames_cache)}\n\n"
-                f"👑 **Owner Backup Complete (Zero-Disk Stream)!**"
-            )
+        await asyncio.wait_for(
+            message.reply_document(
+                document=buf,
+                file_name=buf_name,
+                caption=(
+                    f"📁 **VIP Database Backup**\n\n"
+                    f"👥 Users: {len(served_users)}\n"
+                    f"💬 Chats: {len(served_chats)}\n"
+                    f"🧠 Q&A Learned: {len(cb_mod._qa_cache)} (Cold: {cold_qa_cnt})\n"
+                    f"💖 Nicknames: {len(cb_mod._nicknames_cache)}\n\n"
+                    f"👑 **Owner Backup Complete (Zero-Disk Stream)!**"
+                ),
+            ),
+            timeout=30.0,
         )
         if status_msg:
             try:

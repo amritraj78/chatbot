@@ -22,7 +22,6 @@ Kaise kaam karta hai?
 """
 
 import asyncio
-import os
 import re
 import uuid
 
@@ -30,32 +29,42 @@ from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.utils.tg_compat import escape_code, escape_md, normalize_peer, safe_get_me, safe_reply_text
+from nexichat.utils.tg_compat import escape_code, redact_secrets, escape_md, is_userbot_me, normalize_peer, safe_get_me, safe_reply_text
+
+_INVITE_RPC_TIMEOUT_S = 10.0
 
 
-@nexichat.on_message(filters.command("givelink") & SUDOERS)
+@nexichat.on_message(filters.command("givelink") & (SUDOERS | filters.user(int(OWNER_ID))))
 async def give_link_command(client, message):
+    if not getattr(message, "chat", None):
+        return
     chat = message.chat.id
     try:
-        link = await client.export_chat_invite_link(chat)
+        link = await asyncio.wait_for(client.export_chat_invite_link(chat), timeout=_INVITE_RPC_TIMEOUT_S)
+        me = await safe_get_me(client)
         markup = (
             InlineKeyboardMarkup(
                 [[InlineKeyboardButton("🔗 Join Group", url=link), InlineKeyboardButton("⦿ Close ⦿", callback_data="CLOSE")]]
             )
-            if isinstance(link, str) and link.startswith("http")
+            if (not is_userbot_me(me) and isinstance(link, str) and link.startswith("http"))
             else None
         )
         await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
+    except asyncio.TimeoutError:
+        await safe_reply_text(message, "⚠️ **Invite link request timed out. Please try again.**")
     except FloodWait as e:
         await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', getattr(e, 'x', 0))} seconds.**")
     except Exception as e:
-        await safe_reply_text(message, f"❌ **Unable to generate invite link:** `{escape_code(e)}`")
+        await safe_reply_text(message, f"❌ **Unable to generate invite link:** `{escape_code(redact_secrets(str(e)))}`")
 
 
-@nexichat.on_message(filters.command(["link", "invitelink"], prefixes=["/", "!", "%", ",", ".", "@", "#"]) & SUDOERS)
+@nexichat.on_message(filters.command(["link", "invitelink"], prefixes=["/", "!", "%", ",", ".", "@", "#"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def link_command_handler(client: Client, message: Message):
-    if len(message.command) != 2:
+    if not getattr(message, "chat", None):
+        return
+    if not getattr(message, "command", None) or len(message.command) != 2:
         await safe_reply_text(message, "**Invalid usage. Correct format:** `/link <group_id>`")
         return
 
@@ -65,14 +74,17 @@ async def link_command_handler(client: Client, message: Message):
 
     try:
         chat_target = normalize_peer(group_id)
-        chat = await client.get_chat(chat_target)
+        chat = await asyncio.wait_for(client.get_chat(chat_target), timeout=_INVITE_RPC_TIMEOUT_S)
 
         if chat is None:
             await safe_reply_text(message, "**Unable to get information for the specified group ID.**")
             return
 
         try:
-            invite_link = await client.export_chat_invite_link(chat.id)
+            invite_link = await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=_INVITE_RPC_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            await safe_reply_text(message, "⚠️ **Exporting invite link timed out. Please try again.**")
+            return
         except FloodWait as e:
             await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', getattr(e, 'x', 0))} seconds.**")
             return
@@ -104,24 +116,22 @@ async def link_command_handler(client: Client, message: Message):
             InlineKeyboardMarkup(
                 [[InlineKeyboardButton("🔗 Join Group", url=invite_link), InlineKeyboardButton("⦿ Close ⦿", callback_data="CLOSE")]]
             )
-            if isinstance(invite_link, str) and invite_link.startswith("http")
+            if (not is_userbot_me(me) and isinstance(invite_link, str) and invite_link.startswith("http"))
             else None
         )
-        await client.send_document(
-            chat_id=message.chat.id,
-            document=doc_buf,
-            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title or 'Chat')}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_username}",
-            reply_markup=doc_markup,
+        await asyncio.wait_for(
+            client.send_document(
+                chat_id=message.chat.id,
+                document=doc_buf,
+                caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title or 'Chat')}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_username}",
+                reply_markup=doc_markup,
+            ),
+            timeout=_INVITE_RPC_TIMEOUT_S,
         )
 
+    except asyncio.TimeoutError:
+        await safe_reply_text(message, "⚠️ **Group info request timed out. Please try again.**")
     except FloodWait as e:
         await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', getattr(e, 'x', 0))} seconds.**")
     except Exception as e:
-        await safe_reply_text(message, f"**Error:** `{escape_code(e)}`")
-
-    finally:
-        if await asyncio.to_thread(os.path.exists, file_name):
-            try:
-                await asyncio.to_thread(os.remove, file_name)
-            except Exception:
-                pass
+        await safe_reply_text(message, f"**Error:** `{escape_code(redact_secrets(str(e)))}`")

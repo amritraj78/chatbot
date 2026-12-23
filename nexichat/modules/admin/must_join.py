@@ -34,7 +34,7 @@ except ImportError:
         pass
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 from pyrogram.errors import ChatAdminRequired, UserNotParticipant, ChatWriteForbidden
-from nexichat import nexichat as app
+from nexichat import nexichat as app, SUDOERS
 from nexichat.utils.tg_compat import LIVE_DEFAULT_IMAGE, clean_handle, normalize_peer, safe_reply_text
 from config import UPDATE_CHNL as MUST_JOIN, OWNER_ID
 
@@ -44,14 +44,17 @@ _last_admin_warning = 0
 MUST_JOIN_CACHE_TTL_S = 600.0
 INVITE_LINK_CACHE_TTL_S = 1800.0
 _MAX_JOIN_CACHE_SIZE = 5000
+PROMPT_COOLDOWN_TTL_S = 5.0
 _verified_join_cache: Dict[Tuple[str, int], float] = BoundedDict(max_size=2000)
 _invite_link_cache: Dict[Tuple[int, str], Tuple[Optional[str], float]] = BoundedDict(max_size=500)
+_prompt_cooldown_cache: Dict[Tuple[str, int], float] = BoundedDict(max_size=2000)
 
 
 def clear_must_join_cache() -> None:
-    """Clear verified member and invite-link caches (mainly for tests/admin resets)."""
+    """Clear verified member, prompt cooldown, and invite-link caches (mainly for tests/admin resets)."""
     _verified_join_cache.clear()
     _invite_link_cache.clear()
+    _prompt_cooldown_cache.clear()
 
 
 def _is_join_cached(channel_key: str, user_id: int, now: float) -> bool:
@@ -86,7 +89,7 @@ async def _resolve_channel_link(app: Client, channel_peer: Any, now: float) -> O
         return cached[0]
     link = None
     try:
-        chat_info = await app.get_chat(channel_peer)
+        chat_info = await asyncio.wait_for(app.get_chat(channel_peer), timeout=8.0)
         uname = getattr(chat_info, "username", None)
         inv = getattr(chat_info, "invite_link", None)
         if inv:
@@ -106,9 +109,9 @@ async def must_join_channel(app: Client, msg: Message):
     if not MUST_JOIN or not msg.from_user or (isinstance(getattr(msg.from_user, "is_bot", None), bool) and msg.from_user.is_bot):
         return
 
-    # Don't restrict the bot owner
+    # Don't restrict the bot owner or sudoers
     user_id = int(msg.from_user.id)
-    if user_id == int(OWNER_ID):
+    if user_id == int(OWNER_ID) or user_id in SUDOERS:
         return
 
     channel_peer = normalize_peer(MUST_JOIN)
@@ -122,7 +125,7 @@ async def must_join_channel(app: Client, msg: Message):
 
     try:
         try:
-            member = await app.get_chat_member(channel_peer, user_id)
+            member = await asyncio.wait_for(app.get_chat_member(channel_peer, user_id), timeout=8.0)
             status_name = getattr(getattr(member, "status", None), "name", None)
             if isinstance(status_name, str) and status_name.upper() in ("LEFT", "BANNED"):
                 raise UserNotParticipant
@@ -136,8 +139,14 @@ async def must_join_channel(app: Client, msg: Message):
                     f"**👋 ʜᴇʟʟᴏ {msg.from_user.mention},**\n\n"
                     f"**ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇ [ᴄʜᴀɴɴᴇʟ]({link}) ᴛᴏ sᴇɴᴅ ᴍᴇssᴀɢᴇs ɪɴ ᴛʜɪs ʙᴏᴛ.** 🌸"
                 )
-                join_btn = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("๏ ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ ๏", url=link)]]
+                _me_obj = getattr(app, "me", None)
+                _is_ub_app = bool(_me_obj is not None and getattr(_me_obj, "is_bot", True) is False)
+                join_btn = (
+                    None
+                    if _is_ub_app
+                    else InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("๏ ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ ๏", url=link)]]
+                    )
                 )
             else:
                 notice_caption = (
@@ -147,20 +156,27 @@ async def must_join_channel(app: Client, msg: Message):
                 join_btn = None
 
             try:
-                try:
-                    await msg.reply_photo(
-                        photo=LIVE_DEFAULT_IMAGE,
-                        caption=notice_caption,
-                        reply_markup=join_btn,
-                    )
-                except Exception:
-                    await safe_reply_text(
-                        msg,
-                        notice_caption,
-                        reply_markup=join_btn,
-                        disable_web_page_preview=True,
-                        silent_errors=True,
-                    )
+                prompt_key = (channel_key, user_id)
+                last_prompt = _prompt_cooldown_cache.get(prompt_key, 0.0)
+                if (now_mono - last_prompt) >= PROMPT_COOLDOWN_TTL_S:
+                    _prompt_cooldown_cache[prompt_key] = now_mono
+                    try:
+                        await asyncio.wait_for(
+                            msg.reply_photo(
+                                photo=LIVE_DEFAULT_IMAGE,
+                                caption=notice_caption,
+                                reply_markup=join_btn,
+                            ),
+                            timeout=8.0,
+                        )
+                    except Exception:
+                        await safe_reply_text(
+                            msg,
+                            notice_caption,
+                            reply_markup=join_btn,
+                            disable_web_page_preview=True,
+                            silent_errors=True,
+                        )
             except ChatWriteForbidden:
                 pass
             except Exception as ex:
@@ -184,11 +200,14 @@ async def must_join_channel(app: Client, msg: Message):
             logger.warning(f"Bot needs to be promoted as Admin in channel @{handle_disp} for Force Subscribe to verify members.")
             try:
                 bot_uname = app.me.username if app.me else (getattr(app, "username", None) or "the bot")
-                await app.send_message(
-                    int(OWNER_ID),
-                    f"⚠️ **[MUST JOIN NOTICE]**\n\n"
-                    f"Please promote @{bot_uname} as an **Admin** in your Updates Channel (`{handle_disp}`) "
-                    f"so the bot can check if users have joined before chatting! ✨"
+                await asyncio.wait_for(
+                    app.send_message(
+                        int(OWNER_ID),
+                        f"⚠️ **[MUST JOIN NOTICE]**\n\n"
+                        f"Please promote @{bot_uname} as an **Admin** in your Updates Channel (`{handle_disp}`) "
+                        f"so the bot can check if users have joined before chatting! ✨"
+                    ),
+                    timeout=10.0,
                 )
             except Exception:
                 pass
