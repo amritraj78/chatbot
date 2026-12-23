@@ -16,11 +16,12 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import asyncio
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup
 from pyrogram.enums import ChatType
 from nexichat import nexichat
-from nexichat.utils.tg_compat import escape_md, safe_get_me, safe_reply_text
+from nexichat.utils.tg_compat import escape_md, is_userbot_me, safe_get_me, safe_reply_text
 from nexichat.database.users import add_served_user
 from nexichat.database.chats import add_served_chat
 from nexichat.modules.helpers.inline import get_start_buttons
@@ -28,11 +29,22 @@ from nexichat.modules.helpers.inline import get_start_buttons
 
 @nexichat.on_message(filters.command("start"))
 async def start_message(client: Client, message: Message):
-    if message.chat and message.chat.type == ChatType.PRIVATE:
-        if message.from_user:
-            await add_served_user(message.from_user.id, client=client, user=message.from_user)
-    elif message.chat:
-        await add_served_chat(message.chat.id, client=client, chat=message.chat)
+    if not getattr(message, "chat", None):
+        return
+    try:
+        if message.chat.type == ChatType.PRIVATE:
+            if message.from_user:
+                await asyncio.wait_for(
+                    add_served_user(message.from_user.id, client=client, user=message.from_user),
+                    timeout=4.0,
+                )
+        else:
+            await asyncio.wait_for(
+                add_served_chat(message.chat.id, client=client, chat=message.chat),
+                timeout=4.0,
+            )
+    except Exception:
+        pass
 
     first_name = escape_md(message.from_user.first_name) if (message.from_user and message.from_user.first_name) else "Friend"
     bot_info = await safe_get_me(client)
@@ -50,10 +62,11 @@ async def start_message(client: Client, message: Message):
         f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
     )
     bot_uname = getattr(bot_info, "username", None) or getattr(client, "username", None)
+    markup = None if is_userbot_me(bot_info) else InlineKeyboardMarkup(get_start_buttons(bot_uname))
     await safe_reply_text(
         message,
         text,
-        reply_markup=InlineKeyboardMarkup(get_start_buttons(bot_uname)),
+        reply_markup=markup,
         disable_web_page_preview=True,
     )
 
@@ -63,10 +76,12 @@ async def help_command(client: Client, message: Message):
     """Display full categorized help menu with interactive inline buttons."""
     from nexichat.modules.helpers.inline import HELP_BTN
     from nexichat.modules.helpers.read import HELP_READ
+    bot_info = await safe_get_me(client)
+    markup = None if is_userbot_me(bot_info) else InlineKeyboardMarkup(HELP_BTN)
     await safe_reply_text(
         message,
         HELP_READ,
-        reply_markup=InlineKeyboardMarkup(HELP_BTN),
+        reply_markup=markup,
         disable_web_page_preview=True,
     )
 

@@ -21,6 +21,7 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
 import random
 import time
 from pyrogram import Client, filters
@@ -29,7 +30,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import OWNER_USERNAME
 from nexichat import _boot_, get_readable_time, nexichat
-from nexichat.utils.tg_compat import clean_handle, safe_edit_text, safe_get_me, safe_reply_text
+from nexichat.utils.tg_compat import clean_handle, is_userbot_me, safe_edit_text, safe_get_me, safe_reply_text
 from nexichat.database.chats import add_served_chat
 from nexichat.database.users import add_served_user
 
@@ -86,16 +87,21 @@ async def bot_sys_stats():
 @nexichat.on_message(filters.command("ping"))
 async def ping(client: Client, message: Message):
     start = time.perf_counter()
-    await safe_get_me(client)
+    bot_me = await safe_get_me(client)
+    is_ub = is_userbot_me(bot_me)
     ms = round((time.perf_counter() - start) * 1000, 2)
     UP, CPU, RAM, DISK = await bot_sys_stats()
+    markup = None if is_ub else InlineKeyboardMarkup(PNG_BTN)
     is_photo = False
     try:
-        resp_msg = await message.reply_photo(
-            photo=random.choice(IMG),
-            caption="ᴘɪɴɢɪɴɢ...",
+        resp_msg = await asyncio.wait_for(
+            message.reply_photo(
+                photo=random.choice(IMG),
+                caption="ᴘɪɴɢɪɴɢ...",
+            ),
+            timeout=8.0,
         )
-        is_photo = True
+        is_photo = resp_msg is not None
     except Exception:
         resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
@@ -110,24 +116,28 @@ async def ping(client: Client, message: Message):
         f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
         f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
     )
-    if is_photo:
+    if is_photo and resp_msg is not None:
         try:
-            await resp_msg.edit_caption(
-                caption=caption_text,
-                reply_markup=InlineKeyboardMarkup(PNG_BTN),
+            await asyncio.wait_for(
+                resp_msg.edit_caption(
+                    caption=caption_text,
+                    reply_markup=markup,
+                ),
+                timeout=8.0,
             )
         except Exception:
-            await safe_reply_text(message, caption_text, reply_markup=InlineKeyboardMarkup(PNG_BTN), disable_web_page_preview=True)
+            await safe_reply_text(message, caption_text, reply_markup=markup, disable_web_page_preview=True)
     else:
         await safe_edit_text(
             resp_msg,
             caption_text,
-            reply_markup=InlineKeyboardMarkup(PNG_BTN),
+            reply_markup=markup,
             disable_web_page_preview=True,
             fallback_message=message,
         )
-    if message.chat.type == ChatType.PRIVATE:
-        if message.from_user:
-            await add_served_user(message.from_user.id, client=client, user=message.from_user)
-    else:
-        await add_served_chat(message.chat.id, client=client, chat=message.chat)
+    if message.chat:
+        if message.chat.type == ChatType.PRIVATE:
+            if message.from_user:
+                await add_served_user(message.from_user.id, client=client, user=message.from_user)
+        else:
+            await add_served_chat(message.chat.id, client=client, chat=message.chat)
