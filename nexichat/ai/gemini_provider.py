@@ -47,7 +47,13 @@ class GeminiProvider(AIProvider):
             raise ProviderNormalizedError(self.name, "missing_key", "GEMINI_API_KEY not configured")
         joined = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages[-20:])
         max_tokens = int((context or {}).get("max_tokens") or 220)
-        txt = await asyncio.to_thread(self._call_sync, joined, max_tokens)
+        try:
+            txt = await asyncio.wait_for(
+                asyncio.to_thread(self._call_sync, joined, max_tokens),
+                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ProviderNormalizedError(self.name, "timeout", "Gemini request timed out") from exc
         if not txt:
             raise ProviderNormalizedError(self.name, "empty_response", "empty Gemini output")
         return txt

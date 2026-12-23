@@ -129,7 +129,10 @@ def _get_grounding_http_client(timeout_s: float = 5.5) -> Any:
 
 
 def _urllib_get_sync(url: str, headers: dict[str, str], timeout_s: float) -> tuple[int, str]:
-    req = urllib.request.Request(url, headers=headers)
+    clean_url = str(url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        raise ValueError("Only http:// and https:// URLs are permitted for live grounding")
+    req = urllib.request.Request(clean_url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         status = int(getattr(resp, "status", 200) or 200)
         body = resp.read(262_144).decode("utf-8", errors="replace")
@@ -141,7 +144,7 @@ async def _async_http_get_text(url: str, headers: dict[str, str], timeout_s: flo
     if client is not None:
         resp = await client.get(url, headers=headers, timeout=timeout_s)
         return int(resp.status_code), str(resp.text or "")
-    return await asyncio.to_thread(_urllib_get_sync, url, headers, timeout_s)
+    return await asyncio.wait_for(asyncio.to_thread(_urllib_get_sync, url, headers, timeout_s), timeout=timeout_s + 3.0)
 
 
 async def close_grounding_http_client() -> None:
