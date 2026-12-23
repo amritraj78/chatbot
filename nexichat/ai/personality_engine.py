@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -214,7 +214,12 @@ _CHARACTER_OPINIONS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_USER_PREF_LOG: Dict[int, Dict[str, Dict[str, Any]]] = {}
+try:
+    from nexichat.utils.cache_utils import BoundedDict as _BoundedDict
+    from nexichat.healing.watchdog import register_bounded_cache as _reg_cache
+    _USER_PREF_LOG: Dict[int, Dict[str, Dict[str, Any]]] = _reg_cache(_BoundedDict(max_size=2000))
+except Exception:
+    _USER_PREF_LOG: Dict[int, Dict[str, Dict[str, Any]]] = {}
 
 
 def is_humour_allowed_for_context(*, topic: str = "general", emotion: str = "neutral", comfort_state: str = "neutral") -> bool:

@@ -8,12 +8,15 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+from nexichat.utils.cache_utils import BoundedDict
+from nexichat.healing.watchdog import register_bounded_cache
+
 _THREAD_LOCK = threading.Lock()
-# Bounded per-(user_id, chat_id) multi-topic threads + formality memory + pending unresolved questions
-_TOPIC_THREADS: Dict[Tuple[int, int], Dict[str, Any]] = {}
-_FORMALITY_MEMORY: Dict[Tuple[int, int], str] = {}
-_CURIOSITY_WINDOW: Dict[int, Deque[float]] = {}
 _MAX_STATE_ENTRIES = 600
+# Bounded per-(user_id, chat_id) multi-topic threads + formality memory + pending unresolved questions
+_TOPIC_THREADS: Dict[Tuple[int, int], Dict[str, Any]] = register_bounded_cache(BoundedDict(max_size=_MAX_STATE_ENTRIES))
+_FORMALITY_MEMORY: Dict[Tuple[int, int], str] = register_bounded_cache(BoundedDict(max_size=_MAX_STATE_ENTRIES))
+_CURIOSITY_WINDOW: Dict[int, Deque[float]] = register_bounded_cache(BoundedDict(max_size=_MAX_STATE_ENTRIES))
 
 _MICRO_ACK_RE = re.compile(r"^(?:hm+|hmm+|ha+n+|h[ae]n|ok+|okk+|kk|k|acha|achha|theek|thik|sahi|oh+|o+|wow|\?+|👍|❤️|🙂|👌)+[.!?\s]*$", re.I)
 _UNFINISHED_RE = re.compile(r"(?:\.\.\.$|chh?odo\s*(?:rehne\s+do|yr|yaar)?|rehne\s+do|baad\s+me\s+batata|chhodo\s+na|actually\s+wo|wait\s+ek\s+sec|ruko\s+batata)", re.I)
@@ -35,8 +38,11 @@ _COMPLIMENT_RE = re.compile(r"\b(?:smart\s+ho|cute\s+ho|sweet\s+ho|best\s+ho|pre
 _RHETORICAL_RE = re.compile(r"\b(?:kya\s+hi\s+bolu|ab\s+kya\s+fayda|kaun\s+samjhega|who\s+even\s+cares)\b", re.I)
 
 
-def _prune_state_dict(mapping: Dict[Tuple[int, int], Any]) -> None:
+def _prune_state_dict(mapping: Dict[Any, Any]) -> None:
     if len(mapping) <= _MAX_STATE_ENTRIES:
+        return
+    if hasattr(mapping, "trim_to"):
+        mapping.trim_to(_MAX_STATE_ENTRIES)
         return
     oldest = sorted(
         mapping.items(),
