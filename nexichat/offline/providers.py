@@ -95,11 +95,15 @@ class SmartContextualOfflineProvider(OfflineReplyProvider):
     def resolve(self, ctx: OfflineContext) -> Optional[str]:
         from nexichat.ai.engine import _generate_smart_offline_reply
 
+        vc = ctx.vivid_context
+        vivid_dict = vc if isinstance(vc, dict) else None
+        ctx_list = [{"role": "system", "content": str(vc)[:300]}] if (isinstance(vc, str) and vc.strip()) else None
         return _generate_smart_offline_reply(
             ctx.user_text,
             user_name=ctx.user_name,
-            user_context=None,
+            user_context=ctx_list,
             exclude_replies=ctx.recent_bot_replies or [],
+            vivid_mem=vivid_dict,
         )
 
 
@@ -123,9 +127,10 @@ class ModularComposerOfflineProvider(OfflineReplyProvider):
 class OfflineProviderRegistry:
     """Thread-safe provider registry with per-provider telemetry & error circuit breaker."""
 
-    def __init__(self, quarantine_threshold: int = 5) -> None:
+    def __init__(self, quarantine_threshold: int = 5, quarantine_cooldown_s: float = 300.0) -> None:
         self._lock = threading.RLock()
         self._quarantine_threshold = max(2, int(quarantine_threshold))
+        self._quarantine_cooldown_s = max(1.0, float(quarantine_cooldown_s))
         self._providers: Dict[str, OfflineReplyProvider] = {}
         self._stats: Dict[str, Dict[str, Any]] = {}
 
@@ -141,6 +146,7 @@ class OfflineProviderRegistry:
                     "errors": 0,
                     "consecutive_errors": 0,
                     "quarantined": False,
+                    "quarantined_until": 0.0,
                     "last_hit_ts": 0.0,
                 },
             )
@@ -150,7 +156,15 @@ class OfflineProviderRegistry:
             items = sorted(self._providers.values(), key=lambda p: (p.priority, p.name))
             if include_quarantined:
                 return items
-            return [p for p in items if not self._stats.get(p.name, {}).get("quarantined", False)]
+            now_m = time.monotonic()
+            eligible: List[OfflineReplyProvider] = []
+            for p in items:
+                st = self._stats.get(p.name, {})
+                if not st.get("quarantined", False):
+                    eligible.append(p)
+                elif st.get("quarantined_until", 0.0) > 0.0 and now_m >= st["quarantined_until"]:
+                    eligible.append(p)
+            return eligible
 
     def record_hit(self, name: str) -> None:
         with self._lock:
@@ -158,6 +172,8 @@ class OfflineProviderRegistry:
             if st is not None:
                 st["hits"] += 1
                 st["consecutive_errors"] = 0
+                st["quarantined"] = False
+                st["quarantined_until"] = 0.0
                 st["last_hit_ts"] = time.time()
 
     def record_miss(self, name: str) -> None:
@@ -166,6 +182,8 @@ class OfflineProviderRegistry:
             if st is not None:
                 st["misses"] += 1
                 st["consecutive_errors"] = 0
+                st["quarantined"] = False
+                st["quarantined_until"] = 0.0
 
     def record_error(self, name: str) -> bool:
         with self._lock:
@@ -176,6 +194,7 @@ class OfflineProviderRegistry:
             st["consecutive_errors"] += 1
             if st["consecutive_errors"] >= self._quarantine_threshold:
                 st["quarantined"] = True
+                st["quarantined_until"] = time.monotonic() + self._quarantine_cooldown_s
                 return True
             return False
 
@@ -185,6 +204,7 @@ class OfflineProviderRegistry:
             for st in self._stats.values():
                 if st.get("quarantined"):
                     st["quarantined"] = False
+                    st["quarantined_until"] = 0.0
                     st["consecutive_errors"] = 0
                     restored += 1
             return restored
