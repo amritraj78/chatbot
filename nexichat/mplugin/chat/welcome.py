@@ -1,3 +1,4 @@
+import asyncio
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT (Cloned Bot Plugin)
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -83,15 +84,18 @@ def _welcome_panel_markup(mode: str) -> InlineKeyboardMarkup:
 async def welcome_toggle_cmd(client: Client, message: Message):
     """Toggle welcome messages: /welcome auto | /welcome on | /welcome off"""
     chat_id = message.chat.id
-    if not is_group_chat(message.chat):
-        return await safe_reply_text(message, "❌ Ye command sirf groups me use ki ja sakti hai ji!")
-
-    if not await is_admin_or_sudo(client, message):
-        return await safe_reply_text(message, "❌ Only administrators can change welcome settings.")
-
     bot_info = await safe_get_me(client)
     bot_id = getattr(bot_info, "id", None)
     is_ub = is_userbot_me(bot_info)
+    if not is_group_chat(message.chat):
+        if is_ub:
+            return
+        return await safe_reply_text(message, "❌ Ye command sirf groups me use ki ja sakti hai ji!")
+
+    if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
+        return await safe_reply_text(message, "❌ Only administrators can change welcome settings.")
     chat_title = escape_md(message.chat.title or "This Group")
 
     if len(message.command) > 1:
@@ -120,14 +124,13 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     bot_info = await safe_get_me(client)
     bot_id = getattr(bot_info, "id", None)
     uid = getattr(query.from_user, "id", 0)
-    is_priv = bool(bot_id is not None and await is_owner(bot_id, uid))
+    from nexichat import SUDOERS
+    from nexichat.utils.tg_compat import is_callback_admin_cached
+    is_priv = bool(uid == int(config.OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid)))
     if not is_priv:
-        try:
-            member = await client.get_chat_member(chat_id, uid)
-            status_val = str(getattr(member, "status", "")).lower()
-            is_priv = ("administrator" in status_val) or ("owner" in status_val) or ("creator" in status_val)
-        except Exception:
-            is_priv = False
+        is_priv = await is_callback_admin_cached(
+            client, query, owner_id=int(config.OWNER_ID), sudoers=SUDOERS, owner_check=is_owner, ttl_s=120.0
+        )
     if not is_priv:
         return await safe_answer_callback(query, "❌ Only chat admins can change welcome settings!", show_alert=True)
 
@@ -175,6 +178,8 @@ async def new_member_welcome(client: Client, message: Message):
     snap_handle = clean_handle(config.SNAPCHAT, "ex_amrit")
     chat_title = escape_md(message.chat.title or "this group")
     bulk_join = len(members) > 3
+    welcomed_humans = 0
+    max_welcomes = 5
 
     for member in members:
         if member.id == bot_id:
@@ -207,8 +212,17 @@ async def new_member_welcome(client: Client, message: Message):
 
         if getattr(member, "is_bot", False):
             continue
+        if welcomed_humans >= max_welcomes:
+            continue
+        welcomed_humans += 1
 
-        await add_served_cuser(bot_id, member.id, client=log_client, user=member, is_dm=False)
+        try:
+            await asyncio.wait_for(
+                add_served_cuser(bot_id, member.id, client=log_client, user=member, is_dm=False),
+                timeout=4.0,
+            )
+        except Exception:
+            pass
         text, btn = await build_smart_member_welcome(
             member.id,
             member.mention,
@@ -230,16 +244,22 @@ async def new_member_welcome(client: Client, message: Message):
             continue
         user_photo = None
         if not bulk_join:
+            async def _fetch_pfp(uid):
+                async for p in client.get_chat_photos(uid, limit=1):
+                    return p.file_id
+                return None
+
             try:
-                async for p in client.get_chat_photos(member.id, limit=1):
-                    user_photo = p.file_id
-                    break
+                user_photo = await asyncio.wait_for(_fetch_pfp(member.id), timeout=6.0)
             except Exception:
-                pass
+                user_photo = None
 
         if user_photo:
             try:
-                await message.reply_photo(photo=user_photo, caption=text, reply_markup=btn)
+                await asyncio.wait_for(
+                    message.reply_photo(photo=user_photo, caption=text, reply_markup=btn),
+                    timeout=8.0,
+                )
                 continue
             except Exception:
                 pass
@@ -250,6 +270,8 @@ async def new_member_welcome(client: Client, message: Message):
 @Client.on_message(filters.left_chat_member)
 async def member_left_goodbye(client: Client, message: Message):
     """Sweet goodbye note."""
+    if not getattr(message, "chat", None):
+        return
     chat_id = message.chat.id
     bot_info = await safe_get_me(client)
     bot_id = getattr(bot_info, "id", None)
