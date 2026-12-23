@@ -22,6 +22,7 @@ Features:
 """
 
 import asyncio
+import time
 import logging
 from typing import Dict, Any
 from pyrogram import Client, filters
@@ -42,6 +43,8 @@ from nexichat.utils.tg_compat import (
 logger = logging.getLogger(__name__)
 
 ACTIVE_TAGALL: Dict[Any, Any] = {}
+MAX_BOT_TAGALL_MEMBERS = 500
+MAX_CONSECUTIVE_SEND_FAILURES = 3
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -98,13 +101,24 @@ async def tagall_command(client: Client, message: Message):
         emojis = ["🌸", "✨", "💖", "🦋", "💫"]
         batch = []
         total_tagged = 0
+        queued_members = 0
+        scanned_raw = 0
+        max_raw_scan = MAX_BOT_TAGALL_MEMBERS * 4
+        tagall_started_ts = time.monotonic()
+        consecutive_failures = 0
 
         async for member in client.get_chat_members(chat_id):
             if ACTIVE_TAGALL.get(key) is not run_token:
                 break
+            if queued_members >= MAX_BOT_TAGALL_MEMBERS:
+                break
+            scanned_raw += 1
+            if scanned_raw > max_raw_scan or (time.monotonic() - tagall_started_ts) > 180.0:
+                break
 
             if member.user and not member.user.is_bot and not member.user.is_deleted:
                 batch.append(member.user)
+                queued_members += 1
                 if len(batch) >= 5:
                     lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
                     tag_text = (
@@ -112,12 +126,20 @@ async def tagall_command(client: Client, message: Message):
                         f"• **ᴍᴇssᴀɢᴇ:** {safe_custom_text}\n\n"
                         + "\n".join(lines)
                     )
-                    total_tagged += await _send_batch(tag_text, len(batch))
+                    sent_cnt = await _send_batch(tag_text, len(batch))
                     batch = []
+                    if sent_cnt > 0:
+                        total_tagged += sent_cnt
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= MAX_CONSECUTIVE_SEND_FAILURES:
+                            logger.warning(f"Aborting tagall in {chat_id} after {consecutive_failures} consecutive send failures.")
+                            break
                     await asyncio.sleep(2.5)  # FloodWait safe delay
 
         # Send any remaining members in last batch
-        if batch and ACTIVE_TAGALL.get(key) is run_token:
+        if batch and consecutive_failures < MAX_CONSECUTIVE_SEND_FAILURES and ACTIVE_TAGALL.get(key) is run_token:
             lines = [f"{emojis[i % len(emojis)]} {u.mention}" for i, u in enumerate(batch)]
             tag_text = (
                 f"📢 **ᴀɴsʜɪᴋᴀ ᴀɴɴᴏᴜɴᴄᴇᴍᴇɴᴛ**\n\n"

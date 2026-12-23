@@ -20,14 +20,21 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+from collections import OrderedDict
+import time
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import OWNER_ID
 from nexichat import nexichat as app
 from nexichat import SUDOERS
-from nexichat.utils.tg_compat import escape_code, escape_md, get_msg_arg, safe_get_user_cached as safe_get_user, safe_reply_text
+from nexichat.utils.tg_compat import escape_code, escape_md, get_msg_arg, is_userbot_me, safe_get_me, safe_get_user_cached as safe_get_user, safe_reply_text
 from nexichat.database import add_sudo, remove_sudo
+
+_SUDOLIST_COOLDOWN: "OrderedDict[tuple, float]" = OrderedDict()
+_SUDOLIST_COOLDOWN_S = 5.0
+_SUDOLIST_COOLDOWN_MAX = 500
+_SUDOLIST_DISPLAY_CAP = 50
 
 
 @app.on_message(filters.command("addsudo") & filters.user(int(OWNER_ID)))
@@ -108,26 +115,42 @@ async def userdel(client, message: Message):
 
 @app.on_message(filters.command(["sudo", "sudolist"]))
 async def sudoers_list(client, message: Message):
+    uid = message.from_user.id if getattr(message, "from_user", None) else 0
+    cid = message.chat.id if getattr(message, "chat", None) else 0
+    if uid != int(OWNER_ID):
+        now = time.monotonic()
+        ckey = (cid, uid)
+        last = _SUDOLIST_COOLDOWN.get(ckey, 0.0)
+        if last > 0.0 and (now - last) < _SUDOLIST_COOLDOWN_S:
+            return
+        _SUDOLIST_COOLDOWN[ckey] = now
+        _SUDOLIST_COOLDOWN.move_to_end(ckey)
+        while len(_SUDOLIST_COOLDOWN) > _SUDOLIST_COOLDOWN_MAX:
+            _SUDOLIST_COOLDOWN.popitem(last=False)
+
     text = "🔥 **ᴏᴡɴᴇʀ:**\n"
     count = 0
-    owner_user = await safe_get_user(app, int(OWNER_ID))
+    owner_user = await safe_get_user(client or app, int(OWNER_ID))
     if owner_user:
         user_name = getattr(owner_user, "mention", None) or escape_md(owner_user.first_name or "Owner")
         count += 1
         text += f"{count}➤ {user_name}\n"
 
     smex = 0
-    for user_id in list(SUDOERS):
-        if user_id != int(OWNER_ID):
-            user = await safe_get_user(app, user_id)
-            if not user:
-                continue
-            user_name = getattr(user, "mention", None) or escape_md(user.first_name or "User")
-            if smex == 0:
-                smex += 1
-                text += "\n🔥 **sᴜᴅᴏᴇʀs:**\n"
-            count += 1
-            text += f"{count}➤ {user_name} (`{user.id}`)\n"
+    other_sudos = [u for u in list(SUDOERS) if u != int(OWNER_ID)]
+    for user_id in other_sudos[:_SUDOLIST_DISPLAY_CAP]:
+        user = await safe_get_user(client or app, user_id)
+        if not user:
+            continue
+        user_name = getattr(user, "mention", None) or escape_md(user.first_name or "User")
+        if smex == 0:
+            smex += 1
+            text += "\n🔥 **sᴜᴅᴏᴇʀs:**\n"
+        count += 1
+        text += f"{count}➤ {user_name} (`{user.id}`)\n"
+    if len(other_sudos) > _SUDOLIST_DISPLAY_CAP:
+        text += f"\n_...and {len(other_sudos) - _SUDOLIST_DISPLAY_CAP} more sudoers_"
 
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("⦿ Close ⦿", callback_data="CLOSE")]])
+    me = await safe_get_me(client or app)
+    markup = None if is_userbot_me(me) else InlineKeyboardMarkup([[InlineKeyboardButton("⦿ Close ⦿", callback_data="CLOSE")]])
     await safe_reply_text(message, text, reply_markup=markup)

@@ -250,7 +250,7 @@ async def notify_owner_backup_failure(
         extra_note=f"Error: {str(error_detail or 'Unknown error')[:180]}",
     )
     try:
-        await client.send_message(int(OWNER_ID), report, reply_markup=get_sentinel_keyboard())
+        await asyncio.wait_for(client.send_message(int(OWNER_ID), report, reply_markup=get_sentinel_keyboard()), timeout=10.0)
         return True
     except Exception as e:
         logger.debug(f"Failed to send backup failure alert to Owner: {e}")
@@ -293,7 +293,7 @@ async def run_preventive_optimization(
     reason: str = "preventive",
 ) -> Dict[str, Any]:
     """Proactively trim caches, expired 2-3 day checklist items, RAM, and sync backup before overload."""
-    deleted_files, freed_mb = await asyncio.to_thread(clean_cache, 300)
+    deleted_files, freed_mb = await asyncio.wait_for(asyncio.to_thread(clean_cache, 300), timeout=20.0)
     checklist_cleaned = 0
     try:
         from nexichat.ai.question_checklist import cleanup_expired_checklist_entries
@@ -320,7 +320,7 @@ async def run_preventive_optimization(
         except Exception as exc:
             backup_ok = False
             await notify_owner_backup_failure(client, f"Preventive optimization backup failed: {exc}")
-    await asyncio.to_thread(gc.collect)
+    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     return {
         "reason": reason,
         "deleted_files": deleted_files,
@@ -445,7 +445,7 @@ async def check_and_alert_storage(client: Client):
             await notify_owner_backup_failure(client, f"Nightly 3 AM IST backup error: {e}")
 
     if (now - _last_clean_time) > 300:
-        await asyncio.to_thread(clean_cache, 600)
+        await asyncio.wait_for(asyncio.to_thread(clean_cache, 600), timeout=20.0)
         _last_clean_time = now
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
@@ -534,7 +534,7 @@ async def check_and_alert_storage(client: Client):
             f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ᴀʟʟ ʟᴇᴀʀɴᴇᴅ ǫ&ᴀ & ᴄʜᴀᴛs ᴀʀᴇ 100% ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ sᴛᴏʀᴇᴅ ɪɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ."
         )
         try:
-            await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
+            await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
         except Exception as e:
             logger.debug(f"Failed to send RAM milestone alert: {e}")
 
@@ -559,7 +559,7 @@ async def check_and_alert_storage(client: Client):
             f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ʏᴏᴜʀ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ ɪs ᴄᴏᴍᴘʟᴇᴛᴇʟʏ sᴀғᴇ ᴀɴᴅ ᴜɴᴀғғᴇᴄᴛᴇᴅ!"
         )
         try:
-            await client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard)
+            await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
         except Exception as e:
             logger.debug(f"Failed to send Disk milestone alert: {e}")
 
@@ -569,7 +569,7 @@ async def check_and_alert_storage(client: Client):
     global _last_auto_clean_report_time
     crit_threshold = float(getattr(config, "STORAGE_THRESHOLD", 90))
     if disk["percent"] >= crit_threshold or ram["percent"] >= crit_threshold:
-        deleted, freed = await asyncio.to_thread(clean_cache, 0)
+        deleted, freed = await asyncio.wait_for(asyncio.to_thread(clean_cache, 0), timeout=20.0)
         evicted_n = 0
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
@@ -586,7 +586,7 @@ async def check_and_alert_storage(client: Client):
             evicted_n = int(off_res.get("evicted_users", 0))
         except Exception:
             pass
-        await asyncio.to_thread(gc.collect)
+        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
         if deleted > 0 or freed > 0 or evicted_n > 0:
             logger.info(f"High Resource Sentinel (>{crit_threshold}%): Auto-cleaned {deleted} files ({freed} MB).")
             # Debounce alert: At most once per 2 hours to prevent alert spamming
@@ -603,7 +603,7 @@ async def check_and_alert_storage(client: Client):
                     f"💡 sʏsᴛᴇᴍ ɪs ʀᴜɴɴɪɴɢ sᴍᴏᴏᴛʜʟʏ ᴡɪᴛʜᴏᴜᴛ ʟᴀɢ ᴏʀ ʀɪsᴋ ᴏғ ᴄʀᴀsʜ! 🚀"
                 )
                 try:
-                    await client.send_message(int(OWNER_ID), auto_report, reply_markup=keyboard)
+                    await asyncio.wait_for(client.send_message(int(OWNER_ID), auto_report, reply_markup=keyboard), timeout=10.0)
                 except Exception as e:
                     logger.debug(f"Failed to send auto-clean notification: {e}")
 
@@ -619,9 +619,12 @@ async def sentinel_monitor_loop(client: Client):
                 from nexichat.modules.clones.clone import heal_disconnected_clones
                 wd = await heal_disconnected_clones(client)
                 if wd.get("reconnected", 0) > 0 and OWNER_ID and getattr(client, "is_connected", False):
-                    await client.send_message(
-                        int(OWNER_ID),
-                        f"🔧 **Clone Watchdog:** Auto-reconnected `{wd['reconnected']}` disconnected clone(s)/ID clone(s) seamlessly! ✅",
+                    await asyncio.wait_for(
+                        client.send_message(
+                            int(OWNER_ID),
+                            f"🔧 **Clone Watchdog:** Auto-reconnected `{wd['reconnected']}` disconnected clone(s)/ID clone(s) seamlessly! ✅",
+                        ),
+                        timeout=10.0,
                     )
             except Exception as wd_err:
                 logger.debug(f"Clone watchdog cycle notice: {wd_err}")
@@ -686,7 +689,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     from datetime import datetime, timezone, timedelta
     from nexichat import _boot_, get_readable_time
 
-    await asyncio.to_thread(gc.collect)
+    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     cpu = get_cpu_stats()
     disk = get_disk_stats()
     ram = get_ram_stats()
@@ -729,14 +732,14 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
             is_fts5_enabled,
         )
         idx_info = get_master_index_summary()
-        cold_r, cold_q = await asyncio.to_thread(count_cold_entries)
-        tl_dm, tl_grp, tl_dig = await asyncio.to_thread(count_cold_timeline)
-        arc_st = await asyncio.to_thread(get_rolling_archive_stats)
+        cold_r, cold_q = await asyncio.wait_for(asyncio.to_thread(count_cold_entries), timeout=15.0)
+        tl_dm, tl_grp, tl_dig = await asyncio.wait_for(asyncio.to_thread(count_cold_timeline), timeout=15.0)
+        arc_st = await asyncio.wait_for(asyncio.to_thread(get_rolling_archive_stats), timeout=15.0)
         db_path = get_cold_db_path()
         def _file_mb(path_str: str) -> float:
             return round(os.path.getsize(path_str) / (1024 * 1024), 2) if (path_str != ":memory:" and os.path.exists(path_str)) else 0.0
-        db_mb = await asyncio.to_thread(_file_mb, db_path)
-        wal_mb = await asyncio.to_thread(_file_mb, f"{db_path}-wal")
+        db_mb = await asyncio.wait_for(asyncio.to_thread(_file_mb, db_path), timeout=15.0)
+        wal_mb = await asyncio.wait_for(asyncio.to_thread(_file_mb, f"{db_path}-wal"), timeout=15.0)
         fts_badge = "ON" if is_fts5_enabled() else "OFF"
         if idx_info.get("index_msg_id") or idx_info.get("shards_count") or idx_info.get("buckets_count") or idx_info.get("users_count"):
             tg_index_line = (
@@ -812,21 +815,57 @@ async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = 
     _last_care_ping_time = now
     if not client:
         return 0
+    from pyrogram.errors import FloodWait
     from nexichat.database.chatbot import find_caring_followup_candidates, mark_caring_followup_sent
-    candidates = await find_caring_followup_candidates(now_ts=now, bot_id=None, limit=1)
+    try:
+        candidates = await asyncio.wait_for(
+            find_caring_followup_candidates(now_ts=now, bot_id=None, limit=1),
+            timeout=6.0,
+        )
+    except Exception:
+        return 0
     sent = 0
     for uid, msg_txt, b_val in candidates:
         target_cli = client
+        is_userbot_target = False
         if b_val is not None:
             try:
                 from nexichat.modules.clones.clone import USER_CLONES, CLONE_CLIENTS
-                target_cli = USER_CLONES.get(b_val) or CLONE_CLIENTS.get(b_val)
+                if b_val in USER_CLONES:
+                    is_userbot_target = True
+                    target_cli = USER_CLONES.get(b_val)
+                else:
+                    target_cli = CLONE_CLIENTS.get(b_val)
             except Exception:
                 target_cli = None
+        if is_userbot_target:
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                if userbot_shield.is_paused(b_val)[0]:
+                    continue
+            except Exception:
+                pass
         if target_cli and getattr(target_cli, "is_connected", False):
-            res = await safe_send_message(target_cli, uid, msg_txt, silent_errors=True)
+            try:
+                res = await asyncio.wait_for(
+                    safe_send_message(target_cli, uid, msg_txt, silent_errors=True),
+                    timeout=8.0,
+                )
+            except FloodWait as fw:
+                if is_userbot_target:
+                    try:
+                        from nexichat.healing.userbot_shield import userbot_shield
+                        userbot_shield.record_flood_wait(b_val, getattr(fw, "value", getattr(fw, "x", 60)))
+                    except Exception:
+                        pass
+                res = None
+            except Exception:
+                res = None
             if res:
-                await mark_caring_followup_sent(uid, bot_id=b_val, ts=now)
+                try:
+                    await asyncio.wait_for(mark_caring_followup_sent(uid, bot_id=b_val, ts=now), timeout=6.0)
+                except Exception:
+                    pass
                 sent += 1
     return sent
 
@@ -940,7 +979,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
 
     action_text = ""
     if query.data == "sentinel_clean_cache":
-        deleted, freed = await asyncio.to_thread(clean_cache, 0)
+        deleted, freed = await asyncio.wait_for(asyncio.to_thread(clean_cache, 0), timeout=20.0)
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
@@ -1087,7 +1126,7 @@ async def execute_panel_action(client: Client, action: str) -> Tuple[str, str]:
             "Cloud Snapshot Complete! ☁️",
         )
     if action == "panel_clean":
-        deleted, freed = await asyncio.to_thread(clean_cache, 0)
+        deleted, freed = await asyncio.wait_for(asyncio.to_thread(clean_cache, 0), timeout=20.0)
         return (
             f"Cache Cleaned: {deleted} files ({freed} MB freed)",
             f"Cleaned {deleted} temp files! 🧹",
@@ -1225,7 +1264,7 @@ async def execute_evolve_action(action: str) -> tuple:
     from nexichat.ai.self_learning import purge_bad_learned_replies
 
     if action == "sentinel_evolve_heal":
-        res = await asyncio.to_thread(run_autonomous_self_heal_cycle)
+        res = await asyncio.wait_for(asyncio.to_thread(run_autonomous_self_heal_cycle), timeout=15.0)
         return (
             f"Self-Heal complete: purged {res.get('purged_bad', 0)} bad replies, pruned {res.get('pruned_stale', 0)} stale items (SQLite: {res.get('sqlite', 'ok')}).",
             "Self-Heal Complete! 🩺",
@@ -1236,7 +1275,7 @@ async def execute_evolve_action(action: str) -> tuple:
         lbl = "AUTO (ON)" if new_state else "MANUAL (OFF)"
         return (f"Self-Evolution Mode switched to {lbl}.", f"Mode: {lbl} ⚙️")
     if action == "sentinel_evolve_prune":
-        purged = await asyncio.to_thread(purge_bad_learned_replies, min_score=-1)
+        purged = await asyncio.wait_for(asyncio.to_thread(purge_bad_learned_replies, min_score=-1), timeout=15.0)
         return (f"Pruned {int(purged or 0)} low-score learned replies.", f"Pruned {int(purged or 0)} bad habits! 🧹")
     return ("", "Evolution panel refreshed! 🔄")
 
@@ -1306,7 +1345,7 @@ async def execute_offline_evolve_action(action: str) -> tuple:
         lbl = "AUTO (ON)" if new_st else "MANUAL (OFF)"
         return (f"Offline AUTO Self-Evolution switched to {lbl}.", f"Offline Mode: {lbl} ⚙️")
     if action == "sentinel_offevo_heal":
-        res = await asyncio.to_thread(run_offline_brain_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_offline_brain_self_heal), timeout=15.0)
         return (
             f"Offline Self-Heal done: purged={res.get('purged_bad', 0)}, deduped={res.get('deduped', 0)}, stale={res.get('pruned_stale', 0)}.",
             "Offline Vault Healed! 🩺",
@@ -1338,7 +1377,7 @@ async def offline_evolve_command(client: Client, message: Message):
             set_offline_auto_evolve(False)
             notice = "Offline AUTO Self-Evolution MANUAL (OFF) kar diya gaya."
         elif sub in ("heal", "prune"):
-            res = await asyncio.to_thread(run_offline_brain_self_heal)
+            res = await asyncio.wait_for(asyncio.to_thread(run_offline_brain_self_heal), timeout=15.0)
             notice = f"Offline Self-Heal done (purged={res.get('purged_bad', 0)}, deduped={res.get('deduped', 0)})."
     markup = None if is_userbot_me(await safe_get_me(client)) else get_offline_evolve_keyboard()
     await safe_reply_text(message, format_offline_evolve_report(notice=notice), reply_markup=markup, quote=True)
@@ -1441,14 +1480,14 @@ async def execute_master_autoevolve_action(action: str) -> tuple:
     if action == "sentinel_master_self_audit":
         from nexichat.healing.auto_evolution_hub import run_autonomous_self_audit
 
-        aud = await asyncio.to_thread(run_autonomous_self_audit)
+        aud = await asyncio.wait_for(asyncio.to_thread(run_autonomous_self_audit), timeout=15.0)
         healed_tag = " • Auto-Healed" if aud.get("auto_healed") else ""
         return (
             f"Live Self-Audit OK ({aud['auto_enabled_count']}/{aud['pillars']} AUTO, SQLite={aud['sqlite']}, RAM={aud['ram_mb']}MB, {aud['elapsed_ms']}ms{healed_tag}).",
             f"Self-Audit: Grade {aud['overall_grade']} 🔍",
         )
     if action == "sentinel_master_heal_all":
-        cycle = await asyncio.to_thread(run_full_11_pillar_cycle)
+        cycle = await asyncio.wait_for(asyncio.to_thread(run_full_11_pillar_cycle), timeout=15.0)
         core_r = cycle.get("core_ai") or {}
         db_r = cycle.get("db") or {}
         sec_r = cycle.get("security") or {}
@@ -1534,7 +1573,7 @@ async def execute_db_evolve_action(action: str) -> tuple:
         lbl = "ON" if new_val else "OFF"
         return (f"Database AUTO Self-Evolution switched {lbl}!", f"DB AUTO: {lbl}")
     if action == "sentinel_dbevo_heal":
-        res = await asyncio.to_thread(run_db_autonomous_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_db_autonomous_self_heal), timeout=15.0)
         return (
             f"DB Self-Heal complete ({res.get('elapsed_ms', 0)} ms, WAL={'ok' if res.get('wal_checkpoint_ok') else 'check'}).",
             "DB Self-Healed! 🩺",
@@ -1614,7 +1653,7 @@ async def execute_memory_evolve_action(action: str) -> tuple:
         lbl = "ON" if new_val else "OFF"
         return (f"Memory & Engagement AUTO switched {lbl}!", f"MEM AUTO: {lbl}")
     if action == "sentinel_memevo_heal":
-        res = await asyncio.to_thread(run_memory_autonomous_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_memory_autonomous_self_heal), timeout=15.0)
         return (
             f"Memory Self-Heal complete (pruned_checkins={res.get('just_pruned_checkins', 0)}, pruned_mem={res.get('just_pruned_memories', 0)}).",
             "Memory Self-Healed! 🩺",
@@ -1784,7 +1823,7 @@ async def execute_persona_evolve_action(action: str) -> tuple:
         lbl = "ON" if new_val else "OFF"
         return (f"Persona & Quality AUTO Self-Evolution switched {lbl}!", f"Persona AUTO: {lbl} 🎭")
     if action == "sentinel_pevo_heal":
-        res = await asyncio.to_thread(run_persona_autonomous_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_persona_autonomous_self_heal), timeout=15.0)
         return (
             f"Persona Self-Heal complete (bias={res.get('adaptive_brevity_bias', 'balanced')}, tempΔ={res.get('adaptive_temp_delta', 0.0):+.3f}).",
             "Persona Self-Healed! 🩺",
@@ -1863,7 +1902,7 @@ async def execute_framework_action(action: str) -> Tuple[str, str]:
     from nexichat.framework import evolution_bridge, plugin_registry
 
     if action == "sentinel_fw_heal":
-        res = await asyncio.to_thread(evolution_bridge.run_evolution_cycle)
+        res = await asyncio.wait_for(asyncio.to_thread(evolution_bridge.run_evolution_cycle), timeout=15.0)
         healed = int((res.get("plugin_heal") or {}).get("healed_count", 0))
         return (
             f"Framework Heal & 12-Pillar Evolution complete (healed_plugins={healed}, cycles={res.get('cycles_run', 1)}).",
@@ -1945,7 +1984,7 @@ async def execute_db_framework_action(action: str) -> Tuple[str, str]:
     from nexichat.database.core import db_router, schema_registry
 
     if action == "sentinel_dbfw_heal":
-        res = await asyncio.to_thread(db_router.run_full_db_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(db_router.run_full_db_heal), timeout=15.0)
         return (
             f"All 3 DB Tiers healed cleanly (heals_run={res.get('heals_run', 1)}).",
             "3-Tier DB Healed! ⚡",
@@ -2018,7 +2057,7 @@ async def execute_clone_framework_action(action: str) -> Tuple[str, str]:
     from nexichat.clones import clone_supervisor
 
     if action == "sentinel_clfw_heal":
-        res = await asyncio.to_thread(clone_supervisor.run_fleet_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(clone_supervisor.run_fleet_self_heal), timeout=15.0)
         resumed = int((res.get("userbot_heal") or {}).get("resumed_shields", 0))
         return (
             f"Clone & Userbot Fleet Healed (heals_run={res.get('heals_run', 1)}, resumed_shields={resumed}).",
@@ -2094,7 +2133,7 @@ async def execute_userbot_framework_action(action: str) -> Tuple[str, str]:
     from nexichat.userbot import userbot_engine
 
     if action == "sentinel_ubfw_heal":
-        res = await asyncio.to_thread(userbot_engine.run_userbot_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(userbot_engine.run_userbot_self_heal), timeout=15.0)
         return (
             f"Multi-Platform Userbot Self-Heal complete (heals_run={res.get('heals_run', 1)}).",
             "Userbots Healed! ⚡",
@@ -2169,7 +2208,7 @@ async def execute_offline_framework_action(action: str):
     from nexichat.offline import get_offline_framework_snapshot, run_offline_framework_heal
 
     if action == "sentinel_offfw_heal":
-        res = await asyncio.to_thread(run_offline_framework_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_offline_framework_heal), timeout=15.0)
         restored = int(res.get("providers_restored", 0))
         return (
             f"Offline Self-Heal complete (providers restored: {restored}).",
@@ -2245,11 +2284,26 @@ async def owner_userbot_pending_command(client: Client, message: Message):
     lines = []
     total_elig = 0
     triggered = 0
+    try:
+        from nexichat.healing.userbot_shield import userbot_shield
+    except Exception:
+        userbot_shield = None
+
     for ub_id, uc in list(USER_CLONES.items()):
         if not uc or not getattr(uc, "is_connected", False):
             lines.append(f"• `{ub_id}`: 🔴 Offline")
             continue
-        sm = await scan_userbot_pending_summary(uc)
+        if userbot_shield is not None and userbot_shield.is_paused(ub_id)[0]:
+            lines.append(f"• `{ub_id}`: ⏸️ FloodWait Paused (skipped for safety)")
+            continue
+        try:
+            sm = await asyncio.wait_for(scan_userbot_pending_summary(uc), timeout=10.0)
+        except asyncio.TimeoutError:
+            lines.append(f"• `{ub_id}`: ⚠️ Scan timed out (10s)")
+            continue
+        except Exception as scan_err:
+            lines.append(f"• `{ub_id}`: ⚠️ Scan error (`{type(scan_err).__name__}`)")
+            continue
         elig = int(sm.get("eligible_unread") or 0)
         total_elig += elig
         sk = sm.get("skipped") or {}
