@@ -18,7 +18,6 @@ Kaise kaam karta hai?
 """
 
 import asyncio
-import os
 import re
 import uuid
 
@@ -27,7 +26,7 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from nexichat.utils.tg_compat import (
     clean_handle,
-    escape_code,
+    escape_code, redact_secrets,
     escape_md,
     is_userbot_me,
     normalize_peer,
@@ -37,18 +36,30 @@ from nexichat.utils.tg_compat import (
 from nexichat.mplugin.helpers import is_owner
 
 
+def _record_ub_floodwait(bot_me, exc) -> None:
+    if not is_userbot_me(bot_me):
+        return
+    try:
+        from nexichat.healing.userbot_shield import userbot_shield
+        userbot_shield.record_flood_wait(bot_me.id, int(getattr(exc, "value", 0) or 60))
+    except Exception:
+        pass
+
+
 @Client.on_message(filters.command("givelink"))
 async def give_link_command(client, message):
-    if not message.from_user:
+    if not message.from_user or not getattr(message, "chat", None):
         return
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
     if not await is_owner(bot_me.id, message.from_user.id):
+        if is_userbot_me(bot_me):
+            return
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
     try:
-        link = await client.export_chat_invite_link(message.chat.id)
+        link = await asyncio.wait_for(client.export_chat_invite_link(message.chat.id), timeout=10.0)
         is_ub = bool(is_userbot_me(bot_me))
         markup = (
             InlineKeyboardMarkup(
@@ -59,19 +70,22 @@ async def give_link_command(client, message):
         )
         await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
     except FloodWait as e:
+        _record_ub_floodwait(bot_me, e)
         await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
     except Exception as e:
-        await safe_reply_text(message, f"❌ **Unable to generate invite link:** `{escape_code(e)}`")
+        await safe_reply_text(message, f"❌ **Unable to generate invite link:** `{escape_code(redact_secrets(str(e)))}`")
 
 
 @Client.on_message(filters.command(["link", "invitelink"], prefixes=["/", "!", "%", ",", ".", "@", "#"]))
 async def link_command_handler(client: Client, message: Message):
-    if not message.from_user:
+    if not message.from_user or not getattr(message, "chat", None):
         return
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
     if not await is_owner(bot_me.id, message.from_user.id):
+        if is_userbot_me(bot_me):
+            return
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
     if len(message.command) != 2:
@@ -84,15 +98,16 @@ async def link_command_handler(client: Client, message: Message):
 
     try:
         chat_target = normalize_peer(group_id)
-        chat = await client.get_chat(chat_target)
+        chat = await asyncio.wait_for(client.get_chat(chat_target), timeout=10.0)
 
         if chat is None:
             await safe_reply_text(message, "**Unable to get information for the specified group ID.**")
             return
 
         try:
-            invite_link = await client.export_chat_invite_link(chat.id)
+            invite_link = await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=10.0)
         except FloodWait as e:
+            _record_ub_floodwait(bot_me, e)
             await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
             return
 
@@ -126,21 +141,18 @@ async def link_command_handler(client: Client, message: Message):
             if (not is_ub and isinstance(invite_link, str) and invite_link.startswith("http"))
             else None
         )
-        await client.send_document(
-            chat_id=message.chat.id,
-            document=doc_buf,
-            caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title)}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
-            reply_markup=doc_markup,
+        await asyncio.wait_for(
+            client.send_document(
+                chat_id=message.chat.id,
+                document=doc_buf,
+                caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title)}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
+                reply_markup=doc_markup,
+            ),
+            timeout=15.0,
         )
 
     except FloodWait as e:
+        _record_ub_floodwait(bot_me, e)
         await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
     except Exception as e:
-        await safe_reply_text(message, f"**Error:** `{escape_code(e)}`")
-
-    finally:
-        if await asyncio.to_thread(os.path.exists, file_name):
-            try:
-                await asyncio.to_thread(os.remove, file_name)
-            except Exception:
-                pass
+        await safe_reply_text(message, f"**Error:** `{escape_code(redact_secrets(str(e)))}`")

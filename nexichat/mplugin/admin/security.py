@@ -124,13 +124,17 @@ def _format_security_text(chat_title: str, antilink: bool, antispam: bool, antis
 async def security_status_cmd(client: Client, message: Message):
     """View and toggle group security settings for cloned bot."""
     chat_id = message.chat.id
+    bot_me = await safe_get_me(client)
+    is_ub = is_userbot_me(bot_me)
     if not is_group_chat(message.chat):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ **Security shield sirf groups ke liye hai ji!** 🌸")
 
     if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ **Only administrators can view or modify security settings.**")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
 
     if len(message.command) > 1 and message.command[1].lower() in ("auto", "smart", "recommended"):
@@ -155,17 +159,24 @@ async def security_status_cmd(client: Client, message: Message):
 @Client.on_callback_query(filters.regex(r"^sec_toggle_(antilink|antispam|antiscam|auto)$"))
 async def security_callback_handler(client: Client, query: CallbackQuery):
     """Handle interactive toggle buttons for security."""
-    if not query.message:
+    if not query.message or not getattr(query.message, "chat", None):
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
     bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
 
-    if not await is_owner(bot_id, user_id):
+    from config import OWNER_ID
+    from nexichat import SUDOERS
+    is_priv = bool(
+        user_id == int(OWNER_ID)
+        or user_id in SUDOERS
+        or (bot_id is not None and await is_owner(bot_id, user_id))
+    )
+    if not is_priv:
         from nexichat.utils.tg_compat import is_callback_admin_cached
         if not await is_callback_admin_cached(
-            client, query, owner_id=0, owner_check=is_owner, ttl_s=120.0
+            client, query, owner_id=int(OWNER_ID), sudoers=SUDOERS, owner_check=is_owner, ttl_s=120.0
         ):
             return await safe_answer_callback(query, "❌ Only administrators can modify security shield!", show_alert=True)
 
@@ -202,12 +213,16 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
 @Client.on_message(filters.command("antilink"))
 async def antilink_cmd(client: Client, message: Message):
     """Command toggle for Anti-Link: /antilink on|off"""
+    bot_me = await safe_get_me(client)
+    is_ub = is_userbot_me(bot_me)
     if not is_group_chat(message.chat):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Group command only!")
     if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Admin command only!")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
 
     if len(message.command) > 1:
@@ -234,12 +249,16 @@ async def antilink_cmd(client: Client, message: Message):
 @Client.on_message(filters.command("antispam"))
 async def antispam_cmd(client: Client, message: Message):
     """Command toggle for Anti-Spam: /antispam on|off"""
+    bot_me = await safe_get_me(client)
+    is_ub = is_userbot_me(bot_me)
     if not is_group_chat(message.chat):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Group command only!")
     if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Admin command only!")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
 
     if len(message.command) > 1:
@@ -266,12 +285,16 @@ async def antispam_cmd(client: Client, message: Message):
 @Client.on_message(filters.command("antiscam"))
 async def antiscam_cmd(client: Client, message: Message):
     """Command toggle for AI Anti-Scam & Toxic Raid Shield: /antiscam on|off|auto"""
+    bot_me = await safe_get_me(client)
+    is_ub = is_userbot_me(bot_me)
     if not is_group_chat(message.chat):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Group command only!")
     if not await is_admin_or_sudo(client, message):
+        if is_ub:
+            return
         return await safe_reply_text(message, "❌ Admin command only!")
-
-    bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
 
     if len(message.command) > 1:
@@ -378,8 +401,9 @@ async def auto_security_guard(client: Client, message: Message):
     antispam_on = await is_antispam_enabled(chat_id, bot_id=bot_id)
     antiscam_on = await is_antiscam_enabled(chat_id, bot_id=bot_id)
 
-    has_link = antilink_on and _contains_link(message, raw_text)
-    has_via_bot = antispam_on and getattr(getattr(message, "via_bot", None), "is_bot", None) is True and has_link
+    contains_link = _contains_link(message, raw_text) if (antilink_on or antispam_on) else False
+    has_link = antilink_on and contains_link
+    has_via_bot = antispam_on and getattr(getattr(message, "via_bot", None), "is_bot", None) is True and contains_link
     is_spam = antispam_on and (_count_mentions(message, raw_text) >= 5 or has_via_bot)
     from nexichat.healing.security_evolution import (
         get_security_evolution_stats,
@@ -413,31 +437,36 @@ async def auto_security_guard(client: Client, message: Message):
             logger.debug(f"AI Anti-Scam delete notice: {e}")
         label = scam_verdict.get("label") or "Scam / Raid"
         learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
-        adaptive_max = int(get_security_evolution_stats().get("strike_threshold", 3) or 3)
+        if not deleted:
+            return
+        adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
         strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
         if should_mute:
             muted = False
             try:
                 until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
-                await client.restrict_chat_member(
-                    chat_id,
-                    user_id,
-                    ChatPermissions(),
-                    until_date=until_dt,
+                await asyncio.wait_for(
+                    client.restrict_chat_member(
+                        chat_id,
+                        user_id,
+                        ChatPermissions(),
+                        until_date=until_dt,
+                    ),
+                    timeout=8.0,
                 )
                 muted = True
             except Exception as e:
                 logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
             warn_text = (
                 f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
-                f"(3/3 strikes — **{label}** detected) 🛡️"
+                f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
                 if muted
-                else f"🚨 {mention_str}! **3/3 strikes ({label})** — message deleted! Admins please review 🛡️"
+                else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
             )
         else:
             warn_text = (
                 f"🛡️ {mention_str}! **{label}** detected & removed "
-                f"(⚠️ Warning **{strikes}/3** — 3rd strike par auto-mute ho jaoge)."
+                f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
             )
         try:
             warn = await safe_send_message(client, chat_id, warn_text, silent_errors=True)
@@ -445,9 +474,8 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 8))
         except Exception as e:
             logger.debug(f"AI Anti-Scam warn notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        await _stop_prop(message)
+        return
 
     if has_link:
         deleted = False
@@ -496,12 +524,20 @@ async def clone_security_evolve_command(client: Client, message: Message):
 
     bot_me = await safe_get_me(client)
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and (not bot_me or uid != bot_me.id):
+    from nexichat import SUDOERS
+    from nexichat.mplugin.helpers import is_owner
+    is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    if not is_allowed:
+        if is_userbot_me(bot_me):
+            return
         return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /secevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
         sub = parts[1].lower()
+        if sub in ("on", "auto", "enable", "off", "disable", "manual", "heal") and not is_host_admin:
+            return await safe_reply_text(message, "❌ **Only Host Owner/Sudoers can modify global Security Auto-Evolution settings.**")
         if sub in ("on", "auto", "enable"):
             set_security_auto_evolve_enabled(True)
             notice = "Security AUTO Self-Evolution enabled!"
@@ -523,8 +559,14 @@ async def clone_security_evolve_callback_handler(client: Client, query: Callback
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     bot_me = await safe_get_me(client)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and (not bot_me or uid != bot_me.id):
+    from nexichat import SUDOERS
+    from nexichat.mplugin.helpers import is_owner
+    is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    if not is_allowed:
         return await safe_answer_callback(query, "Bot/Clone Owner only!", show_alert=True)
+    if query.data != "sentinel_secevo_refresh" and not is_host_admin:
+        return await safe_answer_callback(query, "Host Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_security_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(

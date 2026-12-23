@@ -81,8 +81,8 @@ def get_process_ram_mb() -> float:
                 for line in f:
                     if line.startswith("VmRSS:"):
                         _parts = line.split()
-                if len(_parts) >= 2:
-                    return round(int(_parts[1]) / 1024, 1)
+                        if len(_parts) >= 2:
+                            return round(int(_parts[1]) / 1024, 1)
     except Exception:
         pass
     try:
@@ -227,7 +227,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     from datetime import datetime, timezone, timedelta
     from nexichat import _boot_, get_readable_time
 
-    await asyncio.to_thread(gc.collect)
+    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     from nexichat.modules.admin.sentinel import get_backup_status, get_cpu_stats
     cpu = get_cpu_stats()
     backup_st = get_backup_status()
@@ -262,8 +262,8 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     cold_line = ""
     try:
         from nexichat.database.cold_store import count_cold_entries, get_rolling_archive_stats, is_fts5_enabled
-        cold_r, cold_q = await asyncio.to_thread(count_cold_entries)
-        arc_st = await asyncio.to_thread(get_rolling_archive_stats)
+        cold_r, cold_q = await asyncio.wait_for(asyncio.to_thread(count_cold_entries), timeout=15.0)
+        arc_st = await asyncio.wait_for(asyncio.to_thread(get_rolling_archive_stats), timeout=15.0)
         cold_line = f"\n• **sǫʟɪᴛᴇ & 14ᴅ ᴀʀᴄʜɪᴠᴇ:** `{cold_r} replies | {cold_q} Q&A | FTS5: {'ON' if is_fts5_enabled() else 'OFF'} | {arc_st.get('archived_days', 0)} Archive days`"
     except Exception:
         pass
@@ -303,7 +303,7 @@ async def storage_command(client: Client, message: Message):
 
     user_id = message.from_user.id if message.from_user else 0
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
-        return await safe_reply_text(message, "❌ **Only the host Owner/Sudoers can inspect container storage.**")
+        return await _deny_panel_access(client, message, "❌ **Only the host Owner/Sudoers can inspect container storage.**")
 
     status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
     text = await format_storage_text(client)
@@ -329,14 +329,14 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
 
     action_text = ""
     if query.data == "sentinel_clean_cache":
-        deleted, freed = await asyncio.to_thread(clean_cache, 0)
+        deleted, freed = await asyncio.wait_for(asyncio.to_thread(clean_cache, 0), timeout=20.0)
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
             off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=True, save_shards=True, save_buckets=True, prune_mongo=True)
         except Exception:
             pass
-        await asyncio.to_thread(gc.collect)
+        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
         evicted_n = int(off_res.get("evicted_users", 0))
         action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed) & offloaded {evicted_n} idle RAM sessions!\n🛡️ All learned data safe in Telegram DB!"
         await safe_answer_callback(query, f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)
@@ -355,15 +355,19 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     await safe_edit_text(query.message, text, reply_markup=get_sentinel_keyboard())
 
 
+
+async def _deny_panel_access(client: Client, message: Message, text: str) -> None:
+    """Silently ignore unauthorized panel/sentinel commands on Userbots to preserve stealth."""
+    if is_userbot_me(await safe_get_me(client)):
+        return
+    from nexichat.utils.tg_compat import safe_reply_text
+    await safe_reply_text(message, text)
+
+
 async def _is_clone_panel_admin(client: Client, user_id: int) -> bool:
-    """Authorize host owner, sudoers, or this specific clone bot owner."""
+    """Authorize host OWNER_ID or global SUDOERS only — prevents third-party clone owners from mutating global server state."""
     from nexichat import SUDOERS
-    from nexichat.utils.tg_compat import safe_get_me
-    if user_id == int(OWNER_ID) or user_id in SUDOERS:
-        return True
-    bot_me = await safe_get_me(client)
-    bot_id = getattr(bot_me, "id", None)
-    return bool(bot_id and await is_owner(bot_id, user_id))
+    return bool(user_id and (user_id == int(OWNER_ID) or user_id in SUDOERS))
 
 
 @Client.on_message(filters.command(["dbstats", "tgdb", "brain"]))
@@ -373,7 +377,7 @@ async def clone_dbstats_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_dbstats_text, get_dbstats_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can inspect DB stats.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can inspect DB stats.**")
     markup = None if is_userbot_me(await safe_get_me(client)) else get_dbstats_keyboard()
     await safe_reply_text(message, await format_dbstats_text(client), reply_markup=markup, quote=True)
 
@@ -403,7 +407,7 @@ async def clone_master_panel_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_master_panel_text, get_panel_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can access /panel.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can access /panel.**")
     text = await format_master_panel_text(client)
     markup = None if is_userbot_me(await safe_get_me(client)) else get_panel_keyboard()
     await safe_reply_text(message, text, reply_markup=markup, quote=True)
@@ -433,7 +437,7 @@ async def clone_dbhealth_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_dbhealth_text, get_dbhealth_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can run /dbhealth.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can run /dbhealth.**")
     text = await format_dbhealth_text()
     markup = None if is_userbot_me(await safe_get_me(client)) else get_dbhealth_keyboard()
     await safe_reply_text(message, text, reply_markup=markup, quote=True)
@@ -464,7 +468,7 @@ async def clone_evolve_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_evolve_text, get_evolve_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /evolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /evolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("auto", "on", "off"):
@@ -509,7 +513,7 @@ async def clone_offline_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /offlineevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /offlineevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -521,7 +525,7 @@ async def clone_offline_evolve_command(client: Client, message: Message):
             set_offline_auto_evolve(False)
             notice = "Offline AUTO Self-Evolution MANUAL (OFF) kar diya gaya."
         elif sub in ("heal", "prune"):
-            res = await asyncio.to_thread(run_offline_brain_self_heal)
+            res = await asyncio.wait_for(asyncio.to_thread(run_offline_brain_self_heal), timeout=15.0)
             notice = f"Offline Self-Heal done (purged={res.get('purged_bad', 0)}, deduped={res.get('deduped', 0)})."
     markup = None if is_userbot_me(await safe_get_me(client)) else get_offline_evolve_keyboard()
     await safe_reply_text(message, format_offline_evolve_report(notice=notice), reply_markup=markup, quote=True)
@@ -560,7 +564,7 @@ async def clone_master_autoevolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /autoevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /autoevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -608,7 +612,7 @@ async def clone_db_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /dbevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /dbevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -655,7 +659,7 @@ async def clone_memory_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /memevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /memevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -706,7 +710,7 @@ async def clone_command_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /cmdevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /cmdevolve.**")
     t0 = time.perf_counter()
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -761,7 +765,7 @@ async def clone_persona_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /personaevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /personaevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -813,7 +817,7 @@ async def clone_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /framework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /framework.**")
     bootstrap_framework()
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -857,7 +861,7 @@ async def clone_db_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /dbframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /dbframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -903,7 +907,7 @@ async def clone_fleet_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /cloneframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /cloneframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -952,7 +956,7 @@ async def clone_userbot_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /userbotframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /userbotframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -1000,7 +1004,7 @@ async def clone_offline_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_reply_text(message, "❌ **Only Bot/Clone Owner can open /offlineframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /offlineframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
