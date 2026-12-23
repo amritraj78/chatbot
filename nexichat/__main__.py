@@ -224,8 +224,9 @@ async def anony_boot():
     # 8. Register Global Bot Commands in Telegram UI
 
     try:
-        await nexichat.set_bot_commands(
-            commands=[
+        await asyncio.wait_for(
+            nexichat.set_bot_commands(
+                commands=[
                 BotCommand("start", "Start the bot & main menu"),
                 BotCommand("help", "Help & all commands guide"),
                 BotCommand("chatbot", "Toggle Anshika chat (on/off)"),
@@ -286,6 +287,8 @@ async def anony_boot():
                 BotCommand("exportdb", "Download DB backup (Owner)"),
                 BotCommand("gcast", "Broadcast message to groups/users"),
             ]
+            ),
+            timeout=12.0,
         )
         LOGGER.info("Bot commands set successfully.")
     except Exception as ex:
@@ -317,7 +320,7 @@ async def anony_boot():
                 except Exception as _rec_err:
                     LOGGER.debug(f"Post-recovery Mongo maintenance notice: {_rec_err}")
             await heal_disconnected_clones(CLONE_CLIENTS)
-            await heal_disconnected_clones(USER_CLONES)
+            await heal_disconnected_clones(USER_CLONES, kind="id")
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
             try:
                 from nexichat.healing.api_shield import run_idle_surplus_cycle
@@ -326,7 +329,10 @@ async def anony_boot():
                 pass
             try:
                 from nexichat.ai.self_learning import run_self_learning_maintenance
-                await asyncio.to_thread(run_self_learning_maintenance)
+                async def _run_sl_maint():
+                    return await asyncio.to_thread(run_self_learning_maintenance)
+
+                await asyncio.wait_for(_run_sl_maint(), timeout=25.0)
                 await heal_telegram_db_channel(nexichat)
             except Exception:
                 pass
@@ -360,12 +366,19 @@ async def anony_boot():
         LOGGER.info("🛑 Gracefully stopping nexichat & releasing Pyrogram SQLite sessions...")
         try:
             if _self_heal_wd is not None:
-                await _self_heal_wd.stop()
+                await asyncio.wait_for(_self_heal_wd.stop(), timeout=3.0)
         except Exception:
             pass
         try:
+            await asyncio.wait_for(cancel_tracked_tasks(), timeout=5.0)
+        except Exception as e:
+            LOGGER.debug(f"Background task cancellation notice: {e}")
+        try:
             from nexichat.ai.engine import close_async_http_clients
             await close_async_http_clients()
+        except Exception:
+            pass
+        try:
             from nexichat.ai.live_grounding import close_grounding_http_client
             await close_grounding_http_client()
         except Exception:
@@ -378,18 +391,18 @@ async def anony_boot():
         try:
             from nexichat.database.telegram_db import flush_all_dm_chat_uploads
             await asyncio.wait_for(flush_all_dm_chat_uploads(nexichat), timeout=5.0)
-            from nexichat.database.telegram_db import (
-                flush_master_index_if_dirty,
-                save_self_learning_vault_to_telegram,
-            )
-            await asyncio.wait_for(save_self_learning_vault_to_telegram(nexichat, force=False), timeout=4.0)
-            await asyncio.wait_for(flush_master_index_if_dirty(nexichat, force=False), timeout=4.0)
         except Exception as e:
             LOGGER.debug(f"DM upload flush notice: {e}")
         try:
-            await cancel_tracked_tasks()
+            from nexichat.database.telegram_db import save_self_learning_vault_to_telegram
+            await asyncio.wait_for(save_self_learning_vault_to_telegram(nexichat, force=False), timeout=4.0)
         except Exception as e:
-            LOGGER.debug(f"Background task cancellation notice: {e}")
+            LOGGER.debug(f"Self-learning vault flush notice: {e}")
+        try:
+            from nexichat.database.telegram_db import flush_master_index_if_dirty
+            await asyncio.wait_for(flush_master_index_if_dirty(nexichat, force=False), timeout=4.0)
+        except Exception as e:
+            LOGGER.debug(f"Master index flush notice: {e}")
         try:
             from nexichat.storage_engine.user_graph import user_graph_store
             await asyncio.wait_for(user_graph_store.flush_dirty_async(max_batch=500), timeout=3.0)
@@ -402,7 +415,7 @@ async def anony_boot():
             pass
         try:
             from nexichat.integrations.instagram_bot import stop_instagram_bot
-            await stop_instagram_bot()
+            await asyncio.wait_for(stop_instagram_bot(), timeout=4.0)
         except Exception as e:
             LOGGER.debug(f"Instagram stop notice: {e}")
         try:
@@ -411,7 +424,7 @@ async def anony_boot():
                 for clone_client in list(clone_dict.values()):
                     try:
                         if getattr(clone_client, "is_connected", False):
-                            await clone_client.stop()
+                            await asyncio.wait_for(clone_client.stop(), timeout=3.0)
                     except Exception:
                         pass
                 clone_dict.clear()
@@ -419,9 +432,22 @@ async def anony_boot():
             LOGGER.debug(f"Clone stop notice: {e}")
         try:
             if getattr(nexichat, "is_connected", False):
-                await nexichat.stop()
+                await asyncio.wait_for(nexichat.stop(), timeout=5.0)
         except Exception as e:
             LOGGER.debug(f"Stop exception notice: {e}")
+        try:
+            import nexichat as _nx
+            for _cli_attr in ("mongo", "mongodb"):
+                _cli = getattr(_nx, _cli_attr, None)
+                if _cli is not None and hasattr(_cli, "close"):
+                    try:
+                        _cli.close()
+                    except Exception:
+                        pass
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            mongo_shard_router.configure([])
+        except Exception as e:
+            LOGGER.debug(f"MongoDB client close notice: {e}")
         LOGGER.info("✅ All sessions safely flushed. Ready for clean Koyeb rebuild.")
 
 
