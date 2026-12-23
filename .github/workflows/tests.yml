@@ -29,10 +29,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt ruff
 
-      - name: Compile, bash syntax, & Python 3.12 typing-annotation check
+      - name: Compile, bash syntax, Ruff correctness, & typing-annotation check
         run: |
-          bash -n manage.sh
-          python -m compileall -q nexichat tests config.py generate_session.py
+          bash -n scripts/manage.sh start
+          python -m compileall -q nexichat tests config.py scripts/generate_session.py
+          ruff check nexichat tests
           python -c '
           import ast, pathlib
           for p in sorted(pathlib.Path("nexichat").rglob("*.py")):
@@ -58,9 +59,12 @@ jobs:
 
       - name: Discover and run unit tests
         env:
-          BOT_TOKEN: "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
-          OWNER_ID: "5423666218"
+          TESTING: "1"
+          BOT_TOKEN: "123456789:test_placeholder_bot_token_for_ci"
+          OWNER_ID: "100000001"
           API_ID: "1234567"
           API_HASH: "0123456789abcdef0123456789abcdef"
+          CLONE_SECRET_KEY: "ci_test_clone_secret_key_only_not_prod"
+          TG_DB_HMAC_KEY: "ci_test_tg_db_hmac_key_only_not_prod"
         run: |
           python -m unittest discover tests -v
