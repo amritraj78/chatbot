@@ -21,9 +21,9 @@ Kaise kaam karta hai?
 import asyncio
 from pyrogram import filters, Client
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
-from nexichat.utils.tg_compat import escape_code, escape_md, is_userbot_me, safe_edit_text, safe_get_me, safe_reply_text
-from nexichat.mplugin.helpers.cowner import is_strict_clone_owner
-
+from nexichat.utils.tg_compat import escape_code, redact_secrets, escape_md, is_userbot_me, safe_edit_text, safe_get_me, safe_reply_text
+from config import OWNER_ID
+from nexichat import SUDOERS
 from nexichat.utils.cache_utils import LoopLockRegistry
 _speedtest_locks = LoopLockRegistry()
 
@@ -31,10 +31,8 @@ _speedtest_locks = LoopLockRegistry()
 async def _speedtest_owner_filter(_, client, message):
     if not message.from_user:
         return False
-    bot_me = await safe_get_me(client)
-    if not bot_me:
-        return False
-    return await is_strict_clone_owner(bot_me.id, message.from_user.id)
+    uid = message.from_user.id
+    return uid == int(OWNER_ID) or uid in SUDOERS
 
 
 server_result_template = (
@@ -103,7 +101,7 @@ async def speedtest_function(client, message: Message):
         close_btn = None if is_userbot_me(bot_me) else InlineKeyboardMarkup([[InlineKeyboardButton("✖️ ᴄʟᴏsᴇ", callback_data="CLOSE")]])
         if result.get("share"):
             try:
-                await message.reply_photo(photo=result["share"], caption=output, reply_markup=close_btn)
+                await asyncio.wait_for(message.reply_photo(photo=result["share"], caption=output, reply_markup=close_btn), timeout=10.0)
             except Exception:
                 await safe_reply_text(message, output, reply_markup=close_btn)
         else:
@@ -116,6 +114,6 @@ async def speedtest_function(client, message: Message):
                 pass
     except Exception as e:
         if m:
-            await safe_edit_text(m, f"Error: `{escape_code(e)}`", fallback_message=message)
+            await safe_edit_text(m, f"Error: `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
         else:
-            await safe_reply_text(message, f"Error: `{escape_code(e)}`")
+            await safe_reply_text(message, f"Error: `{escape_code(redact_secrets(str(e)))}`")

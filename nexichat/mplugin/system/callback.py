@@ -1,3 +1,5 @@
+import asyncio
+import time
 from pyrogram import Client, filters
 try:
     from pyrogram import ContinuePropagation
@@ -62,6 +64,9 @@ HANDLED_QUERIES = {
     "cb_refresh_api_usage", "soon",
 }
 
+_API_REFRESH_COOLDOWN: dict = {}
+_API_REFRESH_TTL_S = 15.0
+
 _DEFERRED_ANSWER_QUERIES = {
     "soon", "cb_refresh_api_usage",
     "cb_enable_chatbot", "cb_disable_chatbot",
@@ -72,13 +77,22 @@ _DEFERRED_ANSWER_QUERIES = {
 
 @Client.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
-    if not query.message:
-        try:
-            await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
-        except Exception:
-            pass
-        return
     data = query.data
+    if not query.message:
+        if data in HANDLED_QUERIES:
+            try:
+                await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
+            except Exception:
+                pass
+            return
+        if hasattr(query, "continue_propagation"):
+            try:
+                query.continue_propagation()
+            except ContinuePropagation:
+                raise
+            except Exception:
+                pass
+        return
 
     if data not in HANDLED_QUERIES:
         if hasattr(query, "continue_propagation"):
@@ -224,8 +238,17 @@ async def cb_handler(client: Client, query: CallbackQuery):
         user_id = query.from_user.id if query.from_user else 0
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
             return await safe_answer_callback(query, "❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
+        _now = time.monotonic()
+        if (_now - _API_REFRESH_COOLDOWN.get(user_id, 0.0)) < _API_REFRESH_TTL_S:
+            return await safe_answer_callback(query, "⏳ Please wait a few seconds before re-testing AI APIs.", show_alert=False)
+        if len(_API_REFRESH_COOLDOWN) > 200:
+            _API_REFRESH_COOLDOWN.clear()
+        _API_REFRESH_COOLDOWN[user_id] = _now
         await safe_answer_callback(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
-        dashboard_text = await format_api_usage_dashboard(live_check=True)
+        try:
+            dashboard_text = await asyncio.wait_for(format_api_usage_dashboard(live_check=True), timeout=15.0)
+        except asyncio.TimeoutError:
+            dashboard_text = await format_api_usage_dashboard(live_check=False)
         btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
         await safe_edit_text(query.message, dashboard_text, reply_markup=btn)
 

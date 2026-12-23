@@ -14,6 +14,7 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import asyncio
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup
 from pyrogram.enums import ChatType
@@ -36,12 +37,23 @@ async def start_message(client: Client, message: Message):
     if is_userbot_me(bot_info):
         return
 
+    if not getattr(message, "chat", None):
+        return
     bot_id = bot_info.id
-    if message.chat.type == ChatType.PRIVATE:
-        if message.from_user:
-            await add_served_cuser(bot_id, message.from_user.id, client=client, user=message.from_user)
-    else:
-        await add_served_cchat(bot_id, message.chat.id, client=client, chat=message.chat)
+    try:
+        if message.chat.type == ChatType.PRIVATE:
+            if message.from_user:
+                await asyncio.wait_for(
+                    add_served_cuser(bot_id, message.from_user.id, client=client, user=message.from_user),
+                    timeout=4.0,
+                )
+        else:
+            await asyncio.wait_for(
+                add_served_cchat(bot_id, message.chat.id, client=client, chat=message.chat),
+                timeout=4.0,
+            )
+    except Exception:
+        pass
 
     first_name = escape_md(message.from_user.first_name if message.from_user else "Friend")
 
@@ -69,7 +81,8 @@ async def start_message(client: Client, message: Message):
 @Client.on_message(filters.command(["help", "commands", "menu"]))
 async def help_command(client: Client, message: Message):
     """Display full categorized help menu with interactive inline buttons for clone bots."""
-    if await safe_get_me(client) and is_userbot_me(client.me):
+    bot_info = await safe_get_me(client)
+    if not bot_info or is_userbot_me(bot_info):
         return
     from nexichat.mplugin.helpers.inline import HELP_BTN
     from nexichat.mplugin.helpers.read import HELP_READ
