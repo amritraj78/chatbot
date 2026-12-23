@@ -20,7 +20,9 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
+import asyncio
 from nexichat import db
+from nexichat.utils.tg_compat import is_userbot_me
 
 chatsdb = db.chatsdb
 _SEEN_SERVED_CHATS: set = set()
@@ -31,16 +33,26 @@ async def get_served_chats() -> list:
         chats = chatsdb.find({"chat_id": {"$lt": 0}})
         if not chats:
             return []
-        return list(await chats.to_list(length=10000))
+        return list(await asyncio.wait_for(chats.to_list(length=10000), timeout=10.0))
     except Exception:
         return []
+
+
+async def count_served_chats() -> int:
+    """Fast count of served chats without loading up to 10,000 documents into RAM."""
+    try:
+        if hasattr(chatsdb, "count_documents"):
+            return int(await asyncio.wait_for(chatsdb.count_documents({"chat_id": {"$lt": 0}}), timeout=8.0))
+        return len(await get_served_chats())
+    except Exception:
+        return 0
 
 
 async def is_served_chat(chat_id: int) -> bool:
     if (id(chatsdb), chat_id) in _SEEN_SERVED_CHATS:
         return True
     try:
-        chat = await chatsdb.find_one({"chat_id": chat_id})
+        chat = await asyncio.wait_for(chatsdb.find_one({"chat_id": chat_id}), timeout=6.0)
         if chat:
             if len(_SEEN_SERVED_CHATS) > 5000:
                 _SEEN_SERVED_CHATS.clear()
@@ -60,18 +72,21 @@ async def add_served_chat(chat_id: int, client=None, chat=None):
         is_served = await is_served_chat(chat_id)
         if is_served:
             return None
-        res = await chatsdb.update_one(
-            {"chat_id": chat_id},
-            {"$set": {"chat_id": chat_id}},
-            upsert=True,
+        res = await asyncio.wait_for(
+            chatsdb.update_one(
+                {"chat_id": chat_id},
+                {"$set": {"chat_id": chat_id}},
+                upsert=True,
+            ),
+            timeout=6.0,
         )
         if len(_SEEN_SERVED_CHATS) > 5000:
             _SEEN_SERVED_CHATS.clear()
         _SEEN_SERVED_CHATS.add((db_tok, chat_id))
-        if client and chat:
+        if client and chat and not is_userbot_me(getattr(client, "me", None)):
             try:
                 from nexichat.database.telegram_db import log_chat_to_telegram
-                await log_chat_to_telegram(client, chat)
+                await asyncio.wait_for(log_chat_to_telegram(client, chat), timeout=5.0)
             except Exception:
                 pass
         return res
@@ -82,9 +97,6 @@ async def add_served_chat(chat_id: int, client=None, chat=None):
 async def remove_served_chat(chat_id: int):
     _SEEN_SERVED_CHATS.discard((id(chatsdb), chat_id))
     try:
-        is_served = await is_served_chat(chat_id)
-        if not is_served:
-            return None
-        return await chatsdb.delete_many({"chat_id": chat_id})
+        return await asyncio.wait_for(chatsdb.delete_many({"chat_id": chat_id}), timeout=6.0)
     except Exception:
         return None
