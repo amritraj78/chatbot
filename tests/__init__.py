@@ -1,6 +1,14 @@
 # tests package
+import os
 import sys
 from unittest.mock import MagicMock
+
+# Synthetic test-only defaults (real credentials/IDs are never hardcoded in config.py — A5/A43)
+os.environ.setdefault("TESTING", "1")
+os.environ.setdefault("OWNER_ID", "100000001")
+os.environ.setdefault("DATABASE_CHANNEL", "test_db_channel")
+os.environ.setdefault("DATABASE_GROUP", "-1001234567890")
+os.environ.setdefault("DATABASE_CHAT", "test_db_chat")
 
 MOCK_MODULES = [
     "dotenv", "pymongo", "motor", "motor.motor_asyncio",

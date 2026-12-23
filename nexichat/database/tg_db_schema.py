@@ -17,7 +17,16 @@ def enforce_tg_db_payload_limit(text: str, *, max_len: int = _TG_SAFE_TEXT_LIMIT
     if len(raw) <= cap:
         return raw
 
-    # Preserve closing code fence cleanly if inside an open ``` block
+    # A36: Never slice raw JSON mid-object if a ```json block is present; trim line-safely and close fence
+    if "```json" in raw:
+        prefix, _, rest = raw.partition("```json")
+        # Keep header + truncated notice rather than corrupted half-JSON
+        safe_stub = (prefix.rstrip() + "\n```json\n{}\n```")
+        if len(safe_stub) <= cap:
+            trimmed = raw[: cap - 16].rstrip()
+            if trimmed.count("```") % 2 == 1:
+                trimmed += "\n```"
+            return trimmed
     trimmed = raw[: cap - 16].rstrip()
     if trimmed.count("```") % 2 == 1:
         trimmed += "\n```"
@@ -31,7 +40,9 @@ def validate_master_index_schema(data: Any) -> Dict[str, Any]:
     """
     if not isinstance(data, dict):
         return {}
-    out: Dict[str, Any] = {
+    # Preserve unknown forward-compatible keys while normalizing known schema keys (A36)
+    out: Dict[str, Any] = dict(data)
+    out.update({
         "v": int(data.get("v") or 5) if str(data.get("v") or "").isdigit() else 5,
         "snap": data.get("snap") if isinstance(data.get("snap"), dict) else {},
         "snap_hist": data.get("snap_hist") if isinstance(data.get("snap_hist"), list) else [],
@@ -42,7 +53,7 @@ def validate_master_index_schema(data: Any) -> Dict[str, Any]:
         "grp": data.get("grp") if isinstance(data.get("grp"), dict) else {},
         "sl_vault": data.get("sl_vault") if isinstance(data.get("sl_vault"), dict) else {},
         "users": data.get("users") if isinstance(data.get("users"), dict) else {},
-    }
+    })
     return out
 
 

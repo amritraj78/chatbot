@@ -403,6 +403,9 @@ def get_sentinel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+_SENTINEL_OFFLOAD_LOCK: asyncio.Lock | None = None
+
+
 async def check_and_alert_storage(client: Client):
     """
     Periodic sentinel check:

@@ -34,7 +34,7 @@ All notable changes, optimizations, and upgrades to the VIP Reaction & AI Chatbo
 
 ### 🔧 Performance & Infrastructure
 - **Telegram Cloud DB Integration**:
-  - Created automated stream syncing Q&A pairs, clone registrations, and statistics to central channels (`@Yaarwinprofits`) and groups (`@chatbotsaved` / `-1004415957871`).
+  - Created automated stream syncing Q&A pairs, clone registrations, and statistics to central channels (`@your_backup_channel`) and groups (`@<your_database_chat>` / `-1001234567890`).
   - Periodic background sync every 10 minutes to prevent data loss even without MongoDB.
 - **Koyeb Inactivity Sentinel**:
   - Built-in Flask microserver on `PORT 8000` with `/health` route.

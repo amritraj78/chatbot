@@ -3,6 +3,14 @@ import logging
 import os
 from nexichat.utils.tg_compat import safe_env_int
 import asyncio
+from nexichat.clones.vault import (
+    CLONE_OP_LOCKS,
+    check_clone_caps,
+    check_clone_rate_limit,
+    find_clone_by_secret,
+    protect_clone_secret,
+    scrub_credential_message,
+)
 from datetime import datetime, timedelta, timezone
 _IST_CLONE = timezone(timedelta(hours=5, minutes=30))
 from pyrogram import Client, filters
@@ -90,10 +98,24 @@ async def clone_txt(client, message):
     if not message.from_user:
         return
     user_id = message.from_user.id
+    await scrub_credential_message(message)
+    is_priv = (user_id == int(OWNER_ID)) or (user_id in SUDOERS)
+    ok_rl, wait_s = check_clone_rate_limit(user_id, is_privileged=is_priv)
+    if not ok_rl:
+        return await safe_reply_text(message, f"⏳ **Please wait `{wait_s}s` before trying to clone again.**")
+    try:
+        enc_token, token_hash = protect_clone_secret(bot_token)
+    except Exception as vault_err:
+        return await safe_reply_text(message, f"⚠️ **Clone vault not configured:** `{escape_code(str(vault_err))}`")
+
     mi = await safe_reply_text(message, "⏳ **Please wait while I check the bot token...**")
-    existing_bot = await asyncio.wait_for(clonebotdb.find_one({"token": bot_token}), timeout=8.0)
+    existing_bot = await find_clone_by_secret(clonebotdb, bot_token, field="token", hash_field="token_hash")
     if existing_bot and existing_bot.get("bot_id") in CLONE_CLIENTS:
         return await safe_edit_text(mi, "**🤖 Your bot is already cloned and running ✅**", fallback_message=message)
+    if not existing_bot:
+        ok_cap, cap_msg = await check_clone_caps(clonebotdb, user_id, kind="bot", is_privileged=is_priv)
+        if not ok_cap:
+            return await safe_edit_text(mi, cap_msg, fallback_message=message)
 
     ai = None
     bot = None
@@ -152,7 +174,8 @@ async def clone_txt(client, message):
             "is_bot": True,
             "user_id": user_id,
             "name": bot.first_name or "CloneBot",
-            "token": bot_token,
+            "token": enc_token,
+            "token_hash": token_hash,
             "username": getattr(bot, "username", None) or "",
         }
         await asyncio.wait_for(clonebotdb.update_one({"bot_id": bot.id}, {"$set": details}, upsert=True), timeout=8.0)
@@ -394,15 +417,28 @@ async def id_clone_txt(client, message):
     if not message.from_user:
         return
     user_id = message.from_user.id
+    is_priv = (user_id == int(OWNER_ID)) or (user_id in SUDOERS)
+    ok_rl, wait_s = check_clone_rate_limit(user_id, is_privileged=is_priv)
+    if not ok_rl:
+        return await safe_edit_text(mi, f"⏳ **Please wait `{wait_s}s` before trying to ID-clone again.**", fallback_message=message)
+    try:
+        enc_session, session_hash = protect_clone_secret(session_string)
+    except Exception as vault_err:
+        return await safe_edit_text(mi, f"⚠️ **Clone vault not configured:** `{escape_code(str(vault_err))}`", fallback_message=message)
 
     user_client = None
     user_client_registered = False
     try:
+      async with CLONE_OP_LOCKS.acquire(f"id:{session_hash}"):
         from nexichat.modules.clones.clone import USER_CLONES
 
-        # Stop existing client with same session BEFORE calling start() to avoid AuthKeyDuplicated
-        existing_session_doc = await asyncio.wait_for(cloneuserdb.find_one({"session": session_string}), timeout=8.0)
-        if existing_session_doc:
+        existing_session_doc = await find_clone_by_secret(cloneuserdb, session_string, field="session", hash_field="session_hash")
+        if not existing_session_doc:
+            ok_cap, cap_msg = await check_clone_caps(cloneuserdb, user_id, kind="id", is_privileged=is_priv)
+            if not ok_cap:
+                return await safe_edit_text(mi, cap_msg, fallback_message=message)
+
+        if existing_session_doc and existing_session_doc.get("session_hash") == session_hash:
             old_uid = existing_session_doc.get("user_id")
             old_cli = USER_CLONES.pop(old_uid, None)
             if old_cli:
@@ -448,7 +484,8 @@ async def id_clone_txt(client, message):
             "cloned_by": user_id,
             "name": me.first_name or "User",
             "username": me.username or "",
-            "session": session_string,
+            "session": enc_session,
+            "session_hash": session_hash,
             "is_bot": False,
             "cloned_at": datetime.now(_IST_CLONE).strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -458,6 +495,11 @@ async def id_clone_txt(client, message):
         USER_CLONES[me.id] = user_client
         user_client_registered = True
         mark_clone_online("id", me.id)
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            userbot_shield.register_session_start(me.id)
+        except Exception:
+            pass
         _schedule_userbot_unread_catchup(user_client, str(me.id))
 
         cloned_users_list = await asyncio.wait_for(cloneuserdb.find().to_list(length=1000), timeout=10.0)

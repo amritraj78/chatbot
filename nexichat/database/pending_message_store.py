@@ -203,24 +203,75 @@ class PendingMessageStore:
                 logger.debug("pending_message_store mark_processed notice: %s", exc)
                 return 0
 
-    def recover_unprocessed_batches(self, *, limit: int = 500) -> Dict[str, List[Dict[str, Any]]]:
-        """Load bounded unprocessed pending message bursts grouped by conv_key in chronological order."""
-        out: Dict[str, List[Dict[str, Any]]] = {}
-        cap = max(1, min(2000, int(limit)))
+    def prune_stale(self, *, max_age_seconds: float = 300.0, now: Optional[float] = None) -> int:
+        """Delete stale pending rows older than max_age_seconds and already-processed duplicates."""
+        cutoff = float(now if now is not None else time.time()) - max(5.0, float(max_age_seconds))
         with _lock:
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
+                c1 = conn.execute("DELETE FROM pending_message_batches WHERE ts < ?", (cutoff,))
+                c2 = conn.execute(
+                    """
+                    DELETE FROM pending_message_batches
+                    WHERE EXISTS (
+                        SELECT 1 FROM processed_message_ids p
+                        WHERE p.conv_key = pending_message_batches.conv_key
+                          AND p.message_id = pending_message_batches.message_id
+                    )
+                    """
+                )
+                conn.commit()
+                return int(c1.rowcount or 0) + int(c2.rowcount or 0)
+            except Exception as exc:
+                logger.debug("pending_message_store prune_stale notice: %s", exc)
+                return 0
+
+    def recover_unprocessed_batches(
+        self,
+        *,
+        limit: int = 500,
+        max_age_seconds: Optional[float] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Load bounded, deduplicated, non-stale unprocessed pending bursts grouped by conv_key."""
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        cap = max(1, min(2000, int(limit)))
+        now = time.time()
+        age_cap = float(max_age_seconds) if max_age_seconds is not None else 300.0
+        cutoff = now - max(5.0, age_cap)
+        seen_keys: set = set()
+        with _lock:
+            try:
+                conn = cold_store._connect()
+                self._ensure_tables(conn)
+                # TTL prune stale rows & already-processed duplicates first
+                conn.execute("DELETE FROM pending_message_batches WHERE ts < ?", (cutoff,))
+                conn.execute(
+                    """
+                    DELETE FROM pending_message_batches
+                    WHERE EXISTS (
+                        SELECT 1 FROM processed_message_ids p
+                        WHERE p.conv_key = pending_message_batches.conv_key
+                          AND p.message_id = pending_message_batches.message_id
+                    )
+                    """
+                )
+                conn.commit()
                 rows = conn.execute(
                     """
                     SELECT conv_key, bot_id, chat_id, sender_id, message_id, text, caption, reply_to_id, media_type, ts, seq_order
                     FROM pending_message_batches
+                    WHERE ts >= ?
                     ORDER BY conv_key ASC, seq_order ASC, id ASC
                     LIMIT ?
                     """,
-                    (cap,),
+                    (cutoff, cap),
                 ).fetchall()
                 for r in rows:
+                    dedup_key = (str(r[0]), int(r[4]))
+                    if int(r[4]) > 0 and dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
                     out.setdefault(r[0], []).append({
                         "conv_key": r[0],
                         "bot_id": r[1],

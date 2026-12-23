@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from typing import Any, Dict, List, Optional, Sequence
 
 _EXIT_RE = re.compile(
@@ -243,7 +244,7 @@ class ReplyStructureTracker:
         self._recent: Dict[int, List[str]] = {}
         self._max_history = max(2, int(max_history))
 
-    def record_and_check(self, user_id: int, reply_text: str) -> Dict[str, Any]:
+    def record_and_check(self, user_id: int, reply_text: str, *, persist: bool = True) -> Dict[str, Any]:
         uid = int(user_id or 0)
         history = self._recent.get(uid, [])
         res = detect_structure_repetition(reply_text, history)

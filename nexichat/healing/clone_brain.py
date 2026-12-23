@@ -541,6 +541,18 @@ class CloneFleetBrain:
             "tracked": len(self._profiles),
         }
 
+    def _load_persisted_state(self) -> None:
+        try:
+            from nexichat.database.cold_store import load_evolution_meta
+            data = load_evolution_meta("clone_fleet_evolution")
+            if isinstance(data, dict):
+                if "auto_mode" in data:
+                    self._auto_mode = bool(data["auto_mode"])
+                if data.get("hive_mind_vibe"):
+                    self._hive_mind_vibe = str(data["hive_mind_vibe"])[:40]
+        except Exception:
+            pass
+
     def _persist_fleet_state(self) -> None:
         try:
             from nexichat.database.cold_store import save_evolution_meta

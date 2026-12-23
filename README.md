@@ -42,7 +42,7 @@
 <details><summary>Tap On Me For Environment Variables</summary>
 
 * `BOT_TOKEN` - (Required) Get from [@BotFather](https://t.me/BotFather)
-* `OWNER_ID` - (Required) Your Telegram numeric User ID (e.g. `5423666218`)
+* `OWNER_ID` - (Required) Your Telegram numeric User ID (e.g. `123456789`)
 * `OWNER_USERNAME` - (Optional) Your Telegram username without @ (default: `Villanns`)
 * `SUPPORT_GRP` - (Optional) Support group username without @ (default: `amrit_feel`)
 * `UPDATE_CHNL` - (Optional) Updates channel username without @ (default: `privatethink`)
@@ -137,7 +137,7 @@
 5. Under **Builder**, select **Dockerfile** (or **Buildpack**).
 6. Under **Environment Variables**, add:
    - `BOT_TOKEN`: Your Telegram Bot Token from [@BotFather](https://t.me/BotFather)
-   - `OWNER_ID`: Your Telegram numeric User ID (`5423666218`)
+   - `OWNER_ID`: Your Telegram numeric User ID (`123456789`)
    - `PORT`: `8000`
    - `KOYEB_PUBLIC_URL`: Your Koyeb app public URL (e.g., `https://your-app.koyeb.app`) *(Keeps free tier alive 24/7)*
    - `MONGO_URL`: *(Optional)* Leave empty for built-in in-memory database + Telegram backup
@@ -190,5 +190,5 @@ bash start
 - **Snapchat:** [@ex_amrit](https://snapchat.com/add/ex_amrit) 👻
 - **Support Group:** [Amrit Feel](https://t.me/amrit_feel) 👥
 - **Updates Channel:** [Private Think](https://t.me/privatethink) 📢
-- **Database Group:** [Chatbot Saved](https://t.me/chatbotsaved) ☁️
-- **Database Channel:** [Yaarwin Profits](https://t.me/Yaarwinprofits) 📈
+- **Database Group:** [Chatbot Saved](https://t.me/<your_database_chat>) ☁️
+- **Database Channel:** [Yaarwin Profits](https://t.me/your_backup_channel) 📈

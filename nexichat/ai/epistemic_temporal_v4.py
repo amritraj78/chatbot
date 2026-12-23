@@ -12,7 +12,8 @@ _IST = timezone(timedelta(hours=5, minutes=30))
 _TEMPORAL_PATTERNS = (
     ("today", re.compile(r"\b(?:today|aaj)\b", re.I), 0),
     ("yesterday", re.compile(r"\b(?:yesterday|kal\s+(?:raat|shaam|subah|din)|beete\s+kal)\b", re.I), -1),
-    ("day_before_yesterday", re.compile(r"\b(?:day\s+before\s+yesterday|parso\s+(?:raat|shaam|subah)?)\b", re.I), -2),
+    ("day_after_tomorrow", re.compile(r"\b(?:day\s+after\s+tomorrow|parso\s+(?:mile|exam|paper|hai|hoga|jaana|milenge))\b", re.I), 2),
+    ("day_before_yesterday", re.compile(r"\b(?:day\s+before\s+yesterday|parso\s+(?:raat|shaam|subah|tha|hua)?)\b", re.I), -2),
     ("tomorrow", re.compile(r"\b(?:tomorrow|kal\s+(?:mile|exam|paper|subah\s+mil))\b", re.I), 1),
     ("last_week", re.compile(r"\b(?:last\s+week|pichle\s+hafte|pichhle\s+hafte)\b", re.I), -7),
 )
@@ -116,7 +117,13 @@ class ConversationFocusManager:
                     self._focus_by_user[uid] = st
             except Exception:
                 pass
-        return dict(st) if st and st.get("active") else None
+        if st and st.get("active"):
+            # A38: Expire stale focus mode after 24 hours automatically
+            if (time.time() - float(st.get("updated_at") or 0.0)) > 86400.0:
+                self._focus_by_user.pop(uid, None)
+                return None
+            return dict(st)
+        return None
 
     def clear_user(self, user_id: int) -> None:
         uid = int(user_id or 0)

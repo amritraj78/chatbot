@@ -60,7 +60,13 @@ class UserbotSafetyShield:
 
     def pause_clone(self, clone_id: Any, reason: str, duration_s: float = 600.0, *, now: Optional[float] = None) -> None:
         ts = time.time() if now is None else float(now)
-        self._paused_until[self._cid(clone_id)] = (ts + max(30.0, float(duration_s)), str(reason)[:120])
+        cid = self._cid(clone_id)
+        candidate_until = ts + max(30.0, float(duration_s))
+        existing = self._paused_until.get(cid)
+        if existing and existing[0] > candidate_until:
+            # Never shorten an active longer pause (A27)
+            return
+        self._paused_until[cid] = (candidate_until, str(reason)[:120])
 
     def resume_clone(self, clone_id: Any) -> bool:
         cid = self._cid(clone_id)

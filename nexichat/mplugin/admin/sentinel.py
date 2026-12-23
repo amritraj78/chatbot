@@ -377,7 +377,7 @@ async def clone_dbstats_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_dbstats_text, get_dbstats_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can inspect DB stats.**")
+        return await _deny_panel_access(client, message, "❌ **Only Bot Owner can inspect DB stats.**")
     markup = None if is_userbot_me(await safe_get_me(client)) else get_dbstats_keyboard()
     await safe_reply_text(message, await format_dbstats_text(client), reply_markup=markup, quote=True)
 

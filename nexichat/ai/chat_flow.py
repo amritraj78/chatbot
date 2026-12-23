@@ -9,6 +9,7 @@
 
 from nexichat.utils.cache_utils import BoundedDict
 import asyncio
+import os
 import inspect
 import logging
 import random
@@ -833,6 +834,46 @@ def _pick_situational_dm_quote(
     return (None, False)
 
 
+async def _reaction_allowed_by_policy(
+    message: Any,
+    text: str,
+    *,
+    bot_id: Any = 0,
+    is_group: bool = False,
+) -> bool:
+    """Unified reaction safety gate (A3): enforces REACTIONS_ENABLED, user/chat opt-out, and sensitive-emotion policy."""
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    user_id = getattr(getattr(message, "from_user", None), "id", None) or chat_id
+    # 1. Global / per-env REACTIONS_ENABLED + user opt-out via reaction_policy
+    try:
+        from nexichat.ai.reaction_policy import load_reaction_policy
+        from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
+        rcfg = load_reaction_policy()
+        if not rcfg.get("enabled", True):
+            return False
+        if user_id is not None:
+            if not contextual_reaction_engine.is_user_reactions_enabled(int(user_id)):
+                return False
+        # Sensitive emotion / crisis / anger / grief / serious / opt-out check (A3)
+        low = str(text or "").lower()
+        if any(w in low for w in ("suicide", "kill myself", "marna", "died", "death", "funeral", "hospital", "emergency", "depressed", "crying", "rona aa raha", "breakup", "heartbroken", "stop reacting", "dont react", "don't react", "no reactions")):
+            return False
+    except Exception:
+        pass
+    # 2. Per-chat /reactions off toggle in database
+    if chat_id is not None:
+        try:
+            from nexichat.database.reactions import is_reactions_enabled
+            enabled = is_reactions_enabled(chat_id)
+            if inspect.isawaitable(enabled):
+                enabled = await asyncio.wait_for(enabled, timeout=2.0)
+            if enabled is False:
+                return False
+        except Exception:
+            pass
+    return True
+
+
 async def maybe_react_dm(
     client: Any,
     message: Any,
@@ -841,13 +882,15 @@ async def maybe_react_dm(
     bot_id: Any = 0,
     prob_override: Optional[float] = None,
 ) -> Optional[str]:
-    """Leave a situational human emoji reaction on an incoming DM message with anti-spam & anger cooldown."""
+    """Leave a situational human emoji reaction on an incoming DM message gated by unified opt-out & reaction policy."""
     if not client or not message or not is_private_chat(message):
         return None
     if not hasattr(client, "send_reaction"):
         return None
     is_angry, is_paused = _get_dm_user_boundary_state(message, bot_id=bot_id)
     if is_angry or is_paused:
+        return None
+    if not await _reaction_allowed_by_policy(message, text, bot_id=bot_id, is_group=False):
         return None
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     bscope = bot_id or 0
@@ -896,6 +939,8 @@ async def maybe_react_group_silent(
         return None
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     if chat_id is None:
+        return None
+    if not await _reaction_allowed_by_policy(message, text, bot_id=bot_id, is_group=True):
         return None
 
     bscope = bot_id or 0
@@ -1454,7 +1499,8 @@ class ChatTurnCoordinator:
     def __init__(self) -> None:
         self._locks: Dict[Tuple[Any, Any], asyncio.Lock] = {}
         self._batches: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
-        self._versions: Dict[Tuple[Any, Any], int] = {}
+        from nexichat.utils.cache_utils import BoundedDict
+        self._versions: Dict[Tuple[Any, Any], int] = BoundedDict(max_size=_MAX_TRACKED_CHATS)
 
     @staticmethod
     def _conv_key(key: Tuple[Any, Any]) -> str:
@@ -1577,10 +1623,18 @@ class ChatTurnCoordinator:
 
         from nexichat.ai.master_config import get_master_config
         _mb_cfg = get_master_config().get("message_batching", {})
+        _batching_enabled = bool(_mb_cfg.get("enabled", True))
         _max_batch_msgs = max(1, int(_mb_cfg.get("max_batch_messages", 12)))
         _regen_limit = max(0, int(_mb_cfg.get("regeneration_limit", 2)))
         _persist_pending = bool(_mb_cfg.get("persist_pending", True))
         conv_key_str = self._conv_key(key)
+
+        # A18: TTL sweep on abandoned in-memory batches
+        _now_sweep = time.monotonic()
+        if len(self._batches) > 64:
+            stale_keys = [k for k, b in list(self._batches.items()) if (_now_sweep - float(b.get("started_at", 0.0))) > 180.0]
+            for sk in stale_keys:
+                self._batches.pop(sk, None)
 
         if private_dm:
             mid_in = int(getattr(message, "id", 0) or 0)
@@ -1590,14 +1644,14 @@ class ChatTurnCoordinator:
                 batch = {"items": [], "seq": 0, "started_at": now}
                 self._batches[key] = batch
 
-            # Duplicate Telegram update guard (in-memory burst + SQLite processed log)
+            # Duplicate Telegram update guard (in-memory burst + SQLite processed log offloaded via to_thread — A13)
             if mid_in > 0:
                 if any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
                     return None
                 if _persist_pending:
                     try:
                         from nexichat.database.pending_message_store import pending_message_store
-                        if pending_message_store.is_processed(conv_key_str, mid_in):
+                        if await asyncio.wait_for(asyncio.to_thread(pending_message_store.is_processed, conv_key_str, mid_in), timeout=5.0):
                             return None
                     except Exception:
                         pass
@@ -1610,7 +1664,8 @@ class ChatTurnCoordinator:
             if _persist_pending:
                 try:
                     from nexichat.database.pending_message_store import pending_message_store
-                    pending_message_store.enqueue(
+                    await asyncio.wait_for(asyncio.to_thread(
+                        pending_message_store.enqueue,
                         conv_key=conv_key_str,
                         bot_id=bot_id or 0,
                         chat_id=chat_id,
@@ -1621,25 +1676,40 @@ class ChatTurnCoordinator:
                         reply_to_id=int(getattr(message, "reply_to_message_id", 0) or 0),
                         media_type="text",
                         seq_order=my_seq,
-                    )
+                    ), timeout=5.0)
                 except Exception:
                     pass
 
-            quiet_s = TIMING_CONFIG["debounce_quiet_s"]
-            max_wait_s = TIMING_CONFIG["debounce_max_wait_s"]
+            # A14: Honor master_config DEBOUNCE_SECONDS / MAX_BATCH_WAIT_SECONDS / MESSAGE_BATCHING_ENABLED
+            # while still respecting fast test overrides in TIMING_CONFIG
+            _tc_quiet = float(TIMING_CONFIG["debounce_quiet_s"])
+            _tc_max = float(TIMING_CONFIG["debounce_max_wait_s"])
+            if not _batching_enabled:
+                quiet_s = 0.0
+                max_wait_s = 0.0
+            else:
+                _env_q = os.getenv("DEBOUNCE_SECONDS")
+                _env_m = os.getenv("MAX_BATCH_WAIT_SECONDS")
+                quiet_s = float(_mb_cfg.get("debounce_seconds", _tc_quiet)) if _env_q else _tc_quiet
+                max_wait_s = float(_mb_cfg.get("max_batch_wait_seconds", _tc_max)) if _env_m else _tc_max
             if quiet_s > 0 and is_incomplete_wait_cue(clean_text):
                 hold_extra = float(TIMING_CONFIG.get("debounce_hold_extra_s", 4.5))
                 quiet_s += hold_extra
                 max_wait_s += hold_extra
+            # A18: Strictly bound sleep by remaining max_batch_wait from batch["started_at"]
             while quiet_s > 0 and len(batch["items"]) < _max_batch_msgs:
-                await asyncio.sleep(quiet_s)
+                elapsed_batch = time.monotonic() - float(batch.get("started_at", now))
+                rem_wait = max_wait_s - elapsed_batch
+                if rem_wait <= 0.0:
+                    break
+                await asyncio.sleep(min(quiet_s, rem_wait))
                 current_batch = self._batches.get(key)
                 if not current_batch or current_batch["seq"] != my_seq:
                     # A newer message took over leadership of this DM burst
                     return None
                 if (
                     len(current_batch["items"]) >= _max_batch_msgs
-                    or (time.monotonic() - current_batch["started_at"]) >= max_wait_s
+                    or (time.monotonic() - float(current_batch.get("started_at", now))) >= max_wait_s
                     or current_batch["seq"] == my_seq
                 ):
                     break
@@ -1775,11 +1845,12 @@ class ChatTurnCoordinator:
                     message_id=int(latest_id or 0),
                 )
                 if _uid_turn > 0:
-                    annotation_store.save_turn_analysis(
+                    await asyncio.wait_for(asyncio.to_thread(
+                        annotation_store.save_turn_analysis,
                         user_id=_uid_turn,
                         chat_id=_cid_turn,
                         analysis=_turn_analysis,
-                    )
+                    ), timeout=5.0)
                 if private_dm and not reacted_this_turn and not is_angry_dm and not is_paused_dm:
                     _rx_decision = contextual_reaction_engine.evaluate_turn_reaction(
                         _turn_analysis,
@@ -1857,7 +1928,8 @@ class ChatTurnCoordinator:
                 _st_chk = reply_structure_tracker.record_and_check(int(locals().get("_uid_turn", 0)), reply_text)
                 if locals().get("_uid_turn", 0) > 0 and (not _kb_chk["within_boundary"] or _st_chk["repeated"]):
                     from nexichat.database.annotation_store import annotation_store
-                    annotation_store.record_conversation_event(
+                    await asyncio.wait_for(asyncio.to_thread(
+                        annotation_store.record_conversation_event,
                         user_id=int(locals().get("_uid_turn", 0)),
                         chat_id=int(chat_id or 0),
                         event_type="v5_quality_signal",
@@ -1867,16 +1939,17 @@ class ChatTurnCoordinator:
                             "fingerprint": _st_chk["fingerprint"],
                         },
                         message_id=int(latest_id or 0),
-                    )
+                    ), timeout=5.0)
                 if not _vq.get("ok") and locals().get("_uid_turn", 0) > 0:
                     from nexichat.database.annotation_store import annotation_store
-                    annotation_store.record_conversation_event(
+                    await asyncio.wait_for(asyncio.to_thread(
+                        annotation_store.record_conversation_event,
                         user_id=int(locals().get("_uid_turn", 0)),
                         chat_id=int(chat_id or 0),
                         event_type="reply_validation_adjusted",
                         payload={"reasons": _vq.get("reasons", [])},
                         message_id=int(latest_id or 0),
-                    )
+                    ), timeout=5.0)
             except Exception:
                 pass
 
@@ -1911,6 +1984,14 @@ class ChatTurnCoordinator:
                 except Exception:
                     pass
 
+            # A16: Enforce reply_validator on the final post-humanized reply text before delivery
+            try:
+                from nexichat.ai.reply_validator import validate_reply_quality as _val_final
+                _vf = _val_final(reply_text, turn_analysis=locals().get("_turn_analysis"))
+                if _vf.get("sanitized_reply"):
+                    reply_text = _vf["sanitized_reply"]
+            except Exception:
+                pass
             # Outgoing AI chat voice notes stay disabled so replies always arrive in natural text.
 
             # 5. Ensure ALL messages (including any mid-generation burst) are SEEN (✓✓) BEFORE TYPING starts

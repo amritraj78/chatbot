@@ -81,10 +81,14 @@ def chunk_natural_reply(
     if not allow_splitting or cap_chunks == 1 or len(raw) <= 180:
         return _trim_telegram_limit(raw, cap_chars)
 
-    # 3. Prefer paragraph breaks first for structured explanations
+    # 3. Prefer paragraph breaks first for structured explanations (A17: always enforce cap_chars!)
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
     if 2 <= len(paragraphs) <= cap_chunks:
-        return _dedupe_chunk_openers(paragraphs)
+        deduped = _dedupe_chunk_openers(paragraphs)
+        out_p: List[str] = []
+        for para in deduped:
+            out_p.extend(_trim_telegram_limit(para, cap_chars))
+        return out_p
 
     # 4. Otherwise group sentences into 2–3 balanced chunks without splitting mid-sentence
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(raw) if s.strip()]

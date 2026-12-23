@@ -27,6 +27,7 @@ Telegram Database kyu use karte hain?
 
 import re
 import io
+import os
 import gzip
 import json
 import time
@@ -89,16 +90,12 @@ def get_db_chats() -> List[str]:
     if db_group and str(db_group).strip():
         raw_group = str(db_group).strip()
         raw_targets.append(raw_group)
-        if clean_handle(raw_group, "") == "-1004415957871":
-            raw_targets.append("chatbotsaved")
 
     custom_db = getattr(config, "DATABASE_CHAT", None)
     if custom_db and str(custom_db).strip():
         raw_targets.append(str(custom_db).strip())
 
-    # Fallback only if no database target is configured
-    if not raw_targets:
-        raw_targets.append("Yaarwinprofits")
+    # No hardcoded fallback targets (A25): require explicit DATABASE_CHANNEL / DATABASE_GROUP / DATABASE_CHAT
 
     # Clean and deduplicate while preserving order
     clean_targets = []
@@ -242,22 +239,7 @@ async def send_to_telegram_db(
             except Exception as fe:
                 logger.debug(f"Main bot fallback dispatch failed to {chat_target}: {fe}")
 
-        # Attempt 3: Fallback username when default numeric group fails with PeerIdInvalid
-        if ref is None and isinstance(chat_target, int) and target_clean == "-1004415957871":
-            for fallback_name in ["chatbotsaved", "Yaarwinprofits"]:
-                try:
-                    if main_app and getattr(main_app, "is_connected", False):
-                        ref = await _dispatch_to_chat_ref(
-                            main_app,
-                            fallback_name,
-                            text=text,
-                            sticker_file_id=sticker_file_id,
-                            allow_text_only_if_sticker_fails=True,
-                        )
-                        if ref is not None:
-                            break
-                except Exception:
-                    pass
+
 
         if ref is not None:
             if isinstance(ref[1], int) and ref[1] > 0:
@@ -456,11 +438,41 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(m.group(0))
         if isinstance(data, dict):
+            # A24: Verify HMAC signature when TG_DB_HMAC_KEY is configured
+            hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
+            sig_m = re.search(r"#SIG:([0-9a-fA-F]{64})", msg_text or "")
+            if hmac_key:
+                if not sig_m:
+                    logger.warning("Rejecting unsigned #MASTER_INDEX because TG_DB_HMAC_KEY is configured.")
+                    return None
+                from nexichat.utils.crypto_vault import verify_payload
+                if not verify_payload(m.group(0).encode("utf-8"), sig_m.group(1), secret=hmac_key):
+                    logger.warning("Rejecting #MASTER_INDEX with invalid HMAC signature!")
+                    return None
             from nexichat.database.tg_db_schema import validate_master_index_schema
             return validate_master_index_schema(data)
     except Exception:
         pass
     return None
+
+
+def _is_trusted_db_message_sender(msg: Any, bot_id: Optional[int] = None) -> bool:
+    """Verify Telegram DB message came from the bot itself, OWNER_ID, or channel post (A24)."""
+    if msg is None:
+        return False
+    from_user = getattr(msg, "from_user", None)
+    if from_user is None:
+        # Channel posts have from_user=None and sender_chat set
+        return True
+    uid = getattr(from_user, "id", None)
+    owner_id = int(getattr(config, "OWNER_ID", 0) or 0)
+    if uid is None:
+        return False
+    if owner_id > 0 and int(uid) == owner_id:
+        return True
+    if bot_id and int(uid) == int(bot_id):
+        return True
+    return bool(getattr(from_user, "is_self", False))
 
 
 def format_master_index_block(index_data: Dict[str, Any]) -> str:
@@ -487,10 +499,19 @@ def format_master_index_block(index_data: Dict[str, Any]) -> str:
         compact["users"].pop(oldest_key, None)
         payload_str = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
 
+    sig_line = ""
+    hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
+    if hmac_key:
+        try:
+            from nexichat.utils.crypto_vault import sign_payload
+            sig_hex = sign_payload(payload_str.encode("utf-8"), secret=hmac_key)
+            sig_line = f"\n#SIG:{sig_hex}"
+        except Exception:
+            sig_line = ""
     return (
         f"✦ **#DATABASE #MASTER_INDEX** ✦\n"
         f"📅 `{datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M')}`\n"
-        f"```json\n{payload_str}\n```"
+        f"```json\n{payload_str}\n```{sig_line}"
     )
 
 
@@ -1205,76 +1226,86 @@ async def save_user_buckets_to_telegram(
     default_peer = normalize_peer(targets[0]) if targets else None
     from nexichat import nexichat as main_app
 
+    from nexichat.utils.cache_utils import LoopLockRegistry
+    _bucket_locks = globals().setdefault("_USER_BUCKET_LOCKS", LoopLockRegistry(max_entries=128))
+
     for b_key, users_dict in buckets_payload.items():
         if not users_dict:
             continue
-        cur = existing_buckets.get(b_key) or {}
-        target_peer = cur.get("peer") or default_peer
-        existing_mid = int(cur.get("msg_id") or 0)
-        if not target_peer:
-            continue
-
-        # Safely merge with any existing entries already stored in Telegram #USER_BUCKET_{b_key}
-        merged_users: Dict[str, Any] = {}
-        if existing_mid > 0:
-            try:
-                old_msgs = await fetch_telegram_messages_by_ids(target_peer, [existing_mid], client=client)
-                if old_msgs:
-                    old_map = await _read_bucket_map_from_msg(old_msgs[0], client=client)
-                    if isinstance(old_map, dict):
-                        merged_users.update(old_map)
-            except Exception:
-                pass
-        for uid_s, new_rec in users_dict.items():
-            uid_s_str = str(uid_s)
-            try:
-                uid_int_entry = int(uid_s_str.rsplit(":", maxsplit=1)[-1])
-            except (TypeError, ValueError):
+        async with _bucket_locks.acquire(f"user_bucket:{b_key}"):
+            cur = (dict(_MASTER_INDEX_CACHE.get("buckets") or {}).get(b_key) or existing_buckets.get(b_key) or {})
+            target_peer = cur.get("peer") or default_peer
+            existing_mid = int(cur.get("msg_id") or 0)
+            if not target_peer:
                 continue
-            entry_owner = _bucket_owner(new_rec)
-            if entry_owner is None and ":" in uid_s_str:
-                entry_owner = _norm_bucket_bot_id(uid_s_str.split(":", 1)[0])
-            _put_bucket_entry(merged_users, uid_int_entry, entry_owner, new_rec, merge=True)
 
-        body_json = json.dumps(merged_users, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str)
-        body_sig = hashlib.sha256(body_json.encode("utf-8", errors="ignore")).hexdigest()[:24]
-        if existing_mid > 0 and _LAST_BUCKET_STATE.get(b_key) == (existing_mid, body_sig):
-            returned_mids[b_key] = existing_mid
-            continue
-
-        ref = None
-        if len(body_json) <= 3200:
-            bucket_text = (
-                f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
-                f"👥 `users={len(merged_users)}` • `{datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M')}`\n"
-                f"```json\n{body_json}\n```"
-            )
-            ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
-        else:
-            gz_bytes = gzip.compress(body_json.encode("utf-8"))
-            caption = (
-                f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
-                f"📦 Compressed User Index (`users={len(merged_users)}`)"
-            )
-            for cli in (main_app, client):
-                if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
-                    try:
-                        bio = io.BytesIO(gz_bytes)
-                        bio.name = f"anshika_bucket_{b_key}.json.gz"
-                        sent = await asyncio.wait_for(cli.send_document(normalize_peer(target_peer), document=bio, caption=caption), timeout=25.0)
-                        mid = getattr(sent, "id", None)
-                        if isinstance(mid, int) and mid > 0:
-                            ref = (normalize_peer(target_peer), mid)
-                            break
-                    except Exception:
+            # Safely merge with any existing entries already stored in Telegram #USER_BUCKET_{b_key}
+            # A7: Abort bucket save if existing bucket fetch/parse fails — NEVER overwrite with empty map!
+            merged_users: Dict[str, Any] = {}
+            if existing_mid > 0:
+                try:
+                    old_msgs = await fetch_telegram_messages_by_ids(target_peer, [existing_mid], client=client)
+                    if not old_msgs:
+                        logger.warning("Aborting user bucket %s save: failed to fetch existing msg %s", b_key, existing_mid)
                         continue
+                    old_map = await _read_bucket_map_from_msg(old_msgs[0], client=client)
+                    if not isinstance(old_map, dict):
+                        logger.warning("Aborting user bucket %s save: failed to parse existing msg %s", b_key, existing_mid)
+                        continue
+                    merged_users.update(old_map)
+                except Exception as _bk_err:
+                    logger.warning("Aborting user bucket %s save due to read error: %s", b_key, _bk_err)
+                    continue
+            for uid_s, new_rec in users_dict.items():
+                uid_s_str = str(uid_s)
+                try:
+                    uid_int_entry = int(uid_s_str.rsplit(":", maxsplit=1)[-1])
+                except (TypeError, ValueError):
+                    continue
+                entry_owner = _bucket_owner(new_rec)
+                if entry_owner is None and ":" in uid_s_str:
+                    entry_owner = _norm_bucket_bot_id(uid_s_str.split(":", 1)[0])
+                _put_bucket_entry(merged_users, uid_int_entry, entry_owner, new_rec, merge=True)
 
-        if ref and ref[1] > 0:
-            if len(_LAST_BUCKET_STATE) >= 512 and b_key not in _LAST_BUCKET_STATE:
-                _LAST_BUCKET_STATE.pop(next(iter(_LAST_BUCKET_STATE)), None)
-            _LAST_BUCKET_STATE[b_key] = (ref[1], body_sig)
-            changed_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(merged_users)}
-            returned_mids[b_key] = ref[1]
+            body_json = json.dumps(merged_users, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str)
+            body_sig = hashlib.sha256(body_json.encode("utf-8", errors="ignore")).hexdigest()[:24]
+            if existing_mid > 0 and _LAST_BUCKET_STATE.get(b_key) == (existing_mid, body_sig):
+                returned_mids[b_key] = existing_mid
+                continue
+
+            ref = None
+            if len(body_json) <= 3200:
+                bucket_text = (
+                    f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
+                    f"👥 `users={len(merged_users)}` • `{datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M')}`\n"
+                    f"```json\n{body_json}\n```"
+                )
+                ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
+            else:
+                gz_bytes = gzip.compress(body_json.encode("utf-8"))
+                caption = (
+                    f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
+                    f"📦 Compressed User Index (`users={len(merged_users)}`)"
+                )
+                for cli in (main_app, client):
+                    if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
+                        try:
+                            bio = io.BytesIO(gz_bytes)
+                            bio.name = f"anshika_bucket_{b_key}.json.gz"
+                            sent = await asyncio.wait_for(cli.send_document(normalize_peer(target_peer), document=bio, caption=caption), timeout=25.0)
+                            mid = getattr(sent, "id", None)
+                            if isinstance(mid, int) and mid > 0:
+                                ref = (normalize_peer(target_peer), mid)
+                                break
+                        except Exception:
+                            continue
+
+            if ref and ref[1] > 0:
+                if len(_LAST_BUCKET_STATE) >= 512 and b_key not in _LAST_BUCKET_STATE:
+                    _LAST_BUCKET_STATE.pop(next(iter(_LAST_BUCKET_STATE)), None)
+                _LAST_BUCKET_STATE[b_key] = (ref[1], body_sig)
+                changed_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(merged_users)}
+                returned_mids[b_key] = ref[1]
 
     if changed_refs:
         try:

@@ -338,7 +338,7 @@ class TestDeepAuditFixes(unittest.TestCase):
         from nexichat.web import keepalive
 
         with (
-            patch.object(keepalive, "_verify_telegram_webapp_user", return_value=(5423666218, "Owner")),
+            patch.object(keepalive, "_verify_telegram_webapp_user", return_value=(100000001, "Owner")),
             patch.object(keepalive, "_is_verified_admin_uid", return_value=True),
             patch.object(keepalive, "_run_coro_sync", side_effect=TimeoutError("loop busy")),
         ):
@@ -370,7 +370,7 @@ class TestDeepAuditFixes(unittest.TestCase):
                 replies.append(text)
 
             msg = SimpleNamespace(
-                from_user=SimpleNamespace(id=5423666218),
+                from_user=SimpleNamespace(id=100000001),
                 command=["delidclone", "@doesnotexist"],
                 text="/delidclone @doesnotexist",
                 delete=AsyncMock(),
@@ -414,8 +414,8 @@ class TestDeepAuditFixes(unittest.TestCase):
                     stopped.append(True)
 
             id_msg = SimpleNamespace(
-                from_user=SimpleNamespace(id=5423666218),
-                chat=SimpleNamespace(id=5423666218, type="private"),
+                from_user=SimpleNamespace(id=100000001),
+                chat=SimpleNamespace(id=100000001, type="private"),
                 command=["idclone", "A" * 120],
                 text="/idclone " + ("A" * 120),
                 delete=AsyncMock(),
@@ -443,14 +443,14 @@ class TestDeepAuditFixes(unittest.TestCase):
 
         async def _run():
             owner_col = nexichat.InMemoryCollection()
-            await owner_col.insert_one({"bot_id": 1001, "user_id": 5423666218})
-            await owner_col.insert_one({"clone_id": 2002, "user_id": 5423666218})
+            await owner_col.insert_one({"bot_id": 1001, "user_id": 100000001})
+            await owner_col.insert_one({"clone_id": 2002, "user_id": 100000001})
 
             mod_clone.CLONE_STATS[("bot", 1001)] = {"replies": 3}
             mod_clone.CLONE_STATS[("id", 2002)] = {"replies": 9}
 
             msg = SimpleNamespace(
-                from_user=SimpleNamespace(id=5423666218),
+                from_user=SimpleNamespace(id=100000001),
                 command=["delallclone"],
                 text="/delallclone",
             )
@@ -2949,7 +2949,7 @@ class TestDeepAuditFixes(unittest.TestCase):
             ub_me = SimpleNamespace(id=ub_id, is_bot=False)
             msg = MagicMock(
                 chat=SimpleNamespace(id=-10048001, type=ChatType.SUPERGROUP),
-                from_user=SimpleNamespace(id=5423666218),
+                from_user=SimpleNamespace(id=100000001),
             )
             with patch.object(mp_tag, "safe_get_me", AsyncMock(return_value=ub_me)),                  patch.object(mp_tag, "is_owner", AsyncMock(return_value=True)),                  patch.object(mp_tag, "is_admin_or_sudo", AsyncMock(return_value=True)),                  patch.object(mp_tag, "safe_reply_text", AsyncMock()) as mock_rep:
                 await mp_tag.tagall_command(MagicMock(me=ub_me), msg)
@@ -2974,7 +2974,7 @@ class TestDeepAuditFixes(unittest.TestCase):
                 chat=SimpleNamespace(id=-10048002),
                 from_user=SimpleNamespace(id=11223344),
             )
-            fake_owner = SimpleNamespace(id=5423666218, first_name="Owner", mention="Owner")
+            fake_owner = SimpleNamespace(id=100000001, first_name="Owner", mention="Owner")
             with patch.object(su_mod, "safe_get_me", AsyncMock(return_value=ub_me)),                  patch.object(su_mod, "safe_get_user", AsyncMock(return_value=fake_owner)),                  patch.object(su_mod, "safe_reply_text", AsyncMock()) as mock_rep:
                 await su_mod.sudoers_list(cli, msg)
                 await su_mod.sudoers_list(cli, msg)  # immediate duplicate should be throttled
@@ -3114,7 +3114,7 @@ class TestDeepAuditFixes(unittest.TestCase):
             ash._LOW_API_ALERT_LAST_TS["critical_5"] = 0.0
             cli = SimpleNamespace(send_message=AsyncMock(return_value=None))
             with patch.object(tg_compat, "safe_send_message", AsyncMock(return_value=None)):
-                r1 = await ash.maybe_send_low_api_quota_alert(cli, 3.0, owner_id=5423666218, now_ts=1000.0)
+                r1 = await ash.maybe_send_low_api_quota_alert(cli, 3.0, owner_id=100000001, now_ts=1000.0)
                 self.assertFalse(r1["sent"])
                 self.assertEqual(r1["reason"], "send_failed")
                 self.assertEqual(ash._LOW_API_ALERT_LAST_TS["critical_5"], 0.0)
@@ -3350,7 +3350,7 @@ class TestDeepAuditFixes(unittest.TestCase):
 
         async def _run():
             bot_me = SimpleNamespace(id=54001, is_bot=True)
-            msg = SimpleNamespace(from_user=SimpleNamespace(id=5423666218), chat=SimpleNamespace(id=5423666218))
+            msg = SimpleNamespace(from_user=SimpleNamespace(id=100000001), chat=SimpleNamespace(id=100000001))
             status_msg = MagicMock()
             secret_err = RuntimeError("mongodb+srv://user:SuperSecretPass99@cluster.mongodb.net/db failed")
             with patch.object(mp_bc, "safe_get_me", AsyncMock(return_value=bot_me)), \
@@ -4473,16 +4473,16 @@ class TestDeepAuditFixes(unittest.TestCase):
             me=SimpleNamespace(id=9247778930, is_bot=False, username="yaur_lav"),
             read_chat_history=fake_read,
         )
-        msg = SimpleNamespace(id=555, chat=SimpleNamespace(id=5423666218))
+        msg = SimpleNamespace(id=555, chat=SimpleNamespace(id=100000001))
         ok = asyncio.run(cf.mark_as_read(cli, msg, max_id=555))
         self.assertTrue(ok)
-        self.assertEqual(calls, [(5423666218, 555), (5423666218, None)])
+        self.assertEqual(calls, [(100000001, 555), (100000001, None)])
 
         # Verify process_text_turn marks mid-generation burst as read BEFORE run_typing_indicator
         events = []
         coord = cf.ChatTurnCoordinator()
-        m1 = SimpleNamespace(id=101, chat=SimpleNamespace(id=5423666218, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=5423666218, first_name="Amrit"))
-        m2 = SimpleNamespace(id=102, chat=SimpleNamespace(id=5423666218, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=5423666218, first_name="Amrit"))
+        m1 = SimpleNamespace(id=101, chat=SimpleNamespace(id=100000001, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=100000001, first_name="Amrit"))
+        m2 = SimpleNamespace(id=102, chat=SimpleNamespace(id=100000001, type=cf.ChatType.PRIVATE), from_user=SimpleNamespace(id=100000001, first_name="Amrit"))
 
         async def fake_mark(c, m, max_id=None):
             events.append(("read", max_id or getattr(m, "id", 0)))
@@ -4493,7 +4493,7 @@ class TestDeepAuditFixes(unittest.TestCase):
 
         async def fake_factory(txt, lm):
             # Simulate second user message arriving during AI generation
-            coord._batches[(9247778930, 5423666218)] = {"items": [(102, "Yeah chatbot ho batao", m2)], "seq": 2, "started_at": 0.0}
+            coord._batches[(9247778930, 100000001)] = {"items": [(102, "Yeah chatbot ho batao", m2)], "seq": 2, "started_at": 0.0}
             return "yaar main real hoon"
 
         orig_cfg = dict(cf.TIMING_CONFIG)
@@ -4506,7 +4506,7 @@ class TestDeepAuditFixes(unittest.TestCase):
             cf.TIMING_CONFIG.update(orig_cfg)
 
         read_102_idx = events.index(("read", 102))
-        typing_idx = events.index(("typing", 5423666218))
+        typing_idx = events.index(("typing", 100000001))
         self.assertLess(read_102_idx, typing_idx, f"New burst msg 102 must be marked read BEFORE typing! events={events}")
 
     def test_147_pass75_dm_transcript_codec_anchored_topics_and_facts_sanitization(self):
@@ -4553,22 +4553,22 @@ class TestDeepAuditFixes(unittest.TestCase):
         from nexichat.database import telegram_db as tdb
 
         # 1. format_master_index_block preserves sl_vault
-        idx_text = tdb.format_master_index_block({"sl_vault": {"peer": "Yaarwinprofits", "msg_id": 999, "mode": "text"}})
+        idx_text = tdb.format_master_index_block({"sl_vault": {"peer": "test_db_channel", "msg_id": 999, "mode": "text"}})
         parsed_idx = tdb.parse_master_index_block(idx_text)
         self.assertIsNotNone(parsed_idx)
         self.assertEqual((parsed_idx.get("sl_vault") or {}).get("msg_id"), 999)
 
         # 2. _edit_or_send_db_message with allow_fallback_other_chats=False never calls send_to_telegram_db
-        mock_fallback = AsyncMock(return_value=("Yaarwinprofits", 777))
+        mock_fallback = AsyncMock(return_value=("test_db_channel", 777))
         cli = MagicMock(is_connected=True)
         cli.send_message = AsyncMock(side_effect=RuntimeError("PEER_ID_INVALID"))
         with patch.object(tdb, "send_to_telegram_db", mock_fallback):
-            res = asyncio.run(tdb._edit_or_send_db_message(cli, -1004415957871, 0, "mirror payload", allow_fallback_other_chats=False))
+            res = asyncio.run(tdb._edit_or_send_db_message(cli, -1001234567890, 0, "mirror payload", allow_fallback_other_chats=False))
         self.assertIsNone(res)
         mock_fallback.assert_not_awaited()
 
         # 3. save_self_learning_vault_to_telegram(force=False) skips empty users=0 snapshot
-        mock_upload = AsyncMock(return_value=("Yaarwinprofits", 888))
+        mock_upload = AsyncMock(return_value=("test_db_channel", 888))
         with patch("nexichat.database.cold_store.export_self_learning_state", return_value={"users": [], "metrics": {"turns": 1}}),              patch.object(tdb, "_upload_sl_vault_to_peer", mock_upload),              patch.object(tdb, "is_telegram_channel_cooling_down", return_value=False):
             res_empty = asyncio.run(tdb.save_self_learning_vault_to_telegram(cli, force=False))
         self.assertIsNone(res_empty)

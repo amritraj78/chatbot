@@ -34,41 +34,99 @@ class BoundedDict(OrderedDict):
         return removed
 
 
+class _RefLockEntry:
+    __slots__ = ("lock", "refs")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.refs = 0
+
+
+class _AcquireContext:
+    __slots__ = ("_registry", "_bucket", "_key", "_entry")
+
+    def __init__(self, registry: "LoopLockRegistry", bucket: OrderedDict, key: Any, entry: _RefLockEntry) -> None:
+        self._registry = registry
+        self._bucket = bucket
+        self._key = key
+        self._entry = entry
+
+    async def __aenter__(self) -> asyncio.Lock:
+        self._entry.refs += 1
+        try:
+            await self._entry.lock.acquire()
+        except (Exception, asyncio.CancelledError):
+            self._entry.refs = max(0, self._entry.refs - 1)
+            self._registry._evict_idle(self._bucket)
+            raise
+        return self._entry.lock
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        try:
+            if self._entry.lock.locked():
+                self._entry.lock.release()
+        finally:
+            self._entry.refs = max(0, self._entry.refs - 1)
+            self._registry._evict_idle(self._bucket)
+
+
 class LoopLockRegistry:
-    """Event-loop-scoped asyncio.Lock registry that auto-releases locks when loops close."""
+    """Event-loop-scoped, refcounted asyncio.Lock registry that NEVER evicts locked or waited locks (A30)."""
 
-    def __init__(self, max_per_loop: int = 2000):
-        self._by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, BoundedDict]" = weakref.WeakKeyDictionary()
-        self._fallback: BoundedDict = BoundedDict(max_size=max_per_loop)
-        self._max_per_loop = max_per_loop
+    def __init__(self, max_per_loop: int = 2000, *, max_entries: int | None = None):
+        cap = max_entries if max_entries is not None else max_per_loop
+        self._max_per_loop = max(16, int(cap))
+        self._by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, OrderedDict]" = weakref.WeakKeyDictionary()
+        self._fallback: OrderedDict = OrderedDict()
 
-    def get_lock(self, key: Any) -> asyncio.Lock:
+    def _get_bucket(self) -> OrderedDict:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            lock = self._fallback.get(key)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._fallback[key] = lock
-            return lock
-
+            return self._fallback
         bucket = self._by_loop.get(loop)
         if bucket is None:
-            bucket = BoundedDict(max_size=self._max_per_loop)
+            bucket = OrderedDict()
             self._by_loop[loop] = bucket
-        lock = bucket.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            bucket[key] = lock
-        return lock
+        return bucket
+
+    def _evict_idle(self, bucket: OrderedDict) -> None:
+        if len(bucket) <= self._max_per_loop:
+            return
+        to_remove = []
+        excess = len(bucket) - self._max_per_loop
+        for k, entry in bucket.items():
+            if len(to_remove) >= excess:
+                break
+            if entry.refs <= 0 and not entry.lock.locked():
+                to_remove.append(k)
+        for k in to_remove:
+            bucket.pop(k, None)
+
+    def _get_entry(self, key: Any) -> tuple[OrderedDict, _RefLockEntry]:
+        bucket = self._get_bucket()
+        entry = bucket.get(key)
+        if entry is None:
+            entry = _RefLockEntry()
+            bucket[key] = entry
+            self._evict_idle(bucket)
+        else:
+            bucket.move_to_end(key)
+        return bucket, entry
+
+    def get_lock(self, key: Any) -> asyncio.Lock:
+        _bucket, entry = self._get_entry(key)
+        return entry.lock
+
+    def acquire(self, key: Any) -> _AcquireContext:
+        """Async context manager that refcounts holders & waiters so active locks are never evicted."""
+        bucket, entry = self._get_entry(key)
+        return _AcquireContext(self, bucket, key, entry)
 
     def get(self, key: Any, default: Any = None) -> Any:
-        try:
-            loop = asyncio.get_running_loop()
-            bucket = self._by_loop.get(loop)
-            return bucket.get(key, default) if bucket is not None else default
-        except RuntimeError:
-            return self._fallback.get(key, default)
+        bucket = self._get_bucket()
+        entry = bucket.get(key)
+        return entry.lock if entry is not None else default
 
     def clear(self) -> None:
         self._by_loop.clear()

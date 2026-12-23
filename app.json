@@ -21,16 +21,16 @@
     "OWNER_ID": {
       "description": "Your Telegram numeric user ID",
       "required": true,
-      "value": "5423666218"
+      "value": ""
     },
     "API_ID": {
-      "description": "Telegram API ID from https://my.telegram.org (optional)",
-      "required": false,
+      "description": "Telegram API ID from https://my.telegram.org",
+      "required": true,
       "value": ""
     },
     "API_HASH": {
-      "description": "Telegram API HASH from https://my.telegram.org (optional)",
-      "required": false,
+      "description": "Telegram API HASH from https://my.telegram.org",
+      "required": true,
       "value": ""
     },
     "OWNER_USERNAME": {

@@ -1,9 +1,17 @@
 .git
 .gitignore
+.github/
+.ruff_cache/
+.pytest_cache/
 .env
 *.env
+.env.*
 *.session
 *.session-journal
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
 log.txt
 log.txt.*
 __pycache__/
@@ -11,3 +19,7 @@ __pycache__/
 cache/*
 !cache/.gitkeep
 tests/
+docs/
+*.zip
+*.bak
+*.orig

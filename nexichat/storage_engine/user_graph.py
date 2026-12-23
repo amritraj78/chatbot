@@ -29,16 +29,19 @@ class UnifiedUserGraphStore:
     def __init__(self, *, max_ram_entries: int = 1000) -> None:
         from nexichat.utils.cache_utils import BoundedDict
         self._cache: Dict[int, UserGraphRecord] = BoundedDict(max_size=max(100, int(max_ram_entries)))
-        self._dirty_ids: set[int] = set()
+        self._dirty_ids: set[int] = set(); self._dirty_pin: Dict[int, UserGraphRecord] = {}
         self._dirty_buckets: set[int] = set()
         self._tg_changes_since_sync: int = 0
         self._flushes_total: int = 0
         self._docs_flushed_total: int = 0
 
     def _mark_dirty(self, uid: int) -> None:
-        self._dirty_ids.add(int(uid))
-        if len(self._dirty_ids) > len(self._cache) + 200: self._dirty_ids.intersection_update(self._cache.keys())
-        self._dirty_buckets.add(abs(int(uid)) % 16); self._tg_changes_since_sync += 1
+        u = int(uid); self._dirty_ids.add(u)
+        cap = max(200, len(self._cache) + 100)
+        if u in self._cache: self._dirty_pin[u] = self._cache[u]
+        if len(self._dirty_ids) > cap:
+            for d in list(self._dirty_ids - set(self._cache.keys()))[:len(self._dirty_ids) - cap]: self._dirty_ids.discard(d); self._dirty_pin.pop(d, None)
+        self._dirty_buckets.add(abs(u) % 16); self._tg_changes_since_sync += 1
 
     def upsert_user(
         self, user_id: int, *, name: Optional[str] = None, trust_delta: int = 0,
@@ -92,18 +95,16 @@ class UnifiedUserGraphStore:
             return 0
         flushed = 0
         for uid in list(self._dirty_ids)[: max(1, int(max_batch))]:
-            self._dirty_ids.discard(uid)
-            rec = self._cache.get(uid)
+            rec = self._cache.get(uid) or self._dirty_pin.get(uid)
             target_db = mongo_shard_router.get_db_for_user(uid) if rec is not None else None
             if rec is None or target_db is None:
+                if rec is None: self._dirty_ids.discard(uid); self._dirty_pin.pop(uid, None)
                 continue
             try:
                 if dispatch_sync_or_async_db_write(target_db["user_graph"].update_one({"user_id": uid}, {"$set": rec.to_doc()}, upsert=True)):
-                    mongo_shard_router.record_shard_io(uid, is_write=True); flushed += 1
-                else:
-                    self._mark_dirty(uid)
+                    self._dirty_ids.discard(uid); self._dirty_pin.pop(uid, None); mongo_shard_router.record_shard_io(uid, is_write=True); flushed += 1
             except Exception:
-                self._mark_dirty(uid)
+                pass
         if flushed > 0:
             self._flushes_total += 1
             self._docs_flushed_total += flushed
@@ -239,8 +240,7 @@ class UnifiedUserGraphStore:
 
     def clear_user(self, user_id: int) -> None:
         uid = int(user_id)
-        self._cache.pop(uid, None)
-        self._dirty_ids.discard(uid)
+        self._cache.pop(uid, None); self._dirty_ids.discard(uid); self._dirty_pin.pop(uid, None)
         db = mongo_shard_router.get_db_for_user(uid)
         if db is not None:
             try:

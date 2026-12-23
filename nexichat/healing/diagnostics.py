@@ -70,7 +70,7 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
             "│ 🛠️ HOW TO FIX:                                                         │\n"
             "│   1. Open Telegram and search for @BotFather                           │\n"
             "│   2. Send /newbot (or /mybots) to get your real API Token              │\n"
-            "│   3. Copy the token (e.g., 9069787947:AAGsXEtnRMndX...)                │\n"
+            "│   3. Copy the token (e.g., 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ)                │\n"
             "│   4. In Koyeb: Service Settings -> Environment Variables -> BOT_TOKEN  │\n"
             "│   5. Save and Redeploy.                                                │\n"
             "└────────────────────────────────────────────────────────────────────────┘\n"
@@ -116,14 +116,32 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
             "│                                                                        │\n"
             "│ 🛠️ HOW TO FIX:                                                         │\n"
             "│   Send /id to @Reactions_rebot or @userinfobot to get your numeric ID  │\n"
-            "│   (e.g., 5423666218). Then set OWNER_ID in environment variables.      │\n"
+            "│   (e.g., 123456789). Then set OWNER_ID in environment variables.      │\n"
             "└────────────────────────────────────────────────────────────────────────┘\n"
         )
         return False, report
 
-    # 4. API_ID / API_HASH check
-    if not api_id or not api_hash:
-        logger.warning("API_ID or API_HASH was missing; defaulted to fallback credentials.")
+    # 4. API_ID / API_HASH check (fail closed — no hardcoded fallback credentials)
+    try:
+        parsed_api_id = int(api_id) if api_id is not None else 0
+    except (ValueError, TypeError):
+        parsed_api_id = 0
+    if parsed_api_id <= 0 or not str(api_hash or "").strip():
+        report = (
+            "\n"
+            "┌────────────────────────────────────────────────────────────────────────┐\n"
+            "│ ❌ [DEPLOYMENT ERROR]: API_ID or API_HASH is MISSING!                  │\n"
+            "├────────────────────────────────────────────────────────────────────────┤\n"
+            "│ 🔍 WHY IT HAPPENED:                                                    │\n"
+            "│   Hardcoded Telegram API credentials were removed for security.        │\n"
+            "│                                                                        │\n"
+            "│ 🛠️ HOW TO FIX:                                                         │\n"
+            "│   1. Visit https://my.telegram.org -> API development tools            │\n"
+            "│   2. Set both API_ID (positive integer) and API_HASH in your env vars  │\n"
+            "│   3. Save and redeploy.                                                │\n"
+            "└────────────────────────────────────────────────────────────────────────┘\n"
+        )
+        return False, report
 
     return True, None
 

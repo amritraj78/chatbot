@@ -49,16 +49,25 @@ def select_social_register(
 
 
 def evaluate_conversational_etiquette(intent_tags: Sequence[str], text: str = "") -> Dict[str, Any]:
-    """Return etiquette guidance for apologies, gratitude, disagreements, and greetings."""
+    """Return etiquette guidance aligned with both etiquette tags and message_understanding intents (A15)."""
     intents = set(intent_tags or ())
-    if "apology" in intents:
+    low = str(text or "").lower()
+    if "apology" in intents or any(w in low for w in ("sorry", "maaf", "my bad", "sry")):
         return {"act": "apology", "response_style": "gracious_accept", "cue": "koi baat nahi, chill karo"}
-    if "appreciation" in intents:
+    if "appreciation" in intents or any(w in low for w in ("thank", "thx", "shukriya", "dhanyawad")):
         return {"act": "gratitude", "response_style": "warm_welcome", "cue": "arey anytime yaar"}
-    if "disagreement" in intents or "correction" in intents:
+    if "disagreement" in intents or "correction" in intents or "clarification" in intents:
         return {"act": "disagreement", "response_style": "calm_open", "cue": "fair point, samajh gayi"}
     if "greeting" in intents:
         return {"act": "greeting", "response_style": "natural_return_greeting", "cue": "hii, kaise ho?"}
+    if "farewell" in intents:
+        return {"act": "farewell", "response_style": "warm_goodbye", "cue": "bye, take care!"}
+    if "emotional_sharing" in intents or "support_request" in intents:
+        return {"act": "support", "response_style": "empathetic_listen", "cue": "main sun rahi hu, batao"}
+    if "question" in intents:
+        return {"act": "question", "response_style": "clear_direct", "cue": ""}
+    if "casual_conversation" in intents or "playful_banter" in intents:
+        return {"act": "casual", "response_style": "warm_casual", "cue": ""}
     return {"act": "general", "response_style": "natural", "cue": ""}
 
 

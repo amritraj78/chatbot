@@ -1,0 +1,7 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+ignore = ["F401", "F403", "F405", "B007", "B904"]

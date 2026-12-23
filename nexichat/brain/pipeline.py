@@ -25,6 +25,9 @@ def _read_disabled_stages() -> set[str]:
     return {s.strip().lower() for s in str(raw).split(",") if s.strip()}
 
 
+MAX_PIPELINE_TEXT_CHARS = 4000
+
+
 class NexiBrainPipeline:
     """Modular, fault-isolated orchestrator for pre-reply analysis, offline recall, and post-reply learning."""
 

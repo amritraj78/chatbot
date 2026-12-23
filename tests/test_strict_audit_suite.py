@@ -285,10 +285,10 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         from nexichat.web import keepalive
         from nexichat.ai import engine as ai_eng
 
-        self.assertEqual(int(config.OWNER_ID), 5423666218)
+        self.assertEqual(int(config.OWNER_ID), 100000001)
         self.assertEqual(config.OWNER_USERNAME, "Villanns")
-        self.assertEqual(config.DATABASE_CHANNEL, "Yaarwinprofits")
-        self.assertEqual(str(config.DATABASE_GROUP), "-1004415957871")
+        self.assertEqual(config.DATABASE_CHANNEL, "test_db_channel")
+        self.assertEqual(str(config.DATABASE_GROUP), "-1001234567890")
         self.assertFalse(bool(getattr(keepalive, "WEBAPP_TTS_ENABLED", True)))
         res = asyncio.run(ai_eng.maybe_send_explicit_voice_reply(None, None, "hello", "hi"))
         self.assertFalse(res)
@@ -416,7 +416,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             )
             q = SimpleNamespace(
                 data="sec_toggle_antiscam",
-                from_user=SimpleNamespace(id=5423666218, first_name="Owner"),
+                from_user=SimpleNamespace(id=100000001, first_name="Owner"),
                 message=SimpleNamespace(
                     chat=SimpleNamespace(id=chat_id, title="Shield Group", type="supergroup"),
                     edit_text=AsyncMock(),
@@ -695,7 +695,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 m_bot = SimpleNamespace(
                     command=["antiscam"],
                     chat=SimpleNamespace(id=chat_id, title="TestGrp", type="supergroup"),
-                    from_user=SimpleNamespace(id=5423666218),
+                    from_user=SimpleNamespace(id=100000001),
                     reply_text=AsyncMock(),
                 )
                 await mod_sec.antiscam_cmd(cli, m_bot)
@@ -705,7 +705,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 m_ub = SimpleNamespace(
                     command=["antiscam"],
                     chat=SimpleNamespace(id=chat_id, title="TestGrp", type="supergroup"),
-                    from_user=SimpleNamespace(id=5423666218),
+                    from_user=SimpleNamespace(id=100000001),
                     reply_text=AsyncMock(),
                 )
                 await mod_sec.antiscam_cmd(cli_ub, m_ub)
@@ -751,15 +751,15 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             cli_ub = SimpleNamespace(me=SimpleNamespace(id=999011, is_bot=False, first_name="UB"))
             with patch.object(mod_sec, "is_admin_or_sudo", new=AsyncMock(return_value=True)):
                 for cmd_name, fn in (("antilink", mod_sec.antilink_cmd), ("antispam", mod_sec.antispam_cmd)):
-                    m_bot = SimpleNamespace(command=[cmd_name], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=5423666218), reply_text=AsyncMock())
+                    m_bot = SimpleNamespace(command=[cmd_name], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=100000001), reply_text=AsyncMock())
                     await fn(cli_bot, m_bot)
                     self.assertIsNotNone(m_bot.reply_text.call_args.kwargs.get("reply_markup"))
 
-                    m_ub = SimpleNamespace(command=[cmd_name], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=5423666218), reply_text=AsyncMock())
+                    m_ub = SimpleNamespace(command=[cmd_name], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=100000001), reply_text=AsyncMock())
                     await fn(cli_ub, m_ub)
                     self.assertIsNone(m_ub.reply_text.call_args.kwargs.get("reply_markup"))
 
-                    m_auto = SimpleNamespace(command=[cmd_name, "auto"], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=5423666218), reply_text=AsyncMock())
+                    m_auto = SimpleNamespace(command=[cmd_name, "auto"], chat=SimpleNamespace(id=chat_id, title="G", type="supergroup"), from_user=SimpleNamespace(id=100000001), reply_text=AsyncMock())
                     await fn(cli_bot, m_auto)
                     self.assertIn("ENABLED", m_auto.reply_text.call_args.args[0])
 
@@ -4074,12 +4074,12 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertEqual(slot3.slot_id, "mongo_3")
 
         # 2. Dual Telegram Channel + Group Backup Failover on FloodWait
-        tg_fb = TelegramBackupFailover(channel="Yaarwinprofits", group="-1004415957871")
-        self.assertEqual(tg_fb.select_active_target(now=200.0), ("channel", "Yaarwinprofits"))
+        tg_fb = TelegramBackupFailover(channel="test_db_channel", group="-1001234567890")
+        self.assertEqual(tg_fb.select_active_target(now=200.0), ("channel", "test_db_channel"))
         switched = tg_fb.record_flood_or_error("channel", wait_seconds=120.0, error="FloodWait 120", now=200.0)
-        self.assertEqual(switched, ("group", "-1004415957871"))
+        self.assertEqual(switched, ("group", "-1001234567890"))
         # After cooldown expires, channel recovers automatically
-        self.assertEqual(tg_fb.select_active_target(now=325.0), ("channel", "Yaarwinprofits"))
+        self.assertEqual(tg_fb.select_active_target(now=325.0), ("channel", "test_db_channel"))
 
         # 3. 10-Provider Free AI Gateway Registry & Circuit Breaker
         self.assertGreaterEqual(len(FREE_AI_PROVIDER_CATALOG), 10)
@@ -5974,7 +5974,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 2. restart_bots safe token guard
         clone_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
-        self.assertIn('bot_token = bot.get("token")', clone_src)
+        self.assertIn("reveal_and_migrate_clone_secret", clone_src)
         self.assertNotIn('bot_token = bot["token"]', clone_src)
 
         # 3. Clone /propose None-safe target.first_name fallback

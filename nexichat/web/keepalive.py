@@ -51,6 +51,13 @@ def _apply_security_headers_impl(response, req_path: str = ""):
     response.headers.setdefault("X-XSS-Protection", "0")
     if str(req_path or "").startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
+    elif str(req_path or "") in ("", "/", "/webapp"):
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+            "connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org;",
+        )
     return response
 
 
@@ -101,7 +108,8 @@ def _verify_telegram_webapp_user(init_data: str, bot_token: str) -> tuple:
         if auth_date_raw is None:
             return None, None
         try:
-            if abs(time.time() - int(auth_date_raw)) > 86400:
+            max_age_s = max(60, min(86400, int(os.environ.get('WEBAPP_INITDATA_MAX_AGE_S') or 600)))
+            if abs(time.time() - int(auth_date_raw)) > max_age_s:
                 return None, None
         except (TypeError, ValueError):
             return None, None
@@ -160,19 +168,34 @@ def info():
     })
 
 
+def _is_trusted_proxy(remote_ip: str) -> bool:
+    """Trust forwarded IP headers ONLY from configured TRUSTED_PROXY_IPS or private/loopback proxies (A10)."""
+    import ipaddress
+    if not remote_ip:
+        return False
+    configured = [ip.strip() for ip in (os.environ.get("TRUSTED_PROXY_IPS") or "").split(",") if ip.strip()]
+    if configured:
+        return remote_ip in configured
+    try:
+        addr = ipaddress.ip_address(remote_ip)
+        return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+    except ValueError:
+        return False
+
+
 def _resolve_webapp_rate_key(req: Any, user_id: Any = None) -> str:
-    """Resolve per-user or real-client X-Forwarded-For key so Koyeb proxy users stay isolated."""
+    """Resolve per-user or real-client IP key, trusting forwarded headers only from trusted proxies (A10)."""
     if user_id:
         return f"tg:{user_id}"
-    headers = getattr(req, "headers", None) or {}
-    x_real_ip = str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else ""
-    fwd_parts = [part.strip() for part in str(headers.get("X-Forwarded-For") or "").split(",") if part.strip()] if hasattr(headers, "get") else []
-    fwd_for = fwd_parts[-1] if fwd_parts else ""
-    real_ip = (
-        x_real_ip
-        or fwd_for
-        or str(getattr(req, "remote_addr", None) or "unknown")
-    )[:64] or "unknown"
+    remote_ip = str(getattr(req, "remote_addr", None) or "").strip()
+    if _is_trusted_proxy(remote_ip):
+        headers = getattr(req, "headers", None) or {}
+        x_real_ip = str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else ""
+        fwd_parts = [part.strip() for part in str(headers.get("X-Forwarded-For") or "").split(",") if part.strip()] if hasattr(headers, "get") else []
+        fwd_for = fwd_parts[-1] if fwd_parts else ""
+        real_ip = (x_real_ip or fwd_for or remote_ip or "unknown")[:64] or "unknown"
+    else:
+        real_ip = (remote_ip or "unknown")[:64] or "unknown"
     return f"ip:{real_ip}"
 
 
@@ -200,9 +223,62 @@ def _check_chat_rate_limit(
     return False, rate_key
 
 
+_ANON_DAILY_BUDGET_LOCK = threading.Lock()
+_ANON_DAILY_BUDGET_STATE = {"day": "", "count": 0}
+
+
+def _consume_anon_daily_budget() -> bool:
+    """Enforce global daily anonymous /api/chat budget (A10)."""
+    limit = max(0, int(os.environ.get("WEBAPP_ANON_DAILY_BUDGET") or 100))
+    if limit == 0:
+        return False
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _ANON_DAILY_BUDGET_LOCK:
+        if _ANON_DAILY_BUDGET_STATE["day"] != today:
+            _ANON_DAILY_BUDGET_STATE["day"] = today
+            _ANON_DAILY_BUDGET_STATE["count"] = 0
+        if _ANON_DAILY_BUDGET_STATE["count"] >= limit:
+            return False
+        _ANON_DAILY_BUDGET_STATE["count"] += 1
+        return True
+
+
+def _resolve_allowed_cors_origin(req: Any = None) -> str:
+    """Resolve CORS origin strictly against WEBAPP_ALLOWED_ORIGINS allowlist (A10)."""
+    import config
+    req_obj = req if req is not None else request
+    req_origin = ""
+    try:
+        headers = getattr(req_obj, "headers", None) or {}
+        req_origin = str(headers.get("Origin") or "").strip().rstrip("/")
+    except Exception:
+        req_origin = ""
+    allowed = [o.strip().rstrip("/") for o in (getattr(config, "WEBAPP_ALLOWED_ORIGINS", None) or []) if o.strip()]
+    env_allowed = [o.strip().rstrip("/") for o in (os.environ.get("WEBAPP_ALLOWED_ORIGINS") or "").split(",") if o.strip()]
+    allowed.extend(env_allowed)
+    pub_url = str(getattr(config, "KOYEB_PUBLIC_URL", None) or os.environ.get("KOYEB_PUBLIC_URL") or "").strip().rstrip("/")
+    if pub_url:
+        try:
+            u = urllib.parse.urlparse(pub_url)
+            if u.scheme and u.netloc:
+                allowed.append(f"{u.scheme}://{u.netloc}")
+        except Exception:
+            pass
+    allowed.extend(["https://web.telegram.org", "https://webk.telegram.org", "https://webz.telegram.org"])
+    if req_origin and req_origin in set(allowed):
+        return req_origin
+    return allowed[0] if allowed else "https://web.telegram.org"
+
+
+def _apply_cors_headers(resp, req: Any = None):
+    resp.headers["Access-Control-Allow-Origin"] = _resolve_allowed_cors_origin(req)
+    resp.headers["Vary"] = "Origin"
+    return resp
+
+
 def _cors_preflight_response():
     resp = jsonify({"status": "ok"})
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
     return resp
@@ -233,19 +309,30 @@ def api_chat():
     if verified_name:
         user_name = verified_name
 
-    # Thread-safe per-user / per-real-IP rate limiting (max 20 requests per 60 seconds)
-    is_limited, _rate_key = _check_chat_rate_limit(request, user_id, limit=20, window_s=60.0)
+    # A10: Require verified Telegram initData when WEBAPP_REQUIRE_AUTH=1, else strict anon quota + daily budget
+    if user_id is None:
+        if (os.environ.get("WEBAPP_REQUIRE_AUTH") or "").strip().lower() in ("1", "true", "yes"):
+            resp = jsonify({"error": "Authentication required. Open inside Telegram Mini App."})
+            _apply_cors_headers(resp)
+            return resp, 401
+        if not _consume_anon_daily_budget():
+            resp = jsonify({"error": "Daily guest chat quota reached. Open in Telegram for unlimited access."})
+            _apply_cors_headers(resp)
+            return resp, 429
+    # Thread-safe per-user / per-real-IP rate limiting (20/min verified, 5/min anonymous)
+    _chat_limit = 20 if user_id is not None else 5
+    is_limited, _rate_key = _check_chat_rate_limit(request, user_id, limit=_chat_limit, window_s=60.0)
     if is_limited:
         resp = jsonify({
             "error": "Rate limit exceeded. Please wait a minute.",
             "reply": "thoda aaram se bhejo na ek min ruk jao 😅",
         })
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
 
     if not msg:
         resp = jsonify({"error": "Empty message"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 400
 
     try:
@@ -290,15 +377,15 @@ def api_chat():
                 "error": "Strict API mode active: external AI quotas currently exhausted.",
                 "reply": "abhi thoda busy hu thodi der baad text karo na 🌸",
             })
-            resp.headers["Access-Control-Allow-Origin"] = "*"
+            _apply_cors_headers(resp)
             return resp, 503
         resp = jsonify({"reply": reply})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp
     except Exception as e:
         logger.error(f"Mini App /api/chat error: {e}")
         resp = jsonify({"reply": "Hii! Thoda phone door rakha tha abhi dekha, aap kaise ho? 🌸"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp
 
 
@@ -394,12 +481,12 @@ def api_profile():
     is_limited, _ = _check_chat_rate_limit(request, verified_uid, limit=30, window_s=60.0, bucket="profile")
     if is_limited:
         resp = jsonify({"error": "Rate limit exceeded."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
     payload = _build_webapp_profile_payload(init_data, bot_token)
 
     resp = jsonify(payload)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     return resp
 
 
@@ -462,12 +549,12 @@ def api_history():
     is_limited, _ = _check_chat_rate_limit(request, verified_uid, limit=30, window_s=60.0, bucket="history")
     if is_limited:
         resp = jsonify({"error": "Rate limit exceeded."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
     payload = _build_webapp_history_payload(init_data, bot_token)
 
     resp = jsonify(payload)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     return resp
 
 
@@ -485,6 +572,11 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
         )
 
     async def _do_clear():
+        try:
+            from nexichat.ai.chat_flow import chat_turn_coordinator
+            chat_turn_coordinator.cancel_chat_pending_burst(verified_uid)
+        except Exception:
+            pass
         from nexichat.ai.memory_manager import memory_manager
         from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
         from nexichat.storage_engine.user_graph import user_graph_store
@@ -542,7 +634,8 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
             else:
                 _run_fresh_loop()
     except Exception as e:
-        logger.debug(f"WebApp /api/forget clear notice: {e}")
+        logger.warning(f"WebApp /api/forget clear error: {e}")
+        return {"ok": False, "error": "Failed to completely clear memory. Please retry."}, 500
 
     return (
         {
@@ -567,12 +660,12 @@ def api_forget():
     is_limited, _ = _check_chat_rate_limit(request, verified_uid, limit=10, window_s=60.0, bucket="forget")
     if is_limited:
         resp = jsonify({"error": "Rate limit exceeded."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
     payload, status_code = _build_webapp_forget_payload(init_data, bot_token)
 
     resp = jsonify(payload)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     return resp, status_code
 
 
@@ -637,7 +730,7 @@ def api_tts():
     )
     if err_payload is not None or not audio_bytes:
         resp = jsonify(err_payload or {"error": "tts_unavailable"})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, status_code
 
     return Response(
@@ -735,11 +828,11 @@ def api_admin_status():
     is_limited, _ = _check_chat_rate_limit(request, verified_uid, limit=20, window_s=60.0, bucket="admin_status")
     if is_limited:
         resp = jsonify({"error": "Rate limit exceeded."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
     payload, code = _build_webapp_admin_status_payload(init_data, bot_token)
     resp = jsonify(payload)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     return resp, code
 
 
@@ -756,11 +849,11 @@ def api_admin_control():
     is_limited, _ = _check_chat_rate_limit(request, verified_uid, limit=15, window_s=60.0, bucket="admin_control")
     if is_limited:
         resp = jsonify({"error": "Rate limit exceeded."})
-        resp.headers["Access-Control-Allow-Origin"] = "*"
+        _apply_cors_headers(resp)
         return resp, 429
     payload, code = _build_webapp_admin_control_payload(data, bot_token)
     resp = jsonify(payload)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    _apply_cors_headers(resp)
     return resp, code
 
 
@@ -999,28 +1092,57 @@ def _build_health_payload() -> dict:
 
 _HEALTH_CACHE_TTL_S = 20.0
 _HEALTH_CACHE_LOCK = threading.Lock()
+_HEALTH_REFRESH_LOCK = threading.Lock()
 _HEALTH_CACHE_TS = 0.0
 _HEALTH_CACHE_DATA: dict | None = None
 
 
 def _get_cached_health_payload() -> dict:
-    """Return cached /health payload (20s TTL) to avoid burning CPU on frequent Koyeb probes."""
+    """Return cached detailed health payload (20s TTL) with single-flight refresh lock (A29)."""
     global _HEALTH_CACHE_TS, _HEALTH_CACHE_DATA
     now = time.monotonic()
     with _HEALTH_CACHE_LOCK:
         if _HEALTH_CACHE_DATA is not None and (now - _HEALTH_CACHE_TS) < _HEALTH_CACHE_TTL_S:
             return dict(_HEALTH_CACHE_DATA)
-    payload = _build_health_payload()
-    with _HEALTH_CACHE_LOCK:
-        _HEALTH_CACHE_DATA = dict(payload)
-        _HEALTH_CACHE_TS = time.monotonic()
-    return payload
+    with _HEALTH_REFRESH_LOCK:
+        now2 = time.monotonic()
+        with _HEALTH_CACHE_LOCK:
+            if _HEALTH_CACHE_DATA is not None and (now2 - _HEALTH_CACHE_TS) < _HEALTH_CACHE_TTL_S:
+                return dict(_HEALTH_CACHE_DATA)
+        payload = _build_health_payload()
+        with _HEALTH_CACHE_LOCK:
+            _HEALTH_CACHE_DATA = dict(payload)
+            _HEALTH_CACHE_TS = time.monotonic()
+        return payload
+
+
+def _build_public_health_payload() -> dict:
+    """Minimal public /health response reflecting actual bot/DB readiness without leaking internals (A29)."""
+    try:
+        from nexichat import nexichat as _nx_cli
+        bot_ready = bool(getattr(_nx_cli, "is_connected", False))
+    except Exception:
+        bot_ready = False
+    status = "ok" if bot_ready or os.environ.get("TESTING") else "degraded"
+    return {
+        "status": status,
+        "service": "VIP Reaction & AI Chatbot",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @app.route("/health")
 @app.route("/ping")
 def health():
-    return jsonify(_get_cached_health_payload())
+    # Detailed metrics only when authenticated as owner via init_data header/query (A29)
+    init_data = (request.headers.get("X-Telegram-Init-Data") or "").strip()
+    if init_data:
+        import config
+        bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN", "")
+        uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
+        if _is_verified_admin_uid(uid):
+            return jsonify(_get_cached_health_payload())
+    return jsonify(_build_public_health_payload())
 
 
 def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = "🌸 Anshika"):
@@ -1066,6 +1188,13 @@ def start_flask_server(port: int = 8000):
 
     def _run():
         try:
+            try:
+                from waitress import serve as _waitress_serve
+                logger.info(f"Serving Web Health Server via Waitress WSGI on port {port}.")
+                _waitress_serve(app, host="0.0.0.0", port=port, threads=4)
+                return
+            except ImportError:
+                pass
             app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False, threaded=True)
         except Exception as e:
             logger.error(f"Flask Web Health Server failed on port {port}: {e}")

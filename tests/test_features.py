@@ -279,9 +279,9 @@ class TestReactionFeatures(unittest.TestCase):
     def test_telegram_db_targets_configuration(self):
         from nexichat.database.telegram_db import get_db_chats
         chats = get_db_chats()
-        self.assertIn("-1004415957871", chats)
-        self.assertIn("chatbotsaved", chats)
-        self.assertIn("Yaarwinprofits", chats)
+        self.assertIn("-1001234567890", chats)
+        self.assertIn("test_db_chat", chats)
+        self.assertIn("test_db_channel", chats)
 
     def test_cloned_bot_telegram_db_fallback(self):
         from nexichat.database.telegram_db import send_to_telegram_db

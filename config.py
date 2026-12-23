@@ -60,20 +60,20 @@ def _clean_env_handle(env_key: str, default: str) -> str:
     return s.lstrip("@").strip().strip("/") or default
 
 
-API_ID = _safe_int("API_ID", 6435225)
+API_ID = _safe_int("API_ID", 0)
 # -------------------------------------------------------------
-API_HASH = (getenv("API_HASH") or "4e984ea35f854762dcde906dce426c2d").strip() or "4e984ea35f854762dcde906dce426c2d"
+API_HASH = (getenv("API_HASH") or "").strip()
 # --------------------------------------------------------------
 BOT_TOKEN = (getenv("BOT_TOKEN") or "").strip() or None
 MONGO_URL = (getenv("MONGO_URL") or "").strip() or None
 RAW_OWNER_ID = (getenv("OWNER_ID") or "").strip()
-OWNER_ID = _safe_int("OWNER_ID", 5423666218)
+OWNER_ID = _safe_int("OWNER_ID", 0)
 
 SUPPORT_GRP = _clean_env_handle("SUPPORT_GRP", "amrit_feel")
 UPDATE_CHNL = _clean_env_handle("UPDATE_CHNL", "privatethink")
-DATABASE_GROUP = (getenv("DATABASE_GROUP") or "-1004415957871").strip() or "-1004415957871"
-DATABASE_CHANNEL = _clean_env_handle("DATABASE_CHANNEL", "Yaarwinprofits")
-DATABASE_CHAT = (getenv("DATABASE_CHAT") or "-1004415957871").strip() or "-1004415957871"
+DATABASE_GROUP = (getenv("DATABASE_GROUP") or "").strip()
+DATABASE_CHANNEL = _clean_env_handle("DATABASE_CHANNEL", "")
+DATABASE_CHAT = (getenv("DATABASE_CHAT") or "").strip()
 OWNER_USERNAME = _clean_env_handle("OWNER_USERNAME", "Villanns")
 INSTAGRAM = _clean_env_handle("INSTAGRAM", "ex_amrit")
 SNAPCHAT = _clean_env_handle("SNAPCHAT", "ex_amrit")
@@ -147,3 +147,9 @@ INSTAGRAM_BOT_ENABLED = (getenv("INSTAGRAM_BOT_ENABLED") or "False").strip().low
 INSTAGRAM_USERNAME = (getenv("INSTAGRAM_USERNAME") or getenv("INSTAGRAM_USER") or "").strip() or None
 INSTAGRAM_PASSWORD = (getenv("INSTAGRAM_PASSWORD") or getenv("INSTAGRAM_PASS") or "").strip() or None
 INSTAGRAM_POLL_INTERVAL = max(5, _safe_int("INSTAGRAM_POLL_INTERVAL", 15))
+
+# Security & Encryption Keys (required in production for clone vault & Telegram cloud DB integrity)
+CLONE_SECRET_KEY = (getenv("CLONE_SECRET_KEY") or "").strip()
+TG_DB_HMAC_KEY = (getenv("TG_DB_HMAC_KEY") or "").strip()
+WEBAPP_ALLOWED_ORIGINS = [o.strip() for o in (getenv("WEBAPP_ALLOWED_ORIGINS") or "").split(",") if o.strip()]
+TRUSTED_PROXY_IPS = [ip.strip() for ip in (getenv("TRUSTED_PROXY_IPS") or "").split(",") if ip.strip()]

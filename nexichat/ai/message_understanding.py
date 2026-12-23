@@ -112,6 +112,9 @@ def validate_tag_envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+MAX_UNDERSTANDING_INPUT_CHARS = 4000
+
+
 def classify_message(
     text: str,
     *,

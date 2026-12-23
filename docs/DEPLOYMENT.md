@@ -43,7 +43,7 @@ In the **Environment variables** section, add the following key-value pairs:
 | Variable | Required | Description | Example / Recommendation |
 | :--- | :--- | :--- | :--- |
 | `BOT_TOKEN` | **YES** | Telegram Bot Token from [@BotFather](https://t.me/BotFather) | `123456789:ABCdefGhIJKlm...` |
-| `OWNER_ID` | **YES** | Numeric ID of Bot Owner | `5423666218` |
+| `OWNER_ID` | **YES** | Numeric ID of Bot Owner | `123456789` |
 | `API_ID` | Recommended | Telegram API ID from [my.telegram.org](https://my.telegram.org) | `12345678` |
 | `API_HASH` | Recommended | Telegram API Hash from [my.telegram.org](https://my.telegram.org) | `0123456789abcdef...` |
 | `PORT` | Optional | Web server port for health checks & Mini App | `8000` (default) |
@@ -53,8 +53,8 @@ In the **Environment variables** section, add the following key-value pairs:
 | `NVIDIA_API_KEY` | Optional | NVIDIA NIM API Key (`google/gemma-3-12b-it` / `nemotron-3.5-lightning`) | From [NVIDIA Build](https://build.nvidia.com) |
 | `MONGO_URL` | Optional | MongoDB Atlas URI (or comma-separated primary list) | Leave blank for built-in In-Memory + SQLite + Telegram DB |
 | `MONGO_URLS` / `MONGO_URL_1..7` | Optional | Multi-cluster MongoDB Atlas pool (`user_id % N` sharding) | Spreads user graphs & histories across multiple free 512MB clusters |
-| `DATABASE_GROUP` | Optional | Group ID for backup stream | `-1004415957871` |
-| `DATABASE_CHANNEL`| Optional| Channel username for backup stream | `Yaarwinprofits` |
+| `DATABASE_GROUP` | Optional | Group ID for backup stream | `-1001234567890` |
+| `DATABASE_CHANNEL`| Optional| Channel username for backup stream | `your_backup_channel` |
 | `OWNER_USERNAME` | Optional | Owner Telegram handle | `Villanns` |
 | `INSTAGRAM` | Optional | Owner Instagram handle | `ex_amrit` |
 | `SNAPCHAT` | Optional | Owner Snapchat handle | `ex_amrit` |

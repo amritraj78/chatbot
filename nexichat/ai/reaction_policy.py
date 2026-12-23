@@ -23,28 +23,40 @@ def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    import math
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
         v = float(raw.strip())
+        if not math.isfinite(v):
+            return default
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    import math
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
-        v = int(float(raw.strip()))
+        fv = float(raw.strip())
+        if not math.isfinite(fv):
+            return default
+        v = int(fv)
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

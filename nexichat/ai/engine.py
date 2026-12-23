@@ -1568,6 +1568,23 @@ def set_auto_api_circuit_open(seconds: float = 45.0) -> None:
     _auto_api_circuit_until = time.monotonic() + max(5.0, float(seconds))
 
 
+def _turn_deadline_remaining(deadline_mono: float) -> float:
+    """Return remaining seconds before the per-turn AI deadline expires (A9)."""
+    return max(0.0, float(deadline_mono) - time.monotonic())
+
+
+def get_turn_budget_config() -> tuple[float, int]:
+    """Return (turn_deadline_seconds, max_provider_attempts) from master_config (A9)."""
+    try:
+        from nexichat.ai.master_config import get_master_config
+        ai_cfg = get_master_config().get("ai", {})
+        deadline_s = max(4.0, float(ai_cfg.get("timeout_seconds", 30.0)))
+        max_attempts = max(1, int(ai_cfg.get("max_retries", 2)) + 2)
+        return deadline_s, max_attempts
+    except Exception:
+        return 30.0, 4
+
+
 def reset_auto_api_circuit() -> None:
     global _auto_api_circuit_until
     _auto_api_circuit_until = 0.0

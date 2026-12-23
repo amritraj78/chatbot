@@ -20,7 +20,7 @@ class MongoShardRouter:
     Koyeb 512MB safe: lazy pool (maxPoolSize=2), circuit-breaker failover & zero-loss lookup."""
 
     def __init__(self, *, cooldown_seconds: float = 120.0) -> None:
-        self._connect_lock = threading.RLock(); self._uris: List[str] = []
+        self._connect_lock = threading.RLock(); self._shard_locks: Dict[int, threading.RLock] = {}; self._uris: List[str] = []
         self._dbs: Dict[int, Any] = {}
         self._async_dbs: Dict[int, Any] = {}
         self._sync_clients: Dict[int, Any] = {}
@@ -91,7 +91,8 @@ class MongoShardRouter:
     def _connect_shard_lazy(self, idx: int) -> Any:
         if idx in self._dbs and self._dbs[idx] is not None: return self._dbs[idx]
         if idx < 0 or idx >= len(self._uris): return None
-        with self._connect_lock:
+        with self._connect_lock: _slock = self._shard_locks.setdefault(idx, threading.RLock())
+        with _slock:
             if idx in self._dbs and self._dbs[idx] is not None: return self._dbs[idx]
             now = time.time()
             if self._failed_until.get(idx, 0.0) > now: return None
@@ -119,7 +120,8 @@ class MongoShardRouter:
     def _connect_async_shard_lazy(self, idx: int) -> Any:
         if idx in self._async_dbs and self._async_dbs[idx] is not None: return self._async_dbs[idx]
         if idx < 0 or idx >= len(self._uris): return None
-        with self._connect_lock:
+        with self._connect_lock: _slock = self._shard_locks.setdefault(idx, threading.RLock())
+        with _slock:
             if idx in self._async_dbs and self._async_dbs[idx] is not None: return self._async_dbs[idx]
             now = time.time()
             if self._failed_until.get(idx, 0.0) > now: return None
@@ -136,19 +138,19 @@ class MongoShardRouter:
     def mark_shard_failed(self, idx: int) -> None:
         self._failed_until[idx] = time.time() + self._cooldown_s
 
-    def get_db_for_user(self, user_id: int) -> Any:
+    def get_db_with_index(self, user_id: int) -> tuple[int, Any]:
         total = max(len(self._uris), len(self._dbs))
-        if total == 0:
-            return self._primary_db
+        if total == 0: return (0, self._primary_db)
         primary_idx = self.shard_index_for_user(user_id)
         for offset in range(total):
             cand_idx = (primary_idx + offset) % total
-            if self._failed_until.get(cand_idx, 0.0) > time.time():
-                continue
+            if self._failed_until.get(cand_idx, 0.0) > time.time(): continue
             cand_db = self._connect_shard_lazy(cand_idx)
-            if cand_db is not None:
-                return cand_db
-        return self._primary_db
+            if cand_db is not None: return (cand_idx, cand_db)
+        return (0, self._primary_db)
+
+    def get_db_for_user(self, user_id: int) -> Any:
+        return self.get_db_with_index(user_id)[1]
 
     def get_async_db_for_user(self, user_id: int) -> Any:
         total = max(len(self._uris), len(self._async_dbs))

@@ -15,8 +15,8 @@ import os
 import sys
 
 # Official credentials or custom from environment
-DEFAULT_API_ID = int(os.getenv("API_ID") or 6435225)
-DEFAULT_API_HASH = os.getenv("API_HASH") or "4e984ea35f854762dcde906dce426c2d"
+DEFAULT_API_ID = int(os.getenv("API_ID") or 0)
+DEFAULT_API_HASH = (os.getenv("API_HASH") or "").strip()
 
 BANNER = r"""
 ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -42,8 +42,9 @@ async def generate_session():
         sys.exit(1)
 
     while True:
-        api_id_in = input(f"Enter API_ID [Press Enter for default: {DEFAULT_API_ID}]: ").strip()
-        if not api_id_in:
+        prompt_id = f"Enter API_ID [Press Enter for env: {DEFAULT_API_ID}]: " if DEFAULT_API_ID > 0 else "Enter API_ID (from https://my.telegram.org): "
+        api_id_in = input(prompt_id).strip()
+        if not api_id_in and DEFAULT_API_ID > 0:
             api_id = DEFAULT_API_ID
             break
         if api_id_in.isdigit() and int(api_id_in) > 0:
@@ -51,8 +52,13 @@ async def generate_session():
             break
         print("❌ API_ID must be a positive integer. Try again.")
 
-    api_hash_in = input("Enter API_HASH [Press Enter for default]: ").strip()
-    api_hash = api_hash_in or DEFAULT_API_HASH
+    while True:
+        prompt_hash = "Enter API_HASH [Press Enter for env]: " if DEFAULT_API_HASH else "Enter API_HASH (from https://my.telegram.org): "
+        api_hash_in = input(prompt_hash).strip()
+        api_hash = api_hash_in or DEFAULT_API_HASH
+        if api_hash:
+            break
+        print("❌ API_HASH is required. Get it from https://my.telegram.org.")
 
     print("\n⏳ Initializing in-memory client...")
     print("📲 You will be asked for your phone number (+countrycode number) and OTP code.")

@@ -29,7 +29,7 @@ class TestCoreArchitecture(unittest.TestCase):
     def test_validate_environment_invalid_format(self):
         mock_conf = MagicMock()
         mock_conf.BOT_TOKEN = "invalid_token_without_colon"
-        mock_conf.OWNER_ID = 5423666218
+        mock_conf.OWNER_ID = 100000001
         is_valid, report = validate_environment(mock_conf)
         self.assertFalse(is_valid)
         self.assertIn("BOT_TOKEN FORMAT IS INVALID", report)
@@ -45,7 +45,7 @@ class TestCoreArchitecture(unittest.TestCase):
     def test_validate_environment_success(self):
         mock_conf = MagicMock()
         mock_conf.BOT_TOKEN = "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ123456"
-        mock_conf.OWNER_ID = 5423666218
+        mock_conf.OWNER_ID = 100000001
         mock_conf.API_ID = "123456"
         mock_conf.API_HASH = "abcdef123456"
         is_valid, report = validate_environment(mock_conf)
@@ -69,13 +69,13 @@ class TestCoreArchitecture(unittest.TestCase):
     def test_startup_banner_render(self):
         banner = get_startup_banner(
             username="TestReactionBot",
-            owner_id=5423666218,
+            owner_id=100000001,
             db_mode="In-Memory RAM Engine",
             port=8000,
             workers=8
         )
         self.assertIn("TestReactionBot", banner)
-        self.assertIn("5423666218", banner)
+        self.assertIn("100000001", banner)
         self.assertIn("Workers: 8", banner)
         self.assertIn("Amrit Raj", banner)
 

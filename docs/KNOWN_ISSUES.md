@@ -64,7 +64,7 @@
 - **Root Cause:** MongoDB Atlas clusters block connections by default unless the hosting server's IP is whitelisted (`0.0.0.0/0`). Koyeb dynamic IPs change on every redeploy.
 - **Implemented Mitigation:**
   1. `nexichat/__init__.py` catches connection timeouts and auto-switches to the built-in `InMemoryDatabase` with zero downtime.
-  2. All learned Q&A, clones, and statistics are continuously backed up to the Telegram Cloud Database channel (`@Yaarwinprofits`) and group (`@chatbotsaved`).
+  2. All learned Q&A, clones, and statistics are continuously backed up to the Telegram Cloud Database channel (`@your_backup_channel`) and group (`@<your_database_chat>`).
   3. On startup, `sync_database_from_telegram()` automatically hydrates the in-memory database with previous records.
 
 ---

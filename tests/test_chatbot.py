@@ -157,7 +157,7 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(chats) >= 1)
         self.assertNotIn("privatethink", chats)
         self.assertNotIn("amrit_feel", chats)
-        self.assertIn("Yaarwinprofits", chats)
+        self.assertIn("test_db_channel", chats)
         # Should execute safely even without client connection
         await log_qa_to_telegram(None, "sample q", "sample a")
         await log_reply_to_telegram(None, "sample word", "text", "sample reply")

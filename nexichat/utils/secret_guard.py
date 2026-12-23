@@ -31,6 +31,8 @@ _SECRET_REGEXES: List[Tuple[Pattern[str], str]] = [
     (re.compile(r"(mongodb(?:\+srv)?://[^/\s:@\"']+:)(?:[^@\s\"']+)(@)"), r"\1***\2"),
     # PostgreSQL / Redis / AMQP database URI credentials
     (re.compile(r"((?:postgres(?:ql)?|rediss?|amqps?)://[^/\s:@\"']+:)(?:[^@\s\"']+)(@)"), r"\1***\2"),
+    # Pyrogram v2 string sessions (long base64url blobs >= 180 chars)
+    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{180,}={0,2}(?![A-Za-z0-9_-])"), "[REDACTED_SESSION]"),
     # Authorization Bearer headers & query params (?key=..., api_key=...)
     (re.compile(r"(?i)(Authorization[\"']?\s*[:=]\s*[\"']?Bearer\s+)[^\s\"',;}]+"), r"\1" + _REDACTED),
     (re.compile(r"(?i)(x-api-key[\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+"), r"\1" + _REDACTED),
@@ -68,6 +70,8 @@ _SENSITIVE_ENV_VARS = (
     "CF_AI_ACCOUNTS",
     "INSTAGRAM_PASSWORD",
     "INSTAGRAM_PASS",
+    "CLONE_SECRET_KEY",
+    "TG_DB_HMAC_KEY",
 )
 
 
@@ -132,11 +136,27 @@ class SecretRedactingFilter(logging.Filter):
         return True
 
 
+class SecretRedactingFormatter(logging.Formatter):
+    """Wraps any logging.Formatter to guarantee formatted output & tracebacks are scrubbed (A33)."""
+
+    def __init__(self, inner: logging.Formatter | None = None):
+        super().__init__()
+        self._inner = inner or logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(self._inner.format(record))
+
+    def formatException(self, ei) -> str:
+        return redact_secrets(self._inner.formatException(ei))
+
+
 def install_log_secret_redactor() -> None:
-    """Attach SecretRedactingFilter to the root logger and all of its handlers (idempotent)."""
+    """Attach SecretRedactingFilter and SecretRedactingFormatter to root logger & all handlers (A33)."""
     root_logger = logging.getLogger()
     if not any(isinstance(f, SecretRedactingFilter) for f in root_logger.filters):
         root_logger.addFilter(SecretRedactingFilter())
     for handler in root_logger.handlers:
         if not any(isinstance(f, SecretRedactingFilter) for f in handler.filters):
             handler.addFilter(SecretRedactingFilter())
+        if not isinstance(handler.formatter, SecretRedactingFormatter):
+            handler.setFormatter(SecretRedactingFormatter(handler.formatter))

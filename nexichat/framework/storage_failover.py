@@ -165,8 +165,8 @@ class TelegramBackupFailover:
     """Dual Telegram Channel (primary) + Group (secondary) failover coordinator for FloodWait resilience."""
 
     def __init__(self, channel: Optional[str] = None, group: Optional[str] = None) -> None:
-        ch = channel if channel is not None else os.environ.get("DATABASE_CHANNEL", "Yaarwinprofits")
-        grp = group if group is not None else os.environ.get("DATABASE_GROUP", "-1004415957871")
+        ch = channel if channel is not None else os.environ.get("DATABASE_CHANNEL", "")
+        grp = group if group is not None else os.environ.get("DATABASE_GROUP", "")
         self._channel = TelegramTargetState(role="channel", target=str(ch or "").strip())
         self._group = TelegramTargetState(role="group", target=str(grp or "").strip())
         self._failover_events: int = 0

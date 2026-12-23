@@ -2570,7 +2570,7 @@ class TestBugfixRegressions(unittest.TestCase):
             # 4. Item #4: Owner Style Priority Learn + Offline Semantic Fallback
             await cb.record_group_observation(gid, 111, "aaj mausam kaisa hai", user_name="UserA", abusive_check=ai.is_abusive)
             await cb.record_group_observation(
-                gid, 5423666218, "bilkul mast hai", user_name="Amrit",
+                gid, 100000001, "bilkul mast hai", user_name="Amrit",
                 reply_to_user_id=111, reply_to_text="aaj mausam kaisa hai",
                 abusive_check=ai.is_abusive, is_owner_sender=True,
             )
@@ -3026,7 +3026,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
             # 3. Item #3: Dead Bot Clone Cleanup Owner Alert
             with patch.object(mod_clone, "app", MagicMock(is_connected=True)), \
-                 patch.object(mod_clone, "OWNER_ID", 5423666218), \
+                 patch.object(mod_clone, "OWNER_ID", 100000001), \
                  patch.object(mod_clone, "safe_send_message", AsyncMock()) as mock_dead_alert:
                 await mod_clone._notify_owner_dead_clone(
                     "Dead Cloned Bot Cleaned", "Bot ID", 555666, "AccessTokenExpired"
@@ -3623,7 +3623,7 @@ class TestBugfixRegressions(unittest.TestCase):
             b_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True))
             b_msg = MagicMock(
                 chat=MagicMock(id=999111),
-                from_user=MagicMock(id=5423666218),
+                from_user=MagicMock(id=100000001),
                 text="/gcast -user hello clone",
                 caption=None,
                 reply_to_message=None,
@@ -3643,7 +3643,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
             exp_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True))
             exp_status = MagicMock(delete=AsyncMock())
-            exp_msg = MagicMock(from_user=MagicMock(id=5423666218), reply_document=AsyncMock())
+            exp_msg = MagicMock(from_user=MagicMock(id=100000001), reply_document=AsyncMock())
             with patch.object(clone_bcast, "safe_get_me", AsyncMock(return_value=exp_cli.me)), \
                  patch.object(clone_bcast, "is_strict_clone_owner", AsyncMock(return_value=True)), \
                  patch.object(clone_bcast, "safe_reply_text", AsyncMock(return_value=exp_status)):
@@ -4327,12 +4327,12 @@ class TestBugfixRegressions(unittest.TestCase):
                 return msg_obj
 
             with patch.object(cf, "safe_reply_text", side_effect=fake_reply):
-                insp_msg = SimpleNamespace(command=["inspect", str(uid_e)], text=f"/inspect {uid_e}", reply_to_message=None, from_user=SimpleNamespace(id=5423666218))
+                insp_msg = SimpleNamespace(command=["inspect", str(uid_e)], text=f"/inspect {uid_e}", reply_to_message=None, from_user=SimpleNamespace(id=100000001))
                 await cf.handle_inspect_command(MagicMock(), insp_msg)
                 self.assertIn("Rohan", sent_out[-1])
                 self.assertIn("friendly", sent_out[-1])
 
-                teach_msg = SimpleNamespace(command=["teach"], text="/teach momos khaogi | haan pahadi momos toh best hote hain", from_user=SimpleNamespace(id=5423666218))
+                teach_msg = SimpleNamespace(command=["teach"], text="/teach momos khaogi | haan pahadi momos toh best hote hain", from_user=SimpleNamespace(id=100000001))
                 await cf.handle_teach_command(None, teach_msg)
                 self.assertIn("Learned Permanently", sent_out[-1])
                 learned_hit = await cb.get_chat_reply("momos khaogi")
@@ -5688,7 +5688,7 @@ class TestBugfixRegressions(unittest.TestCase):
             tg_db._NEXTGEN_BRAIN_MSG_REFS.clear()
             fake_cli = MagicMock()
             try:
-                with patch.object(tg_db, "_edit_or_send_db_message", AsyncMock(return_value=("Yaarwinprofits", 4242))):
+                with patch.object(tg_db, "_edit_or_send_db_message", AsyncMock(return_value=("test_db_channel", 4242))):
                     res_tg = await tg_db.save_nextgen_brain_to_telegram(fake_cli, force=True)
                 self.assertIn("chunks_saved", res_tg)
                 self.assertIn("buckets_saved", res_tg)
