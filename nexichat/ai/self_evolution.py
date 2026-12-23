@@ -204,7 +204,8 @@ def detect_and_learn_user_correction(
                         pass
 
                 users_set = _GLOBAL_MISTAKE_USERS.setdefault(cat, set())
-                users_set.add(uid)
+                if len(users_set) < 50:
+                    users_set.add(uid)
                 if len(users_set) >= 3 and cat not in _GLOBAL_AUTO_RULES:
                     _GLOBAL_AUTO_RULES[cat] = lesson
 
@@ -745,14 +746,14 @@ async def auto_evolution_background_loop(interval_seconds: int = 1800) -> None:
     import asyncio
 
     try:
-        await asyncio.to_thread(load_evolution_state)
+        await asyncio.wait_for(asyncio.to_thread(load_evolution_state), timeout=15.0)
     except Exception:
         pass
     while True:
         try:
             await asyncio.sleep(max(60, int(interval_seconds)))
             if is_evolution_auto_mode():
-                await asyncio.to_thread(run_autonomous_self_heal_cycle)
+                await asyncio.wait_for(asyncio.to_thread(run_autonomous_self_heal_cycle), timeout=30.0)
         except asyncio.CancelledError:
             break
         except Exception:

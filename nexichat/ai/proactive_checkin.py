@@ -164,18 +164,33 @@ async def run_due_proactive_checkins(
         get_checkin_pref,
         mark_proactive_checkin_sent,
     )
-    from nexichat.utils.tg_compat import safe_send_message
+    from nexichat.utils.tg_compat import is_userbot_me, safe_send_message
+
+    me_obj = getattr(client, "me", None)
+    eff_bid = int(bot_id or getattr(me_obj, "id", 0) or 0)
+    if me_obj is not None and is_userbot_me(me_obj) and eff_bid:
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            paused, _reason, _rem = userbot_shield.is_paused(eff_bid)
+            if paused:
+                logger.debug(f"Skipping proactive check-ins for shield-paused Userbot {eff_bid}")
+                return 0
+        except Exception:
+            pass
 
     now = float(now_ts if now_ts is not None else time.time())
-    due_rows = fetch_due_proactive_checkins(now_ts=now, bot_id=int(bot_id or 0), limit=max_per_tick)
+    due_rows = await asyncio.wait_for(
+        asyncio.to_thread(fetch_due_proactive_checkins, now_ts=now, bot_id=int(bot_id or 0), limit=max_per_tick),
+        timeout=8.0,
+    )
     sent_count = 0
 
     for row in due_rows:
         row_id = int(row["id"])
         uid = int(row["user_id"])
-        pref = get_checkin_pref(uid)
+        pref = await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid), timeout=6.0)
         if not pref.get("enabled", True):
-            mark_proactive_checkin_sent(row_id, uid, sent_ts=0.0)
+            await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
             continue
         last_sent = float(pref.get("last_sent_ts") or 0.0)
         if last_sent > 0 and (now - last_sent) < CHECKIN_COOLDOWN_SECONDS:
@@ -183,16 +198,19 @@ async def run_due_proactive_checkins(
 
         msg_text = format_checkin_message(str(row.get("event_type") or ""), str(row.get("user_name") or "yaar"))
         try:
-            sent_msg = await safe_send_message(client, uid, msg_text, silent_errors=True)
+            sent_msg = await asyncio.wait_for(
+                safe_send_message(client, uid, msg_text, silent_errors=True),
+                timeout=10.0,
+            )
             if sent_msg is not None:
-                mark_proactive_checkin_sent(row_id, uid, sent_ts=now)
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=now), timeout=6.0)
                 sent_count += 1
             else:
                 # Avoid retrying unreachable/blocked DM forever
-                mark_proactive_checkin_sent(row_id, uid, sent_ts=0.0)
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
         except Exception as e:
             logger.debug(f"Proactive check-in delivery notice for {uid}: {e}")
-            mark_proactive_checkin_sent(row_id, uid, sent_ts=0.0)
+            await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
 
     return sent_count
 

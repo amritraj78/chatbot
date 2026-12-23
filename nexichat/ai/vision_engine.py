@@ -123,11 +123,14 @@ async def react_to_image_via_groq(
             }
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(
-                    None,
-                    lambda mp=payload, mh=headers: ai_eng._exec_post_guarded(
-                        "https://api.groq.com/openai/v1/chat/completions", mp, mh, 10.0
+                resp = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        lambda mp=payload, mh=headers: ai_eng._exec_post_guarded(
+                            "https://api.groq.com/openai/v1/chat/completions", mp, mh, 10.0
+                        ),
                     ),
+                    timeout=14.0,
                 )
                 if resp.status_code == 200:
                     ai_eng.reset_key_strikes(api_key)
@@ -188,11 +191,15 @@ async def react_to_image_via_openrouter(
     loop = asyncio.get_running_loop()
 
     for _, api_key in ai_eng._iter_rotated_keys("openrouter", keys):
+        if ai_eng.is_key_cooling_down(api_key):
+            continue
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         for model in OPENROUTER_VISION_MODELS:
+            if ai_eng.is_model_dead("openrouter", model) or ai_eng.is_key_model_cooling_down(api_key, model):
+                continue
             payload = {
                 "model": model,
                 "messages": [
@@ -209,13 +216,17 @@ async def react_to_image_via_openrouter(
                 "max_tokens": 80,
             }
             try:
-                resp = await loop.run_in_executor(
-                    None,
-                    lambda mp=payload, mh=headers: ai_eng._exec_post_guarded(
-                        "https://openrouter.ai/api/v1/chat/completions", mp, mh, 9.0
+                resp = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        lambda mp=payload, mh=headers: ai_eng._exec_post_guarded(
+                            "https://openrouter.ai/api/v1/chat/completions", mp, mh, 9.0
+                        ),
                     ),
+                    timeout=13.0,
                 )
                 if resp.status_code == 200:
+                    ai_eng.reset_key_strikes(api_key)
                     choices = (resp.json() or {}).get("choices", [])
                     if choices:
                         raw_out = str((choices[0].get("message") or {}).get("content") or "").strip()
@@ -230,6 +241,14 @@ async def react_to_image_via_openrouter(
                             )
                             if cleaned:
                                 return cleaned
+                elif resp.status_code == 429:
+                    cd_s, _ = ai_eng._parse_rate_limit_cooldown(resp, default_s=45.0)
+                    ai_eng.set_key_model_cooldown(api_key, model, cd_s)
+                elif resp.status_code in (401, 403):
+                    ai_eng.set_key_cooldown(api_key, 86400.0)
+                    break
+                elif resp.status_code in (400, 404, 410):
+                    ai_eng.mark_model_dead("openrouter", model)
             except Exception as e:
                 logger.debug(f"OpenRouter Vision notice: {redact_secrets(e)}")
     return None

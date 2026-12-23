@@ -46,28 +46,28 @@ async def maybe_send_explicit_voice_reply(
     spoken_clean = reply_text.replace("||", ", ").strip()[:200]
     voice_path = None
     try:
-        voice_path = await asyncio.to_thread(generate_voice_file, spoken_clean)
-        if not voice_path or not await asyncio.to_thread(os.path.exists, voice_path):
+        voice_path = await asyncio.wait_for(asyncio.to_thread(generate_voice_file, spoken_clean), timeout=20.0)
+        if not voice_path or not await asyncio.wait_for(asyncio.to_thread(os.path.exists, voice_path), timeout=5.0):
             return False
         chat_id = getattr(getattr(message, "chat", None), "id", None)
         if chat_id and hasattr(client, "send_chat_action"):
             try:
-                await client.send_chat_action(chat_id, ChatAction.RECORD_AUDIO)
+                await asyncio.wait_for(client.send_chat_action(chat_id, ChatAction.RECORD_AUDIO), timeout=5.0)
                 await asyncio.sleep(0.02 if float(os.getenv("TESTING_FAST", "0") or 0) else 0.8)
             except Exception:
                 pass
         if is_private and chat_id and hasattr(client, "send_voice"):
-            await client.send_voice(chat_id, voice_path)
+            await asyncio.wait_for(client.send_voice(chat_id, voice_path), timeout=15.0)
             return True
         if hasattr(message, "reply_voice"):
-            await message.reply_voice(voice_path)
+            await asyncio.wait_for(message.reply_voice(voice_path), timeout=15.0)
             return True
     except Exception as e:
         _eng.logger.debug(f"Explicit voice note delivery notice: {e}")
     finally:
-        if voice_path and await asyncio.to_thread(os.path.exists, voice_path):
+        if voice_path and await asyncio.wait_for(asyncio.to_thread(os.path.exists, voice_path), timeout=5.0):
             try:
-                await asyncio.to_thread(os.remove, voice_path)
+                await asyncio.wait_for(asyncio.to_thread(os.remove, voice_path), timeout=5.0)
             except Exception:
                 pass
     return False
