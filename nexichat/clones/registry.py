@@ -21,6 +21,7 @@ class CloneFleetRegistry:
         self.policy: FleetPolicy = policy or default_fleet_policy
         self._lock = threading.RLock()
         self._profiles: Dict[Tuple[str, str], CloneProfile] = {}
+        self._synced_keys: set[Tuple[str, str]] = set()
 
     @staticmethod
     def _key(kind: CloneKind, clone_id: Any) -> Tuple[str, str]:
@@ -67,11 +68,13 @@ class CloneFleetRegistry:
             from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
 
             with self._lock:
+                live_keys: set[Tuple[str, str]] = set()
                 for cid, cli in list(CLONE_CLIENTS.items()):
                     connected = bool(getattr(cli, "is_connected", False))
                     if connected:
                         bot_live += 1
                     key = self._key(CloneKind.BOT_CLONE, cid)
+                    live_keys.add(key)
                     prof = self._profiles.get(key)
                     if prof is None:
                         prof = CloneProfile(
@@ -81,6 +84,7 @@ class CloneFleetRegistry:
                             workers=self.policy.bot_workers,
                         )
                         self._profiles[key] = prof
+                        self._synced_keys.add(key)
                     if prof.status != CloneStatus.ISOLATED:
                         prof.status = CloneStatus.ONLINE if connected else CloneStatus.OFFLINE
 
@@ -89,6 +93,7 @@ class CloneFleetRegistry:
                     if connected:
                         user_live += 1
                     key = self._key(CloneKind.USERBOT_CLONE, uid)
+                    live_keys.add(key)
                     prof = self._profiles.get(key)
                     if prof is None:
                         prof = CloneProfile(
@@ -98,8 +103,19 @@ class CloneFleetRegistry:
                             workers=self.policy.userbot_workers,
                         )
                         self._profiles[key] = prof
+                        self._synced_keys.add(key)
                     if prof.status != CloneStatus.ISOLATED:
                         prof.status = CloneStatus.ONLINE if connected else CloneStatus.OFFLINE
+
+                stale_keys = [
+                    k for k in list(self._synced_keys)
+                    if k not in live_keys
+                    and self._profiles.get(k) is not None
+                    and self._profiles[k].status != CloneStatus.ISOLATED
+                ]
+                for sk in stale_keys:
+                    self._profiles.pop(sk, None)
+                    self._synced_keys.discard(sk)
         except Exception:
             pass
         return {"bot_live": bot_live, "userbot_live": user_live}
