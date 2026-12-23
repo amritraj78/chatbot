@@ -27,7 +27,7 @@ class CloneFleetSupervisor:
         """Collect lightweight unified health across Bot Clones, ID Userbots, and Anti-Ban Shields."""
         fleet = self.registry.get_fleet_snapshot()
         paused_shields = 0
-        brain_stats: Dict[str, Any] = {}
+        brain_tracked = 0
         try:
             from nexichat.healing.userbot_shield import userbot_shield
 
@@ -39,8 +39,12 @@ class CloneFleetSupervisor:
         try:
             from nexichat.healing.clone_brain import clone_brain
 
-            if hasattr(clone_brain, "get_stats"):
+            if hasattr(clone_brain, "get_fleet_report"):
+                rep = clone_brain.get_fleet_report() or {}
+                brain_tracked = int(rep.get("tracked_clones", 0) or 0)
+            elif hasattr(clone_brain, "get_stats"):
                 brain_stats = clone_brain.get_stats() or {}
+                brain_tracked = len(brain_stats) if isinstance(brain_stats, dict) else 0
         except Exception as ex:
             logger.debug("CloneBrain audit notice: %s", ex)
 
@@ -51,7 +55,7 @@ class CloneFleetSupervisor:
             "version": self.VERSION,
             "fleet": fleet,
             "paused_shields": paused_shields,
-            "clone_brain_tracked": len(brain_stats) if isinstance(brain_stats, dict) else 0,
+            "clone_brain_tracked": brain_tracked,
             "heals_run": self._heals_run,
             "grade": grade,
         }

@@ -232,11 +232,21 @@ class InMemoryCollection:
                     if val == v["$ne"]:
                         return False
                 if "$exists" in v:
-                    exists = k in doc
+                    _missing = object()
+                    exists = self._get_nested(doc, k, _missing) is not _missing
                     if bool(v["$exists"]) != exists:
                         return False
                 if "$in" in v:
-                    if val not in v["$in"]:
+                    if isinstance(val, list):
+                        if not any(x in v["$in"] for x in val):
+                            return False
+                    elif val not in v["$in"]:
+                        return False
+                if "$nin" in v:
+                    if isinstance(val, list):
+                        if any(x in v["$nin"] for x in val):
+                            return False
+                    elif val in v["$nin"]:
                         return False
                 if "$regex" in v:
                     if not isinstance(val, str):
@@ -276,10 +286,17 @@ class InMemoryCollection:
         cnt = sum(1 for d in self._data if self._matches(d, filt))
         return AwaitableResult(cnt)
 
+    _MAX_DOCS = 10000
+
+    def _trim_if_needed(self):
+        if len(self._data) > self._MAX_DOCS:
+            del self._data[: len(self._data) - self._MAX_DOCS]
+
     def insert_one(self, doc):
         entry = copy.deepcopy(doc)
         entry.setdefault("_id", self._next_id())
         self._data.append(entry)
+        self._trim_if_needed()
         return AwaitableResult(True)
 
     def _apply_update(self, doc, update, *, is_insert: bool = False):
@@ -289,6 +306,20 @@ class InMemoryCollection:
         if "$set" in update:
             for k, val in update["$set"].items():
                 self._set_nested(doc, k, copy.deepcopy(val))
+        if "$unset" in update:
+            for k in update["$unset"]:
+                if "." not in k:
+                    doc.pop(k, None)
+                else:
+                    parts = k.split(".")
+                    cur = doc
+                    for part in parts[:-1]:
+                        if not isinstance(cur, dict) or part not in cur:
+                            cur = None
+                            break
+                        cur = cur[part]
+                    if isinstance(cur, dict):
+                        cur.pop(parts[-1], None)
         if "$inc" in update:
             for k, delta in update["$inc"].items():
                 cur = self._get_nested(doc, k, 0) or 0
@@ -345,6 +376,7 @@ class InMemoryCollection:
                 new_doc.update(copy.deepcopy(update))
             new_doc.setdefault("_id", self._next_id())
             self._data.append(new_doc)
+            self._trim_if_needed()
         return AwaitableResult(True)
 
     def delete_one(self, filt):
@@ -484,13 +516,28 @@ def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, moto
         from concurrent.futures import ThreadPoolExecutor, as_completed
         # Cap concurrent TLS+SRV handshakes at 4 so Koyeb 0.1 vCPU doesn't thrash on boot.
         workers = min(4, len(candidate_uris))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_try_one, _idx, _uri) for _idx, _uri in enumerate(candidate_uris, start=1)]
-            try:
-                for fut in as_completed(futs, timeout=max(6.0, float(budget_s))):
-                    results.append(fut.result())
-            except Exception:
-                LOGGER.warning(f"MongoDB parallel probe budget ({budget_s:.0f}s) elapsed across {len(candidate_uris)} clusters.")
+        ex = ThreadPoolExecutor(max_workers=workers)
+        futs = [ex.submit(_try_one, _idx, _uri) for _idx, _uri in enumerate(candidate_uris, start=1)]
+        collected = set()
+        try:
+            for fut in as_completed(futs, timeout=max(6.0, float(budget_s))):
+                collected.add(fut)
+                results.append(fut.result())
+        except Exception:
+            LOGGER.warning(f"MongoDB parallel probe budget ({budget_s:.0f}s) elapsed across {len(candidate_uris)} clusters.")
+        finally:
+            def _close_late_client(f):
+                try:
+                    res_late = f.result()
+                    if res_late and res_late[2] is not None:
+                        res_late[2].close()
+                except Exception:
+                    pass
+            for fut in futs:
+                if fut not in collected:
+                    fut.cancel()
+                    fut.add_done_callback(_close_late_client)
+            ex.shutdown(wait=False, cancel_futures=True)
     else:
         started_at = time.monotonic()
         for _idx, _uri in enumerate(candidate_uris, start=1):
@@ -513,7 +560,12 @@ def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, moto
             if fallback_full is None:
                 fallback_full = (_idx, _uri, _cand_sync, _used_mb)
                 LOGGER.warning(f"MongoDB cluster #{_idx}/{len(candidate_uris)} near 512MB cap ({_used_mb:.1f}MB) — checking next cluster...")
-                continue
+            else:
+                try:
+                    _cand_sync.close()
+                except Exception:
+                    pass
+            continue
         if chosen is None:
             chosen = (_idx, _uri, _cand_sync, _used_mb)
         else:
@@ -537,13 +589,16 @@ def _probe_primary_mongo_sync(candidate_uris: list[str], *, mongo_cls=None, moto
 
 def _rebind_live_mongo_handles(new_db, new_mongodb, new_mongo) -> None:
     """Promote InMemory fallback globals and cached collection handles to a newly connected MongoDB instance."""
-    global db, mongodb, mongo
+    global db, mongodb, mongo, cloneownerdb
     db, mongodb, mongo = new_db, new_mongodb, new_mongo
+    cloneownerdb = new_db.clone_owners
     try:
         from nexichat.database import chatbot as _cb, chats as _ch, clonestats as _cs, reactions as _rx, sudoers as _su, users as _us
-        _ch.chatsdb = new_db.chats
+        _ch.chatsdb = new_db.chatsdb
         _us.usersdb = new_db.users
         _rx.reactionsdb = new_db.reactions
+        _rx.welcome_db = new_db.welcome_status
+        _rx.security_db = new_db.security_status
         _su.sudoersdb = new_mongodb.sudoers
         _cs.mongodb = new_db
         _cs.cloneownerdb = new_db.clone_owners
@@ -563,6 +618,20 @@ def _rebind_live_mongo_handles(new_db, new_mongodb, new_mongo) -> None:
         ):
             if hasattr(_cb, _attr):
                 setattr(_cb, _attr, new_db[_col_name])
+        for _mod_name in ("nexichat.modules.clones.clone", "nexichat.mplugin.clones.clone", "nexichat.mplugin.helpers.cowner"):
+            _m = sys.modules.get(_mod_name)
+            if _m is not None:
+                if hasattr(_m, "cloneownerdb"):
+                    _m.cloneownerdb = new_db.clone_owners
+                if hasattr(_m, "clonebotdb"):
+                    _m.clonebotdb = new_db.clonebotdb
+                if hasattr(_m, "cloneuserdb"):
+                    _m.cloneuserdb = new_db.cloneuserdb
+        if getattr(new_mongodb, "is_in_memory", None) is not True and callable(globals().get("sudo")):
+            try:
+                sudo()
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -574,7 +643,7 @@ async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, m
     uris = list(candidate_uris if candidate_uris is not None else _mongo_candidate_uris)
     if not uris:
         return False
-    res = await asyncio.to_thread(_probe_primary_mongo_sync, uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=22.0)
+    res = await asyncio.wait_for(asyncio.to_thread(_probe_primary_mongo_sync, uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=22.0), timeout=15.0)
     if res is None:
         return False
     _idx, _sync_cli, _async_cli, _new_db, _new_mdb, _used_mb = res
@@ -720,30 +789,30 @@ async def load_clone_owners():
 
 async def save_clonebot_owner(bot_id, user_id):
     CLONE_OWNERS[bot_id] = user_id
-    await cloneownerdb.update_one(
+    await asyncio.wait_for(cloneownerdb.update_one(
         {"bot_id": bot_id},
         {"$set": {"user_id": user_id}},
         upsert=True
-    )
+    ), timeout=6.0)
 async def get_clone_owner(bot_id):
-    data = await cloneownerdb.find_one({"bot_id": bot_id})
+    data = await asyncio.wait_for(cloneownerdb.find_one({"bot_id": bot_id}), timeout=6.0)
     if data:
         return data["user_id"]
     return None
 
 async def delete_clone_owner(bot_id):
-    await cloneownerdb.delete_one({"bot_id": bot_id})
+    await asyncio.wait_for(cloneownerdb.delete_one({"bot_id": bot_id}), timeout=6.0)
     CLONE_OWNERS.pop(bot_id, None)
 
 async def save_idclonebot_owner(clone_id, user_id):
-    await cloneownerdb.update_one(
+    await asyncio.wait_for(cloneownerdb.update_one(
         {"clone_id": clone_id},
         {"$set": {"user_id": user_id}},
         upsert=True
-    )
+    ), timeout=6.0)
 
 async def get_idclone_owner(clone_id):
-    data = await cloneownerdb.find_one({"clone_id": clone_id})
+    data = await asyncio.wait_for(cloneownerdb.find_one({"clone_id": clone_id}), timeout=6.0)
     if data:
         return data["user_id"]
     return None

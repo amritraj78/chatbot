@@ -210,14 +210,21 @@ def _exec_post_guarded(url: str, json_payload: dict, headers: dict, timeout: flo
 _ORIG_EXEC_POST = _exec_post_guarded
 
 
+async def _run_executor_bounded(loop, fn, *args, timeout_s: float = 12.0):
+    """Run a blocking HTTP/provider callable in the thread pool with an outer asyncio timeout."""
+    bound = max(4.0, float(timeout_s or 12.0))
+    return await asyncio.wait_for(loop.run_in_executor(None, fn, *args), timeout=bound)
+
+
 async def _async_post_guarded(url: str, json_payload: dict, headers: dict, timeout: float):
     """Non-blocking async HTTP POST using pooled httpx.AsyncClient (with graceful fallback)."""
     loop = asyncio.get_running_loop()
+    outer_t = max(4.0, float(timeout or 8.0) + 4.0)
     if _exec_post_guarded is not _ORIG_EXEC_POST or _ai_session.post is not _ORIG_SESSION_POST:
-        return await loop.run_in_executor(None, _exec_post_guarded, url, json_payload, headers, timeout)
+        return await _run_executor_bounded(loop, _exec_post_guarded, url, json_payload, headers, timeout, timeout_s=outer_t)
     client, sem = _get_async_http_client_and_sem()
     if client is None:
-        return await loop.run_in_executor(None, _exec_post_guarded, url, json_payload, headers, timeout)
+        return await _run_executor_bounded(loop, _exec_post_guarded, url, json_payload, headers, timeout, timeout_s=outer_t)
     async with sem:
         return await client.post(url, json=json_payload, headers=headers, timeout=timeout)
 
@@ -1499,7 +1506,7 @@ async def fetch_ddg_instant(query: str) -> Optional[str]:
                 )
             return None
     try:
-        return await loop.run_in_executor(None, _call)
+        return await asyncio.wait_for(loop.run_in_executor(None, _call), timeout=8.0)
     except Exception:
         return None
 
@@ -1532,7 +1539,7 @@ async def fetch_wiki_summary(query: str, user_name: str = "Friend") -> Optional[
                 )
             return None
     try:
-        return await loop.run_in_executor(None, _call)
+        return await asyncio.wait_for(loop.run_in_executor(None, _call), timeout=8.0)
     except Exception:
         return None
 
@@ -1692,7 +1699,7 @@ async def query_pollinations_free_ai(
         return None, saw_failure
 
     try:
-        result, failed = await loop.run_in_executor(None, _fetch)
+        result, failed = await _run_executor_bounded(loop, _fetch, timeout_s=14.0)
         if failed and not result:
             set_pollinations_cooldown(90.0)
         if result and len(result) > 2 and not is_abusive(result):
@@ -1899,7 +1906,7 @@ async def query_groq_api(
                 )
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _run_executor_bounded(loop, _fetch, timeout_s=10.0)
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
                     record_model_latency("groq", model, time.monotonic() - t0)
@@ -2041,7 +2048,7 @@ async def query_gemini_api(
 
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _run_executor_bounded(loop, _fetch, timeout_s=10.0)
                 if resp.status_code == 400:
                     err_low = str(getattr(resp, "text", "") or "").lower()
                     if any(tok in err_low for tok in ("api_key", "api key", "expired", "permission", "invalid_argument" if not use_think_zero else "api_key_invalid")):
@@ -2051,9 +2058,10 @@ async def query_gemini_api(
                             break
                     if "thinkingConfig" in gen_cfg:
                         no_think_payload = dict(payload, generationConfig=dict(base_gen_cfg))
-                        resp = await loop.run_in_executor(
-                            None,
+                        resp = await _run_executor_bounded(
+                            loop,
                             lambda m_url=url, mp=no_think_payload, mh=req_headers: _exec_post_guarded(m_url, mp, mh, 6.0),
+                            timeout_s=10.0,
                         )
 
                 if resp.status_code == 200:
@@ -2167,7 +2175,7 @@ async def _query_openai_compat_provider(
                 return _ai_session.post(endpoint_url, headers=m_hdrs, json=m_payload, timeout=timeout_s)
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _run_executor_bounded(loop, _fetch, timeout_s=max(4.0, float(timeout_s or 8.0) + 4.0))
                 if resp.status_code == 200:
                     reset_key_strikes(api_key)
                     record_model_latency(provider_name, model, time.monotonic() - t0)
@@ -2330,7 +2338,7 @@ async def query_cloudflare_api(
 
             try:
                 t0 = time.monotonic()
-                resp = await loop.run_in_executor(None, _fetch)
+                resp = await _run_executor_bounded(loop, _fetch, timeout_s=12.0)
                 if resp.status_code == 200:
                     latency_s = time.monotonic() - t0
                     try:
@@ -2504,8 +2512,8 @@ async def maybe_ai_distill_user_memory(
                 if not acct_id or is_key_cooling_down(cf_tok):
                     continue
                 try:
-                    resp = await loop.run_in_executor(
-                        None,
+                    resp = await _run_executor_bounded(
+                        loop,
                         lambda a=acct_id, k=cf_tok: _exec_post_guarded(
                             f"https://api.cloudflare.com/client/v4/accounts/{a}/ai/run/@cf/meta/llama-3.1-8b-instruct-fast",
                             {"messages": [{"role": "user", "content": distill_prompt}], "temperature": 0.2, "max_tokens": 45},
@@ -2533,8 +2541,8 @@ async def maybe_ai_distill_user_memory(
                 if not nk or is_key_cooling_down(nk):
                     continue
                 try:
-                    resp = await loop.run_in_executor(
-                        None,
+                    resp = await _run_executor_bounded(
+                        loop,
                         lambda k=nk: _exec_post_guarded(
                             "https://integrate.api.nvidia.com/v1/chat/completions",
                             {"model": "google/gemma-3-4b-it", "messages": [{"role": "user", "content": distill_prompt}], "temperature": 0.2, "max_tokens": 45},
@@ -2560,8 +2568,8 @@ async def maybe_ai_distill_user_memory(
                 if is_key_model_cooling_down(g_key, "openai/gpt-oss-20b"):
                     continue
                 try:
-                    resp = await loop.run_in_executor(
-                        None,
+                    resp = await _run_executor_bounded(
+                        loop,
                         lambda k=g_key: _exec_post_guarded(
                             "https://api.groq.com/openai/v1/chat/completions",
                             {
@@ -2596,8 +2604,8 @@ async def maybe_ai_distill_user_memory(
                 if is_key_cooling_down(ak):
                     continue
                 try:
-                    resp = await loop.run_in_executor(
-                        None,
+                    resp = await _run_executor_bounded(
+                        loop,
                         lambda k=ak: _exec_post_guarded(
                             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
                             {"contents": [{"role": "user", "parts": [{"text": distill_prompt}]}], "generationConfig": {"maxOutputTokens": 45, "thinkingConfig": {"thinkingBudget": 0}}},
@@ -2642,7 +2650,7 @@ async def search_duckduckgo_lite(query: str) -> Optional[str]:
                 return clean[0]
             return None
     try:
-        return await loop.run_in_executor(None, _fetch)
+        return await asyncio.wait_for(loop.run_in_executor(None, _fetch), timeout=8.0)
     except Exception as e:
         logger.debug(f"DuckDuckGo search error: {e}")
         return None
@@ -3399,7 +3407,7 @@ async def generate_conversational_response(
                 resolved_title = chat_title or ""
                 if not resolved_title and client and chat_id and hasattr(client, "get_chat"):
                     try:
-                        c_obj = await client.get_chat(chat_id)
+                        c_obj = await asyncio.wait_for(client.get_chat(chat_id), timeout=6.0)
                         resolved_title = getattr(c_obj, "title", "") or ""
                     except Exception:
                         resolved_title = ""
@@ -3601,13 +3609,13 @@ async def generate_conversational_response(
                 build_checklist_prompt_hint,
                 sync_checklist_from_history,
             )
-            await asyncio.to_thread(sync_checklist_from_history, user_id, user_context, cleaned, bot_id=bot_id)
-            _cl_hint = await asyncio.to_thread(
+            await asyncio.wait_for(asyncio.to_thread(sync_checklist_from_history, user_id, user_context, cleaned, bot_id=bot_id), timeout=10.0)
+            _cl_hint = await asyncio.wait_for(asyncio.to_thread(
                 build_checklist_prompt_hint,
                 user_id,
                 bot_id=bot_id,
                 conversation_context=cleaned,
-            )
+            ), timeout=10.0)
             if _cl_hint:
                 vivid_context = f"{vivid_context}\n{_cl_hint}".strip()
         except Exception:
@@ -3652,9 +3660,9 @@ async def generate_conversational_response(
     if _raw_dm_history and len(_raw_dm_history) > 32:
         try:
             from nexichat.ai.deep_history import analyze_power_user_500_turn_history
-            user_context, _deep_500_ctx = await asyncio.to_thread(
+            user_context, _deep_500_ctx = await asyncio.wait_for(asyncio.to_thread(
                 analyze_power_user_500_turn_history, _raw_dm_history, user_text, live_window=32
-            )
+            ), timeout=10.0)
             if _deep_500_ctx:
                 vivid_context = f"{vivid_context}\n{_deep_500_ctx}".strip()
         except Exception:
@@ -3664,7 +3672,9 @@ async def generate_conversational_response(
             from nexichat.database.cold_store import get_lifetime_summary
             _life_scope = "group" if is_group_turn else "dm"
             _life_entity = int(chat_id) if is_group_turn else int(user_id)
-            _life_sum = await asyncio.to_thread(get_lifetime_summary, _life_scope, _life_entity, bot_id=bot_id)
+            async def _run_life_sum():
+                return await asyncio.to_thread(get_lifetime_summary, _life_scope, _life_entity, bot_id=bot_id)
+            _life_sum = await asyncio.wait_for(_run_life_sum(), timeout=10.0)
             if _life_sum:
                 vivid_context = f"{vivid_context}\n{_life_sum}".strip()
         except Exception:
@@ -3794,7 +3804,7 @@ async def generate_conversational_response(
             _q_sender = ""
             if quoted_context and ":" in str(quoted_context):
                 _q_sender = str(quoted_context).split(":", 1)[0].strip("[] ")[:32]
-            _ds = await asyncio.to_thread(
+            _ds = await asyncio.wait_for(asyncio.to_thread(
                 build_decision_state,
                 int(user_id),
                 user_text,
@@ -3808,7 +3818,7 @@ async def generate_conversational_response(
                 is_group=is_group_turn,
                 sender_name=user_name or "User",
                 quoted_sender_name=_q_sender,
-            )
+            ), timeout=10.0)
             _decision_state_holder[0] = _ds
             _decision_allow_followup = bool(_ds.get("allow_followup", True))
             if _ds.get("override_reply"):
@@ -3998,7 +4008,7 @@ async def generate_conversational_response(
             try:
                 from nexichat.ai.offline_fallback import generate_grounded_offline_reply
 
-                grounded_res = await asyncio.to_thread(
+                grounded_res = await asyncio.wait_for(asyncio.to_thread(
                     generate_grounded_offline_reply,
                     int(user_id),
                     cleaned,
@@ -4007,7 +4017,7 @@ async def generate_conversational_response(
                     include_dm=not is_group_turn,
                     bot_id=bot_id,
                     recent_bot_replies=recent_bot_replies,
-                )
+                ), timeout=10.0)
             except Exception:
                 grounded_res = None
 

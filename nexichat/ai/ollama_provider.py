@@ -61,11 +61,20 @@ class OllamaProvider(AIProvider):
     async def generate_reply(self, messages: List[Dict[str, str]], context: Optional[Dict[str, Any]] = None) -> str:
         if not self.base_url:
             raise ProviderNormalizedError(self.name, "unavailable", "Ollama URL not configured")
-        return await asyncio.to_thread(self._chat_sync, messages)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._chat_sync, messages),
+                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ProviderNormalizedError(self.name, "timeout", "Ollama request timed out") from exc
 
     async def generate_summary(self, messages: List[Dict[str, str]]) -> str:
         msgs = list(messages) + [{"role": "user", "content": "Summarize key points in <=35 words."}]
         return await self.generate_reply(msgs)
 
     async def health_check(self) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._check_sync)
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self._check_sync), timeout=10.0)
+        except asyncio.TimeoutError:
+            return {"provider": self.name, "configured": True, "reachable": False, "error": "timeout"}

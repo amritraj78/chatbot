@@ -133,7 +133,7 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
 
     if is_group_chat(message.chat):
         try:
-            member = await client.get_chat_member(message.chat.id, user_id)
+            member = await asyncio.wait_for(client.get_chat_member(message.chat.id, user_id), timeout=8.0)
             if member.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
                 return True
         except Exception:
@@ -150,6 +150,8 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
     /chatbot off -> Turn chatbot OFF
     /chatbot -> Show interactive toggle menu
     """
+    if not getattr(message, "chat", None):
+        return
     chat_id = message.chat.id
 
     if len(message.command) > 1:
@@ -175,18 +177,20 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
 
     enabled = await is_chatbot_enabled(chat_id)
     chat_label = escape_md(message.chat.title or getattr(message.chat, "first_name", None) or "This Chat")
-    text, btn = build_chatbot_settings_payload(
+    text, btn_markup = build_chatbot_settings_payload(
         chat_label,
         enabled,
         button_cls=InlineKeyboardButton,
         markup_cls=InlineKeyboardMarkup,
     )
+    _me_chk = await safe_get_me(client)
+    btn = None if is_userbot_me(_me_chk) else btn_markup
     await safe_reply_text(message, text, reply_markup=btn)
 
 
 async def chatbot_callback_handler(client: Client, query: CallbackQuery):
     """Handles inline button clicks for enabling/disabling chatbot (delegated from callback.py)."""
-    if not query.message:
+    if not query.message or not getattr(query.message, "chat", None):
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
@@ -194,7 +198,7 @@ async def chatbot_callback_handler(client: Client, query: CallbackQuery):
     if is_group_chat(query.message.chat):
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
             try:
-                member = await client.get_chat_member(chat_id, user_id)
+                member = await asyncio.wait_for(client.get_chat_member(chat_id, user_id), timeout=8.0)
                 if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
                     return await safe_answer_callback(query, "❌ Only admins can toggle chatbot settings!", show_alert=True)
             except Exception:
@@ -418,7 +422,7 @@ async def love_command(client: Client, message: Message):
     name2 = escape_md(message.command[2])
 
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     status_msg = await safe_reply_text(message, "❤️ **ᴄᴀʟᴄᴜʟᴀᴛɪɴɢ ʟᴏᴠᴇ...** 🔮", quote=True)
@@ -458,7 +462,7 @@ async def _safe_chat_fun_kb(client: Client, kind: str):
 async def shayari_command(client: Client, message: Message):
     """Get a random poetic shayari with typing animation."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ sʜᴀʏᴀʀɪ...** 🌸", quote=True)
@@ -471,7 +475,7 @@ async def shayari_command(client: Client, message: Message):
 async def joke_command(client: Client, message: Message):
     """Get a random funny joke with typing animation."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ ᴊᴏᴋᴇ...** 😂", quote=True)
@@ -495,25 +499,31 @@ async def draw_command(client: Client, message: Message):
         )
 
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_PHOTO)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.UPLOAD_PHOTO), timeout=4.0)
     except Exception:
         pass
     status_msg = await safe_reply_text(message, "🎨 **ɢᴇɴᴇʀᴀᴛɪɴɢ ʏᴏᴜʀ ᴀɪ ᴀʀᴛ...** ✨\n__Please wait 5-10 seconds...__ ⏳")
 
-    img_path = await asyncio.to_thread(generate_ai_image, prompt)
-    if not img_path or not await asyncio.to_thread(os.path.exists, img_path):
+    try:
+        img_path = await asyncio.wait_for(asyncio.to_thread(generate_ai_image, prompt), timeout=45.0)
+    except asyncio.TimeoutError:
+        img_path = None
+    if not img_path or not await asyncio.wait_for(asyncio.to_thread(os.path.exists, img_path), timeout=15.0):
         return await safe_edit_text(status_msg, "❌ Image generate nahi ho payi ji, please dusra prompt try karein!", fallback_message=message)
 
     try:
         me = await safe_get_me(client)
-        await message.reply_photo(
-            photo=img_path,
-            caption=(
-                f"🎨 **ᴀɪ ɢᴇɴᴇʀᴀᴛᴇᴅ ᴀʀᴛ**\n\n"
-                f"• **ᴘʀᴏᴍᴘᴛ:** `{escape_code(prompt)}`\n"
-                f"• **ɢᴇɴᴇʀᴀᴛᴇᴅ ʙʏ:** {me.mention if (me and getattr(me, 'mention', None)) else 'VIP AI'}\n"
-                f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 👑"
-            )
+        await asyncio.wait_for(
+            message.reply_photo(
+                photo=img_path,
+                caption=(
+                    f"🎨 **ᴀɪ ɢᴇɴᴇʀᴀᴛᴇᴅ ᴀʀᴛ**\n\n"
+                    f"• **ᴘʀᴏᴍᴘᴛ:** `{escape_code(prompt)}`\n"
+                    f"• **ɢᴇɴᴇʀᴀᴛᴇᴅ ʙʏ:** {me.mention if (me and getattr(me, 'mention', None)) else 'VIP AI'}\n"
+                    f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 👑"
+                ),
+            ),
+            timeout=20.0,
         )
         if status_msg:
             try:
@@ -528,9 +538,9 @@ async def draw_command(client: Client, message: Message):
             logger.error(f"Failed to send drawn photo: {e}")
             await safe_edit_text(status_msg, "❌ Photo upload nahi ho saki ji!", fallback_message=message)
     finally:
-        if img_path and await asyncio.to_thread(os.path.exists, img_path):
+        if img_path and await asyncio.wait_for(asyncio.to_thread(os.path.exists, img_path), timeout=15.0):
             try:
-                await asyncio.to_thread(os.remove, img_path)
+                await asyncio.wait_for(asyncio.to_thread(os.remove, img_path), timeout=15.0)
             except Exception:
                 pass
 
@@ -689,12 +699,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
     # Clean expired blocks and stale message counts per (chat_id, user_id)
     flood_key = (chat_id, user_id)
-    _blocklist = {k: t for k, t in _blocklist.items() if t > current_time}
+    for _bk in [k for k, t in list(_blocklist.items()) if t <= current_time]:
+        _blocklist.pop(_bk, None)
     if len(_message_counts) > 200:
-        _message_counts = {
-            k: data for k, data in _message_counts.items()
-            if (current_time - data["last_time"]).total_seconds() < 20
-        }
+        for _mk in [
+            k for k, data in list(_message_counts.items())
+            if (current_time - data["last_time"]).total_seconds() >= 20
+        ]:
+            _message_counts.pop(_mk, None)
     if flood_key in _blocklist:
         return
 
@@ -881,23 +893,29 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 try:
                     from nexichat.ai.semantic_memory import record_semantic_turn
 
-                    await asyncio.to_thread(
+                    async def _run_sem_turn():
+                        await asyncio.to_thread(
                         record_semantic_turn,
                         user_id,
                         merged_text,
                         scope="dm" if is_private else "group",
                         chat_id=0 if is_private else chat_id,
                     )
+
+                    await asyncio.wait_for(_run_sem_turn(), timeout=10.0)
                     if is_private:
                         from nexichat.ai.proactive_checkin import schedule_proactive_checkin_from_dm
 
-                        await asyncio.to_thread(
+                        async def _run_proactive_dm():
+                            await asyncio.to_thread(
                             schedule_proactive_checkin_from_dm,
                             user_id,
                             merged_text,
                             user_name=cur_name,
                             bot_id=int(bot_id or 0),
                         )
+
+                        await asyncio.wait_for(_run_proactive_dm(), timeout=10.0)
                 except Exception:
                     pass
             return final_resp

@@ -452,9 +452,9 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
             return False
         target_id = int(getattr(message, "id", 0) or 0) if max_id is None else int(max_id)
         try:
-            await client.read_chat_history(chat_id, max_id=target_id)
+            await asyncio.wait_for(client.read_chat_history(chat_id, max_id=target_id), timeout=6.0)
         except TypeError:
-            await client.read_chat_history(chat_id)
+            await asyncio.wait_for(client.read_chat_history(chat_id), timeout=6.0)
         return True
     except Exception as e:
         logger.warning(f"mark_as_read failed for chat {chat_id}: {e}")
@@ -1187,11 +1187,14 @@ async def deliver_sticker_reply(client: Any, message: Any, sticker_file_id: str)
         try:
             if bc_id:
                 try:
-                    await client.send_sticker(chat_id, sticker_file_id, business_connection_id=bc_id)
+                    await asyncio.wait_for(
+                        client.send_sticker(chat_id, sticker_file_id, business_connection_id=bc_id),
+                        timeout=10.0,
+                    )
                 except TypeError:
-                    await client.send_sticker(chat_id, sticker_file_id)
+                    await asyncio.wait_for(client.send_sticker(chat_id, sticker_file_id), timeout=10.0)
             else:
-                await client.send_sticker(chat_id, sticker_file_id)
+                await asyncio.wait_for(client.send_sticker(chat_id, sticker_file_id), timeout=10.0)
             return True
         except Exception:
             pass
@@ -1840,11 +1843,11 @@ async def save_afk_reason_to_memory(
             facts.append(afk_fact)
             mem["facts"] = facts[-8:]
             try:
-                await user_vivid_memory_db.update_one(
+                await asyncio.wait_for(user_vivid_memory_db.update_one(
                     _scoped_filter("user_id", user_id, bot_id),
                     {"$set": {"facts": mem["facts"]}},
                     upsert=True,
-                )
+                ), timeout=6.0)
             except Exception:
                 pass
     except Exception:
@@ -1944,7 +1947,7 @@ async def deliver_ask_response(
 
     try:
         if raw_cid is not None:
-            await client.send_chat_action(raw_cid, ChatAction.TYPING)
+            await asyncio.wait_for(client.send_chat_action(raw_cid, ChatAction.TYPING), timeout=5.0)
     except Exception:
         pass
     status_msg = await safe_reply_text(message, "✍️ **ᴛʏᴘɪɴɢ...** 🌸", quote=True)
@@ -1979,7 +1982,7 @@ async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[A
     from nexichat.storage_engine.user_graph import user_graph_store
     await clear_dm_history(uid, bot_id=bot_id)
     await clear_vivid_user_memory(uid, bot_id=bot_id)
-    await asyncio.to_thread(memory_manager.delete_user_local_memory, uid, bot_id=bot_id)
+    await asyncio.wait_for(asyncio.to_thread(memory_manager.delete_user_local_memory, uid, bot_id=bot_id), timeout=10.0)
     user_graph_store.clear_user(uid)
     await safe_reply_text(
         message,
@@ -2087,11 +2090,11 @@ async def handle_memory_status_command(
         query_timeline_turns_with_ids,
     )
 
-    rel_prof = await asyncio.to_thread(get_relationship_profile, uid, bot_id=bot_id)
-    tl_rows = await asyncio.to_thread(query_timeline_turns_with_ids, "dm", user_id=uid, bot_id=bot_id, days=14, limit=500)
-    digests = await asyncio.to_thread(get_cold_14d_digests, user_id=uid, include_dm=True, bot_id=bot_id)
-    boundaries = await asyncio.to_thread(get_user_comfort_boundaries_db, uid, bot_id=bot_id)
-    emo = await asyncio.to_thread(get_emotional_context_db, uid, bot_id=bot_id)
+    rel_prof = await asyncio.wait_for(asyncio.to_thread(get_relationship_profile, uid, bot_id=bot_id), timeout=10.0)
+    tl_rows = await asyncio.wait_for(asyncio.to_thread(query_timeline_turns_with_ids, "dm", user_id=uid, bot_id=bot_id, days=14, limit=500), timeout=10.0)
+    digests = await asyncio.wait_for(asyncio.to_thread(get_cold_14d_digests, user_id=uid, include_dm=True, bot_id=bot_id), timeout=10.0)
+    boundaries = await asyncio.wait_for(asyncio.to_thread(get_user_comfort_boundaries_db, uid, bot_id=bot_id), timeout=10.0)
+    emo = await asyncio.wait_for(asyncio.to_thread(get_emotional_context_db, uid, bot_id=bot_id), timeout=10.0)
 
     opted_out = [t for t, b in boundaries.items() if b.get("opt_out") or b.get("comfort_state") == "uncomfortable"]
     emo_lbl = f"{emo.get('detected_emotion', 'neutral')} ({float(emo.get('confidence', 0.5)):.2f})" if emo else "neutral"
@@ -2207,59 +2210,87 @@ async def execute_broadcast_pass(
 
     ordered_ids, _skipped_q = prioritize_broadcast_targets(list(target_ids))
     eff_conc, eff_delay = get_adaptive_broadcast_params(default_concurrency=concurrency)
-    sem = asyncio.Semaphore(max(1, int(eff_conc)))
+    worker_count = max(1, min(int(eff_conc), len(ordered_ids) or 1))
     sent = 0
     pinned = 0
     pruned = 0
     flood_hits_in_run = 0
+    aborted_peer_flood = False
+    target_iter = iter(ordered_ids)
+
+    def _is_peer_flood_err(err: Exception) -> bool:
+        nm = type(err).__name__.lower()
+        msg_u = str(err).upper()
+        return "peerflood" in nm or "PEER_FLOOD" in msg_u
 
     async def _one(tid: int) -> None:
-        nonlocal sent, pinned, pruned, flood_hits_in_run, eff_delay
-        async with sem:
-            transient_retried = False
+        nonlocal sent, pinned, pruned, flood_hits_in_run, eff_delay, aborted_peer_flood
+        if aborted_peer_flood:
+            return
+        transient_retried = False
+        try:
             try:
-                try:
-                    m = await send_fn(tid)
-                except Exception as first_err:
-                    if type(first_err).__name__ == "FloodWait":
-                        wait_s = int(getattr(first_err, "value", 0) or 0)
-                        flood_hits_in_run += 1
-                        _, eff_delay = record_broadcast_floodwait(wait_s)
-                        if wait_s > 200:
-                            record_broadcast_target_outcome(tid, ok=False)
-                            return
-                        await asyncio.sleep(wait_s + 1)
-                        m = await send_fn(tid)
-                    elif is_transient_broadcast_error(first_err):
-                        transient_retried = True
-                        await asyncio.sleep(0.15)
-                        m = await send_fn(tid)
-                    else:
-                        raise
-                if m is not None:
-                    sent += 1
-                    record_broadcast_target_outcome(tid, ok=True, transient_retried=transient_retried)
-                    if pin or pin_loud:
-                        try:
-                            await m.pin(disable_notification=(not pin_loud))
-                            pinned += 1
-                        except Exception:
-                            pass
-                else:
+                m = await asyncio.wait_for(send_fn(tid), timeout=25.0)
+            except Exception as first_err:
+                if _is_peer_flood_err(first_err):
+                    aborted_peer_flood = True
                     record_broadcast_target_outcome(tid, ok=False)
-                await asyncio.sleep(eff_delay)
-            except Exception as exc:
-                was_pruned = False
-                if prune_fn and type(exc).__name__ in _DEAD_PEER_ERR_NAMES:
+                    return
+                if type(first_err).__name__ == "FloodWait":
+                    wait_s = int(getattr(first_err, "value", 0) or 0)
+                    flood_hits_in_run += 1
+                    _, eff_delay = record_broadcast_floodwait(wait_s)
+                    if wait_s > 200:
+                        record_broadcast_target_outcome(tid, ok=False)
+                        return
+                    await asyncio.sleep(wait_s + 1)
+                    if aborted_peer_flood:
+                        return
+                    m = await asyncio.wait_for(send_fn(tid), timeout=25.0)
+                elif is_transient_broadcast_error(first_err):
+                    transient_retried = True
+                    await asyncio.sleep(0.15)
+                    if aborted_peer_flood:
+                        return
+                    m = await asyncio.wait_for(send_fn(tid), timeout=25.0)
+                else:
+                    raise
+            if m is not None:
+                sent += 1
+                record_broadcast_target_outcome(tid, ok=True, transient_retried=transient_retried)
+                if pin or pin_loud:
                     try:
-                        await prune_fn(tid)
-                        pruned += 1
-                        was_pruned = True
+                        await asyncio.wait_for(m.pin(disable_notification=(not pin_loud)), timeout=10.0)
+                        pinned += 1
                     except Exception:
                         pass
-                record_broadcast_target_outcome(tid, ok=False, pruned=was_pruned)
+            else:
+                record_broadcast_target_outcome(tid, ok=False)
+            if not aborted_peer_flood:
+                await asyncio.sleep(eff_delay)
+        except Exception as exc:
+            if _is_peer_flood_err(exc):
+                aborted_peer_flood = True
+            was_pruned = False
+            if prune_fn and type(exc).__name__ in _DEAD_PEER_ERR_NAMES:
+                try:
+                    await prune_fn(tid)
+                    pruned += 1
+                    was_pruned = True
+                except Exception:
+                    pass
+            record_broadcast_target_outcome(tid, ok=False, pruned=was_pruned)
 
-    await asyncio.gather(*(_one(t) for t in ordered_ids), return_exceptions=True)
+    async def _worker() -> None:
+        while not aborted_peer_flood:
+            try:
+                tid = next(target_iter)
+            except StopIteration:
+                break
+            await _one(tid)
+
+    if ordered_ids:
+        await asyncio.gather(*(_worker() for _ in range(worker_count)), return_exceptions=True)
     record_broadcast_run_summary(
         attempted=len(ordered_ids),
         sent=sent,

@@ -21,7 +21,7 @@ async def _download_media_bytes_in_memory(client: Any, message: Any, max_bytes: 
     try:
         dl = client.download_media(message, in_memory=True)
         if inspect.isawaitable(dl):
-            dl = await dl
+            dl = await asyncio.wait_for(dl, timeout=15.0)
         if isinstance(dl, io.BytesIO):
             raw = dl.getvalue()
         elif isinstance(dl, (bytes, bytearray)):
@@ -131,12 +131,15 @@ async def generate_photo_vision_reply(
                         try:
                             from nexichat.ai.semantic_memory import record_semantic_turn
 
-                            await asyncio.to_thread(
-                                record_semantic_turn,
-                                user_id,
-                                f"photo shared: {caption or vision_reply}",
-                                scope="group" if is_grp_img else "dm",
-                                chat_id=int(chat_id or 0),
+                            await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    record_semantic_turn,
+                                    user_id,
+                                    f"photo shared: {caption or vision_reply}",
+                                    scope="group" if is_grp_img else "dm",
+                                    chat_id=int(chat_id or 0),
+                                ),
+                                timeout=8.0,
                             )
                         except Exception:
                             pass

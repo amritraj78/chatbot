@@ -79,14 +79,20 @@ def track_task(coro: Coroutine[Any, Any, Any], name: Optional[str] = None) -> as
     return task
 
 
-async def cancel_tracked_tasks() -> None:
-    """Cancel and drain all tracked background tasks on shutdown."""
+async def cancel_tracked_tasks(timeout_s: float = 8.0) -> None:
+    """Cancel and drain all tracked background tasks on shutdown (bounded so shutdown never hangs)."""
     tasks = list(_BACKGROUND_TASKS)
     for t in tasks:
         if not t.done():
             t.cancel()
     if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=max(0.2, float(timeout_s)),
+            )
+        except asyncio.TimeoutError:
+            pass
     _BACKGROUND_TASKS.clear()
 
 
@@ -109,15 +115,15 @@ def is_group_or_channel(chat: Any) -> bool:
     return is_group_chat(chat) or getattr(chat, "type", None) == ChatType.CHANNEL
 
 
-async def safe_get_me(client: Any) -> Any:
-    """Safely return client.me or fetch via client.get_me() without raising."""
+async def safe_get_me(client: Any, timeout_s: float = 8.0) -> Any:
+    """Safely return client.me or fetch via client.get_me() with a bounded timeout."""
     if not client:
         return None
     me = getattr(client, "me", None)
     if me is not None:
         return me
     try:
-        return await client.get_me()
+        return await asyncio.wait_for(client.get_me(), timeout=max(0.2, float(timeout_s)))
     except Exception:
         return None
 
@@ -204,7 +210,7 @@ async def is_chat_admin_cached(
         _ADMIN_STATUS_CACHE.pop(ckey, None)
 
     try:
-        member = await client.get_chat_member(chat_id, uid_int)
+        member = await asyncio.wait_for(client.get_chat_member(chat_id, uid_int), timeout=8.0)
         status = getattr(member, "status", None)
         is_adm = status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
         if ttl_s > 0:
@@ -289,8 +295,8 @@ def clear_user_lookup_cache() -> None:
     _USER_LOOKUP_CACHE.clear()
 
 
-async def safe_get_user(client: Any, target: Any) -> Any:
-    """Safely resolve a Telegram user by username or numeric ID (int-cast for Kurigram)."""
+async def safe_get_user(client: Any, target: Any, timeout_s: float = 8.0) -> Any:
+    """Safely resolve a Telegram user by username or numeric ID (bounded timeout, int-cast for Kurigram)."""
     if not client or target is None:
         return None
     if isinstance(target, str):
@@ -301,7 +307,7 @@ async def safe_get_user(client: Any, target: Any) -> Any:
     else:
         query = target
     try:
-        user = await client.get_users(query)
+        user = await asyncio.wait_for(client.get_users(query), timeout=max(0.2, float(timeout_s)))
         if isinstance(user, list):
             return user[0] if user else None
         return user
@@ -747,10 +753,13 @@ async def get_or_build_daily_couple_text(client: Any, chat_id: Any, today_str: s
         return cached
 
     members = []
-    try:
+    async def _collect_couple_members():
         async for member in client.get_chat_members(chat_id, limit=60):
             if member.user and not member.user.is_bot and not member.user.is_deleted:
                 members.append(member.user)
+
+    try:
+        await asyncio.wait_for(_collect_couple_members(), timeout=12.0)
     except Exception:
         pass
 
@@ -793,7 +802,7 @@ async def safe_answer_callback(query, text: str = "", show_alert: bool = False):
     if not query:
         return None
     try:
-        return await query.answer(text, show_alert=show_alert)
+        return await asyncio.wait_for(query.answer(text, show_alert=show_alert), timeout=6.0)
     except Exception:
         return None
 

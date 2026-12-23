@@ -175,12 +175,11 @@ def get_userbot_adaptive_pace_multiplier(
     mult = float(st.get("multiplier", 1.0))
     last_ts = float(st.get("last_flood_ts", 0.0))
     if mult > 1.0 and (now - last_ts) >= 1800.0:
-        # Auto-heal multiplier down smoothly toward 1.0x after 30 minutes of clean operation
+        # Auto-heal multiplier down smoothly toward 1.0x (0.25 per 30m of clean operation)
         steps = int((now - last_ts) // 1800.0)
         mult = round(max(1.0, mult - (0.25 * steps)), 2)
         st["multiplier"] = mult
-        if mult <= 1.0:
-            st["last_flood_ts"] = now
+        st["last_flood_ts"] = now if mult <= 1.0 else (last_ts + (steps * 1800.0))
     return max(1.0, mult)
 
 
@@ -252,15 +251,15 @@ def auto_evolve_userbot_contact_tier(
     if not peer_user_id:
         return "stranger"
     key = (bot_id or "userbot", int(peer_user_id))
-    st = _UB_CONTACT_TIERS.setdefault(
-        key,
-        {"turns": 0, "owner_replies": 0, "tier": "stranger"},
-    )
-    if len(_UB_CONTACT_TIERS) > 512 and key not in _UB_CONTACT_TIERS:
+    if len(_UB_CONTACT_TIERS) >= 512 and key not in _UB_CONTACT_TIERS:
         try:
             _UB_CONTACT_TIERS.pop(next(iter(_UB_CONTACT_TIERS)), None)
         except Exception:
             pass
+    st = _UB_CONTACT_TIERS.setdefault(
+        key,
+        {"turns": 0, "owner_replies": 0, "tier": "stranger"},
+    )
 
     if owner_replied:
         st["owner_replies"] = int(st["owner_replies"]) + 1

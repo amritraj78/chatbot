@@ -1,3 +1,4 @@
+import asyncio
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -125,14 +126,12 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
         return await safe_answer_callback(query, "Chat unavailable.", show_alert=True)
     chat_id = msg.chat.id
     uid = getattr(query.from_user, "id", 0)
+    from nexichat.utils.tg_compat import is_callback_admin_cached
     is_priv = uid in SUDOERS or uid == int(OWNER_ID)
     if not is_priv:
-        try:
-            member = await client.get_chat_member(chat_id, uid)
-            status_val = str(getattr(member, "status", "")).lower()
-            is_priv = ("administrator" in status_val) or ("owner" in status_val) or ("creator" in status_val)
-        except Exception:
-            is_priv = False
+        is_priv = await is_callback_admin_cached(
+            client, query, owner_id=int(OWNER_ID), sudoers=SUDOERS, ttl_s=120.0
+        )
     if not is_priv:
         return await safe_answer_callback(query, "❌ Only chat admins can change welcome settings!", show_alert=True)
 
@@ -179,6 +178,8 @@ async def new_member_welcome(client: Client, message: Message):
 
     joined = message.new_chat_members or []
     is_bulk_join = len(joined) > 3
+    welcomed_humans = 0
+    max_welcomes = 5
 
     for member in joined:
         if bot_id and member.id == bot_id:
@@ -206,9 +207,18 @@ async def new_member_welcome(client: Client, message: Message):
 
         if getattr(member, "is_bot", False):
             continue
+        if welcomed_humans >= max_welcomes:
+            continue
+        welcomed_humans += 1
 
         # Normal user joined (passive group sight — do not mark dm_started=True)
-        await add_served_user(member.id, client=client, user=member, is_dm=False)
+        try:
+            await asyncio.wait_for(
+                add_served_user(member.id, client=client, user=member, is_dm=False),
+                timeout=4.0,
+            )
+        except Exception:
+            pass
         text, btn = await build_smart_member_welcome(
             member.id,
             member.mention,
@@ -229,16 +239,22 @@ async def new_member_welcome(client: Client, message: Message):
             continue
         user_photo = None
         if not is_bulk_join:
+            async def _fetch_pfp(uid):
+                async for p in client.get_chat_photos(uid, limit=1):
+                    return p.file_id
+                return None
+
             try:
-                async for p in client.get_chat_photos(member.id, limit=1):
-                    user_photo = p.file_id
-                    break
+                user_photo = await asyncio.wait_for(_fetch_pfp(member.id), timeout=6.0)
             except Exception:
-                pass
+                user_photo = None
 
         if user_photo:
             try:
-                await message.reply_photo(photo=user_photo, caption=text, reply_markup=btn)
+                await asyncio.wait_for(
+                    message.reply_photo(photo=user_photo, caption=text, reply_markup=btn),
+                    timeout=8.0,
+                )
                 continue
             except Exception:
                 pass
@@ -249,6 +265,8 @@ async def new_member_welcome(client: Client, message: Message):
 @nexichat.on_message(filters.left_chat_member)
 async def member_left_goodbye(client: Client, message: Message):
     """Sweet goodbye note when someone leaves."""
+    if not getattr(message, "chat", None):
+        return
     chat_id = message.chat.id
     bot_info = await safe_get_me(client)
     if (bot_info and is_userbot_me(bot_info)) or not await is_welcome_enabled(chat_id):

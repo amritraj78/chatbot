@@ -21,6 +21,7 @@ Kaise kaam karta hai?
 """
 
 import random
+import asyncio
 import time
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType
@@ -36,7 +37,7 @@ from nexichat.utils.tg_compat import (
     safe_reply_text,
 )
 from nexichat.database.clonestats import add_served_cuser, add_served_cchat
-from nexichat.mplugin.helpers import PNG_BTN
+from nexichat.mplugin.helpers import PNG_BTN, is_owner
 
 IMG = [
     "https://graph.org/file/210751796ff48991b86a3.jpg",
@@ -78,17 +79,27 @@ async def ping(client: Client, message: Message):
     ms = round((time.perf_counter() - start) * 1000, 2)
     bot_id = getattr(bot_me, "id", None)
     is_ub = is_userbot_me(bot_me)
+    if is_ub:
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or bot_id is None or not await is_owner(bot_id, uid):
+            return
     UP, CPU, RAM, DISK = await bot_sys_stats()
     is_photo = False
     resp_msg = None
-    try:
-        resp_msg = await message.reply_photo(
-            photo=random.choice(IMG),
-            caption="ᴘɪɴɢɪɴɢ...",
-        )
-        is_photo = True
-    except Exception:
+    if is_ub:
         resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
+    else:
+        try:
+            resp_msg = await asyncio.wait_for(
+                message.reply_photo(
+                    photo=random.choice(IMG),
+                    caption="ᴘɪɴɢɪɴɢ...",
+                ),
+                timeout=8.0,
+            )
+            is_photo = resp_msg is not None
+        except Exception:
+            resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
 
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
     caption_text = (
@@ -106,9 +117,12 @@ async def ping(client: Client, message: Message):
 
     if is_photo and resp_msg:
         try:
-            await resp_msg.edit_caption(
-                caption=caption_text,
-                reply_markup=markup,
+            await asyncio.wait_for(
+                resp_msg.edit_caption(
+                    caption=caption_text,
+                    reply_markup=markup,
+                ),
+                timeout=8.0,
             )
         except Exception:
             await safe_reply_text(message, caption_text, reply_markup=markup, disable_web_page_preview=True)

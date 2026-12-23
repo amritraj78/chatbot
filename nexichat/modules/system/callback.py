@@ -17,6 +17,8 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import asyncio
+import time
 from pyrogram import Client, filters
 try:
     from pyrogram import ContinuePropagation
@@ -82,6 +84,9 @@ HANDLED_QUERIES = {
     "cb_refresh_api_usage", "soon"
 }
 
+_API_REFRESH_COOLDOWN: dict = {}
+_API_REFRESH_TTL_S = 15.0
+
 _DEFERRED_ANSWER_QUERIES = {
     "soon",
     "cb_refresh_api_usage",
@@ -101,6 +106,14 @@ async def cb_handler(client: Client, query: CallbackQuery):
     if not query.message:
         if data in HANDLED_QUERIES:
             await _safe_answer(query, "This menu is unavailable here.", show_alert=True)
+            return
+        if hasattr(query, "continue_propagation"):
+            try:
+                query.continue_propagation()
+            except ContinuePropagation:
+                raise
+            except Exception:
+                pass
         return
 
     if data not in HANDLED_QUERIES:
@@ -236,8 +249,17 @@ async def cb_handler(client: Client, query: CallbackQuery):
         user_id = query.from_user.id if query.from_user else 0
         if user_id not in SUDOERS and user_id != int(OWNER_ID):
             return await _safe_answer(query, "❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
+        _now = time.monotonic()
+        if (_now - _API_REFRESH_COOLDOWN.get(user_id, 0.0)) < _API_REFRESH_TTL_S:
+            return await _safe_answer(query, "⏳ Please wait a few seconds before re-testing AI APIs.", show_alert=False)
+        if len(_API_REFRESH_COOLDOWN) > 200:
+            _API_REFRESH_COOLDOWN.clear()
+        _API_REFRESH_COOLDOWN[user_id] = _now
         await _safe_answer(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
-        dashboard_text = await format_api_usage_dashboard(live_check=True)
+        try:
+            dashboard_text = await asyncio.wait_for(format_api_usage_dashboard(live_check=True), timeout=15.0)
+        except asyncio.TimeoutError:
+            dashboard_text = await format_api_usage_dashboard(live_check=False)
         btn = build_api_usage_markup(button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
         await _safe_edit(query, dashboard_text, reply_markup=btn)
 

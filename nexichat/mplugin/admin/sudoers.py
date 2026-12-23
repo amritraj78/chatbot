@@ -32,7 +32,7 @@ from nexichat.utils.tg_compat import (
     safe_reply_text,
 )
 from nexichat.database.sudoers import add_sudo, remove_sudo, get_sudoers
-from nexichat.mplugin.helpers.cowner import is_strict_clone_owner, get_clone_owner
+from nexichat.mplugin.helpers.cowner import is_owner, is_strict_clone_owner, get_clone_owner
 
 
 @Client.on_message(filters.command("addsudo"))
@@ -47,6 +47,8 @@ async def useradd(client, message: Message):
     bot_id = bot_me.id
     user_id = message.from_user.id
     if not await is_strict_clone_owner(bot_id, user_id):
+        if is_userbot_me(bot_me):
+            return
         return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
 
     target_user = None
@@ -85,6 +87,8 @@ async def userdel(client, message: Message):
     bot_id = bot_me.id
     user_id = message.from_user.id
     if not await is_strict_clone_owner(bot_id, user_id):
+        if is_userbot_me(bot_me):
+            return
         return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
 
     target_id = None
@@ -127,6 +131,10 @@ async def sudoers_list(client, message: Message):
     if not bot_me:
         return
     bot_id = bot_me.id
+    if is_userbot_me(bot_me):
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or not await is_owner(bot_id, uid):
+            return
     clone_owner_id = await get_clone_owner(bot_id) or int(OWNER_ID)
     user = await safe_get_user(client, clone_owner_id)
     if user:

@@ -50,10 +50,16 @@ class OpenAIProvider(AIProvider):
         if not self._api_key:
             raise ProviderNormalizedError(self.name, "missing_key", "API key not configured")
         max_tokens = int((context or {}).get("max_tokens") or 220)
-        body = await asyncio.to_thread(
-            self._post_sync,
-            {"model": self.model, "messages": messages, "temperature": 0.7, "max_tokens": max_tokens},
-        )
+        try:
+            body = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._post_sync,
+                    {"model": self.model, "messages": messages, "temperature": 0.7, "max_tokens": max_tokens},
+                ),
+                timeout=float(getattr(self, "timeout", 15.0) or 15.0) + 5.0,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ProviderNormalizedError(self.name, "timeout", "OpenAI-compatible request timed out") from exc
         txt = str((body.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
         if not txt:
             raise ProviderNormalizedError(self.name, "empty_response", "no content")

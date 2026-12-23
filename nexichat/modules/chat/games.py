@@ -133,7 +133,7 @@ async def _safe_game_kb(client: Client, kind: str):
 async def truth_command(client: Client, message: Message):
     """Get a random truth question."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     truth = pick_evolved_game_prompt(message.chat.id, "truth", TRUTHS)
@@ -150,7 +150,7 @@ async def truth_command(client: Client, message: Message):
 async def dare_command(client: Client, message: Message):
     """Get a random dare challenge."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     dare = pick_evolved_game_prompt(message.chat.id, "dare", DARES)
@@ -167,7 +167,7 @@ async def dare_command(client: Client, message: Message):
 async def flirt_command(client: Client, message: Message):
     """Get a sweet flirt line."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     flirt = pick_evolved_game_prompt(message.chat.id, "flirt", FLIRTS)
@@ -184,7 +184,7 @@ async def flirt_command(client: Client, message: Message):
 async def roast_command(client: Client, message: Message):
     """Get a playful, friendly roast."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     raw_target = message.reply_to_message.from_user.first_name if (message.reply_to_message and message.reply_to_message.from_user) else (message.from_user.first_name if message.from_user else "Dost")
@@ -204,7 +204,7 @@ async def roast_command(client: Client, message: Message):
 async def toss_command(client: Client, message: Message):
     """Flip a coin (Heads or Tails)."""
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
     msg = await safe_reply_text(message, "🪙 **sɪᴋᴋᴀ ʜᴀᴡᴀ ᴍᴇɪɴ ʜᴀɪ...** 🌪️")
@@ -334,7 +334,7 @@ async def couple_command(client: Client, message: Message):
         return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
 
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
 
@@ -491,10 +491,17 @@ async def game_evolve_command(client: Client, message: Message):
     """Live Games AUTO Self-Evolution, Anti-Repeat & Rivalry Leaderboard dashboard."""
     from nexichat.utils.tg_compat import is_userbot_me
 
+    from config import OWNER_ID
+    from nexichat import SUDOERS
+
+    uid = message.from_user.id if getattr(message, "from_user", None) else 0
+    is_priv = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
         sub = parts[1].lower()
+        if sub in ("auto", "on", "enable", "off", "disable", "manual", "heal", "prune") and not is_priv:
+            return await safe_reply_text(message, "❌ **Only Owner/Sudoers can modify Games Auto-Evolution settings.**")
         if sub in ("auto", "on", "enable"):
             set_games_auto_evolve(True)
             notice = "Games AUTO Self-Evolution ON kar diya gaya."
@@ -510,7 +517,13 @@ async def game_evolve_command(client: Client, message: Message):
 
 @nexichat.on_callback_query(filters.regex(r"^sentinel_gameevo_"))
 async def game_evolve_callback(client: Client, query: CallbackQuery):
+    from config import OWNER_ID
+    from nexichat import SUDOERS
+
     act = query.data
+    uid = query.from_user.id if getattr(query, "from_user", None) else 0
+    if act in ("sentinel_gameevo_auto", "sentinel_gameevo_heal") and not (uid and (uid == int(OWNER_ID) or uid in SUDOERS)):
+        return await safe_answer_callback(query, "❌ Owner/Sudoers only!", show_alert=True)
     notice = ""
     toast = "Games panel refreshed! 🔄"
     if act == "sentinel_gameevo_auto":

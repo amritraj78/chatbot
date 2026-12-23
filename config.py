@@ -140,10 +140,10 @@ CLOUDFLARE_AI_MODEL = (
     or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 )
 KOYEB_PUBLIC_URL = (getenv("KOYEB_PUBLIC_URL") or getenv("PING_URL") or "").strip() or None
-STORAGE_THRESHOLD = _safe_int("STORAGE_THRESHOLD", 90)
+STORAGE_THRESHOLD = max(50, min(99, _safe_int("STORAGE_THRESHOLD", 90)))
 
 # Instagram AI Userbot Configuration
 INSTAGRAM_BOT_ENABLED = (getenv("INSTAGRAM_BOT_ENABLED") or "False").strip().lower() in ("true", "1", "yes")
 INSTAGRAM_USERNAME = (getenv("INSTAGRAM_USERNAME") or getenv("INSTAGRAM_USER") or "").strip() or None
 INSTAGRAM_PASSWORD = (getenv("INSTAGRAM_PASSWORD") or getenv("INSTAGRAM_PASS") or "").strip() or None
-INSTAGRAM_POLL_INTERVAL = _safe_int("INSTAGRAM_POLL_INTERVAL", 15)
+INSTAGRAM_POLL_INTERVAL = max(5, _safe_int("INSTAGRAM_POLL_INTERVAL", 15))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -85,11 +87,19 @@ class SemanticVectorIndex:
 
         if mongo_db is not None:
             try:
-                mongo_db["semantic_qa_memory"].update_one(
+                res = mongo_db["semantic_qa_memory"].update_one(
                     {"prompt": p_clean, "lang": entry["lang"]},
                     {"$set": entry},
                     upsert=True,
                 )
+                if inspect.isawaitable(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        task = loop.create_task(asyncio.wait_for(res, timeout=6.0))
+                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                    except RuntimeError:
+                        if hasattr(res, "close"):
+                            res.close()
             except Exception:
                 pass
         return entry

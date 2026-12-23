@@ -73,3 +73,11 @@ class LoopLockRegistry:
     def clear(self) -> None:
         self._by_loop.clear()
         self._fallback.clear()
+
+
+def stable_method_id(obj, attr: str = "find_one") -> int:
+    """Return a stable, GC-safe identity for a method/attribute without allocating a temporary bound method."""
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict) and attr in inst_dict:
+        return id(inst_dict[attr])
+    return id(getattr(type(obj), attr, None))

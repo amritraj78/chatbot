@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 from nexichat.brain.contracts import BrainStageSpec, BrainTurnInput, BrainTurnOutput
@@ -29,9 +30,11 @@ class NexiBrainPipeline:
 
     VERSION = "4.0.0"
 
-    def __init__(self) -> None:
+    def __init__(self, quarantine_cooldown_s: float = 300.0) -> None:
         self._stages: Dict[str, BrainStageSpec] = {}
         self._order: List[str] = []
+        self._quarantine_cooldown_s = max(1.0, float(quarantine_cooldown_s))
+        self._quarantine_until: Dict[str, float] = {}
 
     def register_stage(self, spec: BrainStageSpec) -> None:
         key = spec.name.strip().lower()
@@ -46,23 +49,35 @@ class NexiBrainPipeline:
         spec.quarantined = False
         spec.consecutive_errors = 0
         spec.last_error = ""
+        self._quarantine_until.pop(name.strip().lower(), None)
         return True
 
     def _can_run(self, spec: BrainStageSpec, disabled_env: set[str]) -> bool:
-        if not spec.enabled or spec.quarantined:
+        key = spec.name.strip().lower()
+        if not spec.enabled or key in disabled_env:
             return False
-        return spec.name.strip().lower() not in disabled_env
+        if spec.quarantined:
+            until = self._quarantine_until.get(key, 0.0)
+            if until <= 0.0 or time.monotonic() < until:
+                return False
+        return True
 
     def _invoke_safe(self, spec: BrainStageSpec, *args: Any, **kwargs: Any) -> Any:
+        key = spec.name.strip().lower()
         try:
             res = spec.handler(*args, **kwargs)
             spec.consecutive_errors = 0
+            if spec.quarantined:
+                spec.quarantined = False
+                spec.last_error = ""
+                self._quarantine_until.pop(key, None)
             return res
         except Exception as ex:
             spec.consecutive_errors += 1
             spec.last_error = f"{type(ex).__name__}: {str(ex)[:120]}"
             if spec.consecutive_errors >= max(1, int(spec.max_consecutive_errors)):
                 spec.quarantined = True
+                self._quarantine_until[key] = time.monotonic() + self._quarantine_cooldown_s
                 logger.warning(
                     "NexiBrainPipeline isolated faulty stage '%s' after %d errors (%s) — bot stays healthy.",
                     spec.name,

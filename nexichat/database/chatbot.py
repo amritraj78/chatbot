@@ -129,11 +129,11 @@ _afk_miss_cache: Dict[Any, float] = {}
 _user_vivid_memory: Dict[Any, Dict[str, Any]] = {}
 _dm_history_cache: Dict[Any, List[Dict[str, Any]]] = {}
 from nexichat.utils.cache_utils import BoundedDict as _HydrationBoundedDict
-_dm_history_hydrated: Dict[Any, bool] = _HydrationBoundedDict(max_size=2000)
+_dm_history_hydrated: Dict[Any, bool] = _reg_cache(_HydrationBoundedDict(max_size=2000))
 _dm_tg_refs: Dict[Any, Dict[str, Any]] = {}
 _DM_FORGET_TIMESTAMPS: Dict[Any, float] = {}
 _HYDRATED_TL_BUCKETS: Set[int] = set()
-_group_user_last_write: Dict[Any, float] = BoundedDict(max_size=2000)
+_group_user_last_write: Dict[Any, float] = _reg_cache(BoundedDict(max_size=2000))
 _last_group_turn: Dict[Any, Dict[str, Any]] = {}
 _group_culture_memory: Dict[Any, Dict[str, Any]] = {}
 _group_recent_msgs: Dict[Any, List[str]] = {}
@@ -207,7 +207,7 @@ async def get_chatbot_mode() -> str:
     if "unittest" not in sys.modules and _chatbot_mode_cached_ts > 0.0 and (now_m - _chatbot_mode_cached_ts) < 20.0:
         return _chatbot_mode
     try:
-        doc = await chatbot_status_db.find_one({"setting": "chatbot_mode"})
+        doc = await asyncio.wait_for(chatbot_status_db.find_one({"setting": "chatbot_mode"}), timeout=6.0)
         if doc and "mode" in doc:
             _chatbot_mode = doc["mode"]
             _chatbot_mode_cached_ts = now_m
@@ -232,16 +232,16 @@ async def set_chatbot_mode(mode: str):
     _chatbot_mode_cached_ts = time.monotonic()
     _write_persistent_mode(mode)
     try:
-        await chatbot_status_db.update_one(
+        await asyncio.wait_for(chatbot_status_db.update_one(
             {"setting": "chatbot_mode"},
             {"$set": {"mode": mode}},
             upsert=True
-        )
-        await chatbot_status_db.update_one(
+        ), timeout=6.0)
+        await asyncio.wait_for(chatbot_status_db.update_one(
             {"setting": "db_fallback_mode"},
             {"$set": {"enabled": (mode in ["auto", "database"])}},
             upsert=True
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -254,7 +254,7 @@ async def _get_cached_chat_status(chat_id: int, bot_id: Optional[int] = None) ->
         cached = _chat_status_cache.get(skey)
         if cached and (now_m - cached[1]) < 20.0:
             return cached[0]
-    status_doc = await chatbot_status_db.find_one(_scoped_filter("chat_id", chat_id, bot_id)) or {}
+    status_doc = await asyncio.wait_for(chatbot_status_db.find_one(_scoped_filter("chat_id", chat_id, bot_id)), timeout=6.0) or {}
     if use_ttl:
         if len(_chat_status_cache) > 4000:
             _chat_status_cache.clear()
@@ -274,11 +274,11 @@ async def set_chatbot_enabled(chat_id: int, enabled: bool, bot_id: Optional[int]
     """Enable or disable chatbot for a given chat."""
     skey = _scoped_key(chat_id, bot_id)
     _chat_status_cache.pop(skey, None)
-    await chatbot_status_db.update_one(
+    await asyncio.wait_for(chatbot_status_db.update_one(
         _scoped_filter("chat_id", chat_id, bot_id),
         {"$set": {"enabled": enabled}},
         upsert=True
-    )
+    ), timeout=6.0)
 
 
 async def is_voicemode_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
@@ -293,11 +293,11 @@ async def set_voicemode_enabled(chat_id: int, enabled: bool, bot_id: Optional[in
     """Enable or disable voice note mode for a given chat."""
     skey = _scoped_key(chat_id, bot_id)
     _chat_status_cache.pop(skey, None)
-    await chatbot_status_db.update_one(
+    await asyncio.wait_for(chatbot_status_db.update_one(
         _scoped_filter("chat_id", chat_id, bot_id),
         {"$set": {"voicemode": enabled}},
         upsert=True
-    )
+    ), timeout=6.0)
 
 
 async def is_db_fallback_enabled() -> bool:
@@ -340,7 +340,7 @@ _qa_priority: Dict[str, int] = BoundedDict(max_size=5000)
 async def ensure_database_indexes():
     """Create essential MongoDB indexes asynchronously to guarantee ultra-fast, lag-free queries."""
     try:
-        from nexichat.database.reactions import reactionsdb
+        from nexichat.database.reactions import reactionsdb, welcome_db, security_db
         from nexichat.database.chats import chatsdb
         from nexichat.database.users import usersdb
 
@@ -364,11 +364,19 @@ async def ensure_database_indexes():
         await _safe_index(chatai_db, "word_norm")
         await _safe_index(chatai_db, [("word", 1), ("content", 1)])
         await _safe_index(chatai_db, [("priority", -1), ("score", -1)])
-        await _safe_index(chatbot_status_db, "chat_id")
+        await _safe_index(chatbot_status_db, [("chat_id", 1), ("bot_id", 1)])
+        await _safe_index(afk_db, [("user_id", 1), ("bot_id", 1)])
+        await _safe_index(stickers_db, "bot_id")
         await _safe_index(api_usage_db, "date", unique=True)
         await _safe_index(reactionsdb, [("chat_id", 1), ("bot_id", 1)])
+        await _safe_index(welcome_db, [("chat_id", 1), ("bot_id", 1)])
+        await _safe_index(security_db, [("chat_id", 1), ("bot_id", 1)])
         await _safe_index(chatsdb, "chat_id", unique=True)
         await _safe_index(usersdb, "user_id", unique=True)
+        await _safe_index(db.clone_owners, "bot_id")
+        await _safe_index(db.clone_owners, "clone_id")
+        await _safe_index(db.clonebotdb, "bot_id")
+        await _safe_index(db.cloneuserdb, "user_id")
         logger.info("MongoDB high-performance indexes verified.")
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
@@ -430,7 +438,7 @@ async def load_replies_cache(client: Optional[Any] = None):
             track_task(ensure_database_indexes(), name="ensure_db_indexes")
 
             cursor = chatai_db.find().sort([("priority", -1), ("score", -1), ("_id", -1)]).limit(1200)
-            loaded_replies = await cursor.to_list(length=1200)
+            loaded_replies = await asyncio.wait_for(cursor.to_list(length=1200), timeout=12.0)
             existing_pairs = {(r.get("word"), r.get("content")) for r in _replies_cache}
             for r in loaded_replies:
                 if not _is_valid_cached_reply(r):
@@ -457,7 +465,7 @@ async def load_replies_cache(client: Optional[Any] = None):
 
             # Load Q&A cache (capped at _HOT_RAM_CAP in RAM, overflow spilled to Tier 3 Koyeb SQLite)
             qa_cursor = qa_cache_db.find().sort([("priority", -1), ("_id", -1)]).limit(1200)
-            qa_list = await qa_cursor.to_list(length=1200)
+            qa_list = await asyncio.wait_for(qa_cursor.to_list(length=1200), timeout=12.0)
             for doc in reversed(qa_list[:1200]):
                 if "q" in doc and "a" in doc:
                     q_txt = str(doc["q"]).strip()
@@ -479,7 +487,7 @@ async def load_replies_cache(client: Optional[Any] = None):
             # Load verified-safe learned stickers only (skip legacy scraped 18+/unverified pool)
             from nexichat.ai.safety_guards import is_safe_sticker, is_safe_sticker_mood
             stk_cursor = stickers_db.find()
-            stk_list = await stk_cursor.to_list(length=350)
+            stk_list = await asyncio.wait_for(stk_cursor.to_list(length=350), timeout=10.0)
             for doc in stk_list[-350:]:
                 if doc.get("verified_safe") is not True:
                     continue
@@ -510,7 +518,7 @@ async def load_replies_cache(client: Optional[Any] = None):
 
             # Load nicknames (capped at 500 in Koyeb RAM)
             nick_cursor = user_nicknames_db.find()
-            nick_list = await nick_cursor.to_list(length=500)
+            nick_list = await asyncio.wait_for(nick_cursor.to_list(length=500), timeout=10.0)
             for doc in nick_list[-500:]:
                 uid = doc.get("user_id")
                 nick = doc.get("nickname")
@@ -629,9 +637,9 @@ async def save_chat_reply(
 
     # 2nd Priority: Sync to MongoDB Atlas + 3rd Priority: Tier 3 Koyeb Bounded Cache/SQLite
     try:
-        existing = await chatai_db.find_one({"word": word_clean, "content": content_clean})
+        existing = await asyncio.wait_for(chatai_db.find_one({"word": word_clean, "content": content_clean}), timeout=6.0)
         if not existing:
-            await chatai_db.insert_one(doc)
+            await asyncio.wait_for(chatai_db.insert_one(doc), timeout=6.0)
             _replies_cache.append(doc)
             # Priority-aware Micro-RAM LRU: spill lowest-priority/lowest-score/oldest entry to SQLite cold store
             while len(_replies_cache) > _HOT_RAM_CAP:
@@ -658,10 +666,10 @@ async def save_chat_reply(
                     except Exception:
                         pass
         elif prio > int(existing.get("priority", 1)):
-            await chatai_db.update_one(
+            await asyncio.wait_for(chatai_db.update_one(
                 {"word": word_clean, "content": content_clean},
                 {"$set": {"priority": prio, "source": src_key, "word_norm": word_norm}},
-            )
+            ), timeout=6.0)
             for item in _replies_cache:
                 if item.get("word") == word_clean and item.get("content") == content_clean:
                     item["priority"] = prio
@@ -744,7 +752,7 @@ async def record_reply_feedback(word: str, content: str, delta: int) -> None:
         filt: Dict[str, Any] = {"content": c_clean}
         if word:
             filt["word"] = word
-        await chatai_db.update_one(filt, {"$inc": {"score": delta}})
+        await asyncio.wait_for(chatai_db.update_one(filt, {"$inc": {"score": delta}}), timeout=6.0)
     except Exception:
         pass
     try:
@@ -951,7 +959,7 @@ async def get_chat_reply(
         ):
             if not query_filt:
                 continue
-            db_rows = await chatai_db.find(query_filt).sort([("priority", -1)]).limit(5).to_list(length=5)
+            db_rows = await asyncio.wait_for(chatai_db.find(query_filt).sort([("priority", -1)]).limit(5).to_list(length=5), timeout=4.0)
             valid_rows = [r for r in db_rows if _is_valid_cached_reply(r)]
             if valid_rows:
                 picked_row = _pick_highest_priority_unseen(valid_rows, exclude_set, user_text=target_text)
@@ -1090,7 +1098,7 @@ async def save_qa_pair(
     ans_clean = answer.strip()
     old_prio = _qa_priority.get(q_key, 0)
     try:
-        existing_db_qa = await qa_cache_db.find_one({"q": q_key})
+        existing_db_qa = await asyncio.wait_for(qa_cache_db.find_one({"q": q_key}), timeout=6.0)
         if isinstance(existing_db_qa, dict):
             old_prio = max(old_prio, int(existing_db_qa.get("priority", 0)))
     except Exception:
@@ -1115,7 +1123,7 @@ async def save_qa_pair(
 
     if should_overwrite:
         try:
-            await qa_cache_db.update_one(
+            await asyncio.wait_for(qa_cache_db.update_one(
                 {"q": q_key},
                 {"$set": {
                     "a": ans_clean,
@@ -1125,7 +1133,7 @@ async def save_qa_pair(
                     "priority": max(prio, old_prio),
                 }},
                 upsert=True,
-            )
+            ), timeout=6.0)
         except Exception:
             pass
 
@@ -1227,7 +1235,7 @@ async def get_qa_answer(
         ):
             if not filt:
                 continue
-            docs = await qa_cache_db.find(filt).sort([("priority", -1)]).limit(5).to_list(length=5)
+            docs = await asyncio.wait_for(qa_cache_db.find(filt).sort([("priority", -1)]).limit(5).to_list(length=5), timeout=4.0)
             for db_doc in docs:
                 ans_db = db_doc.get("a") if isinstance(db_doc, dict) else None
                 if ans_db and _is_fresh_ok(str(ans_db)):
@@ -1333,9 +1341,9 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
             is_dup = (w, c) in seen_db_pairs
             if is_dup or ((src := doc.get("source", "group")) != "manual" and int(doc.get("score", 0)) <= -2) or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=(src != "manual")):
                 if "_id" in doc:
-                    await chatai_db.delete_one({"_id": doc["_id"]})
+                    await asyncio.wait_for(chatai_db.delete_one({"_id": doc["_id"]}), timeout=6.0)
                 else:
-                    await chatai_db.delete_one({"word": doc.get("word"), "content": doc.get("content")})
+                    await asyncio.wait_for(chatai_db.delete_one({"word": doc.get("word"), "content": doc.get("content")}), timeout=6.0)
                 stats["chatai_removed"] += 1
             else:
                 seen_db_pairs.add((w, c))
@@ -1352,9 +1360,9 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
             q_dedup_key = _RE_QA_DEDUP.sub("", q).strip() or q
             if not is_quality_db_reply(q, a, "text") or q_dedup_key in seen_qa_keys:
                 if "_id" in doc:
-                    await qa_cache_db.delete_one({"_id": doc["_id"]})
+                    await asyncio.wait_for(qa_cache_db.delete_one({"_id": doc["_id"]}), timeout=6.0)
                 else:
-                    await qa_cache_db.delete_one({"q": doc.get("q")})
+                    await asyncio.wait_for(qa_cache_db.delete_one({"q": doc.get("q")}), timeout=6.0)
                 stats["qa_removed"] += 1
             else:
                 seen_qa_keys[q_dedup_key] = (int(doc.get("priority", 1)), a)
@@ -1375,12 +1383,12 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
                 _bot_stickers_cache[_bid] = [fid for fid in _lst if fid not in unverified_fids]
             for fid in unverified_fids:
                 _sticker_mood_map.pop(fid, None)
-        res_stk = await stickers_db.delete_many({
+        res_stk = await asyncio.wait_for(stickers_db.delete_many({
             "$or": [
                 {"verified_safe": {"$ne": True}},
                 {"mood": {"$in": list(_UNSAFE_STICKER_MOODS)}},
             ]
-        })
+        }), timeout=6.0)
         stats["stickers_removed"] = int(getattr(res_stk, "deleted_count", 0) or 0) + len(unverified_fids)
     except Exception:
         stats["stickers_removed"] = 0
@@ -1393,7 +1401,7 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
         def _cold_qa_ok(q: str, a: str) -> bool:
             return is_quality_db_reply(q, a, reply_type="text")
 
-        c_res = await asyncio.to_thread(curate_cold_store, _cold_reply_ok, _cold_qa_ok)
+        c_res = await asyncio.wait_for(asyncio.to_thread(curate_cold_store, _cold_reply_ok, _cold_qa_ok), timeout=15.0)
         stats["cold_replies_removed"] = c_res.get("replies_removed", 0)
         stats["cold_qa_removed"] = c_res.get("qa_removed", 0)
         stats["timeline_expired"] = c_res.get("timeline_removed", 0)
@@ -1456,11 +1464,11 @@ async def save_sticker(
             update_fields["bot_id"] = bot_id
         if clean_mood != "general":
             update_fields["mood"] = clean_mood
-        await stickers_db.update_one(
+        await asyncio.wait_for(stickers_db.update_one(
             query,
             {"$set": update_fields},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -1520,11 +1528,11 @@ async def save_user_nickname(user_id: int, nickname: str, bot_id: Optional[Any] 
         except Exception:
             pass
     try:
-        await user_nicknames_db.update_one(
+        await asyncio.wait_for(user_nicknames_db.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {"nickname": clean_name}},
             upsert=True
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -1536,7 +1544,7 @@ async def get_user_nickname(user_id: int, bot_id: Optional[Any] = None) -> Optio
     if ckey in _nicknames_cache:
         return _nicknames_cache[ckey]
     try:
-        doc = await user_nicknames_db.find_one(_scoped_filter("user_id", user_id, bot_id))
+        doc = await asyncio.wait_for(user_nicknames_db.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
         if doc and "nickname" in doc:
             _nicknames_cache[ckey] = doc["nickname"]
             return doc["nickname"]
@@ -1563,11 +1571,11 @@ async def set_user_afk(user_id: int, reason: str = "", bot_id: Optional[Any] = N
         except Exception:
             pass
     try:
-        await afk_db.update_one(
+        await asyncio.wait_for(afk_db.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": data},
             upsert=True
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -1582,7 +1590,7 @@ async def get_user_afk(user_id: int, bot_id: Optional[Any] = None) -> Optional[D
     if miss_ts and (time.time() - miss_ts) < 60:
         return None
     try:
-        doc = await afk_db.find_one(_scoped_filter("user_id", user_id, bot_id))
+        doc = await asyncio.wait_for(afk_db.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
         if doc and doc.get("afk"):
             _afk_miss_cache.pop(ckey, None)
             _afk_cache[ckey] = doc
@@ -1603,7 +1611,7 @@ async def remove_user_afk(user_id: int, bot_id: Optional[Any] = None) -> Optiona
     _afk_cache.pop(ckey, None)
     _afk_miss_cache[ckey] = time.time()
     try:
-        await afk_db.delete_one(_scoped_filter("user_id", user_id, bot_id))
+        await asyncio.wait_for(afk_db.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
     except Exception:
         pass
     return old_data
@@ -1732,7 +1740,7 @@ async def record_timeline_event_async(
     ts: Optional[float] = None,
 ) -> bool:
     """Async non-blocking wrapper for record_timeline_event on the asyncio event loop."""
-    return await asyncio.to_thread(
+    return await asyncio.wait_for(asyncio.to_thread(
         record_timeline_event,
         scope,
         user_id=user_id,
@@ -1743,7 +1751,7 @@ async def record_timeline_event_async(
         chat_title=chat_title,
         text=text,
         ts=ts,
-    )
+    ), timeout=15.0)
 
 
 async def ensure_14d_timeline_hydrated_from_telegram(
@@ -1865,11 +1873,11 @@ async def save_dm_message(
             update_doc["$set"]["user_name"] = user_name
 
         dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-        await dm_col.update_one(
+        await asyncio.wait_for(dm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             update_doc,
             upsert=True
-        )
+        ), timeout=6.0)
     except Exception as e:
         logger.debug(f"Failed to save DM message to MongoDB: {e}")
 
@@ -2025,11 +2033,11 @@ async def register_dm_telegram_ref(
             pass
     try:
         tg_col = _get_user_shard_col("tg_archive", tg_archive_db, user_id)
-        await tg_col.update_one(
+        await asyncio.wait_for(tg_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {"chat_target": str(chat_target), "msg_ids": ids, "updated_at": time.time()}},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -2043,7 +2051,7 @@ async def get_dm_forget_ts(user_id: int, bot_id: Optional[Any] = None) -> float:
         return _DM_FORGET_TIMESTAMPS[ckey]
     try:
         for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
-            doc = await tg_col.find_one({"_meta": "dm_forget", "scope_key": f"{bot_id or 'main'}:{int(user_id)}"})
+            doc = await asyncio.wait_for(tg_col.find_one({"_meta": "dm_forget", "scope_key": f"{bot_id or 'main'}:{int(user_id)}"}), timeout=6.0)
             if doc and doc.get("ts"):
                 ts_val = float(doc["ts"])
                 _DM_FORGET_TIMESTAMPS[ckey] = ts_val
@@ -2084,7 +2092,7 @@ async def recall_dm_from_telegram_channel(
     if not ref:
         try:
             for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
-                doc = await tg_col.find_one(_scoped_filter("user_id", user_id, bot_id))
+                doc = await asyncio.wait_for(tg_col.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
                 if doc and doc.get("msg_ids"):
                     ref = {"chat_target": doc.get("chat_target"), "msg_ids": list(doc["msg_ids"])[-48:]}
                     _dm_tg_refs[ckey] = ref
@@ -2211,7 +2219,7 @@ async def get_dm_history(
     try:
         doc = None
         for dm_col in _iter_user_shard_read_cols("dm_history", dm_history_db, user_id):
-            doc = await dm_col.find_one(_scoped_filter("user_id", user_id, bot_id))
+            doc = await asyncio.wait_for(dm_col.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
             if doc and "messages" in doc and isinstance(doc["messages"], list) and doc["messages"]:
                 break
         if doc and "messages" in doc and isinstance(doc["messages"], list) and doc["messages"]:
@@ -2326,7 +2334,7 @@ async def hydrate_telegram_dm_turns(
     _dm_history_hydrated[ckey] = True
     try:
         dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-        await dm_col.update_one(
+        await asyncio.wait_for(dm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {
                 "$set": {
@@ -2336,7 +2344,7 @@ async def hydrate_telegram_dm_turns(
                 }
             },
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
     return len(added_turns)
@@ -2398,11 +2406,11 @@ async def restore_dm_chat_from_telegram(
         if added:
             try:
                 dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-                await dm_col.update_one(
+                await asyncio.wait_for(dm_col.update_one(
                     _scoped_filter("user_id", user_id, bot_id),
                     {"$set": {"messages": merged, "user_name": user_name or "Friend", "updated_at": now}},
                     upsert=True,
-                )
+                ), timeout=6.0)
             except Exception:
                 pass
 
@@ -2434,7 +2442,7 @@ async def restore_dm_chat_from_telegram(
     _user_vivid_memory[ckey] = mem
     try:
         vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await vm_col.update_one(
+        await asyncio.wait_for(vm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {
                 "name": mem.get("name"),
@@ -2445,7 +2453,7 @@ async def restore_dm_chat_from_telegram(
                 "dialogue": mem.get("dialogue", []),
             }},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -2482,14 +2490,14 @@ async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
         pass
     try:
         for dm_col in _iter_user_shard_read_cols("dm_history", dm_history_db, user_id):
-            await dm_col.delete_one(_scoped_filter("user_id", user_id, bot_id))
+            await asyncio.wait_for(dm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
         for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
-            await tg_col.delete_one(_scoped_filter("user_id", user_id, bot_id))
-        await _get_user_shard_col("tg_archive", tg_archive_db, user_id).update_one(
+            await asyncio.wait_for(tg_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
+        await asyncio.wait_for(_get_user_shard_col("tg_archive", tg_archive_db, user_id).update_one(
             {"_meta": "dm_forget", "scope_key": f"{bot_id or 'main'}:{int(user_id)}"},
             {"$set": {"ts": now_forget}},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception as e:
         logger.debug(f"Failed to clear DM history from MongoDB: {e}")
 
@@ -2764,7 +2772,7 @@ async def _load_or_init_vivid_memory(user_id: int, user_name: str, username: str
     if not mem:
         try:
             for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
-                doc = await vm_col.find_one(_scoped_filter("user_id", user_id, bot_id))
+                doc = await asyncio.wait_for(vm_col.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
                 if doc:
                     mem = doc
                     break
@@ -2790,7 +2798,7 @@ async def _persist_vivid_memory(ckey: Any, user_id: int, bot_id: Optional[Any], 
         pass
     try:
         vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await vm_col.update_one(
+        await asyncio.wait_for(vm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {
                 "name": mem.get("name"),
@@ -2821,7 +2829,7 @@ async def _persist_vivid_memory(ckey: Any, user_id: int, bot_id: Optional[Any], 
                 "dialogue": mem.get("dialogue", []),
             }},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -2965,7 +2973,7 @@ async def save_ai_life_note(
     _user_vivid_memory[ckey] = mem
     try:
         vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await vm_col.update_one(
+        await asyncio.wait_for(vm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {
                 "ai_life_notes": mem["ai_life_notes"],
@@ -2974,7 +2982,7 @@ async def save_ai_life_note(
                 "last_distilled_turns": mem["last_distilled_turns"],
             }},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -3014,7 +3022,7 @@ async def get_vivid_user_memory(
     # 2nd Priority: MongoDB Atlas fallback (sharded per user_id % N + primary fallback)
     try:
         for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
-            doc = await vm_col.find_one(_scoped_filter("user_id", user_id, bot_id))
+            doc = await asyncio.wait_for(vm_col.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
             if doc:
                 _user_vivid_memory[ckey] = doc
                 return doc
@@ -3044,11 +3052,11 @@ async def set_business_connection(
     }
     _business_connections[str(connection_id)] = rec
     try:
-        await chatbot_status_db.update_one(
+        await asyncio.wait_for(chatbot_status_db.update_one(
             {"setting": "business_connection", "connection_id": str(connection_id)},
             {"$set": rec},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -3061,7 +3069,7 @@ async def get_business_connection(connection_id: str) -> Optional[Dict[str, Any]
     if cached is not None:
         return cached
     try:
-        doc = await chatbot_status_db.find_one({"setting": "business_connection", "connection_id": str(connection_id)})
+        doc = await asyncio.wait_for(chatbot_status_db.find_one({"setting": "business_connection", "connection_id": str(connection_id)}), timeout=6.0)
         if isinstance(doc, dict):
             _business_connections[str(connection_id)] = doc
             return doc
@@ -3095,11 +3103,11 @@ async def set_secretary_mode(
     skey = _scoped_key(int(owner_user_id or 0), bot_id)
     _secretary_modes[skey] = rec
     try:
-        await chatbot_status_db.update_one(
+        await asyncio.wait_for(chatbot_status_db.update_one(
             {"setting": "secretary_mode", **_scoped_filter("owner_user_id", int(owner_user_id or 0), bot_id)},
             {"$set": rec},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
     return rec
@@ -3114,9 +3122,9 @@ async def get_secretary_mode(owner_user_id: int, *, bot_id: Optional[Any] = None
     if cached is not None:
         return cached
     try:
-        doc = await chatbot_status_db.find_one(
+        doc = await asyncio.wait_for(chatbot_status_db.find_one(
             {"setting": "secretary_mode", **_scoped_filter("owner_user_id", int(owner_user_id), bot_id)}
-        )
+        ), timeout=6.0)
         if isinstance(doc, dict):
             _secretary_modes[skey] = doc
             return doc
@@ -3604,12 +3612,15 @@ async def format_vivid_user_context(
     try:
         from nexichat.ai.semantic_memory import build_semantic_and_mood_context
 
-        sm_block = await asyncio.to_thread(
+        async def _run_sm_ctx():
+            return await asyncio.to_thread(
             build_semantic_and_mood_context,
             user_id,
             current_query or "",
             current_scope="dm" if include_dm_secrets else "group",
         )
+
+        sm_block = await asyncio.wait_for(_run_sm_ctx(), timeout=15.0)
         if sm_block:
             semantic_mood_str = " " + sm_block.replace("\n", " | ")
     except Exception:
@@ -3876,14 +3887,14 @@ async def save_group_interaction_memory(
     _user_vivid_memory[ckey] = mem
     try:
         vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await vm_col.update_one(
+        await asyncio.wait_for(vm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": {
                 "last_group_chat": mem["last_group_chat"],
                 "group_notes": mem["group_notes"],
             }},
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -4148,10 +4159,10 @@ async def offload_ram_to_telegram(
                         bot_val = ckey[0] if isinstance(ckey, tuple) else None
                         if uid_val:
                             vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, uid_val)
-                            await vm_col.update_one(
+                            await asyncio.wait_for(vm_col.update_one(
                                 _scoped_filter("user_id", uid_val, bot_val),
                                 {"$set": {"diary_card": diary, "dialogue": []}},
-                            )
+                            ), timeout=6.0)
                     except Exception:
                         pass
             _dm_history_cache.pop(ckey, None)
@@ -4187,7 +4198,7 @@ async def offload_ram_to_telegram(
     # MongoDB Diet: prune heavy DM history rows once Telegram msg_id archival is verified
     if prune_mongo:
         try:
-            archive_docs = await tg_archive_db.find().limit(400).to_list(length=400)
+            archive_docs = await asyncio.wait_for(tg_archive_db.find().limit(400).to_list(length=400), timeout=10.0)
             for adoc in archive_docs:
                 if adoc.get("_meta") or not adoc.get("msg_ids"):
                     continue
@@ -4197,9 +4208,9 @@ async def offload_ram_to_telegram(
                     continue
                 filt = _scoped_filter("user_id", uid, bid)
                 for dm_col in _iter_user_shard_read_cols("dm_history", dm_history_db, uid):
-                    dm_doc = await dm_col.find_one(filt)
+                    dm_doc = await asyncio.wait_for(dm_col.find_one(filt), timeout=6.0)
                     if dm_doc and float(dm_doc.get("updated_at", 0.0)) < (now - idle_seconds):
-                        await dm_col.delete_one(filt)
+                        await asyncio.wait_for(dm_col.delete_one(filt), timeout=6.0)
                         mongo_pruned += 1
         except Exception as e:
             logger.debug(f"MongoDB diet prune notice: {e}")
@@ -4254,7 +4265,7 @@ async def offload_ram_to_telegram(
     # Always back up in-memory caches to zero-RAM local disk SQLite before shrinking Koyeb RAM
     if shrink_caches and (_replies_cache or _qa_cache):
         try:
-            await asyncio.to_thread(flush_to_cold_store, _replies_cache, _qa_cache, _qa_priority)
+            await asyncio.wait_for(asyncio.to_thread(flush_to_cold_store, _replies_cache, _qa_cache, _qa_priority), timeout=15.0)
         except Exception:
             pass
 
@@ -4262,17 +4273,20 @@ async def offload_ram_to_telegram(
     if shrink_caches:
         if len(_replies_cache) > cap:
             _replies_cache.sort(key=lambda r: (int(r.get("priority", 1)), int(r.get("score", 0))), reverse=True)
-            _replies_cache = _replies_cache[:cap]
+            del _replies_cache[cap:]
         if len(_qa_cache) > cap:
             sorted_q = sorted(
                 _qa_cache.items(),
                 key=lambda kv: _qa_priority.get(kv[0], 1),
                 reverse=True,
             )[:cap]
-            _qa_cache = dict(sorted_q)
-            _qa_priority = {k: _qa_priority.get(k, 1) for k in _qa_cache}
+            new_prios = {k: _qa_priority.get(k, 1) for k, _ in sorted_q}
+            _qa_cache.clear()
+            _qa_cache.update(sorted_q)
+            _qa_priority.clear()
+            _qa_priority.update(new_prios)
 
-    await asyncio.to_thread(gc.collect)
+    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     return {
         "evicted_users": evicted_users,
         "mongo_pruned": mongo_pruned,
@@ -4294,7 +4308,7 @@ async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
     _user_vivid_memory.pop(_scoped_key(user_id, bot_id), None)
     try:
         for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
-            await vm_col.delete_one(_scoped_filter("user_id", user_id, bot_id))
+            await asyncio.wait_for(vm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
     except Exception:
         pass
 
@@ -4351,9 +4365,12 @@ async def find_caring_followup_candidates(
         if isinstance(v, dict)
     ]
     try:
-        db_docs = await user_vivid_memory_db.find(
-            {"relationship_stage": {"$in": ["friendly", "close_bestie"]}}
-        ).sort([("last_seen", -1)]).limit(40).to_list(length=40)
+        db_docs = await asyncio.wait_for(
+            user_vivid_memory_db.find(
+                {"relationship_stage": {"$in": ["friendly", "close_bestie"]}}
+            ).sort([("last_seen", -1)]).limit(40).to_list(length=40),
+            timeout=8.0,
+        )
         for d in db_docs:
             docs.append((d.get("bot_id"), d))
     except Exception:
@@ -4416,10 +4433,10 @@ async def mark_caring_followup_sent(
         if updated_evts is not None:
             upd["scheduled_events"] = updated_evts
         vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await vm_col.update_one(
+        await asyncio.wait_for(vm_col.update_one(
             _scoped_filter("user_id", user_id, bot_id),
             {"$set": upd},
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -4574,7 +4591,7 @@ async def _ensure_daily_usage_loaded() -> str:
             "key_calls": {},
         }
         try:
-            doc = await api_usage_db.find_one({"date": today})
+            doc = await asyncio.wait_for(api_usage_db.find_one({"date": today}), timeout=6.0)
             if doc:
                 _daily_api_usage = {
                     "date": today,
@@ -4678,11 +4695,11 @@ async def track_api_call(
         if model:
             _daily_api_usage["cloudflare_last_model"] = str(model).strip()
         try:
-            await api_usage_db.update_one(
+            await asyncio.wait_for(api_usage_db.update_one(
                 {"date": today},
                 {"$inc": {"cloudflare_failed_calls": 1}},
                 upsert=True,
-            )
+            ), timeout=6.0)
         except Exception:
             pass
         return
@@ -4726,11 +4743,11 @@ async def track_api_call(
             if _daily_api_usage.get("cloudflare_has_token_data"):
                 set_doc["cloudflare_has_token_data"] = True
             update_doc["$set"] = set_doc
-        await api_usage_db.update_one(
+        await asyncio.wait_for(api_usage_db.update_one(
             {"date": today},
             update_doc,
             upsert=True,
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -4858,11 +4875,11 @@ async def check_and_notify_api_milestones(client: Optional[Any] = None):
         if peak_pct >= m and m not in _notified_milestones:
             _notified_milestones.add(m)
             try:
-                await api_usage_db.update_one(
+                await asyncio.wait_for(api_usage_db.update_one(
                     {"date": today},
                     {"$addToSet": {"notified_milestones": m}},
                     upsert=True,
-                )
+                ), timeout=6.0)
             except Exception:
                 pass
             track_task(notify_owner_milestone(m, stats, client), name=f"milestone_{m}")
@@ -4878,11 +4895,11 @@ async def check_and_notify_api_milestones(client: Optional[Any] = None):
                 if u_pct >= float(thresh) and alert_token not in _notified_key_alerts:
                     _notified_key_alerts.add(alert_token)
                     try:
-                        await api_usage_db.update_one(
+                        await asyncio.wait_for(api_usage_db.update_one(
                             {"date": today},
                             {"$addToSet": {"notified_key_alerts": alert_token}},
                             upsert=True,
-                        )
+                        ), timeout=6.0)
                     except Exception:
                         pass
                     track_task(
@@ -5008,11 +5025,11 @@ async def track_db_fallback_call():
     _daily_api_usage["db_fallback_calls"] = _daily_api_usage.get("db_fallback_calls", 0) + 1
 
     try:
-        await api_usage_db.update_one(
+        await asyncio.wait_for(api_usage_db.update_one(
             {"date": today},
             {"$inc": {"db_fallback_calls": 1}},
             upsert=True
-        )
+        ), timeout=6.0)
     except Exception:
         pass
 
@@ -5034,11 +5051,11 @@ async def save_ai_runtime_state(state: Dict[str, Any]) -> bool:
         "updated_at": float(state.get("updated_at") or time.time()),
     }
     try:
-        await api_usage_db.update_one(
+        await asyncio.wait_for(api_usage_db.update_one(
             {"date": AI_RUNTIME_STATE_DATE_KEY},
             {"$set": payload},
             upsert=True,
-        )
+        ), timeout=6.0)
         return True
     except Exception as e:
         logger.debug(f"AI runtime state save notice: {e}")
@@ -5048,7 +5065,7 @@ async def save_ai_runtime_state(state: Dict[str, Any]) -> bool:
 async def load_ai_runtime_state() -> Dict[str, Any]:
     """Load persisted hashed AI key cooldowns/strikes, dead models, and EWMA latencies."""
     try:
-        doc = await api_usage_db.find_one({"date": AI_RUNTIME_STATE_DATE_KEY})
+        doc = await asyncio.wait_for(api_usage_db.find_one({"date": AI_RUNTIME_STATE_DATE_KEY}), timeout=6.0)
         if isinstance(doc, dict):
             return {
                 "cooldowns": dict(doc.get("cooldowns") or {}),

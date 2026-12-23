@@ -310,9 +310,13 @@ async def heal_mongodb_connection(mongo_client: Any = None, timeout_s: float = 4
 
     was_healthy = _MONGO_HEALTHY
     try:
-        cmd = cli.admin.command("ping")
-        if inspect.isawaitable(cmd):
-            await asyncio.wait_for(cmd, timeout=timeout_s)
+        cmd_fn = cli.admin.command
+        if inspect.iscoroutinefunction(cmd_fn):
+            await asyncio.wait_for(cmd_fn("ping"), timeout=timeout_s)
+        else:
+            cmd = await asyncio.wait_for(asyncio.to_thread(cmd_fn, "ping"), timeout=timeout_s)
+            if inspect.isawaitable(cmd):
+                await asyncio.wait_for(cmd, timeout=timeout_s)
         _MONGO_HEALTHY = True
         recovered = not was_healthy
         if recovered:
@@ -575,10 +579,18 @@ def heal_userbots_fleet() -> Dict[str, Any]:
             if now >= until:
                 userbot_shield._paused_until.pop(cid, None)
                 resumed += 1
-        # Prune stale bot-sent dedup fingerprints (>120s) to keep 24/7 RAM lean
+        # Prune stale bot-sent dedup fingerprints (>120s) and msg IDs (>180s) to keep 24/7 RAM lean
         stale_fps = [k for k, ts in list(userbot_shield._bot_sent_fps.items()) if (now - ts) > 120.0]
         for k in stale_fps:
             userbot_shield._bot_sent_fps.pop(k, None)
+        stale_mids = [k for k, ts in list(userbot_shield._bot_sent_msg_ids.items()) if (now - ts) > 180.0]
+        for k in stale_mids:
+            userbot_shield._bot_sent_msg_ids.pop(k, None)
+        # Auto-recover expired userbot degraded circuit breakers
+        for cid, until in list(userbot_shield._degraded_until.items()):
+            if now >= float(until or 0.0):
+                userbot_shield._degraded_until.pop(cid, None)
+                userbot_shield._error_streaks[cid] = 0
         stats = userbot_shield.get_stats()
         paused_active = len(stats.get("paused_clones") or {})
     except Exception:
@@ -672,7 +684,13 @@ class SelfHealWatchdog:
     async def run_once(self, *, heavy: bool = True) -> Dict[str, Any]:
         """Execute a single self-healing cycle (heavy=False skips SQLite/disk/audit work to save CPU on 0.1 vCPU)."""
         _HEAL_STATS["cycles"] += 1
-        ram = await asyncio.to_thread(heal_ram_pressure, threshold_mb=self.ram_threshold_mb)
+        try:
+            ram = await asyncio.wait_for(
+                asyncio.to_thread(heal_ram_pressure, threshold_mb=self.ram_threshold_mb),
+                timeout=15.0,
+            )
+        except asyncio.TimeoutError:
+            ram = {"timeout": True}
         ai_c = heal_ai_provider_circuits()
         batches = heal_stuck_chat_locks_and_batches()
         models = heal_floodwait_and_dead_models()
@@ -687,7 +705,20 @@ class SelfHealWatchdog:
                     heal_all_9_evolution_pillars(),
                 )
 
-            disk, sqlite_h, reply_h, quarantine_h, evo9_h = await asyncio.to_thread(_run_heavy_sync_pillars)
+            async def _run_heavy_offloaded():
+                return await asyncio.to_thread(_run_heavy_sync_pillars)
+
+            try:
+                disk, sqlite_h, reply_h, quarantine_h, evo9_h = await asyncio.wait_for(
+                    _run_heavy_offloaded(),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                disk = {"timeout": True}
+                sqlite_h = {"timeout": True}
+                reply_h = {"timeout": True}
+                quarantine_h = {"timeout": True}
+                evo9_h = {"pillars": 12, "timeout": True}
         else:
             disk = {"skipped": True, "reason": "light_tick"}
             sqlite_h = {"skipped": True, "reason": "light_tick"}

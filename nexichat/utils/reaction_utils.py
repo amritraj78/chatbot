@@ -62,24 +62,34 @@ async def deliver_bot_reaction(
         "is_big": False,
     }
     try:
-        resp = await asyncio.to_thread(http_session.post, url, json=payload, timeout=4)
+        resp = await asyncio.wait_for(asyncio.to_thread(http_session.post, url, json=payload, timeout=4), timeout=7.0)
         data = resp.json()
+        if not isinstance(data, dict):
+            return False
         if not data.get("ok"):
             desc = str(data.get("description", "") or "")
-            params = data.get("parameters") or {}
+            params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
             retry_after = params.get("retry_after")
             is_429 = (getattr(resp, "status_code", 0) == 429) or (data.get("error_code") == 429) or (retry_after is not None)
             if is_429:
-                ra_s = int(retry_after or 5)
+                try:
+                    ra_s = max(1, int(retry_after or 5))
+                except (TypeError, ValueError):
+                    ra_s = 5
                 if ra_s <= 5:
                     await asyncio.sleep(ra_s + 0.5)
-                    resp2 = await asyncio.to_thread(http_session.post, url, json=payload, timeout=4)
+                    resp2 = await asyncio.wait_for(asyncio.to_thread(http_session.post, url, json=payload, timeout=4), timeout=7.0)
                     data2 = resp2.json()
-                    if data2.get("ok"):
+                    if isinstance(data2, dict) and data2.get("ok"):
                         return True
-                    ra2 = (data2.get("parameters") or {}).get("retry_after")
-                    if ra2 is not None or data2.get("error_code") == 429:
-                        _set_reaction_cooldown(bot_token, chat_id, float(ra2 or ra_s) + 1.0)
+                    params2 = data2.get("parameters") if isinstance(data2, dict) and isinstance(data2.get("parameters"), dict) else {}
+                    ra2 = params2.get("retry_after")
+                    if ra2 is not None or (isinstance(data2, dict) and data2.get("error_code") == 429):
+                        try:
+                            ra2_f = float(ra2 or ra_s)
+                        except (TypeError, ValueError):
+                            ra2_f = float(ra_s)
+                        _set_reaction_cooldown(bot_token, chat_id, ra2_f + 1.0)
                     return False
                 _set_reaction_cooldown(bot_token, chat_id, float(ra_s) + 1.0)
                 logger.debug(f"{label} reaction FloodWait cooldown {ra_s}s for chat {chat_id}")
@@ -87,8 +97,9 @@ async def deliver_bot_reaction(
 
             if "REACTION_INVALID" in desc and emoji != "❤️":
                 fb_payload = dict(payload, reaction=[{"type": "emoji", "emoji": "❤️"}])
-                fb_resp = await asyncio.to_thread(http_session.post, url, json=fb_payload, timeout=3)
-                if fb_resp.json().get("ok"):
+                fb_resp = await asyncio.wait_for(asyncio.to_thread(http_session.post, url, json=fb_payload, timeout=3), timeout=6.0)
+                fb_data = fb_resp.json()
+                if isinstance(fb_data, dict) and fb_data.get("ok"):
                     return True
             logger.debug(f"{label} reaction notice: {desc}")
             return False

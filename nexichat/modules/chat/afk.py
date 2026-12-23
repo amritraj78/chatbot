@@ -1,3 +1,4 @@
+import asyncio
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -83,7 +84,7 @@ async def afk_command(client: Client, message: Message):
     )
 
     try:
-        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
 
@@ -122,10 +123,11 @@ async def afk_clear_callback(client: Client, query: CallbackQuery):
     user_afk = await get_user_afk(target_uid)
     if not user_afk:
         await safe_answer_callback(query, "✅ You are already back online!", show_alert=False)
-        try:
-            await query.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        if query.message:
+            try:
+                await asyncio.wait_for(query.message.edit_reply_markup(reply_markup=None), timeout=6.0)
+            except Exception:
+                pass
         return
 
     await remove_user_afk(target_uid)
@@ -145,10 +147,11 @@ async def afk_clear_callback(client: Client, query: CallbackQuery):
         is_userbot=False,
     )
     await safe_answer_callback(query, "🟢 Welcome back! AFK cleared.", show_alert=False)
-    try:
-        await query.message.edit_text(welcome_text, reply_markup=None)
-    except Exception:
-        pass
+    if query.message:
+        try:
+            await query.message.edit_text(welcome_text, reply_markup=None)
+        except Exception:
+            pass
 
 
 def _extract_utf16_slice(text: str, offset: int, length: int) -> str:
@@ -188,7 +191,7 @@ async def afk_listener(client: Client, message: Message):
         duration_str = format_duration(elapsed)
 
         try:
-            await client.send_chat_action(message.chat.id, ChatAction.TYPING)
+            await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
         except Exception:
             pass
 
@@ -241,15 +244,21 @@ async def afk_listener(client: Client, message: Message):
     entities = (getattr(message, "entities", None) or []) + (getattr(message, "caption_entities", None) or [])
     if entities:
         seen_unames = set()
+        mention_checks = 0
+        notices_sent = 0
         for ent in entities:
+            if mention_checks >= 5 or notices_sent >= 2:
+                break
             target_user = None
             if ent.type == MessageEntityType.TEXT_MENTION and getattr(ent, "user", None):
+                mention_checks += 1
                 target_user = ent.user
             elif ent.type == MessageEntityType.MENTION and raw_text:
                 uname = _extract_utf16_slice(raw_text, ent.offset, ent.length).lstrip("@").lower()
                 if not uname or uname in seen_unames:
                     continue
                 seen_unames.add(uname)
+                mention_checks += 1
                 target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
@@ -275,3 +284,4 @@ async def afk_listener(client: Client, message: Message):
                             is_userbot=False,
                         )
                         await safe_reply_text(message, text, silent_errors=True)
+                        notices_sent += 1

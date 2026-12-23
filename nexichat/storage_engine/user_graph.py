@@ -35,8 +35,8 @@ class UnifiedUserGraphStore:
 
     def _mark_dirty(self, uid: int) -> None:
         self._dirty_ids.add(int(uid))
-        self._dirty_buckets.add(abs(int(uid)) % 16)
-        self._tg_changes_since_sync += 1
+        if len(self._dirty_ids) > len(self._cache) + 200: self._dirty_ids.intersection_update(self._cache.keys())
+        self._dirty_buckets.add(abs(int(uid)) % 16); self._tg_changes_since_sync += 1
 
     def upsert_user(
         self, user_id: int, *, name: Optional[str] = None, trust_delta: int = 0,
@@ -106,8 +106,10 @@ class UnifiedUserGraphStore:
             self._docs_flushed_total += flushed
         return flushed
 
-    async def flush_dirty_async(self, *, max_batch: int = 100) -> int:
-        return 0 if not self._dirty_ids else await asyncio.to_thread(self.flush_dirty_sync, max_batch=max_batch)
+    async def flush_dirty_async(self, *, max_batch: int = 100, timeout_s: float = 20.0) -> int:
+        if not self._dirty_ids: return 0
+        try: return int(await asyncio.wait_for(asyncio.to_thread(self.flush_dirty_sync, max_batch=max_batch), timeout=timeout_s))
+        except Exception: return 0
 
     def consume_dirty_buckets(self, *, max_buckets: int = 4) -> List[int]:
         if not self._dirty_buckets:
@@ -258,10 +260,8 @@ async def user_graph_flush_loop(*, interval_seconds: int = 12) -> None:
             await asyncio.sleep(sleep_s)
             await user_graph_store.flush_dirty_async(max_batch=150)
         except asyncio.CancelledError:
-            try:
-                user_graph_store.flush_dirty_sync(max_batch=500)
-            except Exception:
-                pass
+            try: await asyncio.wait_for(asyncio.to_thread(user_graph_store.flush_dirty_sync, max_batch=500), timeout=4.0)
+            except Exception: pass
             raise
         except Exception:
             pass

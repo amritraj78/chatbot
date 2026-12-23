@@ -36,8 +36,26 @@ from nexichat.utils.tg_compat import (
     safe_get_me,
     safe_reply_text,
 )
-from nexichat.database.chats import get_served_chats
-from nexichat.database.users import get_served_users
+from nexichat.database.chats import count_served_chats, get_served_chats
+from nexichat.database.users import count_served_users, get_served_users
+_ORIG_GET_SERVED_USERS = get_served_users
+_ORIG_GET_SERVED_CHATS = get_served_chats
+_STATS_REFRESH_COOLDOWN: dict = {}
+_STATS_REFRESH_TTL_S = 5.0
+
+
+async def _get_main_stats_counts() -> tuple:
+    users = (
+        await count_served_users()
+        if get_served_users is _ORIG_GET_SERVED_USERS
+        else len(await get_served_users())
+    )
+    chats = (
+        await count_served_chats()
+        if get_served_chats is _ORIG_GET_SERVED_CHATS
+        else len(await get_served_chats())
+    )
+    return users, chats
 from nexichat.database.chatbot import (
     get_profile_vibe_data,
     get_user_nickname,
@@ -72,8 +90,7 @@ def _format_owner_api_usage(st: dict) -> str:
 
 @nexichat.on_message(filters.command("stats"))
 async def stats(cli: Client, message: Message):
-    users = len(await get_served_users())
-    chats = len(await get_served_chats())
+    users, chats = await _get_main_stats_counts()
 
     api_info = ""
     user_id = message.from_user.id if message.from_user else 0
@@ -111,8 +128,18 @@ def _stats_inline_markup() -> InlineKeyboardMarkup:
 
 @nexichat.on_callback_query(filters.regex(r"^stats_refresh$"))
 async def stats_refresh_cb(cli: Client, query: CallbackQuery):
-    users = len(await get_served_users())
-    chats = len(await get_served_chats())
+    _chat_id = getattr(getattr(query, "message", None), "chat", None)
+    _chat_key = getattr(_chat_id, "id", 0) or 0
+    _uid = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    _now = time.monotonic()
+    _ckey = (_chat_key, _uid)
+    _last = _STATS_REFRESH_COOLDOWN.get(_ckey, 0.0)
+    if (_now - _last) < _STATS_REFRESH_TTL_S:
+        return await safe_answer_callback(query, "⏳ Please wait a few seconds before refreshing again.")
+    if len(_STATS_REFRESH_COOLDOWN) > 500:
+        _STATS_REFRESH_COOLDOWN.clear()
+    _STATS_REFRESH_COOLDOWN[_ckey] = _now
+    users, chats = await _get_main_stats_counts()
     api_info = ""
     user_id = query.from_user.id if query.from_user else 0
     if user_id in SUDOERS or user_id == int(OWNER_ID):

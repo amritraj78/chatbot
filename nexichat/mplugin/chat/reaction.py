@@ -1,3 +1,4 @@
+import asyncio
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT (Cloned Bot Plugin)
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -90,6 +91,14 @@ async def reaction_status_toggle(client: Client, message: Message):
     chat_id = message.chat.id
     bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
+    is_ub = is_userbot_me(bot_me)
+    if is_ub:
+        if not is_group_or_channel(message.chat):
+            uid = message.from_user.id if message.from_user else 0
+            if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+                return
+        elif not await is_clone_admin_or_owner(client, message):
+            return
 
     if len(message.command) > 1:
         if is_group_or_channel(message.chat):
@@ -159,14 +168,14 @@ async def reaction_panel_callback(client: Client, query: CallbackQuery):
     user = query.from_user
     if is_group_or_channel(msg.chat):
         uid = getattr(user, "id", 0)
-        is_priv = bool(bot_id is not None and await is_owner(bot_id, uid))
+        from config import OWNER_ID
+        from nexichat import SUDOERS
+        from nexichat.utils.tg_compat import is_callback_admin_cached
+        is_priv = bool(uid == int(OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid)))
         if not is_priv:
-            try:
-                member = await client.get_chat_member(chat_id, uid)
-                status_val = str(getattr(member, "status", "")).lower()
-                is_priv = ("administrator" in status_val) or ("owner" in status_val) or ("creator" in status_val)
-            except Exception:
-                is_priv = False
+            is_priv = await is_callback_admin_cached(
+                client, query, owner_id=int(OWNER_ID), sudoers=SUDOERS, owner_check=is_owner, ttl_s=120.0
+            )
         if not is_priv:
             return await safe_answer_callback(query, "❌ Only chat admins can change reaction settings!", show_alert=True)
 
@@ -201,7 +210,13 @@ async def set_reactions_cmd(client: Client, message: Message):
 
     if is_group_or_channel(message.chat):
         if not await is_clone_admin_or_owner(client, message):
+            if is_userbot_me(bot_me):
+                return
             return await safe_reply_text(message, "❌ **Only chat administrators can change reaction emojis.**")
+    elif is_userbot_me(bot_me):
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+            return
 
     raw_args = get_msg_arg(message)
     if not raw_args:
@@ -233,7 +248,13 @@ async def reset_reactions_cmd(client: Client, message: Message):
 
     if is_group_or_channel(message.chat):
         if not await is_clone_admin_or_owner(client, message):
+            if is_userbot_me(bot_me):
+                return
             return await safe_reply_text(message, "❌ **Only chat administrators can reset reaction emojis.**")
+    elif is_userbot_me(bot_me):
+        uid = message.from_user.id if message.from_user else 0
+        if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+            return
 
     await reset_chat_emojis(chat_id, bot_id=bot_id)
     await safe_reply_text(
@@ -253,6 +274,7 @@ async def clone_auto_react_handler(client: Client, message: Message):
         if (
             getattr(message, "empty", False)
             or getattr(message, "service", False)
+            or not getattr(message, "chat", None)
             or get_business_connection_id(message)
         ):
             return
@@ -292,10 +314,19 @@ async def clone_auto_react_handler(client: Client, message: Message):
             while len(_seen_media_groups) > 500:
                 _seen_media_groups.popitem(last=False)
 
-        if message.chat.type == ChatType.PRIVATE and message.from_user:
-            await add_served_cuser(bot_id, message.from_user.id, client=client, user=message.from_user)
-        elif is_group_or_channel(message.chat):
-            await add_served_cchat(bot_id, chat_id, client=client, chat=message.chat)
+        try:
+            if message.chat.type == ChatType.PRIVATE and message.from_user:
+                await asyncio.wait_for(
+                    add_served_cuser(bot_id, message.from_user.id, client=client, user=message.from_user),
+                    timeout=4.0,
+                )
+            elif is_group_or_channel(message.chat):
+                await asyncio.wait_for(
+                    add_served_cchat(bot_id, chat_id, client=client, chat=message.chat),
+                    timeout=4.0,
+                )
+        except Exception:
+            pass
 
         if not await is_reactions_enabled(chat_id, bot_id=bot_id):
             return
@@ -324,14 +355,22 @@ async def clone_auto_react_handler(client: Client, message: Message):
 
         token = getattr(client, "bot_token", None) or getattr(client, "token", None)
         if token:
-            await send_bot_reaction(token, chat_id, message.id, chosen_emoji)
+            await asyncio.wait_for(send_bot_reaction(token, chat_id, message.id, chosen_emoji), timeout=8.0)
         else:
             try:
-                await client.send_reaction(chat_id, message.id, chosen_emoji)
+                await asyncio.wait_for(client.send_reaction(chat_id, message.id, chosen_emoji), timeout=8.0)
+            except FloodWait:
+                raise
             except Exception as e:
                 logger.debug(f"Fallback reaction notice: {e}")
 
     except FloodWait as e:
+        if bot_me and is_userbot_me(bot_me) and bot_id:
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                userbot_shield.record_flood_wait(bot_id, int(getattr(e, "value", 0) or 60))
+            except Exception:
+                pass
         logger.warning(f"FloodWait of {getattr(e, 'value', 0)}s while reacting in chat {message.chat.id}")
     except (ReactionInvalid, ChatAdminRequired):
         pass

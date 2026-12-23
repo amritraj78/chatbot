@@ -29,6 +29,7 @@ Kaise kaam karta hai?
 """
 
 from nexichat.utils.cache_utils import BoundedDict
+import asyncio
 import random
 import logging
 import requests
@@ -45,6 +46,7 @@ from nexichat.utils.tg_compat import (
     get_business_connection_id,
     get_msg_arg,
     get_msg_text,
+    is_callback_admin_cached,
     is_chat_admin_cached,
     is_group_or_channel,
     is_userbot_me,
@@ -177,17 +179,10 @@ async def reaction_panel_callback(client: Client, query: CallbackQuery):
     if not msg or not msg.chat:
         return await safe_answer_callback(query, "Chat unavailable.", show_alert=True)
     chat_id = msg.chat.id
-    user = query.from_user
     if is_group_or_channel(msg.chat):
-        uid = getattr(user, "id", 0)
-        is_priv = uid in SUDOERS or uid == int(OWNER_ID)
-        if not is_priv:
-            try:
-                member = await client.get_chat_member(chat_id, uid)
-                status_val = str(getattr(member, "status", "")).lower()
-                is_priv = ("administrator" in status_val) or ("owner" in status_val) or ("creator" in status_val)
-            except Exception:
-                is_priv = False
+        is_priv = await is_callback_admin_cached(
+            client, query, sudoers=SUDOERS, owner_id=OWNER_ID, ttl_s=120.0
+        )
         if not is_priv:
             return await safe_answer_callback(query, "❌ Only chat admins can change reaction settings!", show_alert=True)
 
@@ -305,13 +300,24 @@ async def auto_react_handler(client: Client, message: Message):
         if text and text.startswith(("/", "!", ".")):
             return
 
+        if not getattr(message, "chat", None):
+            return
         chat_id = message.chat.id
 
         # Track served users and chats
-        if message.chat.type == ChatType.PRIVATE and message.from_user:
-            await add_served_user(message.from_user.id, client=client, user=message.from_user)
-        elif is_group_or_channel(message.chat):
-            await add_served_chat(chat_id, client=client, chat=message.chat)
+        try:
+            if message.chat.type == ChatType.PRIVATE and message.from_user:
+                await asyncio.wait_for(
+                    add_served_user(message.from_user.id, client=client, user=message.from_user),
+                    timeout=4.0,
+                )
+            elif is_group_or_channel(message.chat):
+                await asyncio.wait_for(
+                    add_served_chat(chat_id, client=client, chat=message.chat),
+                    timeout=4.0,
+                )
+        except Exception:
+            pass
 
         # Check if reactions are enabled in this chat
         if not await is_reactions_enabled(chat_id):
@@ -345,12 +351,27 @@ async def auto_react_handler(client: Client, message: Message):
         # React to the message using Telegram Bot API if bot, or direct MTProto if userbot
         token = getattr(client, "bot_token", None) or getattr(client, "token", None)
         if token:
-            await send_bot_reaction(token, chat_id, message.id, chosen_emoji)
+            await asyncio.wait_for(send_bot_reaction(token, chat_id, message.id, chosen_emoji), timeout=8.0)
         elif getattr(me, "is_bot", True) is not False and config.BOT_TOKEN:
-            await send_bot_reaction(config.BOT_TOKEN, chat_id, message.id, chosen_emoji)
+            await asyncio.wait_for(send_bot_reaction(config.BOT_TOKEN, chat_id, message.id, chosen_emoji), timeout=8.0)
         else:
+            ub_id = getattr(me, "id", 0) or 0
             try:
-                await client.send_reaction(chat_id, message.id, chosen_emoji)
+                from nexichat.healing.userbot_shield import userbot_shield
+                if ub_id and userbot_shield.is_paused(ub_id)[0]:
+                    return
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(client.send_reaction(chat_id, message.id, chosen_emoji), timeout=6.0)
+            except FloodWait as fw:
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    if ub_id:
+                        userbot_shield.record_flood_wait(ub_id, int(getattr(fw, "value", getattr(fw, "x", 60))))
+                except Exception:
+                    pass
+                logger.warning(f"Userbot FloodWait while reacting in chat {chat_id}")
             except Exception as e:
                 logger.debug(f"Userbot reaction notice: {e}")
 

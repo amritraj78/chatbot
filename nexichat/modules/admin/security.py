@@ -159,7 +159,7 @@ async def security_status_cmd(client: Client, message: Message):
 @nexichat.on_callback_query(filters.regex(r"^sec_toggle_(antilink|antispam|antiscam|auto)$"))
 async def security_callback_handler(client: Client, query: CallbackQuery):
     """Handle interactive toggle buttons for security."""
-    if not query.message:
+    if not query.message or not getattr(query.message, "chat", None):
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
@@ -372,8 +372,9 @@ async def auto_security_guard(client: Client, message: Message):
     spam_enabled = await is_antispam_enabled(chat_id)
     scam_enabled = await is_antiscam_enabled(chat_id)
 
-    has_link = link_enabled and _contains_link(message, raw_text)
-    has_via_bot = spam_enabled and getattr(getattr(message, "via_bot", None), "is_bot", None) is True and has_link
+    contains_link = _contains_link(message, raw_text) if (link_enabled or spam_enabled) else False
+    has_link = link_enabled and contains_link
+    has_via_bot = spam_enabled and getattr(getattr(message, "via_bot", None), "is_bot", None) is True and contains_link
     has_spam = spam_enabled and (_count_mentions(message, raw_text) >= 5 or has_via_bot)
     from nexichat.healing.security_evolution import (
         get_security_evolution_stats,
@@ -409,31 +410,36 @@ async def auto_security_guard(client: Client, message: Message):
             logger.debug(f"AI Anti-Scam delete notice: {e}")
         label = scam_verdict.get("label") or "Scam / Raid"
         learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
-        adaptive_max = int(get_security_evolution_stats().get("strike_threshold", 3) or 3)
+        if not deleted:
+            return
+        adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
         strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
         if should_mute:
             muted = False
             try:
                 until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
-                await client.restrict_chat_member(
-                    chat_id,
-                    user_id,
-                    ChatPermissions(),
-                    until_date=until_dt,
+                await asyncio.wait_for(
+                    client.restrict_chat_member(
+                        chat_id,
+                        user_id,
+                        ChatPermissions(),
+                        until_date=until_dt,
+                    ),
+                    timeout=8.0,
                 )
                 muted = True
             except Exception as e:
                 logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
             warn_text = (
                 f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
-                f"(3/3 strikes — **{label}** detected) 🛡️"
+                f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
                 if muted
-                else f"🚨 {mention_str}! **3/3 strikes ({label})** — message deleted! Admins please review 🛡️"
+                else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
             )
         else:
             warn_text = (
                 f"🛡️ {mention_str}! **{label}** detected & removed "
-                f"(⚠️ Warning **{strikes}/3** — 3rd strike par auto-mute ho jaoge)."
+                f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
             )
         try:
             warn = await safe_send_message(client, chat_id, warn_text, silent_errors=True)
@@ -441,9 +447,8 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 8), name="sec_del_antiscam")
         except Exception as e:
             logger.debug(f"AI Anti-Scam warn notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        await _stop_prop(message)
+        return
 
     # 2. Anti-Link Filter
     if has_link:
@@ -514,7 +519,7 @@ async def execute_security_evolve_action(action: str) -> tuple:
         lbl = "ON" if new_val else "OFF"
         return (f"Security AUTO Self-Evolution switched {lbl}!", f"Security AUTO: {lbl}")
     if action == "sentinel_secevo_heal":
-        res = await asyncio.to_thread(run_security_autonomous_self_heal)
+        res = await asyncio.wait_for(asyncio.to_thread(run_security_autonomous_self_heal), timeout=15.0)
         return (
             f"Security Self-Heal done (pruned={res.get('pruned_signatures', 0)}, threshold={res.get('strike_threshold', 3)}).",
             "Shield Self-Healed! 🩺",

@@ -165,10 +165,12 @@ def _resolve_webapp_rate_key(req: Any, user_id: Any = None) -> str:
     if user_id:
         return f"tg:{user_id}"
     headers = getattr(req, "headers", None) or {}
-    fwd_for = str(headers.get("X-Forwarded-For") or "").split(",")[0].strip() if hasattr(headers, "get") else ""
+    x_real_ip = str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else ""
+    fwd_parts = [part.strip() for part in str(headers.get("X-Forwarded-For") or "").split(",") if part.strip()] if hasattr(headers, "get") else []
+    fwd_for = fwd_parts[-1] if fwd_parts else ""
     real_ip = (
-        fwd_for
-        or (str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else "")
+        x_real_ip
+        or fwd_for
         or str(getattr(req, "remote_addr", None) or "unknown")
     )[:64] or "unknown"
     return f"ip:{real_ip}"
@@ -260,7 +262,11 @@ def api_chat():
                 generate_conversational_response(msg, user_name=user_name, user_id=user_id, client=client_arg),
                 _main_event_loop,
             )
-            reply = future.result(timeout=25)
+            try:
+                reply = future.result(timeout=25)
+            except Exception:
+                future.cancel()
+                raise
         else:
             def _get_reply():
                 new_loop = asyncio.new_event_loop()
@@ -320,7 +326,11 @@ def _run_coro_sync(coro_factory: Any, timeout_s: float = 8.0) -> Any:
     """Run an async coroutine cleanly on the main loop (or isolated worker loop) from Flask threads."""
     if _main_event_loop and _main_event_loop.is_running():
         fut = asyncio.run_coroutine_threadsafe(coro_factory(), _main_event_loop)
-        return fut.result(timeout=timeout_s)
+        try:
+            return fut.result(timeout=timeout_s)
+        except Exception:
+            fut.cancel()
+            raise
 
     def _run_fresh():
         new_loop = asyncio.new_event_loop()
@@ -332,11 +342,20 @@ def _run_coro_sync(coro_factory: Any, timeout_s: float = 8.0) -> Any:
 
     try:
         asyncio.get_running_loop()
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            return ex.submit(_run_fresh).result(timeout=timeout_s)
     except RuntimeError:
         return _run_fresh()
+
+    import concurrent.futures
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(_run_fresh)
+        try:
+            return fut.result(timeout=timeout_s)
+        except Exception:
+            fut.cancel()
+            raise
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
@@ -410,7 +429,11 @@ def _build_webapp_history_payload(init_data: str, bot_token: str, *, limit: int 
                 get_dm_history(verified_uid, limit=limit),
                 _main_event_loop,
             )
-            rows = fut.result(timeout=8) or []
+            try:
+                rows = fut.result(timeout=8) or []
+            except Exception:
+                fut.cancel()
+                rows = []
         except Exception:
             rows = []
 
@@ -630,7 +653,11 @@ def _build_webapp_admin_status_payload(init_data: str, bot_token: str) -> Tuple[
             "ram_mb": metrics.get("ram_mb", 0),
         }
 
-    return _run_coro_sync(_collect), 200
+    try:
+        res = _run_coro_sync(_collect)
+        return (res if isinstance(res, dict) else {"authenticated": True, "authorized": True}), 200
+    except Exception:
+        return {"authenticated": True, "authorized": True, "error": "status_temporarily_unavailable"}, 503
 
 
 def _build_webapp_admin_control_payload(data: dict, bot_token: str) -> Tuple[dict, int]:
@@ -658,8 +685,13 @@ def _build_webapp_admin_control_payload(data: dict, bot_token: str) -> Tuple[dic
             return {"ok": True, "resumed": cnt}
         return {"ok": False, "error": "unsupported_action"}
 
-    res = _run_coro_sync(_apply)
-    return {"authorized": True, **res}, (200 if res.get("ok") else 400)
+    try:
+        res = _run_coro_sync(_apply)
+        if not isinstance(res, dict):
+            res = {"ok": False, "error": "empty_response"}
+        return {"authorized": True, **res}, (200 if res.get("ok") else 400)
+    except Exception:
+        return {"authorized": True, "ok": False, "error": "control_temporarily_unavailable"}, 503
 
 
 @app.route("/api/admin/status", methods=["POST", "OPTIONS"])
@@ -1026,7 +1058,7 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
 
     bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN")
     if bot_token and public_url:
-        await asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika")
+        await asyncio.wait_for(asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika"), timeout=15.0)
 
     fail_streak = 0
     while True:
@@ -1039,7 +1071,7 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
                 last_err: Optional[Exception] = None
                 for target in ping_targets:
                     try:
-                        await asyncio.to_thread(_http_get_ping, target, 12)
+                        await asyncio.wait_for(asyncio.to_thread(_http_get_ping, target, 12), timeout=16.0)
                         ok_count += 1
                     except Exception as _t_err:
                         last_err = _t_err
@@ -1048,13 +1080,13 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
                     fail_streak = 0
                 else:
                     try:
-                        await asyncio.to_thread(_http_get_ping, local_url, 8)
+                        await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8), timeout=12.0)
                     except Exception:
                         pass
                     if last_err is not None:
                         raise last_err
             else:
-                await asyncio.to_thread(_http_get_ping, local_url, 8)
+                await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8), timeout=12.0)
                 logger.debug("Local keepalive ping successful (KOYEB_PUBLIC_URL unset).")
                 fail_streak = 0
         except asyncio.CancelledError:

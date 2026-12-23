@@ -247,6 +247,20 @@ class CloneFleetBrain:
 
         for cid, cli in list(clone_clients.items()):
             entry = self._entry(cid, kind)
+            if str(kind or "bot") == "id" and not force_probe:
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    _ub_paused, _ub_reason, _ub_rem = userbot_shield.is_paused(cid, now=now)
+                    if _ub_paused:
+                        backoff_skipped.append(cid)
+                        self._fleet_stats["backoff_skips"] += 1
+                        LOGGER.debug(
+                            "🩺 [Clone-Heal] Skipping shield-paused ID clone %s (%s, %.0fs left)",
+                            cid, _ub_reason, _ub_rem,
+                        )
+                        continue
+                except Exception:
+                    pass
             connected = bool(getattr(cli, "is_connected", True))
 
             if connected:
@@ -295,14 +309,43 @@ class CloneFleetBrain:
                         except Exception as rex:
                             if any(tok in str(rex).upper() for tok in _FATAL_CLONE_TOKENS):
                                 clone_clients.pop(cid, None)
+                                try:
+                                    stop_fn = getattr(cli, "stop", None)
+                                    if callable(stop_fn):
+                                        sres = stop_fn()
+                                        if asyncio.iscoroutine(sres):
+                                            await asyncio.wait_for(sres, timeout=3.0)
+                                except Exception:
+                                    pass
                                 isolated.append(cid)
+                                LOGGER.warning("🩺 [Clone-Heal] Isolated revoked zombie %s clone %s: %s", kind, cid, rex)
                                 continue
+                            lvl = min(len(_BACKOFF_STEPS_S) - 1, int(entry.get("backoff_level", 0)))
+                            wait_s = _BACKOFF_STEPS_S[lvl]
+                            entry["backoff_level"] = min(len(_BACKOFF_STEPS_S) - 1, lvl + 1)
+                            entry["next_reconnect_ts"] = now + wait_s
+                            LOGGER.warning("🩺 [Clone-Heal] Zombie %s clone %s restart failed (backoff %.0fs): %s", kind, cid, wait_s, rex)
+                            continue
                     except Exception as pex:
                         if any(tok in str(pex).upper() for tok in _FATAL_CLONE_TOKENS):
                             clone_clients.pop(cid, None)
+                            try:
+                                stop_fn = getattr(cli, "stop", None)
+                                if callable(stop_fn):
+                                    sres = stop_fn()
+                                    if asyncio.iscoroutine(sres):
+                                        await asyncio.wait_for(sres, timeout=3.0)
+                            except Exception:
+                                pass
                             isolated.append(cid)
                             LOGGER.warning("🩺 [Clone-Heal] Isolated revoked %s clone %s: %s", kind, cid, pex)
                             continue
+                        entry["zombie_strikes"] = int(entry.get("zombie_strikes", 0)) + 1
+                        lvl = min(len(_BACKOFF_STEPS_S) - 1, int(entry.get("backoff_level", 0)))
+                        entry["backoff_level"] = min(len(_BACKOFF_STEPS_S) - 1, lvl + 1)
+                        entry["next_reconnect_ts"] = now + _BACKOFF_STEPS_S[lvl]
+                        LOGGER.warning("🩺 [Clone-Heal] Probe error for %s clone %s: %s", kind, cid, pex)
+                        continue
                 healthy.append(cid)
                 continue
 
@@ -318,7 +361,7 @@ class CloneFleetBrain:
                 if callable(start_fn):
                     res = start_fn()
                     if asyncio.iscoroutine(res):
-                        await res
+                        await asyncio.wait_for(res, timeout=max(3.0, float(ping_timeout_s) * 2.0))
                 entry["backoff_level"] = 0
                 entry["next_reconnect_ts"] = 0.0
                 entry["zombie_strikes"] = 0
@@ -327,6 +370,14 @@ class CloneFleetBrain:
                 err_up = str(ex).upper()
                 if any(tok in err_up for tok in _FATAL_CLONE_TOKENS):
                     clone_clients.pop(cid, None)
+                    try:
+                        stop_fn = getattr(cli, "stop", None)
+                        if callable(stop_fn):
+                            sres = stop_fn()
+                            if asyncio.iscoroutine(sres):
+                                await asyncio.wait_for(sres, timeout=3.0)
+                    except Exception:
+                        pass
                     isolated.append(cid)
                     LOGGER.warning("🩺 [Clone-Heal] Isolated revoked %s clone %s: %s", kind, cid, ex)
                 else:

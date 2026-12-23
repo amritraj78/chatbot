@@ -20,6 +20,7 @@ Powers both main-bot and clone-bot games (/truth, /dare, /flirt, /roast, /quote,
 from __future__ import annotations
 
 from nexichat.utils.cache_utils import BoundedDict
+from nexichat.healing.watchdog import register_bounded_cache
 import json
 import random
 import re
@@ -28,7 +29,7 @@ from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 _GAMES_AUTO_MODE = True
-_CHAT_RECENT_PROMPTS: Dict[Tuple[int, str], Deque[str]] = BoundedDict(max_size=500)
+_CHAT_RECENT_PROMPTS: Dict[Tuple[int, str], Deque[str]] = register_bounded_cache(BoundedDict(max_size=500))
 _EVOLVED_PROMPTS: Dict[str, List[str]] = {
     "truth": [],
     "dare": [],
@@ -37,7 +38,7 @@ _EVOLVED_PROMPTS: Dict[str, List[str]] = {
     "quote": [],
 }
 _PLAYER_STATS: Dict[int, Dict[str, Any]] = {}  # user_id -> {name, wins, losses, ties, streak, best_streak, last_ts}
-_GAME_COOLDOWNS: Dict[Tuple[int, int], float] = BoundedDict(max_size=1000)  # (chat_id, user_id) -> last_play_ts
+_GAME_COOLDOWNS: Dict[Tuple[int, int], float] = register_bounded_cache(BoundedDict(max_size=1000))  # (chat_id, user_id) -> last_play_ts
 _GAME_STATE: Dict[str, int] = {
     "total_prompts_served": 0,
     "total_matches": 0,

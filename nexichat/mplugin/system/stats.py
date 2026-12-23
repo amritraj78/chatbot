@@ -18,7 +18,30 @@ from nexichat.utils.tg_compat import (
     safe_get_user_cached as safe_get_user,
     safe_reply_text,
 )
-from nexichat.database.clonestats import get_served_cchats, get_served_cusers
+from nexichat.database.clonestats import (
+    count_served_cchats,
+    count_served_cusers,
+    get_served_cchats,
+    get_served_cusers,
+)
+_ORIG_GET_SERVED_CUSERS = get_served_cusers
+_ORIG_GET_SERVED_CCHATS = get_served_cchats
+_STATS_REFRESH_COOLDOWN: dict = {}
+_STATS_REFRESH_TTL_S = 5.0
+
+
+async def _get_clone_stats_counts(bot_id) -> tuple:
+    users = (
+        await count_served_cusers(bot_id)
+        if get_served_cusers is _ORIG_GET_SERVED_CUSERS
+        else len(await get_served_cusers(bot_id))
+    )
+    chats = (
+        await count_served_cchats(bot_id)
+        if get_served_cchats is _ORIG_GET_SERVED_CCHATS
+        else len(await get_served_cchats(bot_id))
+    )
+    return users, chats
 from nexichat.database.chatbot import get_profile_vibe_data, get_user_nickname
 from nexichat.mplugin.helpers import is_owner
 
@@ -31,12 +54,15 @@ async def stats(cli: Client, message: Message):
     if not bot_obj:
         return
     bot_id = bot_obj.id
-    users = len(await get_served_cusers(bot_id))
-    chats = len(await get_served_cchats(bot_id))
+    if is_userbot_me(bot_obj):
+        _uid = message.from_user.id if message.from_user else 0
+        if not _uid or not await is_owner(bot_id, _uid):
+            return
+    users, chats = await _get_clone_stats_counts(bot_id)
 
     api_info = ""
     user_id = message.from_user.id if message.from_user else 0
-    if await is_owner(bot_id, user_id) or user_id in SUDOERS or user_id == int(OWNER_ID):
+    if user_id == int(OWNER_ID) or user_id in SUDOERS:
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             st = await get_api_usage_stats()
@@ -79,11 +105,21 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     if not bot_obj:
         return await safe_answer_callback(query, "Bot unavailable.", show_alert=True)
     bot_id = bot_obj.id
-    users = len(await get_served_cusers(bot_id))
-    chats = len(await get_served_cchats(bot_id))
+    _chat_id = getattr(getattr(query, "message", None), "chat", None)
+    _chat_key = getattr(_chat_id, "id", 0) or 0
+    _uid = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    _now = time.monotonic()
+    _ckey = (bot_id, _chat_key, _uid)
+    _last = _STATS_REFRESH_COOLDOWN.get(_ckey, 0.0)
+    if (_now - _last) < _STATS_REFRESH_TTL_S:
+        return await safe_answer_callback(query, "⏳ Please wait a few seconds before refreshing again.")
+    if len(_STATS_REFRESH_COOLDOWN) > 500:
+        _STATS_REFRESH_COOLDOWN.clear()
+    _STATS_REFRESH_COOLDOWN[_ckey] = _now
+    users, chats = await _get_clone_stats_counts(bot_id)
     api_info = ""
     user_id = query.from_user.id if query.from_user else 0
-    if await is_owner(bot_id, user_id) or user_id in SUDOERS or user_id == int(OWNER_ID):
+    if user_id == int(OWNER_ID) or user_id in SUDOERS:
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             st = await get_api_usage_stats()
@@ -108,8 +144,12 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
 
 @Client.on_message(filters.command("id"))
 async def getid(client: Client, message: Message):
+    bot_obj = await safe_get_me(client)
     chat = message.chat
     your_id = message.from_user.id if message.from_user else 0
+    if is_userbot_me(bot_obj):
+        if not your_id or not bot_obj or not await is_owner(bot_obj.id, your_id):
+            return
     message_id = message.id
     reply = message.reply_to_message
 
@@ -160,7 +200,6 @@ async def getid(client: Client, message: Message):
     if reply and getattr(reply, "sender_chat", None):
         text += f"ɪᴅ ᴏғ ᴛʜᴇ ʀᴇᴘʟɪᴇᴅ ᴄʜᴀᴛ/ᴄʜᴀɴɴᴇʟ, ɪs `{reply.sender_chat.id}`"
 
-    bot_obj = await safe_get_me(client)
     id_btn = None if is_userbot_me(bot_obj) else InlineKeyboardMarkup([[InlineKeyboardButton("✖️ ᴄʟᴏsᴇ", callback_data="CLOSE")]])
     await safe_reply_text(
         message,

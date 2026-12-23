@@ -352,7 +352,15 @@ def humanize_dm_reply(
     norm_now = " ".join(text.lower().split())
 
     with _LOCK:
-        _RECENT_REPLIES[key].append((time.time(), norm_now, text[:180], is_angry_now))
+        hist_now = _RECENT_REPLIES.get(key)
+        if hist_now is None:
+            hist_now = deque(maxlen=_HISTORY_PER_CHAT)
+            _RECENT_REPLIES[key] = hist_now
+        else:
+            _RECENT_REPLIES.move_to_end(key)
+        while len(_RECENT_REPLIES) > _MAX_TRACKED_CHATS:
+            _RECENT_REPLIES.popitem(last=False)
+        hist_now.append((time.time(), norm_now, text[:180], is_angry_now))
 
     return text
 
@@ -370,4 +378,5 @@ def get_userbot_humanizer_stats() -> Dict[str, int]:
 def clear_chat_humanizer_history(bot_id: Any = 0, chat_id: Any = 0) -> None:
     with _LOCK:
         _RECENT_REPLIES.pop((bot_id or 0, chat_id or 0), None)
-        _CLICHE_CURSOR.clear()
+        if not bot_id and not chat_id:
+            _CLICHE_CURSOR.clear()
