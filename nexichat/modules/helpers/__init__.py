@@ -1,3 +1,4 @@
+import asyncio
 from functools import wraps
 from typing import Callable
 
@@ -22,7 +23,7 @@ def is_admins(func: Callable) -> Callable:
             return
 
         try:
-            admin = await c.get_chat_member(m.chat.id, m.from_user.id)
+            admin = await asyncio.wait_for(c.get_chat_member(m.chat.id, m.from_user.id), timeout=8.0)
             if admin.status in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
                 return await func(c, m, *args, **kwargs)
         except Exception:
