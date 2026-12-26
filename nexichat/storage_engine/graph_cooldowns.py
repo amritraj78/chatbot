@@ -41,7 +41,7 @@ def get_active_locked_topics(rec: Optional[UserGraphRecord], *, now_ts: Optional
             last_f = float(last_asked)
         except (TypeError, ValueError):
             continue
-        if math.isfinite(last_f) and (ts - last_f) < cooldown:
+        if math.isfinite(last_f) and 0.0 <= (ts - last_f) < cooldown:
             active.append(topic_key)
     return sorted(active)
 

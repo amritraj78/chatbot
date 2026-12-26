@@ -35,8 +35,10 @@ def detect_mood_and_family(txt: str) -> Tuple[Optional[str], Dict[str, str]]:
 
     family_hits: Dict[str, str] = {}
     for fam_key, pat in _FAMILY_PATTERNS:
-        if pat.search(txt):
-            family_hits[fam_key] = txt[:75]
+        m = pat.search(txt)
+        if m:
+            # T4-28: Store matched relation token rather than raw user sentence
+            family_hits[fam_key] = m.group(0).strip().lower()[:32]
     return detected_mood, family_hits
 
 

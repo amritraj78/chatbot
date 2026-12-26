@@ -80,10 +80,32 @@ def _welcome_panel_markup(mode: str) -> InlineKeyboardMarkup:
     ])
 
 
+_WELCOME_CMD_RATE_BUCKETS: dict[tuple[int, int], list[float]] = {}
+
+
+def _allow_welcome_cmd(chat_id: int, user_id: int, now: float | None = None) -> bool:
+    """Per-(chat, user) sliding-window rate limit for /welcome command (T1-19)."""
+    import time as _t
+    t = _t.monotonic() if now is None else float(now)
+    key = (int(chat_id), int(user_id))
+    if len(_WELCOME_CMD_RATE_BUCKETS) > 1000 and key not in _WELCOME_CMD_RATE_BUCKETS:
+        _WELCOME_CMD_RATE_BUCKETS.pop(next(iter(_WELCOME_CMD_RATE_BUCKETS)), None)
+    hist = [ts for ts in _WELCOME_CMD_RATE_BUCKETS.get(key, ()) if (t - ts) < 30.0]
+    if len(hist) >= 5:
+        _WELCOME_CMD_RATE_BUCKETS[key] = hist
+        return False
+    hist.append(t)
+    _WELCOME_CMD_RATE_BUCKETS[key] = hist
+    return True
+
+
 @Client.on_message(filters.command(["welcome"]))
 async def welcome_toggle_cmd(client: Client, message: Message):
     """Toggle welcome messages: /welcome auto | /welcome on | /welcome off"""
     chat_id = message.chat.id
+    _cmd_uid = getattr(getattr(message, 'from_user', None), 'id', 0) or 0
+    if not _allow_welcome_cmd(chat_id, _cmd_uid):
+        return
     bot_info = await safe_get_me(client)
     bot_id = getattr(bot_info, "id", None)
     is_ub = is_userbot_me(bot_info)
@@ -126,7 +148,7 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     uid = getattr(query.from_user, "id", 0)
     from nexichat import SUDOERS
     from nexichat.utils.tg_compat import is_callback_admin_cached
-    is_priv = bool(uid == int(config.OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid)))
+    is_priv = bool(uid == int(config.OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid, kind="id" if is_userbot_me(bot_info) else "bot")))
     if not is_priv:
         is_priv = await is_callback_admin_cached(
             client, query, owner_id=int(config.OWNER_ID), sudoers=SUDOERS, owner_check=is_owner, ttl_s=120.0
@@ -143,6 +165,33 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     await safe_edit_text(msg, _format_welcome_panel(chat_title, mode), reply_markup=_welcome_panel_markup(mode))
     toast = {"auto": "⚡ Welcome set to AUTO!", "on": "🟢 Welcome ENABLED!", "off": "🔴 Welcome DISABLED!"}.get(mode, "Updated!")
     await safe_answer_callback(query, toast)
+
+
+_WELCOME_RATE_BUCKETS: dict[int, list[float]] = {}
+_WELCOME_RATE_MAX_PER_WINDOW = 5
+_WELCOME_RATE_WINDOW_S = 30.0
+
+
+def _allow_welcome_send(chat_id: int, now: float | None = None) -> bool:
+    """Per-chat sliding-window rate limit against join-raid FloodWait storms (N2-32 / T1-19 / T2-11)."""
+    import time as _t
+    t = _t.monotonic() if now is None else float(now)
+    cid = int(chat_id)
+    if len(_WELCOME_RATE_BUCKETS) > 1000 and cid not in _WELCOME_RATE_BUCKETS:
+        # Evict oldest 10% of buckets instead of clearing all active chats
+        _by_age = sorted(
+            _WELCOME_RATE_BUCKETS.items(),
+            key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+        )
+        for _old_cid, _ in _by_age[:max(1, len(_by_age) // 10)]:
+            _WELCOME_RATE_BUCKETS.pop(_old_cid, None)
+    hist = [ts for ts in _WELCOME_RATE_BUCKETS.get(cid, ()) if (t - ts) < _WELCOME_RATE_WINDOW_S]
+    if len(hist) >= _WELCOME_RATE_MAX_PER_WINDOW:
+        _WELCOME_RATE_BUCKETS[cid] = hist
+        return False
+    hist.append(t)
+    _WELCOME_RATE_BUCKETS[cid] = hist
+    return True
 
 
 @Client.on_message(filters.new_chat_members)
@@ -168,6 +217,7 @@ async def new_member_welcome(client: Client, message: Message):
     if welcome_mode == "auto" and len(members) > 3:
         # Auto anti-raid mode: skip welcome flood when >3 users join at once
         return
+    # Charge per message sent inside loop (T1-19)
 
     chatbot_on = await is_chatbot_enabled(chat_id, bot_id=bot_id)
 
@@ -212,7 +262,7 @@ async def new_member_welcome(client: Client, message: Message):
 
         if getattr(member, "is_bot", False):
             continue
-        if welcomed_humans >= max_welcomes:
+        if welcomed_humans >= max_welcomes or not _allow_welcome_send(chat_id):
             continue
         welcomed_humans += 1
 
@@ -280,6 +330,8 @@ async def member_left_goodbye(client: Client, message: Message):
 
     left_user = message.left_chat_member
     if left_user and not getattr(left_user, "is_bot", False) and (bot_id is None or left_user.id != bot_id):
+        if not _allow_welcome_send(chat_id):
+            return
         if await is_chatbot_enabled(chat_id, bot_id=bot_id):
             txt = build_natural_group_welcome(left_user.mention, is_leaving=True)
         else:

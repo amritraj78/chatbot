@@ -65,17 +65,20 @@ async def start_message(client: Client, message: Message):
         f"• 🌸 **sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ ᴄʜᴀᴛ** (ᴛᴇxᴛ, sᴛɪᴄᴋᴇʀs, ᴍᴇᴅɪᴀ)\n"
         f"• ⚡ **ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴs** (ɢʀᴏᴜᴘs & ᴄʜᴀɴɴᴇʟs)\n"
         f"• 🧠 **ᴘᴇʀsɪsᴛᴇɴᴛ ᴅᴍ ᴍᴇᴍᴏʀʏ ʀᴇᴄᴀʟʟ**\n"
-        f"• 🎮 **ғᴜɴ ɢᴀᴍᴇs, ʟᴏᴠᴇ ᴛᴇsᴛs & sʜᴀʏᴀʀɪs**\n"
+        f"• 🎮 **ғᴜɴ ɢᴀᴍᴇs, ʀᴏᴀsᴛs & sʜᴀʏᴀʀɪs**\n"
         f"• 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns)\n\n"
         f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
     )
     bot_uname = clean_handle(getattr(bot_info, "username", None) or getattr(client, "username", None))
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         text,
         reply_markup=InlineKeyboardMarkup(get_start_buttons(bot_uname)),
         disable_web_page_preview=True,
     )
+    if sent and getattr(message, "from_user", None):
+        from nexichat.mplugin.system.callback import register_panel_opener
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
 
 
 @Client.on_message(filters.command(["help", "commands", "menu"]))
@@ -86,9 +89,12 @@ async def help_command(client: Client, message: Message):
         return
     from nexichat.mplugin.helpers.inline import HELP_BTN
     from nexichat.mplugin.helpers.read import HELP_READ
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         HELP_READ,
         reply_markup=InlineKeyboardMarkup(HELP_BTN),
         disable_web_page_preview=True,
     )
+    if sent and getattr(message, "from_user", None):
+        from nexichat.mplugin.system.callback import register_panel_opener
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)

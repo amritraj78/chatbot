@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
+import datetime
 import json
-import tempfile
 import os
+import platform
+import subprocess
 import sys
 import time
+import types
 from typing import Any, Dict, List
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-try:
-    import pyrogram  # noqa: F401
-except ImportError:
-    import tests  # noqa: F401  # Loads offline Pyrogram/Motor test shims cleanly
+# T5-19: Never import `tests` (which mutates env / depends on test-only tree excluded in Docker).
+# Register lightweight namespace shells for `nexichat` and `nexichat.ai` when pyrogram is absent
+# so pure-Python AI modules can run identically in clean/in-image environments.
+if "nexichat" not in sys.modules:
+    try:
+        import pyrogram  # noqa: F401
+    except ImportError:
+        _pkg = types.ModuleType("nexichat")
+        _pkg.__path__ = [os.path.join(ROOT, "nexichat")]
+        sys.modules["nexichat"] = _pkg
+        _ai_pkg = types.ModuleType("nexichat.ai")
+        _ai_pkg.__path__ = [os.path.join(ROOT, "nexichat", "ai")]
+        sys.modules["nexichat.ai"] = _ai_pkg
 
 from nexichat.ai.conversation_repair_engine import (
     calibrate_emotion_expression,
@@ -188,7 +200,20 @@ def run_benchmark() -> Dict[str, Any]:
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     n = len(SCENARIOS)
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        git_commit = "unknown"
     return {
+        "provenance": {
+            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_commit": git_commit,
+            "python_version": platform.python_version(),
+            "platform": platform.platform(),
+            "note": "Deterministic synthetic heuristic consistency check (not live LLM quality).",
+        },
         "scenarios_evaluated": n,
         "semantic_response_accuracy": round(intent_hits / n, 3),
         "context_relevance": round(context_hits / n, 3),

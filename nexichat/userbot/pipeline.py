@@ -15,12 +15,12 @@ class UserbotMessagePipeline:
         self._processed_total: int = 0
         self._quarantined_skips: int = 0
 
-    def normalize_input(self, text: str) -> str:
+    def normalize_input(self, text: str, *, addressee_gender: str = "male") -> str:
         """Stage 1: Normalize Hinglish shorthand/typos cleanly."""
         try:
             from nexichat.ai.userbot_humanizer import normalize_hinglish_chat_input
 
-            return str(normalize_hinglish_chat_input(str(text or "")))
+            return str(normalize_hinglish_chat_input(str(text or ""), addressee_gender=addressee_gender))
         except Exception:
             return str(text or "").strip()
 

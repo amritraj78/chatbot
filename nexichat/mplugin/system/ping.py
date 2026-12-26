@@ -72,20 +72,42 @@ async def bot_sys_stats():
         return UP, "Online", "Normal", "Normal"
 
 
+_PING_COOLDOWN: dict = {}
+_PING_COOLDOWN_S = 5.0
+
+
 @Client.on_message(filters.command("ping"))
 async def ping(client: Client, message: Message):
-    start = time.perf_counter()
     bot_me = await safe_get_me(client)
-    ms = round((time.perf_counter() - start) * 1000, 2)
     bot_id = getattr(bot_me, "id", None)
     is_ub = is_userbot_me(bot_me)
+    _p_uid = message.from_user.id if getattr(message, "from_user", None) else 0
+    _is_privileged = False
     if is_ub:
-        uid = message.from_user.id if message.from_user else 0
-        if not uid or bot_id is None or not await is_owner(bot_id, uid):
+        if not _p_uid or bot_id is None or not await is_owner(bot_id, _p_uid, kind="id"):
             return
+        _is_privileged = True
+    else:
+        _now_p = time.monotonic()
+        if _p_uid:
+            try:
+                import config as _cfg
+                from nexichat import SUDOERS as _SUDOERS
+                _is_privileged = (_p_uid == int(getattr(_cfg, "OWNER_ID", 0) or 0)) or (_p_uid in _SUDOERS)
+            except Exception:
+                _is_privileged = False
+        _ckey = (bot_id or 0, _p_uid)
+        if _p_uid and not _is_privileged and (_now_p - _PING_COOLDOWN.get(_ckey, -999.0)) < _PING_COOLDOWN_S:
+            return
+        if _p_uid and not _is_privileged:
+            if len(_PING_COOLDOWN) > 500:
+                _PING_COOLDOWN.pop(next(iter(_PING_COOLDOWN)), None)
+            _PING_COOLDOWN[_ckey] = _now_p
+
     UP, CPU, RAM, DISK = await bot_sys_stats()
     is_photo = False
     resp_msg = None
+    start = time.perf_counter()
     if is_ub:
         resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
     else:
@@ -100,19 +122,29 @@ async def ping(client: Client, message: Message):
             is_photo = resp_msg is not None
         except Exception:
             resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
+    ms = round((time.perf_counter() - start) * 1000, 2)
 
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
-    caption_text = (
-        f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
-        f"ᴠ2.0\n\n"
-        f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
-        f"• **ᴘɪɴɢ:** `{ms}` ms\n"
-        f"• **ᴄᴘᴜ:** {CPU}\n"
-        f"• **ʀᴀᴍ:** {RAM}\n"
-        f"• **ᴅɪsᴋ:** {DISK}\n"
-        f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
-        f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
-    )
+    if _is_privileged:
+        caption_text = (
+            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
+            f"ᴠ2.0\n\n"
+            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
+            f"• **ᴘɪɴɢ:** `{ms}` ms\n"
+            f"• **ᴄᴘᴜ:** {CPU}\n"
+            f"• **ʀᴀᴍ:** {RAM}\n"
+            f"• **ᴅɪsᴋ:** {DISK}\n"
+            f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
+            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
+        )
+    else:
+        caption_text = (
+            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
+            f"ᴠ2.0\n\n"
+            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
+            f"• **ᴘɪɴɢ:** `{ms}` ms\n\n"
+            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
+        )
     markup = None if is_ub else InlineKeyboardMarkup(PNG_BTN)
 
     if is_photo and resp_msg:
@@ -137,10 +169,19 @@ async def ping(client: Client, message: Message):
     else:
         await safe_reply_text(message, caption_text, reply_markup=markup, disable_web_page_preview=True)
 
-    if bot_id is not None:
+    if bot_id is not None and getattr(message, "chat", None) is not None:
         log_client = None if is_ub else client
-        if message.chat.type == ChatType.PRIVATE:
-            if message.from_user:
-                await add_served_cuser(bot_id, message.from_user.id, client=log_client, user=message.from_user)
-        else:
-            await add_served_cchat(bot_id, message.chat.id, client=log_client, chat=message.chat)
+        try:
+            if message.chat.type == ChatType.PRIVATE:
+                if message.from_user:
+                    await asyncio.wait_for(
+                        add_served_cuser(bot_id, message.from_user.id, client=log_client, user=message.from_user),
+                        timeout=5.0,
+                    )
+            else:
+                await asyncio.wait_for(
+                    add_served_cchat(bot_id, message.chat.id, client=log_client, chat=message.chat),
+                    timeout=5.0,
+                )
+        except Exception:
+            pass

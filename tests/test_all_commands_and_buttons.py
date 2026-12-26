@@ -15,7 +15,6 @@ from pyrogram.types import (
     CallbackQuery,
     Chat,
     InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
     User,
 )
@@ -73,6 +72,10 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.message.reply_photo = AsyncMock()
         self.message.delete = AsyncMock()
         self.message.edit_text = AsyncMock()
+        from nexichat.modules.system import ping as _ping_mod
+        from nexichat.mplugin.system import ping as _mping_mod
+        _ping_mod._PING_COOLDOWN.clear()
+        _mping_mod._PING_COOLDOWN.clear()
 
     def tearDown(self):
         try:
@@ -208,7 +211,6 @@ class TestAllCommandsAndButtons(unittest.TestCase):
     def test_chatbot_toggle_and_api_buttons(self):
         """Test chatbot enable/disable and api usage refresh buttons."""
         from nexichat.modules.chat import chatbot as m_chat
-        from nexichat.mplugin.chat import chatbot as p_chat
 
         for action in ["cb_enable_chatbot", "cb_disable_chatbot"]:
             query = MagicMock(spec=CallbackQuery)
@@ -242,18 +244,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         """Test accept and reject buttons for proposals."""
         from nexichat.modules.chat import games as m_games
 
-        proposer_id = 111222
-        target_id = self.user.id
-
-        for act in ["acc", "rej"]:
-            query = MagicMock(spec=CallbackQuery)
-            query.data = f"prop_{act}_{proposer_id}_{target_id}"
-            query.from_user = self.user
-            query.message = self.message
-            query.answer = AsyncMock()
-
-            self.loop.run_until_complete(m_games.propose_callback_handler(self.client, query))
-            self.message.edit_text.assert_called()
+        self.assertFalse(hasattr(m_games, "propose_callback_handler"), "Wave 6: propose_callback_handler removed")
 
     def test_sentinel_diagnostic_buttons(self):
         """Test Sentinel diagnostic & cache cleaner buttons."""
@@ -283,8 +274,6 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         from nexichat.modules.chat import reaction
         from nexichat.modules.chat import games
         from nexichat.modules.chat import welcome
-        from nexichat.modules.chat import afk
-        from nexichat.modules.admin import tagall
 
         # /start
         self.loop.run_until_complete(start.start_message(self.client, self.message))
@@ -336,16 +325,15 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             self.loop.run_until_complete(welcome.welcome_toggle_cmd(self.client, self.message))
             self.message.reply_text.assert_called()
 
-        # /truth, /dare, /flirt, /roast, /toss, /quote, /couples, /propose
+        # /truth, /dare, /roast, /toss, /quote (/couples & /propose removed in Wave 6)
+        self.assertFalse(hasattr(games, "couple_command"))
+        self.assertFalse(hasattr(games, "propose_command"))
         for cmd_func in [
             games.truth_command,
             games.dare_command,
-            games.flirt_command,
             games.roast_command,
             games.toss_command,
             games.quote_command,
-            games.couple_command,
-            games.propose_command,
         ]:
             self.message.reply_text.reset_mock()
             self.loop.run_until_complete(cmd_func(self.client, self.message))
@@ -376,12 +364,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             self.loop.run_until_complete(chatbot.ask_ai_command(self.client, self.message))
             status_msg.edit_text.assert_called()
 
-        # /love
-        self.message.reply_text.reset_mock()
-        self.message.text = "/love Rahul Anshika"
-        self.message.command = ["love", "Rahul", "Anshika"]
-        self.loop.run_until_complete(chatbot.love_command(self.client, self.message))
-        self.message.reply_text.assert_called()
+        # /love removed in Wave 6
+        self.assertFalse(hasattr(chatbot, "love_command"))
 
         # /shayri
         self.message.reply_text.reset_mock()
@@ -462,7 +446,6 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         from nexichat.mplugin.system import callback as p_cb
         from nexichat.mplugin.admin import invite as p_invite
         from nexichat.modules.admin import security as m_sec
-        from nexichat.mplugin.admin import security as p_sec
         import config
 
         # 1. Dynamic start buttons
@@ -503,9 +486,17 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         ))
         self.message.command = ["link", "-100123"]
         self.message.reply = AsyncMock()
-        with patch("nexichat.mplugin.admin.invite.is_owner", AsyncMock(return_value=True)):
-            self.loop.run_until_complete(p_invite.link_command_handler(self.client, self.message))
-        self.client.send_document.assert_called()
+        _orig_chat_type = self.message.chat.type
+        _orig_get_member = self.client.get_chat_member
+        self.message.chat.type = ChatType.PRIVATE
+        self.client.get_chat_member = AsyncMock(return_value=MagicMock(status="administrator"))
+        try:
+            with patch("nexichat.mplugin.admin.invite.is_strict_clone_owner", AsyncMock(return_value=True)):
+                self.loop.run_until_complete(p_invite.link_command_handler(self.client, self.message))
+            self.client.send_document.assert_called()
+        finally:
+            self.message.chat.type = _orig_chat_type
+            self.client.get_chat_member = _orig_get_member
 
         # 4. Security shield client.send_message delivery on delete
         self.client.send_message = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
@@ -528,13 +519,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         import nexichat.modules.system.callback as m_cb
         import nexichat.mplugin.system.callback as p_cb
         import nexichat.modules.chat.games as m_games
-        import nexichat.mplugin.chat.games as p_games
         import nexichat.modules.system.speedtest as m_spt
-        import nexichat.mplugin.system.speedtest as p_spt
         import nexichat.modules.system.ping as m_ping
-        import nexichat.mplugin.system.ping as p_ping
-        import nexichat.modules.admin.broadcast as m_bcast
-        import nexichat.mplugin.admin.broadcast as p_bcast
         import nexichat.database.telegram_db as tg_db
 
         # 1. mplugin stats call with bot_id
@@ -550,14 +536,8 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         self.assertIn("cb_dbmode_enable", p_cb.HANDLED_QUERIES)
         self.assertIn("cb_dbmode_disable", p_cb.HANDLED_QUERIES)
 
-        # 3. Games proposal accept answers query
-        q_acc = MagicMock(spec=CallbackQuery)
-        q_acc.data = "prop_acc_987654321_123456789"
-        q_acc.from_user = self.user
-        q_acc.message = MagicMock(edit_text=AsyncMock())
-        q_acc.answer = AsyncMock()
-        self.loop.run_until_complete(m_games.propose_callback_handler(self.client, q_acc))
-        q_acc.answer.assert_called()
+        # 3. Wave 6: Games proposal callback handler removed
+        self.assertFalse(hasattr(m_games, "propose_callback_handler"))
 
         # 4. Speedtest single share link and photo error fallback
         with patch("nexichat.modules.system.speedtest.run_speedtest", return_value={"share": "http://img.png", "client": {"isp": "Jio", "country": "IN"}, "server": {"name": "Delhi", "country": "India", "cc": "IN", "sponsor": "Airtel", "latency": 15}, "ping": 10}):

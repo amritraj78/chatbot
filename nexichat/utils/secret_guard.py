@@ -1,8 +1,9 @@
-"""Global Secret-Leak Prevention & Log Redaction Shield.
+"""Global Secret-Leak Prevention & Log Redaction Shield (A33, N4-39).
 
-Masks API keys (Groq, Gemini, OpenRouter, NVIDIA, Cerebras, Mistral, HuggingFace),
-Telegram bot tokens, MongoDB passwords, Bearer tokens, and configured secrets from
-all logs, tracebacks, and external error reports.
+Masks API keys (Groq, Gemini, OpenRouter, NVIDIA, Cerebras, Mistral, HuggingFace, OpenAI,
+SambaNova, GitHub, Cohere, DeepSeek, Cloudflare), Telegram bot tokens, MongoDB passwords,
+Bearer tokens, session strings, and all dynamically discovered secret env vars from logs
+and tracebacks, including handlers attached after import.
 """
 
 import logging
@@ -31,8 +32,8 @@ _SECRET_REGEXES: List[Tuple[Pattern[str], str]] = [
     (re.compile(r"(mongodb(?:\+srv)?://[^/\s:@\"']+:)(?:[^@\s\"']+)(@)"), r"\1***\2"),
     # PostgreSQL / Redis / AMQP database URI credentials
     (re.compile(r"((?:postgres(?:ql)?|rediss?|amqps?)://[^/\s:@\"']+:)(?:[^@\s\"']+)(@)"), r"\1***\2"),
-    # Pyrogram v2 string sessions (long base64url blobs >= 180 chars)
-    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{180,}={0,2}(?![A-Za-z0-9_-])"), "[REDACTED_SESSION]"),
+    # Pyrogram v2 string sessions (long base64url blobs >= 120 chars)
+    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{120,}={0,2}(?![A-Za-z0-9_-])"), "[REDACTED_SESSION]"),
     # Authorization Bearer headers & query params (?key=..., api_key=...)
     (re.compile(r"(?i)(Authorization[\"']?\s*[:=]\s*[\"']?Bearer\s+)[^\s\"',;}]+"), r"\1" + _REDACTED),
     (re.compile(r"(?i)(x-api-key[\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+"), r"\1" + _REDACTED),
@@ -42,6 +43,8 @@ _SECRET_REGEXES: List[Tuple[Pattern[str], str]] = [
 _SENSITIVE_ENV_VARS = (
     "BOT_TOKEN",
     "MONGO_URL",
+    "MONGO_URLS",
+    *(f"MONGO_URL_{i}" for i in range(1, 16)),
     "STRING_SESSION",
     "API_HASH",
     "GROQ_API_KEY",
@@ -50,6 +53,18 @@ _SENSITIVE_ENV_VARS = (
     "GEMINI_API_KEY",
     "GEMINI_API_KEYS",
     "GEMINI_API_KEYS_EXTRA",
+    "OPENAI_API_KEY",
+    "OPENAI_API_KEYS",
+    "SAMBANOVA_API_KEY",
+    "SAMBANOVA_API_KEYS",
+    "GITHUB_TOKEN",
+    "GITHUB_MODELS_TOKEN",
+    "COHERE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "PERPLEXITY_API_KEY",
     "NVIDIA_API_KEY",
     "OPENROUTER_API_KEY",
     "OPENROUTER_API_KEYS",
@@ -71,33 +86,69 @@ _SENSITIVE_ENV_VARS = (
     "INSTAGRAM_PASSWORD",
     "INSTAGRAM_PASS",
     "CLONE_SECRET_KEY",
+    "CLONE_SECRET_KEY_LEGACY",
     "TG_DB_HMAC_KEY",
+    "TG_DB_HMAC_KEY_LEGACY",
 )
 
-
+_SENSITIVE_ENV_NAME_RE = re.compile(
+    r"(?:^|_)(?:TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASS|API_KEY|API_KEYS|API_HASH|HMAC_KEY|SESSION|MONGO_URL|MONGO_URI|DATABASE_URL)(?:_(?:LEGACY|EXTRA|OLD|NEW|\d+))*$",
+    re.IGNORECASE,
+)
+_URI_PASS_RE = re.compile(r"://[^/\s:@\"']+:([^@\s\"']+)@")
 _RE_SECRET_SPLIT = re.compile(r"[\s,;]+")
-_LIVE_SECRETS_SNAP: Tuple[str, ...] = ()
+_LIVE_SECRETS_SNAP: Tuple[Tuple[str, str], ...] = ()
 _LIVE_SECRETS_CACHE: List[str] = []
 
 
+def _is_redactable_token(tok: str, *, min_len: int = 8) -> bool:
+    if not tok or len(tok) < min_len:
+        return False
+    # Avoid redacting plain integers or trivial booleans/words
+    if tok.isdigit() or tok.lower() in ("true", "false", "localhost", "mongodb", "default"):
+        return False
+    return True
+
+
 def _collect_live_secrets() -> List[str]:
-    """Gather configured runtime secret values (>= 12 chars) with snapshot caching for low Koyeb CPU."""
+    """Gather configured runtime secret values dynamically with snapshot caching (N4-39)."""
     global _LIVE_SECRETS_SNAP, _LIVE_SECRETS_CACHE
-    snap = tuple(os.environ.get(env_name, "") for env_name in _SENSITIVE_ENV_VARS)
+    candidate_names = set(_SENSITIVE_ENV_VARS)
+    for k in os.environ:
+        if _SENSITIVE_ENV_NAME_RE.search(k):
+            candidate_names.add(k)
+    snap = tuple(sorted((k, os.environ.get(k, "")) for k in candidate_names if os.environ.get(k)))
     if snap == _LIVE_SECRETS_SNAP:
         return _LIVE_SECRETS_CACHE
+
     secrets: List[str] = []
     seen = set()
-    for env_name, raw in zip(_SENSITIVE_ENV_VARS, snap, strict=False):
+
+    def _add(tok: str) -> None:
+        t = tok.strip()
+        if _is_redactable_token(t) and t not in seen:
+            seen.add(t)
+            secrets.append(t)
+
+    for env_name, raw in snap:
         if not raw:
             continue
-        for part in _RE_SECRET_SPLIT.split(raw):
+        raw_clean = raw.strip()
+        # Preserve full URI/password values intact (don't corrupt passwords with commas/semicolons)
+        if "://" in raw_clean:
+            for m in _URI_PASS_RE.finditer(raw_clean):
+                _add(m.group(1))
+            _add(raw_clean)
+            continue
+        _add(raw_clean)
+        for part in _RE_SECRET_SPLIT.split(raw_clean):
             tok = part.strip()
             if env_name in ("CLOUDFLARE_AI_ACCOUNTS", "CF_AI_ACCOUNTS", "CF_WORKERS_AI_TOKENS") and ":" in tok:
                 tok = tok.split(":", 1)[1].strip()
-            if len(tok) >= 12 and tok not in seen:
-                seen.add(tok)
-                secrets.append(tok)
+            _add(tok)
+
+    # Sort longest first so longer secrets replace before substrings
+    secrets.sort(key=len, reverse=True)
     _LIVE_SECRETS_SNAP = snap
     _LIVE_SECRETS_CACHE = secrets
     return secrets
@@ -150,13 +201,34 @@ class SecretRedactingFormatter(logging.Formatter):
         return redact_secrets(self._inner.formatException(ei))
 
 
+def _wrap_handler(handler: logging.Handler) -> None:
+    if not any(isinstance(f, SecretRedactingFilter) for f in handler.filters):
+        handler.addFilter(SecretRedactingFilter())
+    if not isinstance(handler.formatter, SecretRedactingFormatter):
+        handler.setFormatter(SecretRedactingFormatter(handler.formatter))
+
+
+_ADD_HANDLER_HOOKED = False
+
+
 def install_log_secret_redactor() -> None:
-    """Attach SecretRedactingFilter and SecretRedactingFormatter to root logger & all handlers (A33)."""
+    """Attach SecretRedactingFilter & SecretRedactingFormatter to root + all current/future handlers (A33, N4-39)."""
+    global _ADD_HANDLER_HOOKED
     root_logger = logging.getLogger()
     if not any(isinstance(f, SecretRedactingFilter) for f in root_logger.filters):
         root_logger.addFilter(SecretRedactingFilter())
     for handler in root_logger.handlers:
-        if not any(isinstance(f, SecretRedactingFilter) for f in handler.filters):
-            handler.addFilter(SecretRedactingFilter())
-        if not isinstance(handler.formatter, SecretRedactingFormatter):
-            handler.setFormatter(SecretRedactingFormatter(handler.formatter))
+        _wrap_handler(handler)
+    for logger_obj in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(logger_obj, logging.Logger):
+            for handler in logger_obj.handlers:
+                _wrap_handler(handler)
+    if not _ADD_HANDLER_HOOKED:
+        _orig_add = logging.Logger.addHandler
+
+        def _guarded_add_handler(self, hdlr):
+            _wrap_handler(hdlr)
+            return _orig_add(self, hdlr)
+
+        logging.Logger.addHandler = _guarded_add_handler  # type: ignore[method-assign]
+        _ADD_HANDLER_HOOKED = True

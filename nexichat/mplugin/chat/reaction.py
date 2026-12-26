@@ -12,7 +12,7 @@ import asyncio
 ================================================================================
 Is file ka kya kaam hai?
   Ye file Cloned Bots ke liye High-Speed Auto Reaction Engine hai. Cloned bots
-  bhi context-based emojis (morning/love, funny, questions, fire) turant react
+  bhi context-based emojis (morning/greeting, funny, questions, fire) turant react
   karti hain.
 ================================================================================
 """
@@ -95,7 +95,7 @@ async def reaction_status_toggle(client: Client, message: Message):
     if is_ub:
         if not is_group_or_channel(message.chat):
             uid = message.from_user.id if message.from_user else 0
-            if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+            if not uid or (uid != bot_id and not await is_owner(bot_id, uid, kind="id")):
                 return
         elif not await is_clone_admin_or_owner(client, message):
             return
@@ -138,7 +138,7 @@ def _format_reaction_panel(chat_label: str, enabled: bool, emojis: list) -> str:
         f"**Commands:**\n"
         f"• `/reactions on` - Turn reactions ON\n"
         f"• `/reactions off` - Turn reactions OFF\n"
-        f"• `/setreactions 👍 ❤️ 🔥` - Set custom emojis\n"
+        f"• `/setreactions 👍 🔥 😊` - Set custom emojis\n"
         f"• `/resetreactions` - Reset to default emojis"
     )
 
@@ -171,7 +171,7 @@ async def reaction_panel_callback(client: Client, query: CallbackQuery):
         from config import OWNER_ID
         from nexichat import SUDOERS
         from nexichat.utils.tg_compat import is_callback_admin_cached
-        is_priv = bool(uid == int(OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid)))
+        is_priv = bool(uid == int(OWNER_ID) or uid in SUDOERS or (bot_id is not None and await is_owner(bot_id, uid, kind="id" if is_userbot_me(bot_me) else "bot")))
         if not is_priv:
             is_priv = await is_callback_admin_cached(
                 client, query, owner_id=int(OWNER_ID), sudoers=SUDOERS, owner_check=is_owner, ttl_s=120.0
@@ -215,7 +215,7 @@ async def set_reactions_cmd(client: Client, message: Message):
             return await safe_reply_text(message, "❌ **Only chat administrators can change reaction emojis.**")
     elif is_userbot_me(bot_me):
         uid = message.from_user.id if message.from_user else 0
-        if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+        if not uid or (uid != bot_id and not await is_owner(bot_id, uid, kind="id")):
             return
 
     raw_args = get_msg_arg(message)
@@ -223,7 +223,7 @@ async def set_reactions_cmd(client: Client, message: Message):
         return await safe_reply_text(
             message,
             "⚠️ **Please provide one or more emojis after the command.**\n\n"
-            "**Example:** `/setreactions 👍 ❤️ 🔥 🥰 👏`",
+            "**Example:** `/setreactions 👍 🔥 😊 👏 🎉`",
         )
 
     extracted = parse_reaction_emojis(raw_args)
@@ -253,7 +253,7 @@ async def reset_reactions_cmd(client: Client, message: Message):
             return await safe_reply_text(message, "❌ **Only chat administrators can reset reaction emojis.**")
     elif is_userbot_me(bot_me):
         uid = message.from_user.id if message.from_user else 0
-        if not uid or (uid != bot_id and not await is_owner(bot_id, uid)):
+        if not uid or (uid != bot_id and not await is_owner(bot_id, uid, kind="id")):
             return
 
     await reset_chat_emojis(chat_id, bot_id=bot_id)
@@ -304,7 +304,18 @@ async def clone_auto_react_handler(client: Client, message: Message):
 
         chat_id = message.chat.id
 
-        # Deduplicate albums (media groups) so one album gets one reaction
+        if not await is_reactions_enabled(chat_id, bot_id=bot_id):
+            return
+        # A3: Enforce global REACTIONS_ENABLED, user opt-out, and sensitive-emotion policy
+        try:
+            from nexichat.ai.chat_flow import _reaction_allowed_by_policy
+            _is_grp = message.chat.type != ChatType.PRIVATE
+            if not await _reaction_allowed_by_policy(message, text, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0, is_group=_is_grp):
+                return
+        except Exception:
+            return
+
+        # N2-31: Deduplicate albums AFTER enabled + policy checks so disabled chats don't consume albums forever
         mg_id = getattr(message, "media_group_id", None)
         if isinstance(mg_id, (str, int)):
             mg_key = (bot_id, chat_id, mg_id)
@@ -328,9 +339,6 @@ async def clone_auto_react_handler(client: Client, message: Message):
         except Exception:
             pass
 
-        if not await is_reactions_enabled(chat_id, bot_id=bot_id):
-            return
-
         # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
         if message.chat.type == ChatType.PRIVATE:
             try:
@@ -348,6 +356,10 @@ async def clone_auto_react_handler(client: Client, message: Message):
             emojis = DEFAULT_EMOJIS
 
         chosen_emoji = detect_contextual_reaction(text)
+        # S1-14: When an admin configured a custom emoji set, restrict contextual
+        # reactions to that configured set so disallowed emojis are never sent.
+        if chosen_emoji and emojis and set(emojis) != set(DEFAULT_EMOJIS) and chosen_emoji not in emojis:
+            chosen_emoji = None
         if not chosen_emoji:
             if bot_me and is_userbot_me(bot_me):
                 return

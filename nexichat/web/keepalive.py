@@ -19,6 +19,8 @@ Is file ka kya kaam hai?
 import os
 import hmac
 import hashlib
+import secrets
+import concurrent.futures
 import time
 import random
 import asyncio
@@ -41,22 +43,32 @@ app = Flask("VIP_Reaction_HealthServer")
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256 KB max body to block memory/DoS abuse
 
 
-def _apply_security_headers_impl(response, req_path: str = ""):
-    """Apply baseline HTTP security headers without breaking Telegram Mini App WebView."""
+_WEBAPP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="webapp_rpc")
+
+
+def _apply_security_headers_impl(response, req_path: str = "", *, csp_nonce: str = ""):
+    """Apply baseline HTTP security headers + strict CSP on every route (B1)."""
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     response.headers.setdefault("X-XSS-Protection", "0")
-    if str(req_path or "").startswith("/api/"):
-        response.headers.setdefault("Cache-Control", "no-store")
-    elif str(req_path or "") in ("", "/", "/webapp"):
+    path_s = str(req_path or "")
+    if path_s in ("", "/", "/webapp"):
+        nonce_tok = f"'nonce-{csp_nonce}' " if csp_nonce else ""
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
+            f"default-src 'self'; script-src 'self' {nonce_tok}https://telegram.org; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
             "connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org;",
+        )
+    else:
+        if path_s.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none';",
         )
     return response
 
@@ -108,8 +120,9 @@ def _verify_telegram_webapp_user(init_data: str, bot_token: str) -> tuple:
         if auth_date_raw is None:
             return None, None
         try:
-            max_age_s = max(60, min(86400, int(os.environ.get('WEBAPP_INITDATA_MAX_AGE_S') or 600)))
-            if abs(time.time() - int(auth_date_raw)) > max_age_s:
+            max_age_s = max(60, min(900, int(os.environ.get("WEBAPP_INITDATA_MAX_AGE_S") or 600)))
+            age_s = time.time() - int(auth_date_raw)
+            if age_s < -30 or age_s > max_age_s:
                 return None, None
         except (TypeError, ValueError):
             return None, None
@@ -127,7 +140,7 @@ def _verify_telegram_webapp_user(init_data: str, bot_token: str) -> tuple:
             fname = str(user_obj.get("first_name") or "Friend")[:60]
             return uid, fname
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
     return None, None
 
 
@@ -146,14 +159,19 @@ def webapp():
     update_chnl = clean_handle(getattr(config, "UPDATE_CHNL", None), "privatethink")
     owner_uname = clean_handle(getattr(config, "OWNER_USERNAME", None), "Villanns")
 
+    csp_nonce = secrets.token_urlsafe(16)
     rendered = (
         WEBAPP_HTML
+        .replace("__CSP_NONCE__", csp_nonce)
+        .replace("__BOT_SCOPE_ID__", bot_uname)
         .replace("https://t.me/anishikabot", f"https://t.me/{bot_uname}")
         .replace("https://t.me/amrit_feel", f"https://t.me/{support_grp}")
         .replace("https://t.me/privatethink", f"https://t.me/{update_chnl}")
         .replace("https://t.me/Villanns", f"https://t.me/{owner_uname}")
     )
-    return Response(rendered, mimetype="text/html; charset=utf-8")
+    resp = Response(rendered, mimetype="text/html; charset=utf-8")
+    _apply_security_headers_impl(resp, "/webapp", csp_nonce=csp_nonce)
+    return resp
 
 
 @app.route("/api/info")
@@ -170,15 +188,23 @@ def info():
 
 def _is_trusted_proxy(remote_ip: str) -> bool:
     """Trust forwarded IP headers ONLY from configured TRUSTED_PROXY_IPS or private/loopback proxies (A10)."""
-    import ipaddress
     if not remote_ip:
         return False
     configured = [ip.strip() for ip in (os.environ.get("TRUSTED_PROXY_IPS") or "").split(",") if ip.strip()]
     if configured:
         return remote_ip in configured
     try:
-        addr = ipaddress.ip_address(remote_ip)
-        return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+        ip_obj = ipaddress.ip_address(remote_ip)
+        if getattr(ip_obj, "is_reserved", False):
+            return False
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            if any(ip_obj in net for net in (
+                ipaddress.ip_network("192.0.2.0/24"),
+                ipaddress.ip_network("198.51.100.0/24"),
+                ipaddress.ip_network("203.0.113.0/24"),
+            )):
+                return False
+        return bool(ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local)
     except ValueError:
         return False
 
@@ -190,9 +216,16 @@ def _resolve_webapp_rate_key(req: Any, user_id: Any = None) -> str:
     remote_ip = str(getattr(req, "remote_addr", None) or "").strip()
     if _is_trusted_proxy(remote_ip):
         headers = getattr(req, "headers", None) or {}
-        x_real_ip = str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else ""
         fwd_parts = [part.strip() for part in str(headers.get("X-Forwarded-For") or "").split(",") if part.strip()] if hasattr(headers, "get") else []
-        fwd_for = fwd_parts[-1] if fwd_parts else ""
+        # N4-26: Walk XFF from right to left to find the rightmost untrusted client IP; honor trusted proxy X-Real-Ip when set.
+        fwd_for = ""
+        for part in reversed(fwd_parts):
+            if not _is_trusted_proxy(part):
+                fwd_for = part
+                break
+        if not fwd_for and fwd_parts:
+            fwd_for = fwd_parts[-1]
+        x_real_ip = str(headers.get("X-Real-Ip") or "").strip() if hasattr(headers, "get") else ""
         real_ip = (x_real_ip or fwd_for or remote_ip or "unknown")[:64] or "unknown"
     else:
         real_ip = (remote_ip or "unknown")[:64] or "unknown"
@@ -228,8 +261,12 @@ _ANON_DAILY_BUDGET_STATE = {"day": "", "count": 0}
 
 
 def _consume_anon_daily_budget() -> bool:
-    """Enforce global daily anonymous /api/chat budget (A10)."""
-    limit = max(0, int(os.environ.get("WEBAPP_ANON_DAILY_BUDGET") or 100))
+    """Enforce global daily anonymous /api/chat budget (A10, N4-26)."""
+    raw_lim = (os.environ.get("WEBAPP_ANON_DAILY_BUDGET") or "").strip()
+    try:
+        limit = max(0, int(raw_lim)) if raw_lim else 100
+    except (ValueError, TypeError):
+        limit = 100
     if limit == 0:
         return False
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -241,6 +278,13 @@ def _consume_anon_daily_budget() -> bool:
             return False
         _ANON_DAILY_BUDGET_STATE["count"] += 1
         return True
+
+
+def _refund_anon_daily_budget() -> None:
+    """Refund 1 unit of anonymous daily budget when a request fails before AI completion (N4-26)."""
+    with _ANON_DAILY_BUDGET_LOCK:
+        if _ANON_DAILY_BUDGET_STATE.get("count", 0) > 0:
+            _ANON_DAILY_BUDGET_STATE["count"] -= 1
 
 
 def _resolve_allowed_cors_origin(req: Any = None) -> str:
@@ -263,7 +307,7 @@ def _resolve_allowed_cors_origin(req: Any = None) -> str:
             if u.scheme and u.netloc:
                 allowed.append(f"{u.scheme}://{u.netloc}")
         except Exception:
-            pass
+            logger.debug("suppressed error in %s", __name__, exc_info=True)
     allowed.extend(["https://web.telegram.org", "https://webk.telegram.org", "https://webz.telegram.org"])
     if req_origin and req_origin in set(allowed):
         return req_origin
@@ -296,9 +340,29 @@ def api_chat():
     if request.method == "OPTIONS":
         return _cors_preflight_response()
 
-    # Parse JSON & verify Telegram WebApp identity BEFORE rate-limiting so Koyeb proxy users don't share one bucket
+    # Parse JSON & screen UNTRUNCATED message for self-harm crisis BEFORE truncation/rate-limit/auth/budget (W4-6 / V3-3)
     data = _get_json_dict()
-    msg = str(data.get("message", "")).strip()[:500]
+    raw_msg = str(data.get("message", "")).strip()
+    if not raw_msg:
+        resp = jsonify({"error": "Empty message"})
+        _apply_cors_headers(resp)
+        return resp, 400
+
+    try:
+        from nexichat.ai.safety_guards import (
+            detect_crisis_language,
+            detect_self_harm_crisis,
+            get_crisis_support_reply,
+        )
+        if detect_self_harm_crisis(raw_msg):
+            crisis_reply = get_crisis_support_reply(detect_crisis_language(raw_msg))
+            resp = jsonify({"reply": crisis_reply, "crisis": True})
+            _apply_cors_headers(resp)
+            return resp, 200
+    except Exception:
+        logger.debug("webapp crisis pre-check skipped", exc_info=True)
+
+    msg = raw_msg[:500]
     user_name = str(data.get("user_name") or "Friend").strip()[:60] or "Friend"
 
     import config
@@ -309,16 +373,6 @@ def api_chat():
     if verified_name:
         user_name = verified_name
 
-    # A10: Require verified Telegram initData when WEBAPP_REQUIRE_AUTH=1, else strict anon quota + daily budget
-    if user_id is None:
-        if (os.environ.get("WEBAPP_REQUIRE_AUTH") or "").strip().lower() in ("1", "true", "yes"):
-            resp = jsonify({"error": "Authentication required. Open inside Telegram Mini App."})
-            _apply_cors_headers(resp)
-            return resp, 401
-        if not _consume_anon_daily_budget():
-            resp = jsonify({"error": "Daily guest chat quota reached. Open in Telegram for unlimited access."})
-            _apply_cors_headers(resp)
-            return resp, 429
     # Thread-safe per-user / per-real-IP rate limiting (20/min verified, 5/min anonymous)
     _chat_limit = 20 if user_id is not None else 5
     is_limited, _rate_key = _check_chat_rate_limit(request, user_id, limit=_chat_limit, window_s=60.0)
@@ -330,14 +384,21 @@ def api_chat():
         _apply_cors_headers(resp)
         return resp, 429
 
-    if not msg:
-        resp = jsonify({"error": "Empty message"})
-        _apply_cors_headers(resp)
-        return resp, 400
+    # A10: Require verified Telegram initData when WEBAPP_REQUIRE_AUTH=1, else strict anon quota + daily budget
+    anon_budget_consumed = False
+    if user_id is None:
+        if (os.environ.get("WEBAPP_REQUIRE_AUTH") or "").strip().lower() in ("1", "true", "yes"):
+            resp = jsonify({"error": "Authentication required. Open inside Telegram Mini App."})
+            _apply_cors_headers(resp)
+            return resp, 401
+        if not _consume_anon_daily_budget():
+            resp = jsonify({"error": "Daily guest chat quota reached. Open in Telegram for unlimited access."})
+            _apply_cors_headers(resp)
+            return resp, 429
+        anon_budget_consumed = True
 
     try:
         from nexichat.ai.engine import generate_conversational_response
-        import concurrent.futures
 
         if _main_event_loop and _main_event_loop.is_running():
             try:
@@ -360,19 +421,20 @@ def api_chat():
                 try:
                     asyncio.set_event_loop(new_loop)
                     return new_loop.run_until_complete(
-                        generate_conversational_response(msg, user_name=user_name, user_id=user_id)
+                        asyncio.wait_for(
+                            generate_conversational_response(msg, user_name=user_name, user_id=user_id),
+                            timeout=25.0,
+                        )
                     )
                 finally:
                     new_loop.close()
 
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                future = executor.submit(_get_reply)
-                reply = future.result(timeout=25)
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
+            future = _WEBAPP_EXECUTOR.submit(_get_reply)
+            reply = future.result(timeout=25)
 
         if reply == "":
+            if anon_budget_consumed:
+                _refund_anon_daily_budget()
             resp = jsonify({
                 "error": "Strict API mode active: external AI quotas currently exhausted.",
                 "reply": "abhi thoda busy hu thodi der baad text karo na 🌸",
@@ -383,6 +445,9 @@ def api_chat():
         _apply_cors_headers(resp)
         return resp
     except Exception as e:
+        import concurrent.futures as _cf_mod
+        if anon_budget_consumed and not isinstance(e, (TimeoutError, asyncio.TimeoutError, _cf_mod.TimeoutError)):
+            _refund_anon_daily_budget()
         logger.error(f"Mini App /api/chat error: {e}")
         resp = jsonify({"reply": "Hii! Thoda phone door rakha tha abhi dekha, aap kaise ho? 🌸"})
         _apply_cors_headers(resp)
@@ -399,13 +464,13 @@ def _is_verified_admin_uid(verified_uid: Optional[int]) -> bool:
         if owner_id and int(verified_uid) == owner_id:
             return True
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
     try:
         from nexichat import SUDOERS
         if int(verified_uid) in SUDOERS:
             return True
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
     return False
 
 
@@ -423,7 +488,7 @@ def _run_coro_sync(coro_factory: Any, timeout_s: float = 8.0) -> Any:
         new_loop = asyncio.new_event_loop()
         try:
             asyncio.set_event_loop(new_loop)
-            return new_loop.run_until_complete(coro_factory())
+            return new_loop.run_until_complete(asyncio.wait_for(coro_factory(), timeout=timeout_s))
         finally:
             new_loop.close()
 
@@ -449,9 +514,6 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
     """Resolve authenticated Telegram WebApp user's live friendship stage, topics & mood."""
     verified_uid, verified_name = _verify_telegram_webapp_user(init_data, bot_token)
     payload = {
-        "authenticated": bool(verified_uid),
-        "is_owner": _is_verified_admin_uid(verified_uid),
-        "user_id": verified_uid,
         "name": verified_name or "Friend",
         "stage_key": "new",
         "stage_label": "✨ ɴᴇᴡ",
@@ -462,9 +524,15 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
     if verified_uid:
         try:
             from nexichat.database.chatbot import get_profile_vibe_data
-            payload.update(_run_coro_sync(lambda: get_profile_vibe_data(verified_uid)))
+            vibe_data = _run_coro_sync(lambda: get_profile_vibe_data(verified_uid))
+            if isinstance(vibe_data, dict):
+                payload.update(vibe_data)
         except Exception as e:
             logger.debug(f"WebApp /api/profile fallback notice: {e}")
+    # Stamp auth fields AFTER merging user profile data so profile data can never overwrite auth (S4-30)
+    payload["authenticated"] = bool(verified_uid)
+    payload["is_owner"] = _is_verified_admin_uid(verified_uid)
+    payload["user_id"] = verified_uid
     return payload
 
 
@@ -571,56 +639,35 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
             401,
         )
 
+    failed_stores: list = []
+    receipt_box: dict = {}
+
     async def _do_clear():
-        try:
-            from nexichat.ai.chat_flow import chat_turn_coordinator
-            chat_turn_coordinator.cancel_chat_pending_burst(verified_uid)
-        except Exception:
-            pass
-        from nexichat.ai.memory_manager import memory_manager
-        from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
+        from nexichat.database.store_registry import forget_user_everywhere_async
+
         from nexichat.storage_engine.user_graph import user_graph_store
-        await clear_dm_history(verified_uid)
-        await clear_vivid_user_memory(verified_uid)
-        await asyncio.wait_for(asyncio.to_thread(memory_manager.delete_user_local_memory, verified_uid), timeout=6.0)
+
+        receipt = await forget_user_everywhere_async(verified_uid, bot_id="all")
         user_graph_store.clear_user(verified_uid)
-        try:
-            from nexichat.database.annotation_store import annotation_store
-            from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
-            from nexichat.ai.natural_expression_engine import natural_expression_engine
-            from nexichat.ai.shared_reference_engine import shared_reference_engine
-            from nexichat.ai.epistemic_temporal_v4 import conversation_focus_manager, user_format_preferences
-            from nexichat.ai.conversational_polish_v5 import reply_structure_tracker
-            from nexichat.ai.social_intelligence_v4 import user_formality_memory
-            from nexichat.brain.memory.vector_index import semantic_vector_index
-            from nexichat.ai.offline_evolution import clear_user_offline_state
-            from nexichat.database.cold_store import delete_user_proactive_checkins
-            annotation_store.delete_user_annotations(verified_uid)
-            contextual_reaction_engine.clear_user_state(verified_uid)
-            natural_expression_engine.clear_user(verified_uid)
-            shared_reference_engine.clear_user(verified_uid)
-            conversation_focus_manager.clear_user(verified_uid)
-            user_format_preferences.clear_user(verified_uid)
-            reply_structure_tracker.clear_user(verified_uid)
-            user_formality_memory.clear_user(verified_uid)
-            semantic_vector_index.clear_user(verified_uid)
-            clear_user_offline_state(verified_uid)
-            await asyncio.wait_for(asyncio.to_thread(delete_user_proactive_checkins, verified_uid), timeout=6.0)
-        except Exception as _ex:
-            logger.debug(f"WebApp /api/forget extended cleanup notice: {_ex}")
+        receipt_box.update(receipt)
+        failed_stores.extend(list(receipt.get("failed") or []))
 
     def _run_fresh_loop():
         new_loop = asyncio.new_event_loop()
         try:
             asyncio.set_event_loop(new_loop)
-            return new_loop.run_until_complete(_do_clear())
+            return new_loop.run_until_complete(asyncio.wait_for(_do_clear(), timeout=8.0))
         finally:
             new_loop.close()
 
     try:
         if _main_event_loop and _main_event_loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(_do_clear(), _main_event_loop)
-            fut.result(timeout=8)
+            try:
+                fut.result(timeout=8)
+            except Exception:
+                fut.cancel()
+                raise
         else:
             try:
                 asyncio.get_running_loop()
@@ -629,18 +676,38 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
                 has_running_loop = False
             if has_running_loop:
                 import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                    ex.submit(_run_fresh_loop).result(timeout=8)
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                try:
+                    fut = ex.submit(_run_fresh_loop)
+                    try:
+                        fut.result(timeout=8)
+                    except Exception:
+                        fut.cancel()
+                        raise
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
             else:
                 _run_fresh_loop()
     except Exception as e:
         logger.warning(f"WebApp /api/forget clear error: {e}")
         return {"ok": False, "error": "Failed to completely clear memory. Please retry."}, 500
 
+    failed_snapshot = list(failed_stores)
+    if failed_snapshot:
+        return (
+            {
+                "authenticated": True,
+                "cleared": False,
+                "partial_errors": failed_snapshot,
+                "error": "Some memory stores could not be cleared. Please retry.",
+            },
+            500,
+        )
     return (
         {
             "authenticated": True,
             "cleared": True,
+            "receipt": receipt_box,
             "reply": "theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸",
         },
         200,
@@ -701,7 +768,9 @@ def _build_webapp_tts_payload(
     if not WEBAPP_TTS_ENABLED:
         return None, {"error": "tts_disabled_text_only"}, 410
     verified_uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
-    limited, _ = _check_chat_rate_limit(req_obj, verified_uid, limit=25, window_s=60.0)
+    if not verified_uid:
+        return None, {"error": "authentication_required"}, 401
+    limited, _ = _check_chat_rate_limit(req_obj, verified_uid, limit=25, window_s=60.0, bucket="tts")
     if limited:
         return None, {"error": "rate_limited"}, 429
 
@@ -733,14 +802,13 @@ def api_tts():
         _apply_cors_headers(resp)
         return resp, status_code
 
-    return Response(
+    resp = Response(
         audio_bytes,
         mimetype="audio/mpeg",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-        },
+        headers={"Cache-Control": "no-store"},
     )
+    _apply_cors_headers(resp)
+    return resp
 
 
 def _build_webapp_admin_status_payload(init_data: str, bot_token: str) -> Tuple[dict, int]:
@@ -765,13 +833,13 @@ def _build_webapp_admin_status_payload(init_data: str, bot_token: str) -> Tuple[
             "authorized": True,
             "chatbot_mode": c_mode,
             "secretary_mode": s_cfg.get("mode", "anshika"),
-            "secretary_custom": s_cfg.get("custom_prompt", ""),
             "db_priority": " -> ".join(DATABASE_PRIORITY_ORDER),
             "fts5_enabled": is_fts5_enabled(),
             "business_connections": len(_business_connections),
             "ram_mb": metrics.get("ram_mb", 0),
             "leader_lease": _safe_leader_lease_health(),
             "userbot_shield": _safe_userbot_shield_health(),
+            "secretary_custom": s_cfg.get("custom_prompt", ""),
         }
 
     try:
@@ -795,7 +863,9 @@ def _build_webapp_admin_control_payload(data: dict, bot_token: str) -> Tuple[dic
     async def _apply():
         from nexichat.database.chatbot import set_chatbot_mode, set_secretary_mode
         if action == "set_mode" and value.lower() in ("auto", "database", "api"):
-            await set_chatbot_mode(value.lower())
+            persisted = await set_chatbot_mode(value.lower())
+            if not persisted:
+                return {"ok": False, "error": "persist_failed", "chatbot_mode": value.lower()}
             return {"ok": True, "chatbot_mode": value.lower()}
         if action == "set_secretary" and value.lower() in ("anshika", "assistant", "custom"):
             rec = await set_secretary_mode(int(verified_uid), value.lower(), custom_text)
@@ -810,7 +880,7 @@ def _build_webapp_admin_control_payload(data: dict, bot_token: str) -> Tuple[dic
         res = _run_coro_sync(_apply)
         if not isinstance(res, dict):
             res = {"ok": False, "error": "empty_response"}
-        return {"authorized": True, **res}, (200 if res.get("ok") else 400)
+        return {"authorized": True, **res}, (200 if res.get("ok") else (503 if res.get("error") == "persist_failed" else 400))
     except Exception:
         return {"authorized": True, "ok": False, "error": "control_temporarily_unavailable"}, 503
 
@@ -991,6 +1061,16 @@ def _build_db_framework_health() -> dict:
         return {"version": "2.0.0", "tiers_total": 3, "grade": "A+"}
 
 
+def _safe_mongo_primary_health() -> dict:
+    try:
+        import nexichat as _nx_pkg
+        if hasattr(_nx_pkg, "get_mongo_primary_status"):
+            return dict(_nx_pkg.get_mongo_primary_status())
+        return {"degraded": bool(getattr(_nx_pkg, "MONGO_PRIMARY_DEGRADED", False))}
+    except Exception:
+        return {"degraded": False}
+
+
 def _safe_leader_lease_health() -> dict:
     try:
         from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -1023,7 +1103,7 @@ def _build_health_payload() -> dict:
         from nexichat import nexichat
         bot_connected = bool(getattr(nexichat, "is_connected", False))
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
     try:
         metrics = get_system_health_report()
     except Exception:
@@ -1054,7 +1134,7 @@ def _build_health_payload() -> dict:
             "persona_temp_delta": per_st.get("adaptive_temp_delta", 0.0),
         })
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
     fw_summary = {"name": "NexiCore Modular Framework", "bootstrapped": False, "plugins": 0}
     try:
         from nexichat.framework import get_framework_dashboard_snapshot
@@ -1070,9 +1150,17 @@ def _build_health_payload() -> dict:
             "structural_grade": str((fws.get("architecture") or {}).get("structural_grade", "A+")),
         }
     except Exception:
-        pass
+        logger.debug("suppressed error in %s", __name__, exc_info=True)
+    mongo_primary_st = _safe_mongo_primary_health()
+    failed_unique_indexes: list[str] = []
+    try:
+        from nexichat.database.chatbot import _FAILED_UNIQUE_INDEXES
+        failed_unique_indexes = list(_FAILED_UNIQUE_INDEXES or [])
+    except Exception:
+        failed_unique_indexes = []
     return {
-        "status": "healthy",
+        "mongo_primary": mongo_primary_st,
+        "failed_unique_indexes": failed_unique_indexes,
         "bot_connected": bot_connected,
         "fts5_enabled": fts5_ok,
         "auto_evolution": evo_summary,
@@ -1087,6 +1175,7 @@ def _build_health_payload() -> dict:
         "userbot_shield": _safe_userbot_shield_health(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         **metrics,
+        "status": "degraded" if (mongo_primary_st.get("degraded") or failed_unique_indexes) else metrics.get("status", "healthy"),
     }
 
 
@@ -1123,12 +1212,26 @@ def _build_public_health_payload() -> dict:
         bot_ready = bool(getattr(_nx_cli, "is_connected", False))
     except Exception:
         bot_ready = False
-    status = "ok" if bot_ready or os.environ.get("TESTING") else "degraded"
+    failed_idx: list[str] = []
+    try:
+        from nexichat.database.chatbot import _FAILED_UNIQUE_INDEXES
+        failed_idx = list(_FAILED_UNIQUE_INDEXES or [])
+    except Exception:
+        failed_idx = []
+    from config import is_env_true as _is_env_true
+    status = "ok" if ((bot_ready or _is_env_true("TESTING")) and not failed_idx) else "degraded"
     return {
         "status": status,
         "service": "VIP Reaction & AI Chatbot",
+        "failed_unique_indexes_count": len(failed_idx),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.route("/livez")
+def livez():
+    """Liveness probe for container orchestrators (always 200 while web server is alive; avoids restart-loops on DB degradation)."""
+    return jsonify({"status": "alive"}), 200
 
 
 @app.route("/health")
@@ -1142,7 +1245,8 @@ def health():
         uid, _ = _verify_telegram_webapp_user(init_data, bot_token)
         if _is_verified_admin_uid(uid):
             return jsonify(_get_cached_health_payload())
-    return jsonify(_build_public_health_payload())
+    pub = _build_public_health_payload()
+    return jsonify(pub), (200 if pub.get("status") == "ok" else 503)
 
 
 def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = "🌸 Anshika"):
@@ -1204,7 +1308,7 @@ def start_flask_server(port: int = 8000):
     logger.info(f"Flask Web Health Server starting on port {port}.")
 
 
-def _http_get_ping(url: str, timeout: int = 8) -> None:
+def _http_get_ping(url: str, timeout: int = 8, *, allow_loopback: bool = False) -> None:
     clean = str(url or "").strip()
     if not clean.startswith(("http://", "https://")):
         raise ValueError("Only http:// and https:// schemes are permitted for keepalive pings")
@@ -1212,16 +1316,36 @@ def _http_get_ping(url: str, timeout: int = 8) -> None:
     host_l = (parsed.hostname or "").lower()
     if not host_l:
         raise ValueError("Keepalive ping URL must include a valid hostname")
-    try:
-        ip_obj = ipaddress.ip_address(host_l)
-        if ip_obj.is_link_local or ip_obj.is_multicast:
-            raise ValueError("Link-local/metadata IP addresses are blocked for keepalive pings")
-    except ValueError as ip_err:
-        if "blocked" in str(ip_err):
-            raise
-    req = urllib.request.Request(clean, headers={"User-Agent": "KoyebKeepAlive/2.0"})
-    with urllib.request.urlopen(req, timeout=timeout):
-        pass
+    def _verify_ping_response(status_code: int, body_bytes: bytes) -> None:
+        if not (200 <= int(status_code) < 300):
+            raise RuntimeError(f"Keepalive ping returned HTTP {status_code}")
+        raw_txt = (body_bytes or b"").decode("utf-8", errors="ignore").strip()
+        if raw_txt.startswith("{"):
+            try:
+                parsed_body = json.loads(raw_txt)
+                if isinstance(parsed_body, dict):
+                    if parsed_body.get("ok") is False:
+                        raise RuntimeError("Keepalive target reported ok=false")
+                    st = str(parsed_body.get("status") or "").strip().lower()
+                    if st and st not in ("ok", "healthy", "alive", "up", "pong"):
+                        raise RuntimeError(f"Keepalive target reported unhealthy status={st}")
+            except RuntimeError:
+                raise
+            except Exception as _je:
+                logger.debug('Keepalive JSON body parse notice: %s', _je)
+
+    if allow_loopback and host_l in ("127.0.0.1", "localhost", "::1"):
+        req = urllib.request.Request(clean, headers={"User-Agent": "KoyebKeepAlive/2.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status_code = int(getattr(r, "status", 200) or 200)
+            body = r.read(65536)
+        _verify_ping_response(status_code, body)
+        return
+    from nexichat.utils.http_safety import safe_http_get_bytes
+    status_code, _hdrs, body = safe_http_get_bytes(
+        clean, timeout=float(timeout), max_bytes=65536, headers={"User-Agent": "KoyebKeepAlive/2.0"}
+    )
+    _verify_ping_response(status_code, body)
 
 
 async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
@@ -1265,13 +1389,13 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
                     fail_streak = 0
                 else:
                     try:
-                        await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8), timeout=12.0)
+                        await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8, allow_loopback=True), timeout=12.0)
                     except Exception:
-                        pass
+                        logger.debug("suppressed error in %s", __name__, exc_info=True)
                     if last_err is not None:
                         raise last_err
             else:
-                await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8), timeout=12.0)
+                await asyncio.wait_for(asyncio.to_thread(_http_get_ping, local_url, 8, allow_loopback=True), timeout=12.0)
                 logger.debug("Local keepalive ping successful (KOYEB_PUBLIC_URL unset).")
                 fail_streak = 0
         except asyncio.CancelledError:

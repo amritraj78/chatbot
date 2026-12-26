@@ -95,8 +95,8 @@ async def deliver_bot_reaction(
                 logger.debug(f"{label} reaction FloodWait cooldown {ra_s}s for chat {chat_id}")
                 return False
 
-            if "REACTION_INVALID" in desc and emoji != "❤️":
-                fb_payload = dict(payload, reaction=[{"type": "emoji", "emoji": "❤️"}])
+            if "REACTION_INVALID" in desc and emoji != "👍":
+                fb_payload = dict(payload, reaction=[{"type": "emoji", "emoji": "👍"}])
                 fb_resp = await asyncio.wait_for(asyncio.to_thread(http_session.post, url, json=fb_payload, timeout=3), timeout=6.0)
                 fb_data = fb_resp.json()
                 if isinstance(fb_data, dict) and fb_data.get("ok"):
@@ -115,7 +115,6 @@ EMOJI_TOKEN_RE = re.compile(
 )
 
 _RE_GREETING = re.compile(r"\b(good\s+morning|gm|suprabhat|subah|hello|hi|namaste)\b", re.IGNORECASE)
-_RE_LOVE = re.compile(r"\b(pyar|love|jaan|sweetheart)\b", re.IGNORECASE)
 _RE_LAUGH = re.compile(r"\b(haha+|hehe+|lol+|lmao+|xd+|rofl+|haso|joke|funny)\b", re.IGNORECASE)
 _RE_QUESTION = re.compile(r"\b(kaun|kya|kaha|kyu|kaisa|why|how|what|who)\b", re.IGNORECASE)
 _RE_FIRE = re.compile(r"\b(fire|op|bawal|super|mast|king|pro|best)\b", re.IGNORECASE)
@@ -144,10 +143,8 @@ def detect_contextual_reaction(text: Optional[str]) -> Optional[str]:
     if not text:
         return None
     txt = text.strip()
-    if _RE_LOVE.search(txt):
-        return random.choice(["❤️", "🥰", "😍", "😘"])
     if _RE_GREETING.search(txt):
-        return random.choice(["❤️", "🥰"])
+        return random.choice(["👋", "😊"])
     if _RE_LAUGH.search(txt):
         return random.choice(["😂", "🤣", "😁"])
     if _RE_QUESTION.search(txt) or (txt.endswith("?") and "http" not in txt.lower()):

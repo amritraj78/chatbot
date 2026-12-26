@@ -53,8 +53,26 @@ class OfflineReplyPipeline:
         self._avg_latency_ms = 0.0
 
     def process(self, ctx: OfflineContext) -> OfflineResult:
-        """Run all 4 stages synchronously (fast in-memory / SQLite-cached execution)."""
+        """Run all stages synchronously with Stage 0 crisis protection (U3-16)."""
         t0 = time.perf_counter()
+        # Stage 0 (U3-16): Crisis check outranks secretary/fact/vault and bypasses word-cap truncation
+        try:
+            from nexichat.ai.safety_guards import detect_self_harm_crisis, get_crisis_support_reply
+            if detect_self_harm_crisis(ctx.user_text):
+                _c_lang = getattr(ctx, "lang", None) or getattr(ctx, "language", None) or "hinglish"
+                _c_reply = get_crisis_support_reply(_c_lang)
+                _lat = round((time.perf_counter() - t0) * 1000.0, 2)
+                return OfflineResult(
+                    reply=_c_reply,
+                    provider_name="crisis_support",
+                    intent="crisis",
+                    question_type="none",
+                    quality_refined=False,
+                    latency_ms=_lat,
+                    fallback_used=False,
+                )
+        except Exception:
+            pass
         intent = "general"
         qtype = "none"
 
@@ -106,13 +124,7 @@ class OfflineReplyPipeline:
 
         # Stage 4: Telemetry & Offline Evolution Serving Hook
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if ctx.user_id:
-            try:
-                from nexichat.ai.offline_evolution import record_offline_reply_served
-
-                record_offline_reply_served(ctx.user_id, chosen_provider, refined_reply)
-            except Exception:
-                pass
+        # U3-16 / T3-5: Served feedback is recorded only after confirmed delivery by caller
 
         with self._lock:
             self._total_requests += 1

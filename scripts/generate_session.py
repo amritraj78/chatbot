@@ -1,45 +1,46 @@
 #!/usr/bin/env python3
-# ---------------------------------------------------------------------------------
-#  VIP REACTION & AI CHATBOT - PYROGRAM V2 STRING SESSION GENERATOR
-#  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
-#  Support Group : https://t.me/amrit_feel
-#  Updates Channel: https://t.me/privatethink
-# ---------------------------------------------------------------------------------
 """
-Interactive CLI Script to generate a secure Pyrogram v2 (64-bit) String Session
-for VIP Reaction Bot ID Clone feature.
+Interactive CLI Script to generate a Pyrogram v2 (64-bit) String Session
+for VIP Reaction Bot ID Clone feature (N4-40 hardened).
 """
 
 import asyncio
-import os
 import sys
+import getpass
+import os
 
-# Official credentials or custom from environment
-DEFAULT_API_ID = int(os.getenv("API_ID") or 0)
+
+def _parse_default_api_id() -> int:
+    raw = (os.getenv("API_ID") or "").strip()
+    try:
+        val = int(raw) if raw else 0
+        return val if val > 0 else 0
+    except ValueError:
+        return 0
+
+
+DEFAULT_API_ID = _parse_default_api_id()
 DEFAULT_API_HASH = (os.getenv("API_HASH") or "").strip()
 
 BANNER = r"""
 ╔═══════════════════════════════════════════════════════════════════════════╗
 ║            VIP REACTION BOT - PYROGRAM V2 SESSION GENERATOR               ║
-║              Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.║
 ╠═══════════════════════════════════════════════════════════════════════════╣
 ║  • Framework  : Kurigram / Pyrogram v2 (64-Bit Clean Session)             ║
-║  • Target     : VIP Reaction & AI Chatbot ID Clone Engine                 ║
-║  • Security   : 100% In-Memory (No Session File Saved on Disk)           ║
+║  • Security   : 100% In-Memory (No Session File Saved on Disk)            ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
 """
 
 
-async def generate_session():
+async def generate_session(*, reveal: bool = False) -> int:
     print(BANNER)
-    print("ℹ️  This script generates a genuine Pyrogram v2 String Session.")
-    print("   The session string will also be sent directly to your Telegram 'Saved Messages'!\n")
+    print("ℹ️  This script generates a Pyrogram v2 String Session in memory.")
 
     try:
         from pyrogram import Client
     except ImportError:
         print("❌ Kurigram/Pyrogram is not installed! Run: pip install kurigram")
-        sys.exit(1)
+        return 1
 
     while True:
         prompt_id = f"Enter API_ID [Press Enter for env: {DEFAULT_API_ID}]: " if DEFAULT_API_ID > 0 else "Enter API_ID (from https://my.telegram.org): "
@@ -53,62 +54,71 @@ async def generate_session():
         print("❌ API_ID must be a positive integer. Try again.")
 
     while True:
-        prompt_hash = "Enter API_HASH [Press Enter for env]: " if DEFAULT_API_HASH else "Enter API_HASH (from https://my.telegram.org): "
-        api_hash_in = input(prompt_hash).strip()
+        prompt_hash = "Enter API_HASH [hidden, Press Enter for env]: " if DEFAULT_API_HASH else "Enter API_HASH [hidden] (from https://my.telegram.org): "
+        api_hash_in = getpass.getpass(prompt_hash).strip()
         api_hash = api_hash_in or DEFAULT_API_HASH
         if api_hash:
             break
         print("❌ API_HASH is required. Get it from https://my.telegram.org.")
 
     print("\n⏳ Initializing in-memory client...")
-    print("📲 You will be asked for your phone number (+countrycode number) and OTP code.")
-    print("🔒 If you have 2-Step Verification (Two-Factor Password), enter it when prompted.\n")
-
     client = Client(
         name=":memory:",
         api_id=api_id,
         api_hash=api_hash,
-        in_memory=True
+        in_memory=True,
     )
 
     async with client:
         session_str = await client.export_session_string()
         me = await client.get_me()
-
-        user_tag = f"@{me.username}" if me.username else me.first_name
-        saved_msg = (
-            f"✦ **VIP REACTION BOT - PYROGRAM V2 SESSION** ✦\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 **Account:** {me.first_name} ({user_tag})\n"
-            f"🆔 **User ID:** `{me.id}`\n"
-            f"🔑 **String Session:**\n`{session_str}`\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚠️ **SECURITY WARNING:** Never share this session string with anyone!\n\n"
-            f"🚀 **How to activate ID Clone:** Send this command in bot Private DM:\n"
-            f"`/idclone {session_str}`"
-        )
-
-        try:
-            await client.send_message("me", saved_msg)
-            sent_to_saved = True
-        except Exception:
-            sent_to_saved = False
+        user_tag = f"@{me.username}" if me.username else (me.first_name or "User")
 
         print("\n" + "═" * 70)
-        print("🎉 SUCCESS! String Session generated successfully!")
+        print("🎉 SUCCESS! String Session generated!")
         print(f"👤 Account : {me.first_name} (ID: {me.id} | {user_tag})")
-        if sent_to_saved:
-            print("📬 Delivery: Sent to your Telegram 'Saved Messages'! Copy it from there for DM `/idclone`.")
+        print("⚠️  For security, the session is NOT automatically sent to Saved Messages.")
+        send_opt = input("Send session to Telegram Saved Messages? [y/N]: ").strip().lower()
+        if send_opt in ("y", "yes"):
+            try:
+                await client.send_message(
+                    "me",
+                    f"🔑 **Pyrogram v2 Session** (delete this message immediately after running `/idclone`):\n`{session_str}`",
+                )
+                print("📬 Sent to Saved Messages — delete that message immediately after using `/idclone`.")
+            except Exception as exc:
+                print(f"⚠️ Could not send to Saved Messages: {exc}")
+                if reveal:
+                    print(f"\n🔑 YOUR STRING SESSION (clear terminal scrollback after copying):\n\n{session_str}\n")
+                else:
+                    masked = "***redacted***"
+                    print(f"\n🔒 Session generated (masked: {masked}). Re-run with --reveal to print to stdout, or write to a 0600 file.")
         else:
-            print(f"\n🔑 YOUR STRING SESSION:\n\n{session_str}\n")
-        print("🔒 Keep your session secret and send `/idclone <session>` ONLY in Bot DM.")
+            if reveal:
+                print(f"\n🔑 YOUR STRING SESSION (clear terminal scrollback after copying):\n\n{session_str}\n")
+            else:
+                import os as _os, tempfile as _tf
+                fd, spath = _tf.mkstemp(prefix="nexichat_session_", suffix=".txt")
+                _os.chmod(spath, 0o600)
+                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(session_str + "\n")
+                masked = "***redacted***"
+                print(f"\n🔒 Session saved with 0600 permissions to: {spath} (preview: {masked})")
+                print("   Delete this file after running `/idclone`. Pass `--reveal` only if you want stdout output.")
+        print("🔒 Send `/idclone <session>` ONLY in Bot Private DM.")
         print("═" * 70 + "\n")
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(generate_session())
-    except (KeyboardInterrupt, SystemExit):
+        rc = asyncio.run(generate_session(reveal=('--reveal' in sys.argv or '--print' in sys.argv)))
+        raise SystemExit(rc)
+    except KeyboardInterrupt:
         print("\n🛑 Session generation cancelled by user.")
+        raise SystemExit(130)
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"\n❌ Error during session generation: {e}")
+        raise SystemExit(1)

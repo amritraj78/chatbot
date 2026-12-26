@@ -62,7 +62,8 @@ class TelegramUserbotAdapter(BaseUserbotAdapter):
         return {
             "platform": self.platform.value,
             "label": self.label,
-            "healthy": stale == 0,
+            "configured": (active > 0 or stale > 0),
+            "healthy": (active > 0 and stale == 0),
             "active_accounts": active,
             "stale_accounts": stale,
             "paused_shields": paused_shields,
@@ -117,7 +118,7 @@ class InstagramUserbotAdapter(BaseUserbotAdapter):
         return {
             "platform": self.platform.value,
             "label": self.label,
-            "healthy": not challenge_paused,
+            "healthy": bool(configured and running and not challenge_paused),
             "configured": configured,
             "running": running,
             "challenge_paused": challenge_paused,

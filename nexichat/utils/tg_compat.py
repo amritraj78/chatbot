@@ -136,10 +136,10 @@ def is_userbot_me(me: Any) -> bool:
     if isinstance(is_bot_val, bool):
         return not is_bot_val
     # Some Kurigram/Pyrogram User objects omit is_bot (None) for normal human accounts
+    # R2-29: Never guess bot vs userbot from username suffix; fail closed when is_bot is unknown.
     if is_bot_val is None and type(me).__name__ != "MagicMock":
         uid = getattr(me, "id", None)
-        uname = str(getattr(me, "username", "") or "").strip().lower()
-        if isinstance(uid, int) and uid > 0 and not uname.endswith("bot"):
+        if isinstance(uid, int) and uid > 0:
             return True
     return False
 
@@ -149,6 +149,32 @@ async def safe_is_userbot(client: Any) -> bool:
     me = await safe_get_me(client)
     return is_userbot_me(me)
 
+
+
+def _client_cache_key(client: Any) -> Any:
+    """Stable cache key for a Pyrogram client (bot_id/name instead of raw id(client) reuse, N4-45)."""
+    me = getattr(client, "me", None)
+    bid = getattr(me, "id", None)
+    if isinstance(bid, int) and bid > 0:
+        return ("bot", bid)
+    cname = getattr(client, "name", None)
+    if isinstance(cname, str) and cname.strip():
+        return ("name", cname.strip())
+    return ("obj", id(client))
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter kwargs using inspect.signature when available to avoid TypeError-retry double-sends (N4-45)."""
+    if not kwargs:
+        return {}
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(kwargs)
+        return {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        return dict(kwargs)
 
 _ADMIN_STATUS_CACHE: Dict[Tuple[int, int, int], Tuple[bool, float]] = {}
 _MAX_ADMIN_CACHE_ENTRIES = 3000
@@ -196,8 +222,13 @@ async def is_chat_admin_cached(
         try:
             bot_me = await safe_get_me(client)
             bot_id = getattr(bot_me, "id", None)
-            if await owner_check(bot_id, uid_int):
-                return True
+            _okind = "id" if is_userbot_me(bot_me) else "bot"
+            try:
+                if await owner_check(bot_id, uid_int, kind=_okind):
+                    return True
+            except TypeError:
+                if await owner_check(bot_id, uid_int):
+                    return True
         except Exception:
             pass
 
@@ -208,7 +239,7 @@ async def is_chat_admin_cached(
     if chat_id is None or not client or not hasattr(client, "get_chat_member"):
         return False
 
-    ckey = (id(client), int(chat_id), uid_int)
+    ckey = (_client_cache_key(client), int(chat_id), uid_int)
     now_m = time.monotonic()
     cached = _ADMIN_STATUS_CACHE.get(ckey)
     if cached is not None:
@@ -330,7 +361,7 @@ async def safe_get_user_cached(client: Any, target: Any, *, ttl_s: float = 600.0
     norm = str(target).strip().lstrip("@").lower()
     if not norm:
         return None
-    ckey = (id(client), norm)
+    ckey = (_client_cache_key(client), norm)
     now_m = time.monotonic()
     cached = _USER_LOOKUP_CACHE.get(ckey)
     if cached is not None:
@@ -486,8 +517,9 @@ async def safe_reply_text(
 
     chat_id_hint = getattr(getattr(message, "chat", None), "id", None)
     _mark_userbot_outgoing(message, chat_id_hint, text)
+    call_kwargs = _filter_supported_kwargs(fn, kwargs)
     try:
-        sent_r = await fn(text, **kwargs)
+        sent_r = await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
         _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
         return sent_r
     except TypeError:
@@ -495,7 +527,7 @@ async def safe_reply_text(
         kwargs.pop("link_preview_options", None)
         kwargs.pop("disable_web_page_preview", None)
         try:
-            return await fn(text, **kwargs)
+            return await asyncio.wait_for(fn(text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
         except Exception as ex:
             if _is_non_retryable_telegram_send_error(ex):
                 logger.debug("safe_reply_text suppressed non-retryable Telegram error: %s", ex)
@@ -504,11 +536,11 @@ async def safe_reply_text(
                 raise
             return None
     except FloodWait as fw:
-        wait_s = int(getattr(fw, "value", 1))
-        if wait_s <= 10:
+        wait_s = max(1, int(getattr(fw, "value", 1) or 1))
+        if wait_s <= 60:
             await asyncio.sleep(wait_s + 1)
             try:
-                return await fn(text, **kwargs)
+                return await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
             except Exception as ex:
                 if _is_non_retryable_telegram_send_error(ex):
                     logger.debug("safe_reply_text suppressed non-retryable Telegram error after FloodWait: %s", ex)
@@ -539,6 +571,14 @@ async def safe_edit_text(
 ) -> Any:
     """Safely edit a message (falling back to edit_caption for media or reply_text)."""
     if not msg:
+        if fallback_message is not None:
+            return await safe_reply_text(
+                fallback_message,
+                text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=disable_web_page_preview,
+                parse_mode=parse_mode,
+            )
         return None
     fn = msg.edit_text
     kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
@@ -548,12 +588,13 @@ async def safe_edit_text(
         kwargs["parse_mode"] = parse_mode
 
     try:
-        return await fn(text, **kwargs)
+        call_kwargs = _filter_supported_kwargs(fn, kwargs)
+        return await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
     except TypeError:
         kwargs.pop("link_preview_options", None)
         kwargs.pop("disable_web_page_preview", None)
         try:
-            return await fn(text, **kwargs)
+            return await asyncio.wait_for(fn(text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
         except Exception:
             pass
     except Exception as e:
@@ -565,7 +606,7 @@ async def safe_edit_text(
             try:
                 if len(text) <= 1024 and hasattr(msg, "edit_caption"):
                     cap_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
-                    return await msg.edit_caption(caption=text, **cap_kwargs)
+                    return await asyncio.wait_for(msg.edit_caption(caption=text, **cap_kwargs), timeout=8.0)
             except Exception:
                 pass
         if isinstance(e, FloodWait):
@@ -573,7 +614,7 @@ async def safe_edit_text(
             if wait_s <= 10:
                 await asyncio.sleep(wait_s + 1)
                 try:
-                    return await fn(text, **kwargs)
+                    return await asyncio.wait_for(fn(text, **kwargs), timeout=8.0)
                 except Exception:
                     pass
 
@@ -606,9 +647,9 @@ async def safe_reply_sticker(
     if bc_id and _supports_param(fn, "business_connection_id"):
         kwargs["business_connection_id"] = bc_id
     try:
-        return await fn(sticker, **kwargs)
+        return await asyncio.wait_for(fn(sticker, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
     except TypeError:
-        return await fn(sticker)
+        return await asyncio.wait_for(fn(sticker), timeout=15.0)
 
 
 async def safe_send_message(
@@ -622,6 +663,7 @@ async def safe_send_message(
     reply_to_message_id: Optional[int] = None,
     business_connection_id: Optional[str] = None,
     silent_errors: bool = False,
+    propagate_floodwait: bool = False,
 ) -> Any:
     """Cross-compatible Client.send_message with preview/reply/business adaptation and FloodWait safety."""
     fn = client.send_message
@@ -638,7 +680,8 @@ async def safe_send_message(
             kwargs["business_connection_id"] = business_connection_id.strip()
     _mark_userbot_outgoing(client, chat_id, text)
     try:
-        sent_m = await fn(chat_id, text, **kwargs)
+        call_kwargs = _filter_supported_kwargs(fn, kwargs)
+        sent_m = await asyncio.wait_for(fn(chat_id, text, **call_kwargs), timeout=15.0)
         _mark_userbot_outgoing(client, chat_id, text, sent_m)
         return sent_m
     except TypeError:
@@ -646,7 +689,7 @@ async def safe_send_message(
         kwargs.pop("disable_web_page_preview", None)
         kwargs.pop("reply_to_message_id", None)
         try:
-            return await fn(chat_id, text, **kwargs)
+            return await asyncio.wait_for(fn(chat_id, text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
         except Exception as ex:
             if _is_non_retryable_telegram_send_error(ex):
                 logger.debug("safe_send_message suppressed non-retryable Telegram error: %s", ex)
@@ -655,11 +698,13 @@ async def safe_send_message(
                 raise
             return None
     except FloodWait as fw:
-        wait_s = int(getattr(fw, "value", 1))
-        if wait_s <= 10:
+        if propagate_floodwait:
+            raise
+        wait_s = max(1, int(getattr(fw, "value", 1) or 1))
+        if wait_s <= 60:
             await asyncio.sleep(wait_s + 1)
             try:
-                return await fn(chat_id, text, **kwargs)
+                return await asyncio.wait_for(fn(chat_id, text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
             except Exception as ex:
                 if _is_non_retryable_telegram_send_error(ex):
                     logger.debug("safe_send_message suppressed non-retryable Telegram error after FloodWait: %s", ex)
@@ -679,8 +724,6 @@ async def safe_send_message(
         return None
 
 
-_COUPLE_DAILY_CACHE: Dict[Tuple[Any, str], str] = {}
-
 
 async def safe_send_chat_action(
     client: Any,
@@ -699,14 +742,14 @@ async def safe_send_chat_action(
     try:
         res = client.send_chat_action(chat_id, action, **kwargs)
         if inspect.isawaitable(res):
-            await res
+            await asyncio.wait_for(res, timeout=8.0)
         return True
     except TypeError:
         kwargs.pop("business_connection_id", None)
         try:
             res = client.send_chat_action(chat_id, action)
             if inspect.isawaitable(res):
-                await res
+                await asyncio.wait_for(res, timeout=8.0)
             return True
         except Exception:
             return False
@@ -732,77 +775,19 @@ async def safe_edit_message_by_id(
     try:
         res = client.edit_message_text(chat_id, message_id, text, **kwargs)
         if inspect.isawaitable(res):
-            await res
+            await asyncio.wait_for(res, timeout=8.0)
         return True
     except TypeError:
         try:
             res = client.edit_message_text(chat_id, message_id, text)
             if inspect.isawaitable(res):
-                await res
+                await asyncio.wait_for(res, timeout=8.0)
             return True
         except Exception:
             return False
     except Exception:
         return False
 
-
-async def get_or_build_daily_couple_text(client: Any, chat_id: Any, today_str: str) -> Optional[str]:
-    """
-    Cached 24-hour 'Couple of the Day' selector per (chat_id, IST date).
-    Returns cached text immediately on repeat /couples calls (0 extra get_chat_members calls).
-    Returns None only when <2 human members exist in the group.
-    """
-    import hashlib
-    import random
-
-    ckey = (chat_id, today_str)
-    cached = _COUPLE_DAILY_CACHE.get(ckey)
-    if cached:
-        return cached
-
-    members = []
-    async def _collect_couple_members():
-        async for member in client.get_chat_members(chat_id, limit=60):
-            if member.user and not member.user.is_bot and not member.user.is_deleted:
-                members.append(member.user)
-
-    try:
-        await asyncio.wait_for(_collect_couple_members(), timeout=12.0)
-    except Exception:
-        pass
-
-    if len(members) < 2:
-        return None
-
-    seed_val = int(hashlib.sha256(f"{chat_id}_{today_str}".encode()).hexdigest(), 16)
-    rng = random.Random(seed_val)
-    user1, user2 = rng.sample(members, 2)
-    compat = rng.randint(75, 99)
-    verdicts = [
-        "Rab ne bana di jodi! 💍✨ Nazar na lage kisi ki!",
-        "Ekdum Perfect Match! Jaldi shaadi ka card bhej dena! 🥰💒",
-        "In dono ka connection ekdum 5G speed me hai! 📶💖",
-        "Dono ek doosre ke liye hi bane hain! Aise hi khush raho! 🌺🌹",
-        "Kamaal ki understanding hai dono ke beech! 🌟💕",
-    ]
-    verdict = rng.choice(verdicts)
-    u1_lbl = getattr(user1, "mention", None) or escape_md(getattr(user1, "first_name", "User 1"))
-    u2_lbl = getattr(user2, "mention", None) or escape_md(getattr(user2, "first_name", "User 2"))
-    text = (
-        f"💍 **ᴄᴏᴜᴘʟᴇ ᴏғ ᴛʜᴇ ᴅᴀʏ**\n\n"
-        f"• **ᴅᴀᴛᴇ:** `{today_str}`\n"
-        f"• **ʟᴜᴄᴋʏ ᴄᴏᴜᴘʟᴇ:** {u1_lbl} 💕 + {u2_lbl} 💕\n"
-        f"• **ᴄᴏᴍᴘᴀᴛɪʙɪʟɪᴛʏ:** **{compat}%** 🔥\n"
-        f"• **ᴀɴsʜɪᴋᴀ's ᴠᴇʀᴅɪᴄᴛ:** __{verdict}__"
-    )
-    if len(_COUPLE_DAILY_CACHE) > 400:
-        for k_old in list(_COUPLE_DAILY_CACHE.keys()):
-            if k_old[1] != today_str:
-                _COUPLE_DAILY_CACHE.pop(k_old, None)
-        if len(_COUPLE_DAILY_CACHE) > 400:
-            _COUPLE_DAILY_CACHE.pop(next(iter(_COUPLE_DAILY_CACHE)), None)
-    _COUPLE_DAILY_CACHE[ckey] = text
-    return text
 
 
 async def safe_answer_callback(query, text: str = "", show_alert: bool = False):
@@ -956,8 +941,14 @@ def is_message_mentioning_bot(
             elif etype == mention_type and bot_username and isinstance(src_text, str):
                 off = getattr(ent, "offset", None)
                 ln = getattr(ent, "length", None)
-                if isinstance(off, int) and isinstance(ln, int) and ln > 1:
-                    seg = src_text[off : off + ln].lstrip("@").strip().lower()
+                if isinstance(off, int) and isinstance(ln, int) and off >= 0 and ln > 1:
+                    # S4-9: Telegram entity offsets/lengths are UTF-16 code units, not Python code points.
+                    try:
+                        utf16_bytes = src_text.encode("utf-16-le")
+                        seg = utf16_bytes[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore")
+                    except Exception:
+                        seg = src_text[off : off + ln]
+                    seg = seg.lstrip("@").strip().lower()
                     if seg == bot_username:
                         return True
 
@@ -978,3 +969,60 @@ def is_message_mentioning_bot(
             if re.search(rf"\b{re.escape(cand)}\b", folded_scan, re.IGNORECASE):
                 return True
     return False
+
+
+# S2-1: Process-wide dedupe & addressing guard for global commands on clone clients.
+_GLOBAL_CMD_DEDUPE: dict = {}
+_GLOBAL_CMD_DEDUPE_MAX = 1024
+_GLOBAL_CMD_DEDUPE_TTL = 120.0
+
+
+async def should_clone_handle_global_command(
+    client: Any,
+    message: Any,
+    cmd_name: str,
+    *,
+    allow_group_addressed: bool = True,
+) -> bool:
+    """Guard global host commands (/mode, /cleandb, /syncdb, /broadcast, /storage, /speedtest) on clones.
+
+    In group chats, a clone only handles a global command when explicitly addressed via
+    `/cmd@<clone_username>` (when `allow_group_addressed=True`), preventing N clones plus
+    the main bot from all firing on a single `/storage` or `/mode` message.
+    Additionally enforces a process-wide `(chat_id, message_id, cmd_name)` dedupe window.
+    """
+    chat = getattr(message, "chat", None)
+    if chat is None:
+        return False
+    me = await safe_get_me(client)
+    my_uname = str(getattr(me, "username", "") or "").strip().lower()
+    raw_text = str(getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+    first_tok = raw_text.split(None, 1)[0] if raw_text else ""
+    addressed_target = ""
+    if "@" in first_tok:
+        addressed_target = first_tok.split("@", 1)[1].strip().lower()
+
+    if is_group_chat(chat):
+        if not allow_group_addressed:
+            return False
+        if not my_uname or addressed_target != my_uname:
+            return False
+    elif addressed_target and my_uname and addressed_target != my_uname:
+        return False
+
+    chat_id = getattr(chat, "id", None)
+    msg_id = getattr(message, "id", None)
+    if is_group_chat(chat) and chat_id is not None and msg_id is not None:
+        now_m = time.monotonic()
+        if len(_GLOBAL_CMD_DEDUPE) >= _GLOBAL_CMD_DEDUPE_MAX:
+            for _dk, _exp in list(_GLOBAL_CMD_DEDUPE.items()):
+                if _exp <= now_m:
+                    _GLOBAL_CMD_DEDUPE.pop(_dk, None)
+            if len(_GLOBAL_CMD_DEDUPE) >= _GLOBAL_CMD_DEDUPE_MAX:
+                _GLOBAL_CMD_DEDUPE.pop(next(iter(_GLOBAL_CMD_DEDUPE)), None)
+        dkey = (int(chat_id), int(msg_id), str(cmd_name).lower())
+        exp = _GLOBAL_CMD_DEDUPE.get(dkey)
+        if exp is not None and now_m < exp:
+            return False
+        _GLOBAL_CMD_DEDUPE[dkey] = now_m + _GLOBAL_CMD_DEDUPE_TTL
+    return True

@@ -56,7 +56,7 @@ async def stats(cli: Client, message: Message):
     bot_id = bot_obj.id
     if is_userbot_me(bot_obj):
         _uid = message.from_user.id if message.from_user else 0
-        if not _uid or not await is_owner(bot_id, _uid):
+        if not _uid or not await is_owner(bot_id, _uid, kind="id"):
             return
     users, chats = await _get_clone_stats_counts(bot_id)
 
@@ -114,7 +114,7 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     if (_now - _last) < _STATS_REFRESH_TTL_S:
         return await safe_answer_callback(query, "⏳ Please wait a few seconds before refreshing again.")
     if len(_STATS_REFRESH_COOLDOWN) > 500:
-        _STATS_REFRESH_COOLDOWN.clear()
+        _STATS_REFRESH_COOLDOWN.pop(next(iter(_STATS_REFRESH_COOLDOWN)), None)
     _STATS_REFRESH_COOLDOWN[_ckey] = _now
     users, chats = await _get_clone_stats_counts(bot_id)
     api_info = ""
@@ -148,7 +148,7 @@ async def getid(client: Client, message: Message):
     chat = message.chat
     your_id = message.from_user.id if message.from_user else 0
     if is_userbot_me(bot_obj):
-        if not your_id or not bot_obj or not await is_owner(bot_obj.id, your_id):
+        if not your_id or not bot_obj or not await is_owner(bot_obj.id, your_id, kind="id"):
             return
     message_id = message.id
     reply = message.reply_to_message
@@ -220,8 +220,17 @@ async def user_profile(client: Client, message: Message):
     bot_obj = await safe_get_me(client)
     bot_id = getattr(bot_obj, "id", None)
     is_ub = is_userbot_me(bot_obj)
-    is_owner_user = (user.id == int(OWNER_ID)) or (bot_id is not None and await is_owner(bot_id, user.id))
-    role = "👑 ᴏᴡɴᴇʀ / ʙᴏss" if is_owner_user else "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ"
+    _kind = "id" if is_ub else "bot"
+    from nexichat.mplugin.helpers.cowner import get_clone_owner
+    _clone_owner_id = await get_clone_owner(bot_id, kind=_kind) if bot_id is not None else None
+    is_true_owner = (user.id == int(OWNER_ID)) or (_clone_owner_id is not None and int(_clone_owner_id) == int(user.id))
+    is_sudo_user = (not is_true_owner) and (bot_id is not None and await is_owner(bot_id, user.id, kind=_kind))
+    if is_true_owner:
+        role = "👑 ᴏᴡɴᴇʀ / ʙᴏss"
+    elif is_sudo_user:
+        role = "🛡️ sᴜᴅᴏ ᴀᴅᴍɪɴ"
+    else:
+        role = "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ"
 
     nickname = await get_user_nickname(user.id, bot_id=bot_id)
     nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{escape_code(nickname)}`\n" if nickname else ""
@@ -241,7 +250,7 @@ async def user_profile(client: Client, message: Message):
 🌸 **ʜᴇʏ {user.mention}!**
 ʏᴏᴜʀ ᴏғғɪᴄɪᴀʟ ᴠɪᴘ ᴘʀᴏғɪʟᴇ ᴄᴀʀᴅ:
 
-• **ɴᴀᴍᴇ:** {escape_md(user.first_name)}
+• **ɴᴀᴍᴇ:** {escape_md(user.first_name or "Friend")}
 • **ᴜsᴇʀ ɪᴅ:** `{user.id}`
 • **ᴜsᴇʀɴᴀᴍᴇ:** @{clean_handle(user.username) if user.username else 'None'}
 {nick_str}{vibe_line}• **sᴛᴀᴛᴜs:** {role}

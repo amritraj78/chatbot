@@ -80,8 +80,10 @@ class EvolvedVaultOfflineProvider(OfflineReplyProvider):
 
         return retrieve_evolved_offline_reply(
             ctx.user_text,
-            user_id=ctx.user_id,
+            user_id=ctx.user_id if ctx.user_id else None,
             recent_bot_replies=ctx.recent_bot_replies or [],
+            bot_id=int(ctx.bot_id or 0),
+            scope="group" if ctx.is_group else "dm",
         )
 
 

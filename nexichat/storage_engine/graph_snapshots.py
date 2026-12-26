@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List
+import time
+from typing import Any, Dict, List, Optional
 
 from nexichat.storage_engine.graph_models import UserGraphRecord
 
@@ -41,25 +42,61 @@ def export_recent_users(cache: Dict[int, UserGraphRecord], *, max_users: int = 2
     return out
 
 
-def import_user_docs(cache: Dict[int, UserGraphRecord], docs: List[Dict[str, Any]]) -> int:
-    """Restore user_graph docs from Telegram DB without overwriting newer live RAM records."""
+def import_user_docs(
+    cache: Dict[int, UserGraphRecord],
+    docs: List[Dict[str, Any]],
+    *,
+    forget_ts_map: Optional[Dict[Any, float]] = None,
+) -> int:
+    """Restore user_graph docs from Telegram DB without overwriting newer live RAM records (S4-6, 9r4(g))."""
     restored = 0
+    max_allowed_ts = time.time() + 300.0
     for doc in docs or []:
         if not isinstance(doc, dict) or not doc.get("user_id"):
             continue
         try:
             uid = int(doc["user_id"])
             incoming_ts = float(doc.get("updated_at", 0.0) or 0.0)
-            if not math.isfinite(incoming_ts):
+            if not math.isfinite(incoming_ts) or incoming_ts < 0.0:
                 incoming_ts = 0.0
+            if incoming_ts > max_allowed_ts:
+                incoming_ts = max_allowed_ts
+            # Issue 9a/9r4(g): Never resurrect a forgotten user from Nextgen bucket/brain restore
+            _f_ts = 0.0
+            try:
+                from nexichat.database.cold_store import get_dm_forget_ts_cold
+                _f_ts = max(_f_ts, float(get_dm_forget_ts_cold(uid) or 0.0))
+            except Exception:
+                pass
+            if forget_ts_map:
+                for _fk in ((uid, "main"), (uid, "*"), uid):
+                    if _fk in forget_ts_map:
+                        _f_ts = max(_f_ts, float(forget_ts_map[_fk] or 0.0))
+            if _f_ts > 0.0 and incoming_ts <= _f_ts:
+                continue
             existing = cache.get(uid)
             existing_ts = float(existing.updated_at or 0.0) if existing is not None else -1.0
             if not math.isfinite(existing_ts):
                 existing_ts = 0.0
             if existing is not None and existing_ts >= incoming_ts:
                 continue
-            cache[uid] = UserGraphRecord.from_doc(doc)
+            sanitized = dict(doc)
+            sanitized["updated_at"] = incoming_ts
+            rec = UserGraphRecord.from_doc(sanitized)
+            if existing is not None and not doc.get("archived_blob") and getattr(existing, "archived_blob", ""):
+                rec.archived_blob = existing.archived_blob
+            if not doc.get("archived_blob"):
+                rec._compact_import = True
+            cache[uid] = rec
             restored += 1
         except (TypeError, ValueError):
             continue
     return restored
+
+
+def prepare_flush_doc(rec: UserGraphRecord) -> Dict[str, Any]:
+    """Build Mongo $set payload without wiping fuller archived_blob after a compact import (S4-6)."""
+    doc = rec.to_doc()
+    if getattr(rec, "_compact_import", False) and not doc.get("archived_blob"):
+        doc.pop("archived_blob", None)
+    return doc

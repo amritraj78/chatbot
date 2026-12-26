@@ -1,3 +1,30 @@
 #!/usr/bin/env bash
-rm -f *.session-journal
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+PY_BIN=""
+if [ -n "${PYTHON:-}" ]; then
+  PY_BIN="$PYTHON"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/python3" ]; then
+  PY_BIN="${VIRTUAL_ENV}/bin/python3"
+elif [ -x ".venv/bin/python3" ]; then
+  PY_BIN=".venv/bin/python3"
+elif [ -x "venv/bin/python3" ]; then
+  PY_BIN="venv/bin/python3"
+fi
+
+for j in *.session-journal; do
+  [ -e "$j" ] || continue
+  base="${j%-journal}"
+  if [ -e "${base}.lock" ]; then
+    continue
+  fi
+  if command -v fuser >/dev/null 2>&1 && fuser "$base" >/dev/null 2>&1; then
+    continue
+  fi
+  rm -f "$j" 2>/dev/null || true
+done
+if [ -n "$PY_BIN" ]; then
+  exec "$PY_BIN" -m nexichat
+fi
 exec python3 -m nexichat

@@ -18,7 +18,7 @@ def is_admins(func: Callable) -> Callable:
         if m.from_user.id == OWNER or m.from_user.id in SUDOERS:
             return await func(c, m, *args, **kwargs)
         if m.chat and m.chat.type == ChatType.PRIVATE:
-            return await func(c, m, *args, **kwargs)
+            return
         if not m.chat:
             return
 

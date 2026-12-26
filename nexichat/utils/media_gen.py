@@ -50,7 +50,9 @@ def _safe_download_bytes(
     allow_redirects: bool = True,
     reject_text_types: bool = False,
 ) -> Optional[bytes]:
-    """Stream-download HTTP response with strict RAM cap and optional redirect blocking."""
+    """Stream-download HTTP response with SSRF validation, strict RAM cap, and optional redirect blocking (N4-21)."""
+    from nexichat.utils.http_safety import validate_outbound_url
+    validate_outbound_url(url)
     resp = _media_session.get(
         url,
         headers=headers or {},
@@ -149,12 +151,16 @@ def hinglish_to_hindi(text: str) -> str:
     try:
         url = f"https://inputtools.google.com/request?text={urllib.parse.quote(text)}&itc=hi-t-i0-und&num=1"
         r = _media_session.get(url, timeout=3.5)
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list) and len(data) > 1 and data[0] == "SUCCESS":
-                translit = "".join(item[1][0] for item in data[1] if item and len(item) > 1 and item[1])
-                if translit and len(translit) > 1:
-                    return translit
+        try:
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, list) and len(data) > 1 and data[0] == "SUCCESS":
+                    translit = "".join(item[1][0] for item in data[1] if item and len(item) > 1 and item[1])
+                    if translit and len(translit) > 1:
+                        return translit
+        finally:
+            if callable(getattr(r, "close", None)):
+                r.close()
     except Exception:
         pass
     return text
@@ -212,7 +218,7 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
                             allow_redirects=False,
                         )
                         if audio_bytes and 500 < len(audio_bytes) <= 5_000_000:
-                            file_name = f"voice_{uuid.uuid4().hex[:8]}.mp3"
+                            file_name = f"voice_{uuid.uuid4().hex[:16]}.mp3"
                             file_path = os.path.join(CACHE_DIR, file_name)
                             with open(file_path, "wb") as f:
                                 f.write(audio_bytes)
@@ -224,7 +230,8 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
     try:
         spoken_text = hinglish_to_hindi(cleaned)[:200]
         encoded_text = urllib.parse.quote(spoken_text)
-        url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded_text}&tl={lang}&client=tw-ob"
+        safe_lang = urllib.parse.quote(str(lang or "hi").strip()[:16], safe="")
+        url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded_text}&tl={safe_lang}&client=tw-ob"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
@@ -237,7 +244,7 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
             allow_redirects=True,
         )
         if audio_bytes:
-            file_name = f"voice_{uuid.uuid4().hex[:8]}.mp3"
+            file_name = f"voice_{uuid.uuid4().hex[:16]}.mp3"
             file_path = os.path.join(CACHE_DIR, file_name)
             with open(file_path, "wb") as f:
                 f.write(audio_bytes)
@@ -269,8 +276,15 @@ def generate_ai_image(prompt: str) -> Optional[str]:
             allow_redirects=True,
             reject_text_types=True,
         )
-        if img_bytes and 2000 < len(img_bytes) <= 10_000_000:
-            file_name = f"image_{uuid.uuid4().hex[:8]}.jpg"
+        _valid_img_magic = bool(
+            img_bytes
+            and (
+                img_bytes.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
+                or (img_bytes.startswith(b"RIFF") and img_bytes[8:12] == b"WEBP")
+            )
+        )
+        if _valid_img_magic and 2000 < len(img_bytes) <= 10_000_000:
+            file_name = f"image_{uuid.uuid4().hex[:16]}.jpg"
             file_path = os.path.join(CACHE_DIR, file_name)
             with open(file_path, "wb") as f:
                 f.write(img_bytes)

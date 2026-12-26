@@ -494,11 +494,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
           <div class="profile-name-row">
             <h1 class="profile-name">Anshika</h1>
             <span class="flower-badge">🌸</span>
-            <button type="button" class="voice-call-btn" id="voiceCallBtn" onclick="toggleVoiceCall()">📞 Call</button>
-            <button type="button" class="reset-btn" id="resetChatBtn" onclick="resetWebAppChat()">🧹 Reset</button>
-            <button type="button" class="reset-btn" id="ownerAdminBtn" style="display:none" onclick="openOwnerAdmin()">⚙️</button>
+            <button type="button" class="voice-call-btn" id="voiceCallBtn" data-action="toggleVoiceCall">📞 Call</button>
+            <button type="button" class="reset-btn" id="resetChatBtn" data-action="resetWebAppChat">🧹 Reset</button>
+            <button type="button" class="reset-btn" id="ownerAdminBtn" style="display:none" data-action="openOwnerAdmin">⚙️</button>
           </div>
-          <div class="profile-tagline">17yo Student • Hills of Uttarakhand</div>
+          <div class="profile-tagline">__PERSONA_TAGLINE__</div>
           <div class="profile-status">● Active & Ready to Chat</div>
         </div>
       </div>
@@ -512,7 +512,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
     <div class="call-status-bar" id="callStatusBar">
       <span id="callStatusText">📞 Live Audio Mode active — speak or type cleanly!</span>
-      <button type="button" class="reset-btn" onclick="toggleVoiceCall()">End</button>
+      <button type="button" class="reset-btn" data-action="toggleVoiceCall">End</button>
     </div>
 
     <!-- Live Chat Messages -->
@@ -536,18 +536,18 @@ WEBAPP_HTML = """<!DOCTYPE html>
 
     <!-- Quick Suggestion Chips -->
     <div class="suggestions-container">
-      <div class="sugg-pill" onclick="sendSuggestion('Kaise ho aap? 😊')">Kaise ho? 😊</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Aaj kya kar rahi ho? 🌸')">Aaj kya kar rahi ho? 🌸</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Ek pyari si shayari sunao 🌙')">Shayari sunao 🌙</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Ek funny joke sunao 😂')">Joke sunao 😂</div>
-      <div class="sugg-pill" onclick="sendSuggestion('Aaj mausam kaisa hai wahan? ☁️')">Mausam kaisa hai? ☁️</div>
+      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Kaise ho aap? 😊">Kaise ho? 😊</div>
+      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj kya kar rahi ho? 🌸">Aaj kya kar rahi ho? 🌸</div>
+      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Ek pyari si shayari sunao 🌙">Shayari sunao 🌙</div>
+      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Ek funny joke sunao 😂">Joke sunao 😂</div>
+      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj mausam kaisa hai wahan? ☁️">Mausam kaisa hai? ☁️</div>
     </div>
 
     <!-- Input Bar -->
     <div class="input-bar">
-      <button type="button" class="mic-btn" id="micBtn" title="Speak message" onclick="toggleMicInput()">🎙️</button>
+      <button type="button" class="mic-btn" id="micBtn" title="Speak message" data-action="toggleMicInput">🎙️</button>
       <input type="text" id="chatInput" class="chat-input" placeholder="Type or tap mic to talk..." autocomplete="off">
-      <button class="send-btn" id="sendBtn" onclick="sendMessage()">
+      <button class="send-btn" id="sendBtn" data-action="sendMessage">
         <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
     </div>
@@ -565,26 +565,26 @@ WEBAPP_HTML = """<!DOCTYPE html>
       <div style="width:100%;max-width:360px;background:#0f172a;border:1px solid rgba(236,72,153,0.35);border-radius:18px;padding:16px;color:#f8fafc;box-shadow:0 18px 40px rgba(0,0,0,0.5);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <strong style="font-size:15px;">👑 Owner Control Center</strong>
-          <button type="button" class="reset-btn" onclick="closeOwnerAdmin()">✕</button>
+          <button type="button" class="reset-btn" data-action="closeOwnerAdmin">✕</button>
         </div>
         <div id="ownerAdminStats" style="font-size:12px;color:#cbd5e1;line-height:1.5;margin-bottom:12px;">Loading live telemetry...</div>
         <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Reply Source Mode:</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','auto')">🤖 Auto</button>
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','database')">🗄️ DB Only</button>
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_mode','api')">⚡ Strict API</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="auto">🤖 Auto</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="database">🗄️ DB Only</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="api">⚡ Strict API</button>
         </div>
         <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Business Secretary Mode:</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_secretary','anshika')">🌸 Anshika</button>
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('set_secretary','assistant')">💼 Assistant</button>
-          <button type="button" class="reset-btn" onclick="applyOwnerControl('resume_secretary','')">▶️ Resume</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="anshika">🌸 Anshika</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="assistant">💼 Assistant</button>
+          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="resume_secretary" data-val="">▶️ Resume</button>
         </div>
       </div>
     </div>
   </div>
 
-  <script>
+  <script nonce="__CSP_NONCE__">
     // Initialize Telegram WebApp
     const tg = window.Telegram?.WebApp;
     let userName = "Friend";
@@ -615,7 +615,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
     }
 
     document.getElementById('initTime').textContent = getCurrentTime();
-    const CHAT_STORE_KEY = 'anshika_webapp_chat_v1';
+    const BOT_SCOPE_ID = '__BOT_SCOPE_ID__';
+    const CHAT_STORE_KEY = 'anshika_webapp_chat_v1_' + BOT_SCOPE_ID + '_' + String(userId || 'guest');
 
     async function loadWebAppProfile() {
       try {
@@ -793,7 +794,18 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (persist) saveHistoryTurn(text, sender);
     }
 
-    function appendAnshikaReply(replyText) {
+    let chatGeneration = 0;
+    const activeReplyTimers = new Set();
+
+    function invalidatePendingReplyTimers() {
+      chatGeneration += 1;
+      activeReplyTimers.forEach((tid) => clearTimeout(tid));
+      activeReplyTimers.clear();
+      if (typingIndicator) typingIndicator.classList.remove('active');
+    }
+
+    function appendAnshikaReply(replyText, expectedGen = chatGeneration) {
+      if (expectedGen !== chatGeneration) return;
       const parts = String(replyText || '').split('||').map(s => s.trim()).filter(Boolean);
       if (parts.length <= 1) {
         appendMessage(parts[0] || String(replyText || ''), 'anshika');
@@ -801,16 +813,26 @@ WEBAPP_HTML = """<!DOCTYPE html>
       }
       let idx = 0;
       const pushNext = () => {
+        if (expectedGen !== chatGeneration) {
+          if (typingIndicator) typingIndicator.classList.remove('active');
+          return;
+        }
         appendMessage(parts[idx], 'anshika');
         idx += 1;
         if (idx < parts.length) {
           typingIndicator.classList.add('active');
           scrollToBottom();
           const delayMs = Math.min(1200, Math.max(420, parts[idx].length * 24));
-          setTimeout(() => {
+          const tid = setTimeout(() => {
+            activeReplyTimers.delete(tid);
+            if (expectedGen !== chatGeneration) {
+              if (typingIndicator) typingIndicator.classList.remove('active');
+              return;
+            }
             typingIndicator.classList.remove('active');
             pushNext();
           }, delayMs);
+          activeReplyTimers.add(tid);
         }
       };
       pushNext();
@@ -923,6 +945,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
     }
 
     function resetChatRowsToGreeting(greetingText) {
+      invalidatePendingReplyTimers();
       Array.from(chatContainer.querySelectorAll('.msg-row')).forEach(el => el.remove());
       appendMessage(greetingText, 'anshika', true);
     }
@@ -975,7 +998,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         </div>
         <div class="msg-bubble">
           ${escapeHtml(errMsg)}
-          <div><button type="button" class="retry-btn" onclick="retryLastMessage(this)">🔄 Retry</button></div>
+          <div><button type="button" class="retry-btn" data-action="retryLastMessage">🔄 Retry</button></div>
           <div class="msg-time">${getCurrentTime()}</div>
         </div>
       `;
@@ -1064,7 +1087,25 @@ WEBAPP_HTML = """<!DOCTYPE html>
         sendMessage();
       }
     });
+
+    // B1: Delegated click handler (zero inline onclick attributes)
+    document.addEventListener('click', function(ev) {
+      const el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+      if (!el) return;
+      const act = el.getAttribute('data-action');
+      if (act === 'toggleVoiceCall') toggleVoiceCall();
+      else if (act === 'resetWebAppChat') resetWebAppChat();
+      else if (act === 'openOwnerAdmin') openOwnerAdmin();
+      else if (act === 'closeOwnerAdmin') closeOwnerAdmin();
+      else if (act === 'toggleMicInput') toggleMicInput();
+      else if (act === 'sendMessage') sendMessage();
+      else if (act === 'retryLastMessage') retryLastMessage(el);
+      else if (act === 'sendSuggestion') sendSuggestion(el.getAttribute('data-arg') || '');
+      else if (act === 'applyOwnerControl') applyOwnerControl(el.getAttribute('data-arg') || '', el.getAttribute('data-val') || '');
+    });
   </script>
 </body>
 </html>
 """
+
+WEBAPP_HTML = WEBAPP_HTML.replace("__PERSONA_TAGLINE__", "Friendly Hinglish Companion")
