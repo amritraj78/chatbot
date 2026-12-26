@@ -144,9 +144,21 @@ def run_memory_autonomous_self_heal(
     *,
     checkin_retention_days: float = 14.0,
     max_memories_per_user: int = 120,
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Prune expired completed check-ins and cap per-user semantic memory bloat."""
+    """Prune expired completed check-ins and cap per-user semantic memory bloat (respects auto_enabled unless force=True — T1-6)."""
     _load_state()
+    with _LOCK:
+        auto_on = bool(_STATE.get("auto_enabled", True))
+        snap_disabled = dict(_STATE)
+    if not force and not auto_on:
+        snap_disabled["skipped"] = True
+        snap_disabled["reason"] = "auto_disabled"
+        snap_disabled["elapsed_ms"] = 0.0
+        snap_disabled["just_pruned_checkins"] = 0
+        snap_disabled["just_pruned_memories"] = 0
+        snap_disabled["counts"] = _collect_memory_table_counts()
+        return snap_disabled
     t0 = time.perf_counter()
     pruned_checkins = 0
     pruned_memories = 0

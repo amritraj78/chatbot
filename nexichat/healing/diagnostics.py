@@ -126,7 +126,10 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
         parsed_api_id = int(api_id) if api_id is not None else 0
     except (ValueError, TypeError):
         parsed_api_id = 0
-    if parsed_api_id <= 0 or not str(api_hash or "").strip():
+    api_hash_str = str(api_hash or "").strip()
+    from config import is_env_true
+    is_testing = is_env_true("TESTING")
+    if parsed_api_id <= 0 or not api_hash_str:
         report = (
             "\n"
             "┌────────────────────────────────────────────────────────────────────────┐\n"
@@ -143,6 +146,95 @@ def validate_environment(config_mod: Any) -> Tuple[bool, Optional[str]]:
         )
         return False, report
 
+    # 5. Refuse TESTING=1 when production BOT_TOKEN is present (N4-6, Rule 10)
+    from nexichat.utils.crypto_vault import is_likely_real_bot_token
+    if is_testing and is_likely_real_bot_token(token_str):
+        return False, (
+            "❌ [DEPLOYMENT ERROR]: TESTING=1 is set alongside a real production BOT_TOKEN! "
+            "Unset TESTING in production immediately so MongoDB, SQLite, and vault encryption remain active."
+        )
+
+    # 6. Strict production-only checks (N4-5, N4-20, A37)
+    if not is_testing:
+        if not re.match(r"^[0-9a-fA-F]{32}$", api_hash_str):
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: API_HASH format is invalid (expected 32 hex chars from my.telegram.org)."
+            )
+        if parsed_owner in (123456789, 100000001):
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: OWNER_ID is still set to a sample placeholder. "
+                "Set your real numeric Telegram user ID in OWNER_ID."
+            )
+        clone_key = str(getattr(config_mod, "CLONE_SECRET_KEY", "") or os.getenv("CLONE_SECRET_KEY") or "").strip()
+        if len(clone_key) < 32:
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: CLONE_SECRET_KEY must be set and at least 32 characters long in production (set CLONE_SECRET_KEY_LEGACY to your old short key during rotation)."
+            )
+        hmac_key = str(getattr(config_mod, "TG_DB_HMAC_KEY", "") or os.getenv("TG_DB_HMAC_KEY") or "").strip()
+        if len(hmac_key) < 32:
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: TG_DB_HMAC_KEY must be set and at least 32 characters long in production (set TG_DB_HMAC_KEY_LEGACY to your old short key during rotation)."
+            )
+        raw_port = (os.getenv("PORT") or "").strip()
+        if raw_port:
+            try:
+                p_num = int(raw_port)
+                if not (1 <= p_num <= 65535):
+                    raise ValueError("port out of range")
+            except ValueError:
+                return False, f"❌ [DEPLOYMENT ERROR]: PORT must be an integer in 1..65535 (got {raw_port!r})."
+        mongo_url = str(getattr(config_mod, "MONGO_URL", "") or os.getenv("MONGO_URL") or "").strip()
+        if mongo_url and not mongo_url.startswith(("mongodb://", "mongodb+srv://")):
+            return False, "❌ [DEPLOYMENT ERROR]: MONGO_URL must start with mongodb:// or mongodb+srv://."
+        # Validate MONGO_URLS and MONGO_URL_2..15 schemes (N4-5)
+        raw_mongo_urls = str(getattr(config_mod, "MONGO_URLS", "") or os.getenv("MONGO_URLS") or "").strip()
+        all_mongo_present = bool(mongo_url)
+        if raw_mongo_urls:
+            for _part in re.split(r"[,\n;]+", raw_mongo_urls):
+                _u = _part.strip()
+                if not _u:
+                    continue
+                all_mongo_present = True
+                if not _u.startswith(("mongodb://", "mongodb+srv://")):
+                    return False, "❌ [DEPLOYMENT ERROR]: Every URI in MONGO_URLS must start with mongodb:// or mongodb+srv:// (N4-5)."
+        for _idx in range(2, 16):
+            _vname = f"MONGO_URL_{_idx}"
+            _u = str(getattr(config_mod, _vname, "") or os.getenv(_vname) or "").strip()
+            if _u:
+                all_mongo_present = True
+                if not _u.startswith(("mongodb://", "mongodb+srv://")):
+                    return False, f"❌ [DEPLOYMENT ERROR]: {_vname} must start with mongodb:// or mongodb+srv:// (N4-5)."
+        # Require at least one persistence target (Telegram DB or MongoDB) unless ALLOW_NO_TG_DB=1 (N4-5)
+        _tg_db_target = any(
+            str(getattr(config_mod, _k, "") or os.getenv(_k) or "").strip()
+            for _k in ("DATABASE_GROUP", "DATABASE_CHANNEL", "DATABASE_CHAT", "DB_CHANNEL", "TG_DB_CHAT_ID")
+        )
+        _allow_no_tg_db = is_env_true("ALLOW_NO_TG_DB", default=False)
+        if not _tg_db_target and not all_mongo_present and not _allow_no_tg_db:
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: Neither DATABASE_GROUP/DATABASE_CHANNEL/DATABASE_CHAT nor MONGO_URL is configured. "
+                "Set a persistence target or ALLOW_NO_TG_DB=1 to opt out explicitly (N4-5)."
+            )
+        if clone_key == hmac_key:
+            return False, (
+                "❌ [DEPLOYMENT ERROR]: CLONE_SECRET_KEY and TG_DB_HMAC_KEY must be distinct keys in production (S4-7)."
+            )
+        _placeholder_markers = ("placeholder", "changeme", "change-me", "change_me", "your_", "example", "dummy", "secret_key_here")
+        for _kname, _kval in (("CLONE_SECRET_KEY", clone_key), ("TG_DB_HMAC_KEY", hmac_key)):
+            _klow = _kval.lower()
+            if any(m in _klow for m in _placeholder_markers) or len(set(_kval)) < 8:
+                return False, (
+                    f"❌ [DEPLOYMENT ERROR]: {_kname} appears to be a placeholder or low-entropy value; generate a strong random secret (S4-7)."
+                )
+        # Validate REACTIONS_* env vars loudly and fail fast on invalid config (A37 / N4-5)
+        try:
+            from nexichat.ai.reaction_policy import validate_reaction_env
+            rx_errors = validate_reaction_env()
+            if rx_errors:
+                return False, f"❌ [DEPLOYMENT ERROR]: Invalid REACTIONS_* configuration: {'; '.join(rx_errors)} (N4-5)."
+        except ImportError:
+            pass
+
     return True, None
 
 
@@ -151,7 +243,8 @@ def explain_telegram_login_error(ex: Exception) -> str:
     err_str = str(ex)
     err_upper = err_str.upper()
     err_cls = type(ex).__name__.upper()
-    if any(k in err_upper or k in err_cls for k in ("ACCESSTOKENINVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED", "401", "UNAUTHORIZED")):
+    _is_401_auth = bool(re.search(r"\b401\b", err_upper)) and any(w in err_upper for w in ("UNAUTHORIZED", "AUTH", "TOKEN", "REVOKED", "SESSION"))
+    if _is_401_auth or any(k in err_upper or k in err_cls for k in ("ACCESSTOKENINVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED", "UNAUTHORIZED")):
         return (
             "\n"
             "┌────────────────────────────────────────────────────────────────────────┐\n"
@@ -182,7 +275,9 @@ def explain_telegram_login_error(ex: Exception) -> str:
             "│   verify your app API_ID and API_HASH.                                │\n"
             "└────────────────────────────────────────────────────────────────────────┘\n"
         )
-    return f"Telegram Client startup notice: {ex}"
+    safe_ex = re.sub(r"\b\d{6,12}:[A-Za-z0-9_\-]{20,}\b", "[REDACTED_TOKEN]", err_str)
+    safe_ex = re.sub(r"://[^:\s@]+:[^@\s]+@", "://[REDACTED]@", safe_ex)
+    return f"Telegram Client startup notice: {type(ex).__name__}: {safe_ex[:240]}"
 
 
 # Bounded LRU rate-limiting map to prevent spamming owner with duplicate error reports
@@ -202,10 +297,17 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
     if not owner_id or not client:
         return False
 
-    err_key = f"{context}:{type(ex).__name__}"
+    import re as _re
+    raw_ctx = str(context or "").strip()
+    norm_ctx = _re.sub(r"[0-9]{4,}", "#", raw_ctx)[:48]
+    err_key = f"{norm_ctx}:{type(ex).__name__}"
     now = time.time()
     prev_ts = _last_error_alerts.get(err_key)
     if prev_ts is not None and (now - prev_ts) < 60:
+        return False
+    _fails = globals().setdefault("_last_error_fail_streaks", OrderedDict())
+    _fcnt, _fts = _fails.get(err_key, (0, 0.0))
+    if _fcnt >= 2 and (now - _fts) < 30.0:
         return False
 
     safe_detail = redact_secrets(str(ex))[:300]
@@ -234,13 +336,22 @@ async def report_exception_to_owner(client: Any, context: str, ex: Exception) ->
                 timeout=8.0,
             )
         if not sent:
+            _fails[err_key] = (_fcnt + 1, now)
+            _fails.move_to_end(err_key)
+            while len(_fails) > _MAX_ERROR_ALERT_KEYS:
+                _fails.popitem(last=False)
             return False
+        _fails.pop(err_key, None)
         _last_error_alerts[err_key] = now
         _last_error_alerts.move_to_end(err_key)
         while len(_last_error_alerts) > _MAX_ERROR_ALERT_KEYS:
             _last_error_alerts.popitem(last=False)
         return True
     except Exception as e:
+        _fails[err_key] = (_fcnt + 1, now)
+        _fails.move_to_end(err_key)
+        while len(_fails) > _MAX_ERROR_ALERT_KEYS:
+            _fails.popitem(last=False)
         logger.debug(f"Unable to send exception alert to owner {owner_id}: {e}")
         return False
 

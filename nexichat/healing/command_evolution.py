@@ -173,7 +173,10 @@ def record_command_outcome(
 
         if not ok:
             _STATE["total_errors"] = int(_STATE["total_errors"]) + 1
-            err_sig = f"{cmd}:{(str(error or 'runtime_error').split(':', 1)[0])[:28]}"
+            import hashlib as _hl
+            _err_kind = (str(error or "runtime_error").split(":", 1)[0])[:24]
+            _err_hash = _hl.sha256(str(error or "runtime_error").encode("utf-8", errors="ignore")).hexdigest()[:8]
+            err_sig = f"{cmd}:{_err_kind}#{_err_hash}"
             errs = _STATE["error_patterns"]
             errs[err_sig] = int(errs.get(err_sig, 0)) + 1
             if len(errs) > _MAX_ERRORS:
@@ -188,7 +191,11 @@ def record_command_outcome(
             int(_STATE["total_errors"]),
             float(_STATE["latency_ema_ms"]),
         )
-        should_persist = (_STATE["total_calls"] % 10 == 0) or (not ok)
+        _now_p = time.time()
+        _last_p = float(_STATE.get("_last_persist_ts", 0.0) or 0.0)
+        should_persist = ((_STATE["total_calls"] % 10 == 0) or (not ok)) and ((_now_p - _last_p) >= 15.0)
+        if should_persist:
+            _STATE["_last_persist_ts"] = _now_p
         snap = {
             "command": cmd,
             "ok": bool(ok),

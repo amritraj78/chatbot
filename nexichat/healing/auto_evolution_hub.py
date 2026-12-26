@@ -8,7 +8,6 @@ Self-Evolution (api_shield cooldown recovery + RAM/GC hygiene + rolling health g
 from __future__ import annotations
 
 import gc
-import json
 import logging
 import threading
 import time
@@ -51,9 +50,9 @@ def _load_p9_state() -> None:
             parsed = load_evolution_meta(_META_KEY_P9)
             if isinstance(parsed, dict):
                 _P9_STATE.update(parsed)
+            _LOADED = True
         except Exception as exc:
             LOGGER.debug("[AutoEvoHub] P9 meta load notice: %s", exc)
-        _LOADED = True
 
 
 def _persist_p9_state() -> None:
@@ -102,7 +101,18 @@ def run_api_runtime_autonomous_self_heal() -> Dict[str, Any]:
 
         c_res = heal_ai_provider_circuits() or {}
         m_res = heal_floodwait_and_dead_models() or {}
-        healed_circuits += int(c_res.get("healed", 0) or 0) + int(m_res.get("cleared_models", 0) or 0)
+        c_count = (
+            int(c_res.get("recovered_keys", 0) or 0)
+            + int(c_res.get("recovered_models", 0) or 0)
+            + int(c_res.get("circuits_reset", 0) or 0)
+            + int(c_res.get("healed", 0) or 0)
+        )
+        m_count = (
+            int(m_res.get("dead_models_cleared", 0) or 0)
+            + int(m_res.get("floodwait_cleared", 0) or 0)
+            + int(m_res.get("cleared_models", 0) or 0)
+        )
+        healed_circuits += c_count + m_count
     except Exception as exc:
         LOGGER.debug("[AutoEvoHub] API circuit heal notice: %s", exc)
 
@@ -142,74 +152,130 @@ def set_all_pillars_auto_mode(enabled: bool) -> Dict[str, Any]:
     from nexichat.healing.security_evolution import set_security_auto_evolve_enabled
     from nexichat.healing.userbot_evolution import set_userbot_auto_evolve
 
+    from nexichat.ai.games_evolution import is_games_auto_evolve_enabled
+    from nexichat.ai.offline_evolution import is_offline_auto_evolve_enabled
+    from nexichat.ai.self_evolution import is_evolution_auto_mode
+    from nexichat.healing.broadcast_evolution import is_broadcast_auto_evolve_enabled
+    from nexichat.healing.command_evolution import is_command_auto_evolve_enabled
+    from nexichat.healing.db_evolution import is_db_auto_evolve_enabled
+    from nexichat.healing.memory_evolution import is_memory_auto_evolve_enabled
+    from nexichat.healing.persona_evolution import is_persona_auto_evolve_enabled
+    from nexichat.healing.security_evolution import is_security_auto_evolve_enabled
+    from nexichat.healing.userbot_evolution import is_userbot_auto_evolve_enabled
+
     en = bool(enabled)
-    set_evolution_auto_mode(en)
-    set_offline_auto_evolve(en)
-    set_userbot_auto_evolve(en)
-    clone_brain.set_auto_evolve(en)
-    set_broadcast_auto_evolve(en)
-    set_games_auto_evolve(en)
-    set_db_auto_evolve_enabled(en)
-    set_security_auto_evolve_enabled(en)
-    set_api_runtime_auto_evolve_enabled(en)
-    set_memory_auto_evolve_enabled(en)
-    set_command_auto_evolve_enabled(en)
-    set_persona_auto_evolve_enabled(en)
-    return {"pillars": 12, "auto_enabled": en}
+    pillars = [
+        ("core_ai", is_evolution_auto_mode, set_evolution_auto_mode),
+        ("offline", is_offline_auto_evolve_enabled, set_offline_auto_evolve),
+        ("userbot", is_userbot_auto_evolve_enabled, set_userbot_auto_evolve),
+        ("clone_brain", clone_brain.is_auto_evolve_enabled, clone_brain.set_auto_evolve),
+        ("broadcast", is_broadcast_auto_evolve_enabled, set_broadcast_auto_evolve),
+        ("games", is_games_auto_evolve_enabled, set_games_auto_evolve),
+        ("db", is_db_auto_evolve_enabled, set_db_auto_evolve_enabled),
+        ("security", is_security_auto_evolve_enabled, set_security_auto_evolve_enabled),
+        ("api_runtime", is_api_runtime_auto_evolve_enabled, set_api_runtime_auto_evolve_enabled),
+        ("memory", is_memory_auto_evolve_enabled, set_memory_auto_evolve_enabled),
+        ("command", is_command_auto_evolve_enabled, set_command_auto_evolve_enabled),
+        ("persona", is_persona_auto_evolve_enabled, set_persona_auto_evolve_enabled),
+    ]
+    applied = []
+    for pname, getter, setter in pillars:
+        try:
+            prev = bool(getter())
+            setter(en)
+            applied.append((pname, prev, setter))
+        except Exception as exc:
+            for _rp, prev_val, rsetter in reversed(applied):
+                try:
+                    rsetter(prev_val)
+                except Exception:
+                    pass
+            return {"pillars": 12, "ok": False, "auto_enabled": en, "rolled_back": True, "failed_pillar": pname, "error": str(exc)}
+    return {"pillars": 12, "ok": True, "auto_enabled": en}
 
 
 def run_full_12_pillar_cycle() -> Dict[str, Any]:
-    """Run an exception-isolated autonomous self-heal & evolution cycle across all 12 pillars."""
+    """Run an exception-isolated autonomous self-heal & evolution cycle with per-pillar enable checks (T1-10)."""
     results: Dict[str, Any] = {"pillars": 12, "ok": True}
 
     try:
-        from nexichat.ai.self_evolution import run_autonomous_self_heal_cycle
-        results["core_ai"] = run_autonomous_self_heal_cycle() or {}
+        from nexichat.ai.self_evolution import is_evolution_auto_mode, run_autonomous_self_heal_cycle
+        results["core_ai"] = (run_autonomous_self_heal_cycle() or {}) if is_evolution_auto_mode() else {"skipped": True}
     except Exception as exc:
         results["core_ai"] = {"error": str(exc)}
 
     try:
-        from nexichat.healing.userbot_evolution import prune_expired_userbot_evolution_state
-        results["userbot_pruned"] = int(prune_expired_userbot_evolution_state() or 0)
+        from nexichat.healing.userbot_evolution import is_userbot_auto_evolve_enabled, prune_expired_userbot_evolution_state
+        results["userbot_pruned"] = int(prune_expired_userbot_evolution_state() or 0) if is_userbot_auto_evolve_enabled() else 0
     except Exception as exc:
         results["userbot_pruned"] = 0
         LOGGER.debug("[AutoEvoHub] userbot prune notice: %s", exc)
 
     try:
-        from nexichat.healing.db_evolution import run_db_autonomous_self_heal
-        results["db"] = run_db_autonomous_self_heal() or {}
+        from nexichat.healing.db_evolution import is_db_auto_evolve_enabled, run_db_autonomous_self_heal
+        results["db"] = (run_db_autonomous_self_heal() or {}) if is_db_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["db"] = {"error": str(exc)}
 
     try:
-        from nexichat.healing.security_evolution import run_security_autonomous_self_heal
-        results["security"] = run_security_autonomous_self_heal() or {}
+        from nexichat.healing.security_evolution import is_security_auto_evolve_enabled, run_security_autonomous_self_heal
+        results["security"] = (run_security_autonomous_self_heal() or {}) if is_security_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["security"] = {"error": str(exc)}
 
     try:
-        results["api_runtime"] = run_api_runtime_autonomous_self_heal()
+        results["api_runtime"] = run_api_runtime_autonomous_self_heal() if is_api_runtime_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["api_runtime"] = {"error": str(exc)}
 
     try:
-        from nexichat.healing.memory_evolution import run_memory_autonomous_self_heal
-        results["memory"] = run_memory_autonomous_self_heal() or {}
+        from nexichat.healing.memory_evolution import is_memory_auto_evolve_enabled, run_memory_autonomous_self_heal
+        results["memory"] = (run_memory_autonomous_self_heal() or {}) if is_memory_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["memory"] = {"error": str(exc)}
 
     try:
-        from nexichat.healing.command_evolution import run_command_autonomous_self_heal
-        results["command"] = run_command_autonomous_self_heal() or {}
+        from nexichat.healing.command_evolution import is_command_auto_evolve_enabled, run_command_autonomous_self_heal
+        results["command"] = (run_command_autonomous_self_heal() or {}) if is_command_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["command"] = {"error": str(exc)}
 
     try:
-        from nexichat.healing.persona_evolution import run_persona_autonomous_self_heal
-        results["persona"] = run_persona_autonomous_self_heal() or {}
+        from nexichat.healing.persona_evolution import is_persona_auto_evolve_enabled, run_persona_autonomous_self_heal
+        results["persona"] = (run_persona_autonomous_self_heal() or {}) if is_persona_auto_evolve_enabled() else {"skipped": True}
     except Exception as exc:
         results["persona"] = {"error": str(exc)}
 
+    try:
+        from nexichat.ai.offline_evolution import is_offline_auto_evolve_enabled, run_offline_brain_self_heal
+        results["offline"] = (run_offline_brain_self_heal() or {}) if is_offline_auto_evolve_enabled() else {"skipped": True}
+    except Exception as exc:
+        results["offline"] = {"error": str(exc)}
+
+    try:
+        from nexichat.healing.clone_brain import clone_brain
+        results["clone_brain"] = (
+            (clone_brain.run_fleet_autonomous_self_heal() or {})
+            if clone_brain.is_auto_evolve_enabled()
+            else {"skipped": True}
+        )
+    except Exception as exc:
+        results["clone_brain"] = {"error": str(exc)}
+
+    try:
+        from nexichat.healing.broadcast_evolution import is_broadcast_auto_evolve_enabled, run_broadcast_self_heal
+        results["broadcast"] = (run_broadcast_self_heal() or {}) if is_broadcast_auto_evolve_enabled() else {"skipped": True}
+    except Exception as exc:
+        results["broadcast"] = {"error": str(exc)}
+
+    try:
+        from nexichat.ai.games_evolution import is_games_auto_evolve_enabled, run_games_self_heal
+        results["games"] = (run_games_self_heal() or {}) if is_games_auto_evolve_enabled() else {"skipped": True}
+    except Exception as exc:
+        results["games"] = {"error": str(exc)}
+
+    if any(isinstance(v, dict) and "error" in v for v in results.values()):
+        results["ok"] = False
     return results
 
 

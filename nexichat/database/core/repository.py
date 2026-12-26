@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class BaseRepository:
@@ -25,6 +25,11 @@ class UserRepository(BaseRepository):
 
         return list(await get_served_users() or [])
 
+    async def count_all(self) -> int:
+        from nexichat.database.users import count_served_users
+
+        return int(await count_served_users())
+
     async def has_entity(self, user_id: int) -> bool:
         from nexichat.database.users import is_served_user
 
@@ -44,6 +49,11 @@ class ChatRepository(BaseRepository):
 
         return list(await get_served_chats() or [])
 
+    async def count_all(self) -> int:
+        from nexichat.database.chats import count_served_chats
+
+        return int(await count_served_chats())
+
     async def has_entity(self, chat_id: int) -> bool:
         from nexichat.database.chats import is_served_chat
 
@@ -58,38 +68,38 @@ class ChatRepository(BaseRepository):
 class SudoerRepository(BaseRepository):
     entity_name = "sudoers"
 
-    async def list_all(self) -> List[Any]:
+    async def list_all(self, *, bot_id: Optional[int] = None) -> List[Any]:
         from nexichat.database.sudoers import get_sudoers
 
-        return list(await get_sudoers() or [])
+        return list(await get_sudoers(bot_id=bot_id) or [])
 
-    async def is_sudo(self, user_id: int) -> bool:
-        return int(user_id) in set(await self.list_all())
+    async def is_sudo(self, user_id: int, *, bot_id: Optional[int] = None) -> bool:
+        return int(user_id) in set(await self.list_all(bot_id=bot_id))
 
 
 class ReactionRepository(BaseRepository):
     entity_name = "reactions"
 
-    async def get_for_chat(self, chat_id: int) -> List[str]:
+    async def get_for_chat(self, chat_id: int, *, bot_id: Optional[int] = None) -> List[str]:
         from nexichat.database.reactions import get_chat_emojis
 
-        return list(await get_chat_emojis(int(chat_id)) or [])
+        return list(await get_chat_emojis(int(chat_id), bot_id=bot_id) or [])
 
-    async def is_enabled(self, chat_id: int) -> bool:
+    async def is_enabled(self, chat_id: int, *, bot_id: Optional[int] = None) -> bool:
         from nexichat.database.reactions import is_reactions_enabled
 
-        return bool(await is_reactions_enabled(int(chat_id)))
+        return bool(await is_reactions_enabled(int(chat_id), bot_id=bot_id))
 
 
 class CloneStatsRepository(BaseRepository):
     entity_name = "clonestats"
 
     async def get_fleet_summary(self, bot_id: int) -> Dict[str, Any]:
-        from nexichat.database.clonestats import get_served_cchats, get_served_cusers
+        from nexichat.database.clonestats import count_served_cchats, count_served_cusers
 
-        users = await get_served_cusers(int(bot_id)) or []
-        chats = await get_served_cchats(int(bot_id)) or []
-        return {"bot_id": int(bot_id), "users": len(users), "chats": len(chats)}
+        users = int(await count_served_cusers(int(bot_id)))
+        chats = int(await count_served_cchats(int(bot_id)))
+        return {"bot_id": int(bot_id), "users": users, "chats": chats}
 
 
 class DmHistoryRepository(BaseRepository):

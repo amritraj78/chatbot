@@ -35,10 +35,12 @@ _META_KEY = "security_auto_evolution_v1"
 _LOCK = threading.RLock()
 _MAX_PATTERNS = 60
 _DOMAIN_RE = re.compile(r"(?:https?://)?(?:www\.)?([a-z0-9-]+\.[a-z]{2,12})", re.IGNORECASE)
+_HOST_EXTRACT_RE = re.compile(r"(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)", re.IGNORECASE)
 
 _STATE: Dict[str, Any] = {
     "auto_enabled": True,
     "loaded": False,
+    "load_failed": False,
     "threats_blocked": 0,
     "raids_deflected": 0,
     "self_heals": 0,
@@ -76,10 +78,12 @@ def _ensure_loaded() -> None:
                 if isinstance(saved.get("learned_threats"), dict):
                     _STATE["learned_threats"] = dict(list(saved["learned_threats"].items())[:_MAX_PATTERNS])
         except Exception:
-            pass
+            _STATE["load_failed"] = True
 
 
 def _persist() -> None:
+    if _STATE.get("load_failed"):
+        return
     try:
         from nexichat.database.cold_store import _connect, _lock as _cs_lock
         payload = {
@@ -119,41 +123,103 @@ def set_security_auto_evolve_enabled(enabled: bool) -> bool:
         return bool(_STATE["auto_enabled"])
 
 
-def learn_security_threat(kind: str, sample_text: str = "") -> Dict[str, Any]:
-    """Learn from a blocked scam/link/raid event and adapt strike threshold automatically."""
-    _ensure_loaded()
-    now = time.time()
-    clean_kind = (kind or "spam").strip().lower()[:24]
-    learned_token = ""
-    m = _DOMAIN_RE.search(sample_text or "")
-    if m:
-        dom = m.group(1).lower()
-        if dom not in ("t.me", "telegram.me", "youtube.com", "youtu.be", "google.com", "github.com"):
-            learned_token = dom
-    elif clean_kind in ("raid", "crypto_scam", "phishing"):
-        learned_token = f"sig:{clean_kind}"
+_SAFE_DOMAINS = {
+    "t.me", "telegram.me", "youtube.com", "youtu.be", "google.com", "google.co.in",
+    "github.com", "wikipedia.org", "instagram.com", "python.org", "reddit.com",
+    "x.com", "twitter.com", "whatsapp.com", "spotify.com", "amazon.in", "amazon.com",
+    "flipkart.com", "ncert.nic.in", "nta.ac.in", "nios.ac.in", "findahelpline.com",
+}
+_NON_DOMAIN_EXTS = {
+    "txt", "py", "js", "ts", "json", "md", "png", "jpg", "jpeg", "gif", "pdf", "zip",
+    "log", "csv", "html", "css", "yaml", "yml", "ini", "sh", "db", "sqlite", "exe",
+    "apk", "mp3", "mp4", "webp", "svg", "xml", "toml", "lock", "env", "bak", "tmp",
+}
+_HINGLISH_STOP_SLD = {
+    "hai", "nahi", "nhi", "kya", "tha", "thi", "the", "ho", "yaar", "bro", "bhai",
+    "ok", "okay", "haan", "han", "ji", "kar", "aur", "par", "bhi", "ab", "kal",
+    "aaj", "baat", "kuch", "sab", "theek", "thik", "sahi", "achha", "acha", "sorry",
+    "thanks", "please", "good", "nice", "yes", "no", "hi", "hey", "bye", "lol",
+    "haha", "hmm", "wow", "version", "ver", "file", "test", "user", "admin",
+}
+_LEARNABLE_TLDS = {
+    "com", "org", "net", "io", "gg", "ly", "me", "co", "in", "uk", "us", "xyz",
+    "info", "biz", "app", "dev", "ai", "site", "online", "club", "vip", "live",
+    "pro", "shop", "store", "click", "link", "top", "ru", "cn", "tk", "ml", "ga",
+    "cf", "gq", "tv", "cc", "to", "pw", "icu", "buzz", "work", "cfd", "sbs",
+}
+_MAX_DOMAINS_PER_MESSAGE = 3
 
+
+def _extract_learnable_domains(sample_text: str) -> list[str]:
+    """Extract bounded, verifiable scam domains while rejecting benign dotted tokens (U1-3)."""
+    found: list[str] = []
+    raw = sample_text or ""
+    for m in _HOST_EXTRACT_RE.finditer(raw):
+        host = m.group(1).lower().strip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        if not host or "." not in host:
+            continue
+        parts = host.split(".")
+        sld = parts[-2]
+        tld = parts[-1]
+        if tld in _NON_DOMAIN_EXTS or not tld.isalpha() or len(tld) < 2:
+            continue
+        m_full = m.group(0).lower()
+        has_scheme = "://" in m_full or m_full.startswith("www.")
+        if not has_scheme:
+            if tld not in _LEARNABLE_TLDS or len(sld) < 3 or sld.isdigit() or sld in _HINGLISH_STOP_SLD:
+                continue
+        if host in _SAFE_DOMAINS or any(host.endswith("." + s) for s in _SAFE_DOMAINS):
+            continue
+        if host not in found:
+            found.append(host)
+            if len(found) >= _MAX_DOMAINS_PER_MESSAGE:
+                break
+    return found
+
+
+def learn_security_threat(kind: str, sample_text: str = "") -> Dict[str, Any]:
+    """Learn from a blocked scam/link/raid event and adapt strike threshold automatically (T1-43)."""
+    _ensure_loaded()
     with _LOCK:
+        if not _STATE["auto_enabled"]:
+            return {
+                "learned_token": "",
+                "strike_threshold": int(_STATE["strike_threshold"]),
+                "threats_blocked": int(_STATE["threats_blocked"]),
+            }
+        now = time.time()
+        clean_kind = (kind or "spam").strip().lower()[:24]
+        domains = _extract_learnable_domains(sample_text or "")
+        tokens = domains if domains else ([f"sig:{clean_kind}"] if clean_kind in ("raid", "crypto_scam", "phishing") else [])
+        learned_token = tokens[0] if tokens else ""
+
         _STATE["threats_blocked"] = int(_STATE["threats_blocked"]) + 1
         if clean_kind == "raid":
             _STATE["raids_deflected"] = int(_STATE["raids_deflected"]) + 1
-        # Tighten strike threshold during rapid burst (< 30s since last threat) when AUTO is ON
-        if _STATE["auto_enabled"]:
-            if clean_kind == "raid" and _STATE["last_threat_ts"] > 0 and (now - float(_STATE["last_threat_ts"])) < 30.0:
-                _STATE["strike_threshold"] = 2
-            elif (now - float(_STATE["last_threat_ts"])) > 600.0:
-                _STATE["strike_threshold"] = 3
+        if clean_kind == "raid" and _STATE["last_threat_ts"] > 0 and (now - float(_STATE["last_threat_ts"])) < 30.0:
+            _STATE["strike_threshold"] = 2
+        elif (now - float(_STATE["last_threat_ts"])) > 600.0:
+            _STATE["strike_threshold"] = 3
         _STATE["last_threat_ts"] = now
-        if learned_token and _STATE["auto_enabled"]:
-            threats = _STATE["learned_threats"]
-            cur = threats.get(learned_token) or {"hits": 0, "kind": clean_kind, "last_ts": 0.0}
+        threats = _STATE["learned_threats"]
+        for tok in tokens:
+            cur = threats.get(tok) or {"hits": 0, "kind": clean_kind, "last_ts": 0.0}
             cur["hits"] = int(cur.get("hits", 0)) + 1
             cur["kind"] = clean_kind
             cur["last_ts"] = round(now, 1)
-            threats[learned_token] = cur
+            threats[tok] = cur
             if len(threats) > _MAX_PATTERNS:
-                oldest = min(threats, key=lambda k: float((threats[k] or {}).get("last_ts", 0.0)))
-                threats.pop(oldest, None)
+                # U1-3: Evict lowest-hit, oldest entry so established threats aren't flushed by 1-hit noise
+                victim = min(
+                    threats,
+                    key=lambda k: (
+                        int((threats[k] or {}).get("hits", 0)),
+                        float((threats[k] or {}).get("last_ts", 0.0)),
+                    ),
+                )
+                threats.pop(victim, None)
         _persist()
         return {
             "learned_token": learned_token,
@@ -162,14 +228,34 @@ def learn_security_threat(kind: str, sample_text: str = "") -> Dict[str, Any]:
         }
 
 
+def _relax_threshold_if_calm(now: float | None = None) -> None:
+    """Relax tightened raid threshold (2 -> 3) automatically after calm window on read paths (T2-10)."""
+    ts = time.time() if now is None else float(now)
+    last_ts = float(_STATE.get("last_threat_ts", 0.0) or 0.0)
+    if int(_STATE.get("strike_threshold", 3)) < 3 and last_ts > 0.0 and (ts - last_ts) > 600.0:
+        _STATE["strike_threshold"] = 3
+
+
+def get_security_strike_threshold(now: float | None = None) -> int:
+    _ensure_loaded()
+    with _LOCK:
+        _relax_threshold_if_calm(now)
+        return int(_STATE["strike_threshold"])
+
+
 def is_known_learned_threat(text: str) -> bool:
-    """Fast O(1) check if text contains a previously auto-learned scam/phishing domain."""
+    """Exact domain/subdomain match against previously auto-learned scam/phishing domains (N4-19)."""
     _ensure_loaded()
     if not text or not _STATE["auto_enabled"] or not _STATE["learned_threats"]:
         return False
-    low = text.lower()
+    extracted_hosts = {m.group(1).lower().strip(".") for m in _HOST_EXTRACT_RE.finditer(text)}
+    if not extracted_hosts:
+        return False
     for tok, info in _STATE["learned_threats"].items():
-        if not tok.startswith("sig:") and int((info or {}).get("hits", 0)) >= 2 and tok in low:
+        if tok.startswith("sig:") or int((info or {}).get("hits", 0)) < 2:
+            continue
+        dom = tok.lower().strip(".")
+        if any(h == dom or h.endswith("." + dom) for h in extracted_hosts):
             return True
     return False
 
@@ -217,20 +303,23 @@ def _compute_grade_and_gen() -> tuple[str, int]:
     return (grade, gen)
 
 
-def get_security_evolution_stats() -> Dict[str, Any]:
+def get_security_evolution_stats(now: float | None = None) -> Dict[str, Any]:
     _ensure_loaded()
-    grade, gen = _compute_grade_and_gen()
-    return {
-        "auto_enabled": bool(_STATE["auto_enabled"]),
-        "grade": grade,
-        "generation": gen,
-        "threats_blocked": int(_STATE["threats_blocked"]),
-        "raids_deflected": int(_STATE["raids_deflected"]),
-        "self_heals": int(_STATE["self_heals"]),
-        "strike_threshold": int(_STATE["strike_threshold"]),
-        "learned_threats_count": len(_STATE["learned_threats"]),
-        "learned_threats": dict(_STATE["learned_threats"]),
-    }
+    with _LOCK:
+        _relax_threshold_if_calm(now)
+        grade, gen = _compute_grade_and_gen()
+        return {
+            "auto_enabled": bool(_STATE["auto_enabled"]),
+            "load_failed": bool(_STATE.get("load_failed", False)),
+            "grade": grade,
+            "generation": gen,
+            "threats_blocked": int(_STATE["threats_blocked"]),
+            "raids_deflected": int(_STATE["raids_deflected"]),
+            "self_heals": int(_STATE["self_heals"]),
+            "strike_threshold": int(_STATE["strike_threshold"]),
+            "learned_threats_count": len(_STATE["learned_threats"]),
+            "learned_threats": dict(_STATE["learned_threats"]),
+        }
 
 
 def format_security_evolve_report(notice: str = "") -> str:

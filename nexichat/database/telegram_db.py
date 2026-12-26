@@ -119,18 +119,21 @@ def is_telegram_channel_cooling_down() -> bool:
     return time.time() < _TG_FLOODWAIT_UNTIL
 
 
+def _is_floodwait_error(err: Exception) -> bool:
+    """C4r4: Only real Pyrogram FloodWait instances count as FloodWait (no class-name or text-regex spoofing)."""
+    return isinstance(err, FloodWait)
+
+
 def _note_telegram_floodwait(err: Exception) -> bool:
     """Record a global FloodWait circuit-breaker so Telegram channel reads/writes never trigger bans."""
     global _TG_FLOODWAIT_UNTIL
+    if not _is_floodwait_error(err):
+        return False
     wait_s = getattr(err, "value", None)
-    if wait_s is None:
-        m = re.search(r"FLOOD_WAIT[_\s]*(\d+)", str(err or ""), re.IGNORECASE)
-        if m:
-            wait_s = int(m.group(1))
     if wait_s is None:
         return False
     try:
-        cd = min(max(int(wait_s) + 2, 3), 180)
+        cd = min(max(int(wait_s) + 2, 3), 3600)  # Honour full Telegram FloodWait (N4-36)
         _TG_FLOODWAIT_UNTIL = max(_TG_FLOODWAIT_UNTIL, time.time() + cd)
         return True
     except Exception:
@@ -152,9 +155,9 @@ async def _dispatch_to_chat_ref(
             try:
                 sent_stk = await asyncio.wait_for(client.send_sticker(chat_target, sticker_file_id), timeout=15.0)
                 sid = getattr(sent_stk, "id", None)
-                if isinstance(sid, int) and sid > 0:
+                if sent_stk is not None and isinstance(sid, int) and sid > 0:
                     sent_id = sid
-                delivered = True
+                    delivered = True
             except Exception as st_err:
                 if not allow_text_only_if_sticker_fails:
                     raise
@@ -162,9 +165,13 @@ async def _dispatch_to_chat_ref(
         if text:
             sent_msg = await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
             mid = getattr(sent_msg, "id", None)
-            if isinstance(mid, int) and mid > 0:
+            if sent_msg is not None and isinstance(mid, int) and mid > 0:
                 sent_id = mid
-            delivered = True
+                delivered = True
+            else:
+                # T4-3: Text payload did not land — do not report false success even if sticker landed
+                delivered = False
+                return None
     except FloodWait as fw:
         _note_telegram_floodwait(fw)
         wait_s = int(getattr(fw, "value", 1))
@@ -174,7 +181,8 @@ async def _dispatch_to_chat_ref(
                 if text:
                     sent_msg = await safe_send_message(client, chat_target, text, disable_web_page_preview=True)
                     mid = getattr(sent_msg, "id", None)
-                    return (chat_target, mid if isinstance(mid, int) else 0)
+                    if sent_msg is not None and isinstance(mid, int) and mid > 0:
+                        return (chat_target, mid)
             except Exception:
                 pass
         return None
@@ -259,14 +267,18 @@ async def fetch_telegram_messages_by_ids(
     msg_ids: List[int],
     *,
     client: Optional[Client] = None,
-) -> List[Any]:
+    return_none_on_error: bool = False,
+    include_empty: bool = False,
+) -> Optional[List[Any]]:
     """
     Retrieve specific stored messages directly from Telegram Cloud DB by exact message IDs.
     Works for BOTH Bot accounts and Userbots (up to 200 messages per RPC call).
     """
     clean_ids = [int(mid) for mid in msg_ids if isinstance(mid, int) and mid > 0]
-    if not clean_ids or not chat_target or is_telegram_channel_cooling_down():
+    if not clean_ids or not chat_target:
         return []
+    if is_telegram_channel_cooling_down():
+        return None if return_none_on_error else []
 
     from nexichat import nexichat as main_app
 
@@ -277,49 +289,96 @@ async def fetch_telegram_messages_by_ids(
     if main_app and main_app is not client and getattr(main_app, "is_connected", False):
         candidates.append(main_app)
 
+    if not candidates:
+        return None if return_none_on_error else []
+
+    had_error = False
+    last_fw_err: Optional[Exception] = None
+    merged_by_id: Dict[int, Any] = {}
+    extra_fetched: List[Any] = []
+    remaining_ids = list(dict.fromkeys(clean_ids))
     for cli in candidates:
+        if not remaining_ids:
+            break
         try:
-            fetched: List[Any] = []
-            for start in range(0, len(clean_ids), 200):
-                chunk = clean_ids[start : start + 200]
+            for start in range(0, len(remaining_ids), 200):
+                chunk = remaining_ids[start : start + 200]
                 res = await asyncio.wait_for(cli.get_messages(target_peer, message_ids=chunk), timeout=15.0)
-                if isinstance(res, list):
-                    fetched.extend(m for m in res if m and getattr(m, "empty", False) is not True)
-                elif res and getattr(res, "empty", False) is not True:
-                    fetched.append(res)
-            if fetched:
-                return fetched
+                items = res if isinstance(res, list) else ([res] if res is not None else [])
+                for m in items:
+                    if m is None:
+                        continue
+                    is_empty = getattr(m, "empty", False) is True
+                    if is_empty and not include_empty:
+                        continue
+                    mid_val = getattr(m, "id", None)
+                    if isinstance(mid_val, int) and not isinstance(mid_val, bool) and mid_val > 0:
+                        prev_m = merged_by_id.get(mid_val)
+                        # Prefer non-empty message over an earlier empty placeholder
+                        if prev_m is None or (getattr(prev_m, "empty", False) is True and not is_empty):
+                            merged_by_id[mid_val] = m
+                    else:
+                        extra_fetched.append(m)
+            # C4r: Only stop early once every requested ID has been accounted for; otherwise try remaining candidates.
+            remaining_ids = [mid for mid in remaining_ids if mid not in merged_by_id]
         except FloodWait as fw:
-            _note_telegram_floodwait(fw)
-            return []
+            had_error = True
+            last_fw_err = fw
+            logger.debug(f"get_messages FloodWait on candidate for {target_peer}; trying remaining clients (C4r2): {fw}")
+            continue
         except Exception as e:
-            if _note_telegram_floodwait(e):
-                return []
+            had_error = True
+            if _is_floodwait_error(e):
+                last_fw_err = e
+                logger.debug(f"get_messages FloodWait-like error on candidate for {target_peer}; trying remaining clients (C4r2): {e}")
+                continue
             logger.debug(f"get_messages from Telegram DB {target_peer} failed: {e}")
-    return []
+    if remaining_ids and last_fw_err is not None:
+        _note_telegram_floodwait(last_fw_err)
+    ordered_merged = [merged_by_id[mid] for mid in dict.fromkeys(clean_ids) if mid in merged_by_id]
+    ordered_merged.extend(extra_fetched)
+    if ordered_merged:
+        return ordered_merged
+    return (None if (return_none_on_error and had_error) else [])
 
 
 async def delete_telegram_messages_safe(
     client: Optional[Client],
     chat_target: Any,
     msg_ids: List[int],
+    *,
+    timeout_s: float = 12.0,
 ) -> int:
-    """Safely delete superseded backup messages in Telegram DB channel to prevent channel clutter."""
-    clean_ids = [int(m) for m in msg_ids if isinstance(m, int) and m > 0]
+    """Safely delete superseded backup messages in Telegram DB channel with timeout & truthful count (S4-14)."""
+    clean_ids = [int(m) for m in msg_ids if isinstance(m, int) and not isinstance(m, bool) and m > 0]
     if not clean_ids or not chat_target:
         return 0
     from nexichat import nexichat as main_app
     peer = normalize_peer(chat_target)
     if not peer:
         return 0
+    eff_timeout = max(0.5, float(timeout_s))
     for cli in (main_app, client):
         del_fn = getattr(cli, "delete_messages", None)
         if cli and getattr(cli, "is_connected", False) and del_fn:
             try:
                 res = del_fn(peer, clean_ids)
                 if inspect.isawaitable(res):
-                    await res
-                return len(clean_ids)
+                    res = await asyncio.wait_for(res, timeout=eff_timeout)
+                if res is False or res is None:
+                    return 0
+                if res is True:
+                    return len(clean_ids)
+                if isinstance(res, int):
+                    return max(0, min(int(res), len(clean_ids)))
+                pts_cnt = getattr(res, "pts_count", None)
+                if isinstance(pts_cnt, int) and not isinstance(pts_cnt, bool):
+                    return max(0, min(pts_cnt, len(clean_ids)))
+                # R3-P0#7: Unknown delete return shape must NOT be reported as full deletion success
+                return 0
+            except FloodWait as fw:
+                _note_telegram_floodwait(fw)
+                return 0
             except Exception:
                 continue
     return 0
@@ -349,24 +408,28 @@ async def _edit_or_send_db_message(
     if client and client is not main_app and getattr(client, "is_connected", False):
         clients.append(client)
 
-    if isinstance(existing_msg_id, int) and existing_msg_id > 0:
+    _rpc_timeout = 15.0
+    if isinstance(existing_msg_id, int) and not isinstance(existing_msg_id, bool) and existing_msg_id > 0:
         for cli in clients:
             edit_fn = getattr(cli, "edit_message_text", None)
             if not edit_fn:
                 continue
             try:
-                res = edit_fn(peer, existing_msg_id, text, disable_web_page_preview=True)
-                if inspect.isawaitable(res):
-                    await res
-                return (peer, existing_msg_id)
-            except TypeError:
+                # S4-14: Only fall back on synchronous signature TypeError (before RPC invocation), never after awaiting.
                 try:
+                    res = edit_fn(peer, existing_msg_id, text, disable_web_page_preview=True)
+                except TypeError:
                     res = edit_fn(peer, existing_msg_id, text)
-                    if inspect.isawaitable(res):
-                        await res
-                    return (peer, existing_msg_id)
-                except Exception:
-                    pass
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=_rpc_timeout)
+                return (peer, existing_msg_id)
+            except FloodWait as fw:
+                _note_telegram_floodwait(fw)
+                return None
+            except asyncio.TimeoutError:
+                # R3-P0#7: Timeout outcome is unknown on Telegram's side — abort rather than falling through to duplicate edit/send
+                logger.warning("edit_message_text timed out for peer=%s msg_id=%s; aborting to prevent duplicate send", peer, existing_msg_id)
+                return None
             except Exception as err:
                 if "MESSAGE_NOT_MODIFIED" in str(err).upper():
                     return (peer, existing_msg_id)
@@ -377,25 +440,43 @@ async def _edit_or_send_db_message(
         if not send_fn:
             continue
         try:
-            res = send_fn(peer, text, disable_web_page_preview=True)
-            sent = await res if inspect.isawaitable(res) else res
+            # S4-14: Only fall back on synchronous signature TypeError (before RPC invocation), never retry after await.
+            try:
+                res = send_fn(peer, text, disable_web_page_preview=True)
+            except TypeError:
+                res = send_fn(peer, text)
+            sent = await asyncio.wait_for(res, timeout=_rpc_timeout) if inspect.isawaitable(res) else res
             mid = int(getattr(sent, "id", 0) or 0)
             if mid > 0:
                 return (peer, mid)
-        except TypeError:
-            try:
-                res = send_fn(peer, text)
-                sent = await res if inspect.isawaitable(res) else res
-                mid = int(getattr(sent, "id", 0) or 0)
-                if mid > 0:
-                    return (peer, mid)
-            except Exception:
-                pass
         except FloodWait as fw:
             _note_telegram_floodwait(fw)
             return None
-        except Exception:
-            continue
+        except asyncio.TimeoutError:
+            # R3-P0#7: Timeout outcome is unknown — abort rather than sending a duplicate via next client
+            logger.warning("send_message timed out for peer=%s; aborting to prevent duplicate DB message", peer)
+            return None
+        except Exception as _send_err:
+            # R4-Reg6: Only fall through on proven pre-send/refused-by-peer errors; ambiguous errors may have delivered
+            _err_up = f"{type(_send_err).__name__} {_send_err}".upper()
+            _pre_send_markers = (
+                "CHANNEL_PRIVATE",
+                "CHAT_WRITE_FORBIDDEN",
+                "PEER_ID_INVALID",
+                "USER_IS_BLOCKED",
+                "BOT_METHOD_INVALID",
+                "AUTH_KEY_UNREGISTERED",
+                "CHAT_ADMIN_REQUIRED",
+                "USER_BANNED_IN_CHANNEL",
+            )
+            if any(m in _err_up for m in _pre_send_markers):
+                continue
+            logger.warning(
+                "send_message raised ambiguous error (%s) for peer=%s; aborting without blind resend to prevent duplicate DB message",
+                type(_send_err).__name__,
+                peer,
+            )
+            return None
 
     if not allow_fallback_other_chats:
         return None
@@ -403,9 +484,193 @@ async def _edit_or_send_db_message(
     return ref
 
 
+from collections import OrderedDict as _OrderedDict
+
+_MASTER_INDEX_EVICTED_USERS: "Dict[str, Any]" = _OrderedDict()
+_MASTER_INDEX_SPILL_DIRTY: bool = False
+_MASTER_INDEX_SPILL_CAP: int = 5000
+
+
+def _record_master_index_spill_entries(entries: Dict[str, Any]) -> None:
+    """Insert/refresh evicted user pointers in LRU order (V4-1)."""
+    global _MASTER_INDEX_SPILL_DIRTY
+    if not entries:
+        return
+    for k, v in entries.items():
+        ks = str(k)
+        _MASTER_INDEX_EVICTED_USERS[ks] = v
+        if isinstance(_MASTER_INDEX_EVICTED_USERS, _OrderedDict):
+            _MASTER_INDEX_EVICTED_USERS.move_to_end(ks)
+    while len(_MASTER_INDEX_EVICTED_USERS) > _MASTER_INDEX_SPILL_CAP:
+        if isinstance(_MASTER_INDEX_EVICTED_USERS, _OrderedDict):
+            _MASTER_INDEX_EVICTED_USERS.popitem(last=False)
+        else:
+            _MASTER_INDEX_EVICTED_USERS.pop(next(iter(_MASTER_INDEX_EVICTED_USERS)), None)
+    _MASTER_INDEX_SPILL_DIRTY = True
+
+
+def _persist_master_index_spill() -> bool:
+    """Persist LRU-capped evicted #MASTER_INDEX user pointers loudly; retain dirty flag on error (REG-110-3/V4-1)."""
+    global _MASTER_INDEX_SPILL_DIRTY
+    try:
+        from nexichat.database.cold_store import save_evolution_meta
+        while len(_MASTER_INDEX_EVICTED_USERS) > _MASTER_INDEX_SPILL_CAP:
+            if isinstance(_MASTER_INDEX_EVICTED_USERS, _OrderedDict):
+                _MASTER_INDEX_EVICTED_USERS.popitem(last=False)
+            else:
+                _MASTER_INDEX_EVICTED_USERS.pop(next(iter(_MASTER_INDEX_EVICTED_USERS)), None)
+        ok = bool(save_evolution_meta("master_index_spill_users", dict(_MASTER_INDEX_EVICTED_USERS)))
+        if not ok:
+            _MASTER_INDEX_SPILL_DIRTY = True
+            logger.warning("Failed to persist master_index_spill_users (%d entries); retaining dirty flag.", len(_MASTER_INDEX_EVICTED_USERS))
+            return False
+        _MASTER_INDEX_SPILL_DIRTY = False
+        return True
+    except Exception as exc:
+        _MASTER_INDEX_SPILL_DIRTY = True
+        logger.warning("Error persisting master_index_spill_users (%d entries): %s", len(_MASTER_INDEX_EVICTED_USERS), exc)
+        return False
+
+
+def _load_master_index_spill() -> Dict[str, Any]:
+    """Restore persisted evicted #MASTER_INDEX user pointers across restarts (REG-110-3/V4-1)."""
+    try:
+        from nexichat.database.cold_store import load_evolution_meta
+        saved = load_evolution_meta("master_index_spill_users")
+        if isinstance(saved, dict):
+            for k, v in saved.items():
+                ks = str(k)
+                if ks not in _MASTER_INDEX_EVICTED_USERS:
+                    _MASTER_INDEX_EVICTED_USERS[ks] = v
+    except Exception as exc:
+        logger.warning("Failed to load master_index_spill_users from cold_store: %s", exc)
+    return _MASTER_INDEX_EVICTED_USERS
+
+
+_MASTER_INDEX_FORGOTTEN_USERS: Dict[str, float] = {}
+_MASTER_INDEX_FORGOTTEN_LOADED: bool = False
+
+
+def _load_master_index_forgotten(*, force: bool = False) -> Dict[str, float]:
+    """Load persisted /forget user tombstones from cold_store so unloaded-cache /forget never resurrects (C1r)."""
+    global _MASTER_INDEX_FORGOTTEN_LOADED
+    if _MASTER_INDEX_FORGOTTEN_LOADED and not force:
+        return _MASTER_INDEX_FORGOTTEN_USERS
+    try:
+        from nexichat.database.cold_store import load_evolution_meta
+        saved = load_evolution_meta("master_index_forgotten_users")
+        if isinstance(saved, dict):
+            for k, v in saved.items():
+                try:
+                    ts_val = float(v or 0.0)
+                except (TypeError, ValueError):
+                    ts_val = 0.0
+                ks = str(k)
+                if ts_val >= float(_MASTER_INDEX_FORGOTTEN_USERS.get(ks, 0.0) or 0.0):
+                    _MASTER_INDEX_FORGOTTEN_USERS[ks] = ts_val
+        _MASTER_INDEX_FORGOTTEN_LOADED = True
+    except Exception as exc:
+        logger.warning("Failed to load master_index_forgotten_users from cold_store: %s", exc)
+    return _MASTER_INDEX_FORGOTTEN_USERS
+
+
+def _persist_master_index_forgotten() -> bool:
+    """Durably persist /forget user tombstones in cold_store (C1r)."""
+    try:
+        from nexichat.database.cold_store import save_evolution_meta
+        ok = bool(save_evolution_meta("master_index_forgotten_users", dict(_MASTER_INDEX_FORGOTTEN_USERS)))
+        if not ok:
+            logger.warning("Failed to persist master_index_forgotten_users to cold_store.")
+        return ok
+    except Exception as exc:
+        logger.warning("Exception persisting master_index_forgotten_users: %s", exc)
+        return False
+
+
+def get_master_index_user_pointer(user_id: Any) -> Optional[Any]:
+    """Look up a user's Telegram DB pointer from live #MASTER_INDEX or LRU spill index (REG-110-3/V4-1/C1r)."""
+    uid_key = str(user_id)
+    _load_master_index_forgotten()
+    if uid_key in _MASTER_INDEX_FORGOTTEN_USERS:
+        return None
+    users = (_MASTER_INDEX_CACHE or {}).get("users") or {}
+    if uid_key in users:
+        return users[uid_key]
+    if uid_key in _MASTER_INDEX_EVICTED_USERS:
+        if isinstance(_MASTER_INDEX_EVICTED_USERS, _OrderedDict):
+            _MASTER_INDEX_EVICTED_USERS.move_to_end(uid_key)
+        return _MASTER_INDEX_EVICTED_USERS[uid_key]
+    _load_master_index_spill()
+    if uid_key in _MASTER_INDEX_EVICTED_USERS:
+        if isinstance(_MASTER_INDEX_EVICTED_USERS, _OrderedDict):
+            _MASTER_INDEX_EVICTED_USERS.move_to_end(uid_key)
+        return _MASTER_INDEX_EVICTED_USERS[uid_key]
+    return None
+
+
+def remove_user_pointer_from_master_index(user_id: Any) -> bool:
+    """Durably remove & tombstone a user's pointer from live #MASTER_INDEX and spill storage on /forget (V4-1/C1r)."""
+    global _MASTER_INDEX_DIRTY, _MASTER_INDEX_SPILL_DIRTY
+    uid_key = str(int(user_id))
+    _load_master_index_forgotten()
+    _MASTER_INDEX_FORGOTTEN_USERS[uid_key] = time.time()
+    tombstone_ok = _persist_master_index_forgotten()
+    users = (_MASTER_INDEX_CACHE or {}).get("users")
+    if isinstance(users, dict) and uid_key in users:
+        users.pop(uid_key, None)
+        _MASTER_INDEX_DIRTY = True
+    elif _MASTER_INDEX_LOAD_STATE == "loaded":
+        _MASTER_INDEX_DIRTY = True
+    _load_master_index_spill()
+    spill_ok = True
+    if uid_key in _MASTER_INDEX_EVICTED_USERS:
+        _MASTER_INDEX_EVICTED_USERS.pop(uid_key, None)
+        _MASTER_INDEX_SPILL_DIRTY = True
+        spill_ok = bool(_persist_master_index_spill())
+    if not tombstone_ok or not spill_ok:
+        logger.error(
+            "Durable /forget pointer removal failed for user %s (tombstone_ok=%s, spill_ok=%s) (C1r).",
+            uid_key, tombstone_ok, spill_ok,
+        )
+        return False
+    return True
+
+
+_MASTER_INDEX_PENDING_FLUSH_FORGETS: set = set()
+
+
+async def remove_user_pointer_from_master_index_async(user_id: Any, client: Optional[Client] = None) -> bool:
+    """Durably remove & tombstone a user's master-index pointer and best-effort flush Telegram #MASTER_INDEX (C1r)."""
+    uid_key = str(int(user_id))
+    _users_before = (_MASTER_INDEX_CACHE or {}).get("users")
+    had_live_ptr = (isinstance(_users_before, dict) and uid_key in _users_before) or (uid_key in _MASTER_INDEX_PENDING_FLUSH_FORGETS)
+    ok = remove_user_pointer_from_master_index(user_id)
+    if not ok:
+        return False
+    if _MASTER_INDEX_LOAD_STATE == "loaded" and had_live_ptr and _MASTER_INDEX_DIRTY:
+        _MASTER_INDEX_PENDING_FLUSH_FORGETS.add(uid_key)
+        try:
+            ref = await flush_master_index_if_dirty(client, force=True)
+            if ref is None:
+                logger.error(
+                    "#MASTER_INDEX flush failed after /forget for user %s; surfacing failure for retry (C1r2).",
+                    user_id,
+                )
+                return False
+            _MASTER_INDEX_PENDING_FLUSH_FORGETS.discard(uid_key)
+        except Exception as exc:
+            logger.error("#MASTER_INDEX flush raised after /forget for user %s: %s (C1r2).", user_id, exc)
+            return False
+    return True
+
+
 _MASTER_INDEX_CACHE: Dict[str, Any] = {}
 _MASTER_INDEX_LOC: Tuple[Optional[Any], int] = (None, 0)
 _MASTER_INDEX_DIRTY: bool = False
+_MASTER_INDEX_NEEDS_RESIGN: bool = False
+_MASTER_INDEX_LOOKUP_STATUS: str = "unloaded"
+_MASTER_INDEX_LOAD_STATE: str = "not_loaded"
+_MASTER_INDEX_RESIGNED_ONCE: bool = False
 _LAST_INDEX_FLUSH_TS: float = 0.0
 _LAST_INDEX_LOOKUP_FAIL: float = 0.0
 _USER_DM_EDIT_STATE: Dict[Tuple[Any, int], Dict[str, Any]] = {}
@@ -428,8 +693,9 @@ def classify_reply_topic(text: str) -> str:
     return "general"
 
 
-def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
+def parse_master_index_block(msg_text: str, *, trusted_sender: bool = False) -> Optional[Dict[str, Any]]:
     """Parse JSON payload from a #DATABASE #MASTER_INDEX pinned Telegram message."""
+    global _MASTER_INDEX_NEEDS_RESIGN
     if not msg_text or "#master_index" not in msg_text.lower():
         return None
     m = re.search(r"\{[\s\S]*\}", msg_text)
@@ -438,17 +704,33 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(m.group(0))
         if isinstance(data, dict):
-            # A24: Verify HMAC signature when TG_DB_HMAC_KEY is configured
+            # A24 / N4-1 / N4-34: Verify HMAC signature when TG_DB_HMAC_KEY is configured
             hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
             sig_m = re.search(r"#SIG:([0-9a-fA-F]{64})", msg_text or "")
+            if not hmac_key and not config.is_env_true("TESTING"):
+                logger.warning("Rejecting #MASTER_INDEX: TG_DB_HMAC_KEY is required in production (A24).")
+                return None
             if hmac_key:
                 if not sig_m:
-                    logger.warning("Rejecting unsigned #MASTER_INDEX because TG_DB_HMAC_KEY is configured.")
-                    return None
-                from nexichat.utils.crypto_vault import verify_payload
-                if not verify_payload(m.group(0).encode("utf-8"), sig_m.group(1), secret=hmac_key):
-                    logger.warning("Rejecting #MASTER_INDEX with invalid HMAC signature!")
-                    return None
+                    if trusted_sender and not (_MASTER_INDEX_RESIGNED_ONCE and _MASTER_INDEX_LOC[1] > 0):
+                        logger.warning(
+                            "Accepting legacy unsigned #MASTER_INDEX from trusted sender for one-time HMAC re-sign migration (N4-1/N4-34)."
+                        )
+                        _MASTER_INDEX_NEEDS_RESIGN = True
+                    else:
+                        logger.warning("Rejecting unsigned #MASTER_INDEX because TG_DB_HMAC_KEY is configured.")
+                        return None
+                else:
+                    from nexichat.utils.crypto_vault import verify_payload
+                    if not verify_payload(m.group(0).encode("utf-8"), sig_m.group(1), secret=hmac_key):
+                        # Also check TG_DB_HMAC_KEY_LEGACY for zero-downtime key rotation
+                        legacy_hmac = (os.getenv("TG_DB_HMAC_KEY_LEGACY") or "").strip()
+                        if legacy_hmac and verify_payload(m.group(0).encode("utf-8"), sig_m.group(1), secret=legacy_hmac):
+                            logger.warning("Verified #MASTER_INDEX using TG_DB_HMAC_KEY_LEGACY — scheduling re-sign under new TG_DB_HMAC_KEY.")
+                            _MASTER_INDEX_NEEDS_RESIGN = True
+                        else:
+                            logger.warning("Rejecting #MASTER_INDEX with invalid HMAC signature!")
+                            return None
             from nexichat.database.tg_db_schema import validate_master_index_schema
             return validate_master_index_schema(data)
     except Exception:
@@ -456,58 +738,171 @@ def parse_master_index_block(msg_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _is_trusted_db_message_sender(msg: Any, bot_id: Optional[int] = None) -> bool:
-    """Verify Telegram DB message came from the bot itself, OWNER_ID, or channel post (A24)."""
+def _collect_known_clone_ids() -> Set[int]:
+    """Return active bot/user clone IDs so clones cannot spoof main DB trust (N4-2b)."""
+    cids: Set[int] = set()
+    try:
+        from nexichat.modules.clones.clone import CLONES, CLONE_CLIENTS, USER_CLONES
+        for container in (CLONES, CLONE_CLIENTS, USER_CLONES):
+            if isinstance(container, (set, dict)):
+                for k in container:
+                    if isinstance(k, int) and k > 0:
+                        cids.add(k)
+    except Exception:
+        pass
+    return cids
+
+
+def _collect_trusted_bot_ids(bot_id: Optional[int] = None, client: Optional[Any] = None) -> Set[int]:
+    """Collect strictly trusted main-bot IDs (main app + BOT_TOKEN prefix; never untrusted clone client.me.id) (N4-2b)."""
+    ids: Set[int] = set()
+    main_app = None
+    try:
+        from nexichat import nexichat as _main_app
+        main_app = _main_app
+        mid = getattr(getattr(_main_app, "me", None), "id", None)
+        if isinstance(mid, int) and mid > 0:
+            ids.add(mid)
+    except Exception:
+        pass
+    try:
+        tok = str(os.getenv("BOT_TOKEN", "") or getattr(config, "BOT_TOKEN", "") or "").strip()
+        if ":" in tok:
+            prefix = tok.split(":", 1)[0].strip()
+            if prefix.isdigit() and int(prefix) > 0:
+                ids.add(int(prefix))
+    except Exception:
+        pass
+    # Only trust client.me.id when client IS main_app itself (clones passed as client are NOT trusted for main DB)
+    if client is not None and main_app is not None and client is main_app:
+        cmid = getattr(getattr(client, "me", None), "id", None)
+        if isinstance(cmid, int) and cmid > 0:
+            ids.add(cmid)
+    # Explicit bot_id is trusted only if it is NOT a registered clone ID (and if main IDs are unknown or match)
+    if bot_id is not None:
+        bid_int = int(bot_id) if isinstance(bot_id, int) else (int(bot_id) if isinstance(bot_id, str) and bot_id.isdigit() else 0)
+        if bid_int > 0 and bid_int not in _collect_known_clone_ids():
+            if not ids or bid_int in ids:
+                ids.add(bid_int)
+    return ids
+
+
+def _is_trusted_db_message_sender(
+    msg: Any,
+    bot_id: Optional[int] = None,
+    *,
+    client: Optional[Any] = None,
+) -> bool:
+    """Verify Telegram DB message came from the main bot, configured OWNER_ID, or a configured DB channel (A24, N4-2b).
+
+    Enforces:
+    1. Rejects messages with missing sender metadata.
+    2. For sender_chat (channel posts): requires numeric sc_id matching configured DB channel ID (username alone NEVER trusted)
+       and rejects group/supergroup/private types; non-empty type must be channel.
+    3. Clone IDs and clone client.me.id are NOT trusted for main DB restore/ingest.
+    4. is_self=True is trusted ONLY for the configured OWNER_ID or main bot ID, never arbitrary userbot sessions.
+    """
     if msg is None:
         return False
     from_user = getattr(msg, "from_user", None)
     if from_user is None:
-        # Channel posts have from_user=None and sender_chat set
+        sender_chat = getattr(msg, "sender_chat", None)
+        if sender_chat is None:
+            return False
+        sc_id = getattr(sender_chat, "id", None)
+        # Numeric ID is mandatory — username alone is NEVER sufficient (N4-2b)
+        if not isinstance(sc_id, int) or isinstance(sc_id, bool) or sc_id == 0:
+            return False
+        sc_type = str(getattr(sender_chat, "type", "") or "").strip().lower()
+        chat_obj = getattr(msg, "chat", None)
+        chat_type = str(getattr(chat_obj, "type", "") or "").strip().lower()
+        # Reject groups/supergroups/private chats; any explicit type must be channel
+        if any(bad in sc_type for bad in ("group", "private", "bot")) or any(bad in chat_type for bad in ("group", "private", "bot")):
+            return False
+        # C3 (N4-2b): Explicit channel type is required; blank or spoofed sender_chat.type must NOT pass.
+        if sc_type not in ("channel", "chattype.channel"):
+            return False
+        if chat_type and chat_type not in ("channel", "chattype.channel"):
+            return False
+        configured_numeric: Set[int] = set()
+        for raw_c in get_db_chats():
+            s = str(raw_c).strip()
+            if s.lstrip("-").isdigit():
+                configured_numeric.add(int(s))
+        if sc_id not in configured_numeric:
+            return False
+        c_id = getattr(chat_obj, "id", None)
+        if isinstance(c_id, int) and not isinstance(c_id, bool) and c_id != 0 and c_id != sc_id:
+            return False
         return True
     uid = getattr(from_user, "id", None)
-    owner_id = int(getattr(config, "OWNER_ID", 0) or 0)
-    if uid is None:
+    if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
         return False
-    if owner_id > 0 and int(uid) == owner_id:
+    owner_id = int(getattr(config, "OWNER_ID", 0) or 0)
+    if owner_id > 0 and uid == owner_id:
         return True
-    if bot_id and int(uid) == int(bot_id):
+    trusted_bots = _collect_trusted_bot_ids(bot_id=bot_id, client=client)
+    if uid in trusted_bots:
         return True
-    return bool(getattr(from_user, "is_self", False))
+    # C3r2: is_self=True is NEVER trusted unless uid matches OWNER_ID or trusted_bots above.
+    return False
 
 
 def format_master_index_block(index_data: Dict[str, Any]) -> str:
     """Render compact #MASTER_INDEX catalog safely under Telegram's 4096-char cap."""
-    compact = {
+    def _safe_ts(val: Any) -> float:
+        try:
+            f = float(val or 0)
+            return f if (f == f and abs(f) < 1e15) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    raw_users = index_data.get("users") if isinstance((index_data or {}).get("users"), dict) else {}
+    sorted_users = sorted(
+        ((k, v) for k, v in raw_users.items() if isinstance(v, dict)),
+        key=lambda kv: _safe_ts(kv[1].get("ts", 0)),
+        reverse=True,
+    )
+    kept_users = dict(sorted_users[:250])
+    evicted_users: Dict[str, Any] = dict(sorted_users[250:])
+
+    compact = dict(index_data or {})
+    compact.update({
         "v": 5,
-        "snap": index_data.get("snap") or {},
-        "snap_hist": (index_data.get("snap_hist") or [])[-2:],
-        "shards": index_data.get("shards") or {},
-        "buckets": index_data.get("buckets") or {},
-        "tl": index_data.get("tl") or {},
-        "stk": index_data.get("stk") or {},
-        "grp": index_data.get("grp") or {},
-        "sl_vault": index_data.get("sl_vault") or {},
-        "users": dict(sorted(
-            (index_data.get("users") or {}).items(),
-            key=lambda kv: float((kv[1] or {}).get("ts", 0)),
-            reverse=True,
-        )[:25]),
-    }
+        "snap": (index_data or {}).get("snap") or {},
+        "snap_hist": ((index_data or {}).get("snap_hist") or [])[-2:],
+        "shards": (index_data or {}).get("shards") or {},
+        "buckets": (index_data or {}).get("buckets") or {},
+        "tl": (index_data or {}).get("tl") or {},
+        "stk": (index_data or {}).get("stk") or {},
+        "grp": (index_data or {}).get("grp") or {},
+        "sl_vault": (index_data or {}).get("sl_vault") or {},
+        "users": kept_users,
+    })
     payload_str = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
-    while len(payload_str) > 3300 and compact["users"]:
+    # REG-110-3: Keep full payload up to safe Telegram message limit (3850 chars) before evicting, and log + spill any evictions
+    while len(payload_str) > 3850 and compact["users"]:
         oldest_key = list(compact["users"].keys())[-1]
-        compact["users"].pop(oldest_key, None)
+        evicted_val = compact["users"].pop(oldest_key, None)
+        if evicted_val is not None:
+            evicted_users[oldest_key] = evicted_val
         payload_str = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
+    if evicted_users:
+        _record_master_index_spill_entries(evicted_users)
+        _persist_master_index_spill()
+        logger.warning(
+            "Master index evicted %d oldest user pointer(s) due to cap/size limit (kept=%d, total_spilled=%d)",
+            len(evicted_users),
+            len(compact["users"]),
+            len(_MASTER_INDEX_EVICTED_USERS),
+        )
 
     sig_line = ""
     hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
     if hmac_key:
-        try:
-            from nexichat.utils.crypto_vault import sign_payload
-            sig_hex = sign_payload(payload_str.encode("utf-8"), secret=hmac_key)
-            sig_line = f"\n#SIG:{sig_hex}"
-        except Exception:
-            sig_line = ""
+        from nexichat.utils.crypto_vault import sign_payload
+        sig_hex = sign_payload(payload_str.encode("utf-8"), secret=hmac_key)
+        sig_line = f"\n#SIG:{sig_hex}"
     return (
         f"✦ **#DATABASE #MASTER_INDEX** ✦\n"
         f"📅 `{datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M')}`\n"
@@ -537,21 +932,34 @@ def record_user_pointer_in_index(user_id: int, chat_target: Any, msg_id: int) ->
     global _MASTER_INDEX_CACHE, _MASTER_INDEX_DIRTY
     if not user_id or not chat_target or not isinstance(msg_id, int) or msg_id <= 0:
         return
-    users = _MASTER_INDEX_CACHE.setdefault("users", {})
+    if not isinstance(_MASTER_INDEX_CACHE.get("users"), dict):
+        _MASTER_INDEX_CACHE["users"] = {}
+    users = _MASTER_INDEX_CACHE["users"]
     key = str(int(user_id))
+    _load_master_index_forgotten()
+    if key in _MASTER_INDEX_FORGOTTEN_USERS:
+        _MASTER_INDEX_FORGOTTEN_USERS.pop(key, None)
+        _persist_master_index_forgotten()
     cur = users.get(key) or {"peer": str(chat_target), "msg_ids": [], "ts": 0}
     mids = [int(x) for x in cur.get("msg_ids", []) if isinstance(x, int)]
     if msg_id not in mids:
         mids.append(msg_id)
     users[key] = {"peer": str(chat_target), "msg_ids": mids[-12:], "ts": int(time.time())}
     if len(users) > 250:
-        _recent = sorted(
-            users.items(),
-            key=lambda kv: float((kv[1] or {}).get("ts", 0)),
-            reverse=True,
-        )[:250]
+        def _pts(kv):
+            try:
+                f = float((kv[1] or {}).get("ts", 0) or 0)
+                return f if (f == f and abs(f) < 1e15) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        _ordered = sorted(users.items(), key=_pts, reverse=True)
+        _ev = dict(_ordered[250:])
+        if _ev:
+            _record_master_index_spill_entries(_ev)
+            _persist_master_index_spill()
+            logger.warning("Master index RAM cache evicted %d oldest user pointer(s) to spill buffer", len(_ev))
         users.clear()
-        users.update(_recent)
+        users.update(_ordered[:250])
     _MASTER_INDEX_DIRTY = True
 
 
@@ -563,21 +971,24 @@ async def flush_master_index_if_dirty(client: Optional[Client] = None, *, force:
     now = time.time()
     if not force and (now - _LAST_INDEX_FLUSH_TS) < 90.0:
         return None
-    _LAST_INDEX_FLUSH_TS = now
-    return await upsert_master_index(client)
+    res = await upsert_master_index(client)
+    if res:
+        _LAST_INDEX_FLUSH_TS = time.time()
+    return res
 
 
 async def load_master_index_from_telegram(
     client: Optional[Client] = None,
     *,
     force: bool = False,
+    _inside_upsert_lock: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Read the Pinned #MASTER_INDEX message from Telegram DB Channel.
     Works for BOTH Bot accounts and Userbots via get_messages(..., pinned=True).
     """
-    global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _LAST_INDEX_LOOKUP_FAIL
-    if _MASTER_INDEX_CACHE and not force:
+    global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _LAST_INDEX_LOOKUP_FAIL, _MASTER_INDEX_LOAD_STATE
+    if _MASTER_INDEX_LOAD_STATE == "loaded" and _MASTER_INDEX_CACHE and not force:
         return _MASTER_INDEX_CACHE
     if not force and (time.time() - _LAST_INDEX_LOOKUP_FAIL) < 60.0:
         return None
@@ -591,30 +1002,39 @@ async def load_master_index_from_telegram(
     if main_app and main_app is not client and getattr(main_app, "is_connected", False):
         candidates.append(main_app)
 
+    configured_peers = {normalize_peer(c) for c in get_db_chats() if normalize_peer(c)}
     meta_peer = None
     meta_mid = 0
     try:
         meta_doc = await asyncio.wait_for(tg_archive_db.find_one({"_meta": "master_index"}), timeout=6.0)
         if meta_doc:
-            meta_peer = meta_doc.get("chat_target")
-            meta_mid = int(meta_doc.get("msg_id") or 0)
+            _mp = normalize_peer(meta_doc.get("chat_target"))
+            if _mp and (not configured_peers or _mp in configured_peers):
+                meta_peer = meta_doc.get("chat_target")
+                meta_mid = int(meta_doc.get("msg_id") or 0)
     except Exception:
         pass
 
     found_data = None
     found_loc = (None, 0)
 
+    _had_lookup_error = False
     # 1. Try explicit saved master index message ID first
     if meta_peer and meta_mid > 0:
-        msgs = await fetch_telegram_messages_by_ids(meta_peer, [meta_mid], client=client)
-        for m in msgs:
-            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
-            parsed = parse_master_index_block(txt)
-            if parsed:
-                found_data = parsed
-                found_loc = (normalize_peer(meta_peer), int(getattr(m, "id", meta_mid) or meta_mid))
-                break
-
+        msgs = await fetch_telegram_messages_by_ids(meta_peer, [meta_mid], client=client, return_none_on_error=True)
+        if msgs is None:
+            _had_lookup_error = True
+        else:
+            for m in msgs:
+                if not _is_trusted_db_message_sender(m, client=client):
+                    continue
+                txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+                parsed = parse_master_index_block(txt, trusted_sender=True)
+                if parsed:
+                    found_data = parsed
+                    found_loc = (normalize_peer(meta_peer), int(getattr(m, "id", meta_mid) or meta_mid))
+                    break
+    _saw_untrusted_or_invalid = False
     # 2. Check pinned message across DB targets (works natively for Bots & Userbots!)
     if not found_data:
         for target_clean in get_db_chats():
@@ -622,26 +1042,102 @@ async def load_master_index_from_telegram(
             if not peer:
                 continue
             for cli in candidates:
+                if not callable(getattr(cli, "get_messages", None)):
+                    continue
                 try:
                     pinned_msg = await asyncio.wait_for(cli.get_messages(peer, pinned=True), timeout=12.0)
                     if isinstance(pinned_msg, list):
                         pinned_msg = pinned_msg[0] if pinned_msg else None
                     if pinned_msg and getattr(pinned_msg, "empty", False) is not True:
                         txt = getattr(pinned_msg, "text", None) or getattr(pinned_msg, "caption", None) or ""
-                        parsed = parse_master_index_block(txt)
+                        if not _is_trusted_db_message_sender(pinned_msg, client=cli):
+                            if "#master_index" in txt.lower():
+                                _saw_untrusted_or_invalid = True
+                            continue
+                        parsed = parse_master_index_block(txt, trusted_sender=True)
                         if parsed:
                             found_data = parsed
                             pid = getattr(pinned_msg, "id", None)
                             found_loc = (peer, pid if isinstance(pid, int) else 0)
                             break
+                        elif "#master_index" in txt.lower():
+                            _saw_untrusted_or_invalid = True
                 except Exception:
+                    _had_lookup_error = True
                     continue
             if found_data:
                 break
 
+    global _MASTER_INDEX_LOOKUP_STATUS, _MASTER_INDEX_DIRTY, _MASTER_INDEX_NEEDS_RESIGN, _MASTER_INDEX_RESIGNED_ONCE
     if found_data:
+        # N4-1: Merge any pre-load buffered local partial-cache updates (users / sl_vault) into the loaded index
+        if _MASTER_INDEX_LOAD_STATE != "loaded" and isinstance(_MASTER_INDEX_CACHE, dict) and _MASTER_INDEX_CACHE:
+            buf_users = _MASTER_INDEX_CACHE.get("users")
+            if isinstance(buf_users, dict) and buf_users:
+                merged_users = dict(found_data.get("users") or {})
+                for bk, bv in buf_users.items():
+                    if not isinstance(bv, dict):
+                        continue
+                    cur = merged_users.get(bk)
+                    if isinstance(cur, dict):
+                        mids = list(dict.fromkeys([int(x) for x in (cur.get("msg_ids") or []) + (bv.get("msg_ids") or []) if isinstance(x, int) and x > 0]))[-12:]
+                        merged_users[bk] = {
+                            "peer": bv.get("peer") or cur.get("peer"),
+                            "msg_ids": mids,
+                            "ts": max(int(cur.get("ts") or 0), int(bv.get("ts") or 0)),
+                        }
+                    else:
+                        merged_users[bk] = dict(bv)
+                found_data["users"] = merged_users
+                _MASTER_INDEX_DIRTY = True
+            buf_sl = _MASTER_INDEX_CACHE.get("sl_vault")
+            if isinstance(buf_sl, dict) and buf_sl and not found_data.get("sl_vault"):
+                found_data["sl_vault"] = dict(buf_sl)
+                _MASTER_INDEX_DIRTY = True
+        # C1r / 9r(8): Strip any durably forgotten users (local SQLite OR Mongo dm_forget on fresh-disk restart)
+        _local_forgotten = dict(_load_master_index_forgotten(force=True) or {})
+        _mongo_forgotten: Dict[str, float] = {}
+        if isinstance(found_data.get("users"), dict) and found_data["users"]:
+            try:
+                from nexichat.database.chatbot import get_dm_forget_ts
+                for _cand_uid in list(found_data["users"].keys()):
+                    if str(_cand_uid).isdigit() and str(_cand_uid) not in _local_forgotten:
+                        _m_fts = await get_dm_forget_ts(int(_cand_uid), bot_id=None)
+                        if _m_fts > 0.0:
+                            _mongo_forgotten[str(_cand_uid)] = _m_fts
+            except Exception:
+                pass
+        if (_local_forgotten or _mongo_forgotten) and isinstance(found_data.get("users"), dict):
+            _stripped_any = False
+            for _fuid in list(_local_forgotten.keys()):
+                if _fuid in found_data["users"]:
+                    found_data["users"].pop(_fuid, None)
+                    _stripped_any = True
+            for _fuid, _f_ts in list(_mongo_forgotten.items()):
+                _u_entry = found_data["users"].get(_fuid)
+                if _u_entry is not None:
+                    _u_ts = float(_u_entry.get("ts") or 0.0) if isinstance(_u_entry, dict) else 0.0
+                    if _u_ts <= float(_f_ts or 0.0):
+                        found_data["users"].pop(_fuid, None)
+                        _stripped_any = True
+            if _stripped_any:
+                _MASTER_INDEX_DIRTY = True
         _MASTER_INDEX_CACHE = found_data
         _MASTER_INDEX_LOC = found_loc
+        _MASTER_INDEX_LOOKUP_STATUS = "loaded"
+        _MASTER_INDEX_LOAD_STATE = "loaded"
+        if _MASTER_INDEX_NEEDS_RESIGN:
+            _MASTER_INDEX_DIRTY = True
+            _MASTER_INDEX_NEEDS_RESIGN = False
+            if not _inside_upsert_lock:
+                try:
+                    resigned = await upsert_master_index(client)
+                    if resigned:
+                        _MASTER_INDEX_RESIGNED_ONCE = True
+                except Exception:
+                    logger.debug("Deferred #MASTER_INDEX HMAC re-sign failed", exc_info=True)
+        else:
+            _MASTER_INDEX_RESIGNED_ONCE = True
         if found_loc[0] and found_loc[1] > 0:
             try:
                 await asyncio.wait_for(tg_archive_db.update_one(
@@ -651,7 +1147,10 @@ async def load_master_index_from_telegram(
                 ), timeout=6.0)
             except Exception:
                 pass
-        for uid_str, uref in (found_data.get("users") or {}).items():
+        _users_map = found_data.get("users") if isinstance(found_data.get("users"), dict) else {}
+        for uid_str, uref in _users_map.items():
+            if not isinstance(uref, dict):
+                continue
             try:
                 uid_int = int(uid_str)
                 u_peer = uref.get("peer") or found_loc[0]
@@ -660,8 +1159,33 @@ async def load_master_index_from_telegram(
                     seed_dm_telegram_ref(uid_int, u_peer, u_ids)
             except Exception:
                 pass
+        # V4-1: Also hydrate spill pointers into live DM ref index so evicted users are immediately recallable
+        try:
+            spill_map = _load_master_index_spill()
+            for s_uid_str, s_uref in list((spill_map or {}).items()):
+                if s_uid_str in _users_map or not isinstance(s_uref, dict):
+                    continue
+                try:
+                    s_uid_int = int(s_uid_str)
+                    s_peer = s_uref.get("peer") or found_loc[0]
+                    s_ids = [int(x) for x in (s_uref.get("msg_ids") or []) if isinstance(x, int) and x > 0]
+                    if s_peer and s_ids:
+                        seed_dm_telegram_ref(s_uid_int, s_peer, s_ids)
+                except Exception:
+                    pass
+        except Exception:
+            pass
     else:
         _LAST_INDEX_LOOKUP_FAIL = time.time()
+        if _saw_untrusted_or_invalid:
+            _MASTER_INDEX_LOOKUP_STATUS = "untrusted"
+            _MASTER_INDEX_LOAD_STATE = "load_failed"
+        elif _had_lookup_error or (not candidates and client is None):
+            _MASTER_INDEX_LOOKUP_STATUS = "error"
+            _MASTER_INDEX_LOAD_STATE = "load_failed"
+        else:
+            _MASTER_INDEX_LOOKUP_STATUS = "not_found"
+            _MASTER_INDEX_LOAD_STATE = "not_found"
     return found_data
 
 
@@ -718,14 +1242,55 @@ async def _upsert_master_index_unlocked(
     group_vault_ref: Optional[Dict[str, Any]] = None,
     user_ref: Optional[Tuple[int, Any, int]] = None,
 ) -> Optional[Tuple[Any, int]]:
-    global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS
-    if not _MASTER_INDEX_CACHE:
+    global _MASTER_INDEX_CACHE, _MASTER_INDEX_LOC, _MASTER_INDEX_DIRTY, _LAST_INDEX_FLUSH_TS, _MASTER_INDEX_LOAD_STATE, _MASTER_INDEX_LOOKUP_STATUS
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        _expected_tok = instance_leader_lease.fencing_token
+        _fenced_ok = bool(instance_leader_lease.check_fencing_token(expected_token=_expected_tok))
+    except Exception as _fence_err:
+        _MASTER_INDEX_DIRTY = True
+        logger.error("Aborting #MASTER_INDEX upsert: fencing check raised %s (N4-4).", _fence_err)
+        return None
+    if not _fenced_ok:
+        _MASTER_INDEX_DIRTY = True
+        logger.error("Aborting #MASTER_INDEX upsert: instance lease fenced/unengaged (N4-4).")
+        return None
+    # N4-1: Partial cache (e.g. users-only or sl_vault-only before full load) MUST trigger a real load
+    # and NEVER overwrite a pinned index unless a full load succeeded OR the remote index is provably absent.
+    _full_cache_loaded = bool(_MASTER_INDEX_CACHE) and (
+        (_MASTER_INDEX_LOAD_STATE == "loaded" and _MASTER_INDEX_LOOKUP_STATUS == "loaded")
+        or (
+            isinstance(_MASTER_INDEX_CACHE, dict)
+            and _MASTER_INDEX_CACHE.get("v") is not None
+            and _MASTER_INDEX_LOOKUP_STATUS != "untrusted"
+            and int(_MASTER_INDEX_LOC[1] or 0) <= 0
+        )
+    )
+    if not _full_cache_loaded:
+        _loaded_idx = None
         try:
-            await load_master_index_from_telegram(client)
+            _loaded_idx = await load_master_index_from_telegram(client, force=True, _inside_upsert_lock=True)
         except Exception:
-            pass
+            _MASTER_INDEX_LOAD_STATE = "load_failed"
+            _MASTER_INDEX_LOOKUP_STATUS = "error"
+        _provably_absent = (
+            _MASTER_INDEX_LOAD_STATE == "not_found"
+            and _MASTER_INDEX_LOOKUP_STATUS == "not_found"
+            and int(_MASTER_INDEX_LOC[1] or 0) <= 0
+        )
+        if (not _loaded_idx or _MASTER_INDEX_LOAD_STATE != "loaded") and not _provably_absent:
+            _MASTER_INDEX_DIRTY = True
+            logger.warning(
+                "Aborting #MASTER_INDEX upsert: cache not fully loaded (load_state=%s, lookup_status=%s, loc_mid=%s); retaining dirty state (P2.3/N4-1 guard).",
+                _MASTER_INDEX_LOAD_STATE,
+                _MASTER_INDEX_LOOKUP_STATUS,
+                int(_MASTER_INDEX_LOC[1] or 0),
+            )
+            return None
 
-    idx = {
+    # Preserve sl_vault and any forward-compatible keys across upserts (N4-1)
+    idx = dict(_MASTER_INDEX_CACHE or {})
+    idx.update({
         "v": 5,
         "snap": dict(_MASTER_INDEX_CACHE.get("snap") or {}),
         "snap_hist": list(_MASTER_INDEX_CACHE.get("snap_hist") or []),
@@ -734,8 +1299,9 @@ async def _upsert_master_index_unlocked(
         "tl": dict(_MASTER_INDEX_CACHE.get("tl") or {}),
         "stk": dict(_MASTER_INDEX_CACHE.get("stk") or {}),
         "grp": dict(_MASTER_INDEX_CACHE.get("grp") or {}),
+        "sl_vault": dict(_MASTER_INDEX_CACHE.get("sl_vault") or {}),
         "users": dict(_MASTER_INDEX_CACHE.get("users") or {}),
-    }
+    })
     obsolete_msgs: Dict[str, List[int]] = {}
 
     if snapshot_ref:
@@ -786,13 +1352,16 @@ async def _upsert_master_index_unlocked(
                 mids.append(u_mid)
             idx["users"][key] = {"peer": str(u_peer), "msg_ids": mids[-12:], "ts": int(time.time())}
             if len(idx["users"]) > 250:
-                idx["users"] = dict(
-                    sorted(
-                        idx["users"].items(),
-                        key=lambda kv: float((kv[1] or {}).get("ts", 0)),
-                        reverse=True,
-                    )[:250]
+                _u_ordered = sorted(
+                    idx["users"].items(),
+                    key=lambda kv: float((kv[1] or {}).get("ts", 0)),
+                    reverse=True,
                 )
+                _u_evicted = dict(_u_ordered[250:])
+                if _u_evicted:
+                    _record_master_index_spill_entries(_u_evicted)
+                    _persist_master_index_spill()
+                idx["users"] = dict(_u_ordered[:250])
 
     text = format_master_index_block(idx)
     peer, existing_mid = _MASTER_INDEX_LOC
@@ -802,6 +1371,16 @@ async def _upsert_master_index_unlocked(
     if not peer:
         return None
 
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        if not instance_leader_lease.check_fencing_token(expected_token=_expected_tok):
+            _MASTER_INDEX_DIRTY = True
+            logger.error("Aborting #MASTER_INDEX write: fencing token changed/expired mid-flight (expected=%s) (N4-4).", _expected_tok)
+            return None
+    except Exception as _fence_err:
+        _MASTER_INDEX_DIRTY = True
+        logger.error("Aborting #MASTER_INDEX write: pre-write fencing check raised %s (N4-4).", _fence_err)
+        return None
     was_new = existing_mid <= 0
     ref = await _edit_or_send_db_message(client, peer, existing_mid, text)
     if not ref or ref[1] <= 0:
@@ -810,6 +1389,8 @@ async def _upsert_master_index_unlocked(
     _MASTER_INDEX_CACHE = idx
     _MASTER_INDEX_LOC = ref
     _MASTER_INDEX_DIRTY = False
+    _MASTER_INDEX_LOAD_STATE = "loaded"
+    _MASTER_INDEX_LOOKUP_STATUS = "loaded"
     _LAST_INDEX_FLUSH_TS = time.time()
 
     if was_new:
@@ -953,9 +1534,18 @@ async def save_topic_shards_to_telegram(
 
     if updated_refs:
         try:
-            await upsert_master_index(client, shard_refs=updated_refs)
-        except Exception:
-            pass
+            if await upsert_master_index(client, shard_refs=updated_refs) is None:
+                if isinstance(_MASTER_INDEX_CACHE, dict):
+                    _MASTER_INDEX_CACHE.setdefault("shards", {}).update(updated_refs)
+                globals()["_MASTER_INDEX_DIRTY"] = True
+                logger.error("Aborting shard_refs sync: upsert_master_index returned None; retained refs & dirty state (7r2).")
+                return {}
+        except Exception as exc:
+            if isinstance(_MASTER_INDEX_CACHE, dict):
+                _MASTER_INDEX_CACHE.setdefault("shards", {}).update(updated_refs)
+            globals()["_MASTER_INDEX_DIRTY"] = True
+            logger.error("Aborting shard_refs sync: upsert_master_index raised %s; retained refs & dirty state (7r2).", exc)
+            return {}
     return {k: v["msg_id"] for k, v in updated_refs.items()}
 
 
@@ -1248,6 +1838,9 @@ async def save_user_buckets_to_telegram(
                     if not old_msgs:
                         logger.warning("Aborting user bucket %s save: failed to fetch existing msg %s", b_key, existing_mid)
                         continue
+                    if not _is_trusted_db_message_sender(old_msgs[0], client=client):
+                        logger.warning("Aborting user bucket %s save: untrusted existing msg %s (N4-2)", b_key, existing_mid)
+                        continue
                     old_map = await _read_bucket_map_from_msg(old_msgs[0], client=client)
                     if not isinstance(old_map, dict):
                         logger.warning("Aborting user bucket %s save: failed to parse existing msg %s", b_key, existing_mid)
@@ -1309,9 +1902,18 @@ async def save_user_buckets_to_telegram(
 
     if changed_refs:
         try:
-            await upsert_master_index(client, bucket_refs=changed_refs)
-        except Exception:
-            pass
+            if await upsert_master_index(client, bucket_refs=changed_refs) is None:
+                if isinstance(_MASTER_INDEX_CACHE, dict):
+                    _MASTER_INDEX_CACHE.setdefault("buckets", {}).update(changed_refs)
+                globals()["_MASTER_INDEX_DIRTY"] = True
+                logger.error("Aborting bucket_refs sync: upsert_master_index returned None; retained refs & dirty state (7r2).")
+                return {}
+        except Exception as exc:
+            if isinstance(_MASTER_INDEX_CACHE, dict):
+                _MASTER_INDEX_CACHE.setdefault("buckets", {}).update(changed_refs)
+            globals()["_MASTER_INDEX_DIRTY"] = True
+            logger.error("Aborting bucket_refs sync: upsert_master_index raised %s; retained refs & dirty state (7r2).", exc)
+            return {}
     return returned_mids
 
 
@@ -1343,7 +1945,7 @@ async def fetch_user_from_bucket_telegram(
         return None
 
     msgs = await fetch_telegram_messages_by_ids(peer, [int(b_ref["msg_id"])], client=client)
-    if not msgs:
+    if not msgs or not _is_trusted_db_message_sender(msgs[0], bot_id=bot_id if isinstance(bot_id, int) else None, client=client):
         return None
     bucket_map = await _read_bucket_map_from_msg(msgs[0], client=client)
     if not isinstance(bucket_map, dict):
@@ -1355,7 +1957,11 @@ async def fetch_user_from_bucket_telegram(
     if not isinstance(u_rec, dict):
         return None
 
-    from nexichat.database.chatbot import seed_dm_telegram_ref, _user_vivid_memory, _scoped_key
+    from nexichat.database.chatbot import seed_dm_telegram_ref, _user_vivid_memory, _scoped_key, get_dm_forget_ts
+    # 9r(1): Never resurrect or seed a forgotten user's bucket record (bot-scoped tombstone)
+    forget_ts = await get_dm_forget_ts(int(user_id), bot_id=bot_id)
+    if forget_ts > 0.0 and float(u_rec.get("ts") or 0.0) <= forget_ts:
+        return None
     u_peer = u_rec.get("peer") or str(peer)
     mids = [int(x) for x in (u_rec.get("mids") or []) if isinstance(x, int) and x > 0]
     if mids and u_peer:
@@ -1446,6 +2052,9 @@ async def _read_shard_chain(
         visited.add(cur_mid)
         msgs = await fetch_telegram_messages_by_ids(peer, [cur_mid], client=client)
         for m in msgs:
+            if not _is_trusted_db_message_sender(m, client=client):
+                logger.warning("Skipping untrusted Telegram topic shard msg id=%s (N4-2).", getattr(m, "id", None))
+                continue
             txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
             match = re.search(r"\{[\s\S]*\}", txt)
             if not match:
@@ -1588,6 +2197,9 @@ async def restore_snapshot_from_telegram(
     if not msgs:
         return result
     msg = msgs[0]
+    if not _is_trusted_db_message_sender(msg, client=client):
+        logger.warning("Rejecting untrusted Telegram #DB_SNAPSHOT msg id=%s (N4-2).", getattr(msg, "id", None))
+        return result
 
     download_clients: List[Client] = []
     if client and hasattr(client, "download_media"):
@@ -1617,6 +2229,15 @@ async def restore_snapshot_from_telegram(
         return result
 
     try:
+        _snap_hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
+        _is_trusted_snap = False
+        if raw_bytes.startswith((b"NXE1", b"NXE2")):
+            if not _snap_hmac_key:
+                logger.warning("Encrypted Telegram snapshot cannot be decrypted without TG_DB_HMAC_KEY")
+                return result
+            from nexichat.utils.crypto_vault import decrypt_bytes
+            raw_bytes, _ = decrypt_bytes(raw_bytes, key_env="TG_DB_HMAC_KEY", secret=_snap_hmac_key, try_legacy=True)
+            _is_trusted_snap = True
         try:
             decompressed = _safe_gzip_decompress(raw_bytes).decode("utf-8")
         except Exception:
@@ -1626,7 +2247,7 @@ async def restore_snapshot_from_telegram(
             return result
 
         from nexichat.database.chatbot import hydrate_from_telegram_snapshot
-        stats = await hydrate_from_telegram_snapshot(payload)
+        stats = await hydrate_from_telegram_snapshot(payload, trusted_snapshot=_is_trusted_snap)
         result.update(stats)
         result["restored"] = True
         logger.info(
@@ -1688,10 +2309,20 @@ async def save_sticker_vault_to_telegram(
     )
     ref = await _edit_or_send_db_message(client, target_peer, existing_mid, text)
     if ref and ref[1] > 0:
+        stk_payload = {"peer": str(ref[0]), "msg_id": ref[1]}
         try:
-            await upsert_master_index(client, sticker_vault_ref={"peer": str(ref[0]), "msg_id": ref[1]})
-        except Exception:
-            pass
+            if await upsert_master_index(client, sticker_vault_ref=stk_payload) is None:
+                if isinstance(_MASTER_INDEX_CACHE, dict):
+                    _MASTER_INDEX_CACHE["stk"] = stk_payload
+                globals()["_MASTER_INDEX_DIRTY"] = True
+                logger.error("Aborting sticker_vault sync: upsert_master_index returned None; retained ref & dirty state (7r2).")
+                return None
+        except Exception as exc:
+            if isinstance(_MASTER_INDEX_CACHE, dict):
+                _MASTER_INDEX_CACHE["stk"] = stk_payload
+            globals()["_MASTER_INDEX_DIRTY"] = True
+            logger.error("Aborting sticker_vault sync: upsert_master_index raised %s; retained ref & dirty state (7r2).", exc)
+            return None
     return ref
 
 
@@ -1709,6 +2340,9 @@ async def restore_sticker_vault_from_telegram(client: Optional[Client] = None) -
     from nexichat.ai.safety_guards import is_safe_sticker_mood
     from nexichat.database.chatbot import _sticker_mood_map, _stickers_cache, save_sticker
     for m in msgs:
+        if not _is_trusted_db_message_sender(m, client=client):
+            logger.warning("Skipping untrusted Telegram sticker vault msg id=%s (N4-2).", getattr(m, "id", None))
+            continue
         txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
         match = re.search(r"\{[\s\S]*\}", txt)
         if not match:
@@ -1802,10 +2436,20 @@ async def save_group_vault_to_telegram(
     )
     ref = await _edit_or_send_db_message(client, target_peer, existing_mid, text)
     if ref and ref[1] > 0:
+        grp_payload = {"peer": str(ref[0]), "msg_id": ref[1]}
         try:
-            await upsert_master_index(client, group_vault_ref={"peer": str(ref[0]), "msg_id": ref[1]})
-        except Exception:
-            pass
+            if await upsert_master_index(client, group_vault_ref=grp_payload) is None:
+                if isinstance(_MASTER_INDEX_CACHE, dict):
+                    _MASTER_INDEX_CACHE["grp"] = grp_payload
+                globals()["_MASTER_INDEX_DIRTY"] = True
+                logger.error("Aborting group_vault sync: upsert_master_index returned None; retained ref & dirty state (7r2).")
+                return None
+        except Exception as exc:
+            if isinstance(_MASTER_INDEX_CACHE, dict):
+                _MASTER_INDEX_CACHE["grp"] = grp_payload
+            globals()["_MASTER_INDEX_DIRTY"] = True
+            logger.error("Aborting group_vault sync: upsert_master_index raised %s; retained ref & dirty state (7r2).", exc)
+            return None
     return ref
 
 
@@ -1821,6 +2465,9 @@ async def restore_group_vault_from_telegram(client: Optional[Client] = None) -> 
     restored = 0
     from nexichat.database.chatbot import _group_culture_memory
     for m in msgs:
+        if not _is_trusted_db_message_sender(m, client=client):
+            logger.warning("Skipping untrusted Telegram group vault msg id=%s (N4-2).", getattr(m, "id", None))
+            continue
         txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
         match = re.search(r"\{[\s\S]*\}", txt)
         if not match:
@@ -1922,14 +2569,41 @@ async def scrub_dead_master_index_pointers(client: Optional[Client], *, max_chec
 
     mids_to_check = [m for _, m in candidates]
     try:
-        fetched = await fetch_telegram_messages_by_ids(peer, mids_to_check, client=client)
-        alive_ids = {int(getattr(m, "id", 0) or 0) for m in (fetched or []) if not getattr(m, "empty", False)}
+        try:
+            fetched = await fetch_telegram_messages_by_ids(
+                peer, mids_to_check, client=client, return_none_on_error=True, include_empty=True
+            )
+        except TypeError:
+            fetched = await fetch_telegram_messages_by_ids(peer, mids_to_check, client=client, return_none_on_error=True)
+        if fetched is None or len(fetched) == 0:
+            logger.warning("Aborting dead-pointer scrub: Telegram fetch returned no positive proof (%s); preserving all %d candidate pointer(s) (N4-2a).", "error/cooldown" if fetched is None else "empty list", len(candidates))
+            return 0
+        alive_ids: Set[int] = set()
+        confirmed_dead_ids: Set[int] = set()
+        for m in fetched:
+            mid_val = int(getattr(m, "id", 0) or 0)
+            if getattr(m, "empty", False) is True:
+                if mid_val > 0:
+                    confirmed_dead_ids.add(mid_val)
+                continue
+            # Apply strict trusted-sender check (N4-2a/b, C3r3 — no MagicMock TESTING backdoor)
+            _trusted = _is_trusted_db_message_sender(m, client=client)
+            if _trusted:
+                if mid_val > 0:
+                    alive_ids.add(mid_val)
+            elif mid_val > 0:
+                # C4r: Present-but-untrusted messages are NOT positively confirmed dead; preserve pointer & warn.
+                logger.warning("Dead-pointer scrub saw untrusted non-empty message id=%s; preserving pointer (C4r).", mid_val)
     except Exception:
+        return 0
+
+    if not confirmed_dead_ids:
         return 0
 
     removed = 0
     for uid_k, mid in candidates:
-        if mid not in alive_ids:
+        should_remove = (mid in confirmed_dead_ids and mid not in alive_ids)
+        if should_remove:
             uref = users_map.get(uid_k)
             if isinstance(uref, dict) and isinstance(uref.get("msg_ids"), list) and mid in uref["msg_ids"]:
                 uref["msg_ids"] = [x for x in uref["msg_ids"] if x != mid]
@@ -2032,7 +2706,9 @@ async def save_self_learning_vault_to_telegram(
         tune_telegram_sync_interval(hit_floodwait=True)
         try:
             from nexichat.database.cold_store import enqueue_tg_retry
-            enqueue_tg_retry("sl_vault_sync", {"force": bool(force)})
+            _enq_ok = enqueue_tg_retry("sl_vault_sync", {"force": bool(force)}, idempotency_key="sl_vault_sync")
+            if not _enq_ok:
+                logger.error("Failed to enqueue sl_vault_sync retry during cooldown; state remains dirty for next sync")
         except Exception:
             pass
         return None
@@ -2077,7 +2753,9 @@ async def save_self_learning_vault_to_telegram(
     if not ref or ref[1] <= 0:
         try:
             from nexichat.database.cold_store import enqueue_tg_retry
-            enqueue_tg_retry("sl_vault_sync", {"force": True})
+            _enq_ok = enqueue_tg_retry("sl_vault_sync", {"force": True}, idempotency_key="sl_vault_sync")
+            if not _enq_ok:
+                logger.error("Failed to enqueue sl_vault_sync retry after upload failure; retaining dirty state")
         except Exception:
             pass
         return None
@@ -2090,7 +2768,7 @@ async def save_self_learning_vault_to_telegram(
     kept_prev = prev_docs[:1]
     if to_delete:
         try:
-            await delete_telegram_messages_safe(target_peer, to_delete, client=client)
+            await delete_telegram_messages_safe(client, target_peer, to_delete)
         except Exception:
             pass
 
@@ -2116,7 +2794,7 @@ async def save_self_learning_vault_to_telegram(
                     prev_m_docs.insert(0, sec_mid)
                 if prev_m_docs[1:]:
                     try:
-                        await delete_telegram_messages_safe(sec_peer, prev_m_docs[1:], client=client)
+                        await delete_telegram_messages_safe(client, sec_peer, prev_m_docs[1:])
                     except Exception:
                         pass
                 mirror_ref = {"peer": str(m_res[0]), "msg_id": m_res[1], "prev_doc_ids": prev_m_docs[:1]}
@@ -2146,6 +2824,9 @@ async def _try_restore_sl_vault_from_ref(client: Optional[Client], peer: Any, mi
         return {"restored": False, "users": 0, "metrics": 0}
     msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
     for m in msgs:
+        if not _is_trusted_db_message_sender(m, client=client):
+            logger.warning("Skipping untrusted Telegram #SELF_LEARNING_VAULT msg id=%s (N4-2).", getattr(m, "id", None))
+            continue
         txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
         sha_m = re.search(r"sha256=([0-9a-f]{12})", txt)
         wire_bytes = None
@@ -2172,7 +2853,28 @@ async def _try_restore_sl_vault_from_ref(client: Optional[Client], peer: Any, mi
                     return {"restored": False, "corrupt": True, "users": 0, "metrics": 0}
             payload = json.loads(raw_bytes.decode("utf-8"))
             from nexichat.database.cold_store import import_self_learning_state
-            imp = import_self_learning_state(payload)
+            from nexichat.database.chatbot import get_dm_forget_ts
+            _sl_fmap: Dict[Any, float] = {}
+            for _it in list(payload.get("users") or []) + list(payload.get("contacts") or []):
+                if isinstance(_it, dict) and _it.get("u"):
+                    try:
+                        _u_i = int(_it["u"])
+                        _b_raw = _it.get("b")
+                        _b_norm = "main" if _b_raw in (None, "", 0, "0", "main") else str(_b_raw).strip()
+                        if (_u_i, _b_norm) not in _sl_fmap:
+                            _sl_fmap[(_u_i, _b_norm)] = await get_dm_forget_ts(
+                                _u_i, bot_id=(None if _b_norm == "main" else _b_norm)
+                            )
+                    except Exception:
+                        # 9r4(g): Fail-CLOSED per item on tombstone lookup error
+                        try:
+                            _u_fail = int(_it["u"])
+                            _b_raw_f = _it.get("b")
+                            _b_norm_f = "main" if _b_raw_f in (None, "", 0, "0", "main") else str(_b_raw_f).strip()
+                            _sl_fmap[(_u_fail, _b_norm_f)] = float("inf")
+                        except Exception:
+                            pass
+            imp = import_self_learning_state(payload, forget_ts_map=_sl_fmap)
             return {"restored": True, "users": imp.get("users", 0), "metrics": imp.get("metrics", 0)}
         except Exception as e:
             logger.debug(f"Self-learning vault restore notice: {e}")
@@ -2226,18 +2928,46 @@ async def drain_telegram_retry_queue(client: Optional[Client], *, max_items: int
             elif op == "master_index_flush":
                 ok = bool(await flush_master_index_if_dirty(client, force=True))
             elif op == "dm_chat_upload" and pl.get("user_id") and pl.get("turns"):
-                ok = bool(
-                    await log_dm_chat_to_telegram(
-                        client,
-                        int(pl["user_id"]),
-                        str(pl.get("user_name") or "Friend"),
-                        list(pl["turns"]),
-                        bot_id=pl.get("bot_id"),
-                        topics=pl.get("topics") or [],
-                        facts=pl.get("facts") or [],
-                        summary=str(pl.get("summary") or ""),
-                    )
-                )
+                from nexichat.database.chatbot import get_dm_forget_ts
+                _r_uid = int(pl["user_id"])
+                _r_bid = pl.get("bot_id")
+                try:
+                    _r_fgt = await get_dm_forget_ts(_r_uid, bot_id=_r_bid)
+                except Exception:
+                    ok = False  # 9r3(d): Fail-CLOSED on forget-check error; never replay unverified turns
+                else:
+                    _raw_turns = list(pl["turns"])
+                    if _r_fgt > 0.0:
+                        _kept_turns = []
+                        for _rt in _raw_turns:
+                            if not isinstance(_rt, dict):
+                                continue
+                            _rt_ts_raw = _rt.get("ts") if _rt.get("ts") is not None else _rt.get("time")
+                            if _rt_ts_raw is None:
+                                continue  # 9r3(c)(d): drop missing-ts rows after forget
+                            try:
+                                _rt_ts = float(_rt_ts_raw)
+                            except (TypeError, ValueError):
+                                continue
+                            if _rt_ts > _r_fgt:
+                                _kept_turns.append(_rt)
+                    else:
+                        _kept_turns = _raw_turns
+                    if not _kept_turns:
+                        ok = True  # 9r(5)/9r3(d): All turns pre-forget or missing-ts; drop & ack
+                    else:
+                        ok = bool(
+                            await log_dm_chat_to_telegram(
+                                client,
+                                _r_uid,
+                                str(pl.get("user_name") or "Friend"),
+                                _kept_turns,
+                                bot_id=_r_bid,
+                                topics=pl.get("topics") or [],
+                                facts=pl.get("facts") or [],
+                                summary=str(pl.get("summary") or ""),
+                            )
+                        )
             elif op == "raw_text" and pl.get("text"):
                 ok = bool(await send_to_telegram_db(client, str(pl["text"])))
             else:
@@ -2303,9 +3033,25 @@ def get_telegram_db_health() -> Dict[str, Any]:
 
 async def restore_from_telegram_master_index(client: Optional[Client] = None) -> Dict[str, Any]:
     """Startup & /syncdb entrypoint: reads Pinned Master Index (works on Bot accounts!) and restores snapshot + stickers + group vault."""
-    idx = await load_master_index_from_telegram(client, force=True)
+    try:
+        idx = await load_master_index_from_telegram(client, force=True)
+    except Exception as _idx_err:
+        logger.warning("load_master_index_from_telegram raised during restore (%s); falling back to manifest restore (C2r).", _idx_err)
+        idx = None
     if not idx:
-        return {"index_found": False, "restored": False, "replies": 0, "qa": 0, "profiles": 0}
+        ng_restored = 0
+        try:
+            ng_restored = await restore_nextgen_buckets_from_manifest(client)
+        except Exception as _ng_err:
+            logger.warning("Manifest-based nextgen restore failed after master-index load miss: %s", _ng_err)
+        return {
+            "index_found": False,
+            "restored": bool(ng_restored > 0),
+            "replies": 0,
+            "qa": 0,
+            "profiles": 0,
+            "nextgen_buckets": ng_restored,
+        }
     snap_res = await restore_snapshot_from_telegram(client)
     if not snap_res.get("restored"):
         r_count = 0
@@ -2338,6 +3084,11 @@ async def restore_from_telegram_master_index(client: Optional[Client] = None) ->
     except Exception:
         snap_res["sl_users"] = 0
         snap_res["sl_metrics"] = 0
+    try:
+        ng_restored = await restore_nextgen_buckets_from_manifest(client)
+        snap_res["nextgen_bucket_users"] = ng_restored
+    except Exception:
+        snap_res["nextgen_bucket_users"] = 0
     snap_res["index_found"] = True
     snap_res["indexed_users"] = len(idx.get("users") or {})
     snap_res["indexed_shards"] = len(idx.get("shards") or {})
@@ -2467,9 +3218,18 @@ async def save_timeline_buckets_to_telegram(
 
     if changed_refs:
         try:
-            await upsert_master_index(client, timeline_bucket_refs=changed_refs)
-        except Exception:
-            pass
+            if await upsert_master_index(client, timeline_bucket_refs=changed_refs) is None:
+                if isinstance(_MASTER_INDEX_CACHE, dict):
+                    _MASTER_INDEX_CACHE.setdefault("tl_buckets", {}).update(changed_refs)
+                globals()["_MASTER_INDEX_DIRTY"] = True
+                logger.error("Aborting timeline_bucket_refs sync: upsert_master_index returned None; retained refs & dirty state (7r2).")
+                return {}
+        except Exception as exc:
+            if isinstance(_MASTER_INDEX_CACHE, dict):
+                _MASTER_INDEX_CACHE.setdefault("tl_buckets", {}).update(changed_refs)
+            globals()["_MASTER_INDEX_DIRTY"] = True
+            logger.error("Aborting timeline_bucket_refs sync: upsert_master_index raised %s; retained refs & dirty state (7r2).", exc)
+            return {}
     return uploaded_mids
 
 
@@ -2490,7 +3250,7 @@ async def restore_timeline_bucket_from_telegram(
     if not force and (now_t - _TL_RECALL_COOLDOWN.get(b_int, 0.0)) < 180.0:
         return 0
 
-    async with _get_tl_recall_lock(b_int):
+    async with _TL_RECALL_LOCKS.acquire(abs(int(b_int)) % 10):
         now_t = time.time()
         if not force and (now_t - _TL_RECALL_COOLDOWN.get(b_int, 0.0)) < 180.0:
             return 0
@@ -2506,7 +3266,7 @@ async def restore_timeline_bucket_from_telegram(
             return 0
 
         msgs = await fetch_telegram_messages_by_ids(peer, [mid], client=client)
-        if not msgs:
+        if not msgs or not _is_trusted_db_message_sender(msgs[0], client=client):
             return 0
         parsed = await _read_bucket_map_from_msg(msgs[0], client=client)
         if not isinstance(parsed, dict):
@@ -2589,19 +3349,33 @@ async def upload_memory_snapshot_to_telegram(
     Upload a gzip-compressed JSON knowledge/memory snapshot directly to Telegram DB channel
     so Koyeb RAM can be freed safely without losing learned chats or Q&A, and register in #MASTER_INDEX.
     """
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        _snap_tok = instance_leader_lease.fencing_token
+        _snap_fence_ok = bool(instance_leader_lease.check_fencing_token(expected_token=_snap_tok))
+    except Exception as _fence_err:
+        logger.error("Aborting #DB_SNAPSHOT upload: fencing check raised %s (N4-4).", _fence_err)
+        return None
+    if not _snap_fence_ok:
+        logger.error("Aborting #DB_SNAPSHOT upload: instance lease fenced/unengaged (N4-4).")
+        return None
     if not snapshot_payload:
         return None
 
     from nexichat import nexichat as main_app
 
     raw_bytes = gzip.compress(json.dumps(snapshot_payload, ensure_ascii=False, default=str).encode("utf-8"))
+    _snap_hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
+    if _snap_hmac_key:
+        from nexichat.utils.crypto_vault import encrypt_bytes
+        raw_bytes = encrypt_bytes(raw_bytes, secret=_snap_hmac_key)
     ts = datetime.now(_IST_TIMEZONE).strftime("%Y%m%d_%H%M%S")
     caption = redact_secrets(
         f"✦ **#DATABASE #MEMORY_SNAPSHOT** ✦\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🏷️ **Label:** {label}\n"
         f"📦 **Items:** `replies={len(snapshot_payload.get('replies', []))}, qa={len(snapshot_payload.get('qa', {}))}, profiles={len(snapshot_payload.get('profiles', []))}`\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -2615,25 +3389,39 @@ async def upload_memory_snapshot_to_telegram(
         peer = normalize_peer(target_clean)
         for cli in clients_to_try:
             try:
+                from nexichat.storage_engine.instance_lease import instance_leader_lease
+                if not instance_leader_lease.check_fencing_token(expected_token=_snap_tok):
+                    logger.error("Aborting #DB_SNAPSHOT upload: fencing token changed/expired mid-flight (expected=%s) (N4-4).", _snap_tok)
+                    return None
                 bio = io.BytesIO(raw_bytes)
                 bio.name = f"anshika_memory_{ts}.json.gz"
                 sent = await asyncio.wait_for(cli.send_document(peer, document=bio, caption=caption), timeout=25.0)
                 mid = getattr(sent, "id", None)
                 mid_int = mid if isinstance(mid, int) else 0
-                if update_index and mid_int > 0:
+                if mid_int <= 0:
+                    continue
+                if update_index:
+                    snap_payload = {
+                        "peer": str(peer),
+                        "msg_id": mid_int,
+                        "ts": int(time.time()),
+                        "replies": len(snapshot_payload.get("replies", [])),
+                        "qa": len(snapshot_payload.get("qa", {})),
+                    }
                     try:
-                        await upsert_master_index(
-                            cli,
-                            snapshot_ref={
-                                "peer": str(peer),
-                                "msg_id": mid_int,
-                                "ts": int(time.time()),
-                                "replies": len(snapshot_payload.get("replies", [])),
-                                "qa": len(snapshot_payload.get("qa", {})),
-                            },
-                        )
-                    except Exception:
-                        pass
+                        _idx_res = await upsert_master_index(cli, snapshot_ref=snap_payload)
+                        if _idx_res is None:
+                            if isinstance(_MASTER_INDEX_CACHE, dict):
+                                _MASTER_INDEX_CACHE["snap"] = snap_payload
+                            globals()["_MASTER_INDEX_DIRTY"] = True
+                            logger.error("Aborting snapshot upload: upsert_master_index returned None; retained ref & dirty state (7r2/7r3).")
+                            return None
+                    except Exception as _idx_err:
+                        if isinstance(_MASTER_INDEX_CACHE, dict):
+                            _MASTER_INDEX_CACHE["snap"] = snap_payload
+                        globals()["_MASTER_INDEX_DIRTY"] = True
+                        logger.error("Aborting snapshot upload: upsert_master_index raised %s; retained ref & dirty state (7r2/7r3).", _idx_err)
+                        return None
                 return (peer, mid_int)
             except Exception as e:
                 logger.debug(f"Snapshot upload skipped on {peer}: {e}")
@@ -2665,7 +3453,7 @@ async def log_user_to_telegram(client: Optional[Client], user: User):
         f"👤 **Name:** {user.first_name or 'User'}\n"
         f"🆔 **ID:** `{user.id}`\n"
         f"🔗 **Username:** @{user.username or 'No Username'}\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2683,7 +3471,7 @@ async def log_chat_to_telegram(client: Optional[Client], chat: Chat):
         f"👥 **Title:** {chat.title or 'Unknown Chat'}\n"
         f"🆔 **ID:** `{chat.id}`\n"
         f"🔗 **Type:** {chat.type}\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2706,7 +3494,7 @@ async def log_qa_to_telegram(client: Optional[Client], question: str, answer: st
         f"❓ **Question:** {q_safe}\n"
         f"💡 **Answer:** {a_safe}\n"
         f"🧠 **Learned By:** AI Collective Memory\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
@@ -2726,21 +3514,18 @@ async def log_reply_to_telegram(client: Optional[Client], word: str, reply_type:
         f"💬 **Trigger:** {w_safe}\n"
         f"🔁 **Type:** {reply_type}\n"
         f"📝 **Content:** {c_safe}\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text)
 
 
 from nexichat.database.tg_transcript_codec import (
-    _DM_FILLER_SUMMARY_RE,
     _format_dm_transcript_block,
     _parse_multiline_fields,
     sanitize_facts_list,
     sanitize_topics_list,
     _sanitize_tg_backup_text,
-    _strip_header_md,
-    build_smart_dm_summary,
 )
 
 _DM_UPLOAD_BUFFERS: Dict[Tuple[Any, int], Dict[str, Any]] = BoundedDict(max_size=500)
@@ -2761,6 +3546,29 @@ async def log_dm_chat_to_telegram(
     """Upload a structured user DM chat transcript safely to Telegram DB channel and index msg_id."""
     if not user_id or not turns:
         return None
+    # 9r(5)/9r3(c): Per-turn forget filtering — drop pre-forget & missing-ts rows, keep newer; fail-closed on error
+    try:
+        from nexichat.database.chatbot import get_dm_forget_ts
+        _fgt_ts = await get_dm_forget_ts(int(user_id), bot_id=bot_id)
+    except Exception:
+        return None
+    if _fgt_ts > 0.0:
+        _filtered_turns = []
+        for _t in turns:
+            if not isinstance(_t, dict):
+                continue
+            _t_ts_raw = _t.get("ts") if _t.get("ts") is not None else _t.get("time")
+            if _t_ts_raw is None:
+                continue
+            try:
+                _t_ts = float(_t_ts_raw)
+            except (TypeError, ValueError):
+                continue
+            if _t_ts > _fgt_ts:
+                _filtered_turns.append(_t)
+        if not _filtered_turns:
+            return None
+        turns = _filtered_turns
 
     bot_label = _get_bot_source_label(client)
     dispatch_client = client
@@ -2886,11 +3694,11 @@ async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
             facts=mem.get("facts") or [],
             summary=mem.get("last_summary") or "",
         )
-        if not ref and is_telegram_channel_cooling_down():
+        if not ref:
             # Persist turns into SQLite retry queue (survives restart during FloodWait) + keep in RAM buffer
             try:
                 from nexichat.database.cold_store import enqueue_tg_retry
-                enqueue_tg_retry(
+                _enq_ok = enqueue_tg_retry(
                     "dm_chat_upload",
                     {
                         "user_id": int(user_id),
@@ -2901,7 +3709,10 @@ async def flush_dm_chat_upload(key: Tuple[Any, int]) -> None:
                         "facts": list(mem.get("facts") or [])[:5],
                         "summary": str(mem.get("last_summary") or "")[:200],
                     },
+                    idempotency_key=f"dm_upload:{bot_id}:{int(user_id)}",
                 )
+                if not _enq_ok:
+                    logger.error("Failed to enqueue dm_chat_upload retry for (%s, %s); keeping turns in RAM buffer", bot_id, user_id)
             except Exception:
                 pass
             cur = _DM_UPLOAD_BUFFERS.setdefault(
@@ -2991,7 +3802,7 @@ def queue_dm_chat_upload(
         buf["user_name"] = user_name
     if client is not None:
         buf["client"] = client
-    buf["turns"].append({"role": role, "text": text.strip()})
+    buf["turns"].append({"role": role, "text": text.strip(), "ts": time.time()})
 
     prev_timer = _DM_UPLOAD_TIMERS.pop(key, None)
     if prev_timer and not prev_timer.done():
@@ -3038,7 +3849,7 @@ async def log_sticker_to_telegram(
         f"🔑 **Bot ID:** `{scope_tag}`\n"
         f"🎭 **Mood:** `{clean_mood}`\n"
         f"🎨 **Sticker ID:** `{sticker_file_id}`\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} IST\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await send_to_telegram_db(client, text, sticker_file_id=sticker_file_id)
@@ -3055,20 +3866,28 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
         msg_text,
         ["bot", "botid", "user", "userid", "topics", "facts", "summary", "transcript", "date"],
     )
-    raw_uid = re.sub(r"[^0-9]", "", fields.get("userid") or "")
-    if not raw_uid:
+    raw_uid_field = (fields.get("userid") or "").strip("` *")
+    if not re.fullmatch(r"\d{1,20}", raw_uid_field):
         return None
+    raw_uid = raw_uid_field
     raw_bid = (fields.get("botid") or "").strip("` ").lower()
     parsed_bid: Optional[Any] = None
     if raw_bid and raw_bid not in ("main", "none"):
         parsed_bid = int(raw_bid) if raw_bid.lstrip("-").isdigit() else raw_bid
-    parsed_ts = time.time()
+    parsed_ts = 0.0
     raw_date = (fields.get("date") or "").strip("` ")
+    if not raw_date:
+        _dm_dt_m = re.search(r"Date:\*?\*?\s*`?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)", msg_text)
+        if _dm_dt_m:
+            raw_date = _dm_dt_m.group(1)
     if raw_date:
         try:
-            parsed_ts = datetime.strptime(raw_date[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_IST_TIMEZONE).timestamp()
+            if len(raw_date) >= 23 and raw_date[19] == ".":
+                parsed_ts = datetime.strptime(raw_date[:23], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=_IST_TIMEZONE).timestamp()
+            else:
+                parsed_ts = datetime.strptime(raw_date[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_IST_TIMEZONE).timestamp()
         except Exception:
-            pass
+            parsed_ts = 0.0
     transcript_raw = fields.get("transcript") or ""
     parsed_turns: List[Dict[str, Any]] = []
     for line in transcript_raw.split("\n"):
@@ -3104,7 +3923,13 @@ def parse_dm_chat_block(msg_text: str) -> Optional[Dict[str, Any]]:
     }
 
 
-async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = False) -> Dict[str, int]:
+async def _ingest_telegram_archive_message(
+    msg: Any,
+    *,
+    to_cold_only: bool = False,
+    bot_id: Optional[int] = None,
+    client: Optional[Any] = None,
+) -> Dict[str, int]:
     """
     Parse one archived Telegram DB storage message (#STICKER_LEARNED, #DM_CHAT, #QA_LEARNED,
     #REPLY_LEARNED, Manual Q:/Trigger:, #NEW_USER, #NEW_CHAT) cleanly into RAM or Cold SQLite.
@@ -3112,6 +3937,20 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
     counts = {"qa": 0, "replies": 0, "stickers": 0, "dm": 0}
     if not msg or getattr(msg, "empty", False) is True:
         return counts
+    if not _is_trusted_db_message_sender(msg, bot_id=bot_id, client=client):
+        # Allow a bot/clone to restore strictly its own self-scoped #DM_CHAT block (BotID == from_user.id == client.me.id)
+        _self_scoped_dm = False
+        _raw_txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+        if "#dm_chat" in _raw_txt.lower():
+            _fu_id = getattr(getattr(msg, "from_user", None), "id", None)
+            _cli_id = getattr(getattr(client, "me", None), "id", None) if client is not None else None
+            if isinstance(_fu_id, int) and not isinstance(_fu_id, bool) and _fu_id > 0 and _fu_id == _cli_id:
+                _dm_chk = parse_dm_chat_block(_raw_txt)
+                if isinstance(_dm_chk, dict) and _dm_chk.get("bot_id") == _fu_id:
+                    _self_scoped_dm = True
+        if not _self_scoped_dm:
+            logger.warning("Skipping untrusted Telegram DB archive message id=%s (N4-2).", getattr(msg, "id", None))
+            return counts
 
     from nexichat.database.chatbot import (
         save_qa_pair,
@@ -3130,7 +3969,7 @@ async def _ingest_telegram_archive_message(msg: Any, *, to_cold_only: bool = Fal
     if not msg_text:
         return counts
     if msg_text.startswith(("#NEXTGEN_BRAIN_V1", "#NEXTGEN_BRAIN_B")):
-        _ng_res = ingest_nextgen_brain_message_text(msg_text)
+        _ng_res = await ingest_nextgen_brain_message_text_async(msg_text)
         counts["qa"] += int(_ng_res.get("qa_restored", 0))
         return counts
     text_lower = msg_text.lower()
@@ -3340,7 +4179,10 @@ async def scan_telegram_archive_by_ids(
             raw_ids = list(range(start_id, cursor + 1))
             id_batch = [mid for mid in raw_ids if mid not in skip_meta_mids]
             if id_batch:
-                msgs = await fetch_telegram_messages_by_ids(chat_target, id_batch, client=client)
+                msgs = await fetch_telegram_messages_by_ids(chat_target, id_batch, client=client, return_none_on_error=True)
+                if msgs is None:
+                    # Fetch failed or hit FloodWait: stop without advancing cursor past unscanned IDs (N4-14, A23)
+                    break
                 totals["scanned"] += len(id_batch)
                 for m in msgs:
                     res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only)
@@ -3446,7 +4288,7 @@ async def sync_database_from_telegram(client: Client, limit: int = 200):
 
             # Process oldest-to-newest so latest entries take precedence
             for msg in reversed(history_msgs):
-                res = await _ingest_telegram_archive_message(msg, to_cold_only=False)
+                res = await _ingest_telegram_archive_message(msg, to_cold_only=False, client=sync_client)
                 qa_count += res["qa"]
                 replies_count += res["replies"]
                 stickers_count += res["stickers"]
@@ -3490,43 +4332,159 @@ async def sync_using_owner_userbot(user_clones: dict) -> bool:
 
 
 _NEXTGEN_MAX_CHUNKS = 64
+_NEXTGEN_PENDING_TTL_S = 600.0
 _RE_NEXTGEN_BUCKET_HDR = re.compile(r"#NEXTGEN_BRAIN_B(\d+)")
 _RE_NEXTGEN_PART_HDR = re.compile(r"P(\d+)/(\d+)")
+_RE_NEXTGEN_GEN_HDR = re.compile(r"\bG=([0-9a-fA-F]+)\b")
+_RE_NEXTGEN_HASH_HDR = re.compile(r"\bH=([0-9a-fA-F]{8,64})\b")
 _NEXTGEN_BRAIN_MSG_REFS: BoundedDict = BoundedDict(max_size=128)
 _NEXTGEN_BUCKET_MSG_REFS: BoundedDict = BoundedDict(max_size=512)
-_NEXTGEN_BUCKET_PENDING: BoundedDict = BoundedDict(max_size=64)
-_NEXTGEN_BRAIN_PENDING_CHUNKS: BoundedDict = BoundedDict(max_size=_NEXTGEN_MAX_CHUNKS)
+_NEXTGEN_BUCKET_MANIFEST: Dict[int, Dict[str, Any]] = {}
+_NEXTGEN_MANIFEST_LOADED: bool = False
+_NEXTGEN_BUCKET_PENDING: BoundedDict = BoundedDict(max_size=128)
+_NEXTGEN_BRAIN_PENDING_CHUNKS: BoundedDict = BoundedDict(max_size=128)
 _NEXTGEN_LAST_SYNC_TS: float = 0.0
+_NEXTGEN_SAVE_LOCKS: "_weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = _weakref.WeakKeyDictionary()
 
 
-def ingest_nextgen_brain_message_text(msg_text: str) -> Dict[str, int]:
-    """Ingest single/multi-part #NEXTGEN_BRAIN_B<id> buckets or #NEXTGEN_BRAIN_V1 chunks into live searchable RAM."""
+def _get_nextgen_save_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _NEXTGEN_SAVE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NEXTGEN_SAVE_LOCKS[loop] = lock
+    return lock
+
+
+def _ensure_nextgen_manifest_loaded() -> bool:
+    """Reload persisted Telegram brain bucket generation manifest from cold_store; never sticky on load error (U4-4/W4-1)."""
+    global _NEXTGEN_MANIFEST_LOADED
+    if _NEXTGEN_MANIFEST_LOADED:
+        return True
+    try:
+        from nexichat.database.cold_store import load_evolution_meta
+        _sentinel = object()
+        _se = getattr(load_evolution_meta, "side_effect", None)
+        _inspect_target = _se if callable(_se) else load_evolution_meta
+        _sig = inspect.signature(_inspect_target)
+        _supports_roe = "raise_on_error" in _sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+        )
+        if _supports_roe:
+            raw = load_evolution_meta("nextgen_bucket_manifest", default=_sentinel, raise_on_error=True)
+        else:
+            raw = load_evolution_meta("nextgen_bucket_manifest", default=_sentinel)
+        if raw is _sentinel:
+            # No manifest persisted yet (clean cold start), safe to mark loaded
+            _NEXTGEN_MANIFEST_LOADED = True
+            return True
+        if isinstance(raw, dict):
+            for k, entry in raw.items():
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    b_id = int(k)
+                    mids = [int(m) for m in (entry.get("msg_ids") or []) if int(m) > 0]
+                    gen_val = int(entry.get("gen") or 0)
+                    gen_hex = str(entry.get("gen_hex") or (f"{gen_val:x}" if gen_val > 0 else "")).strip().lower()
+                    _NEXTGEN_BUCKET_MANIFEST[b_id] = {
+                        "gen": gen_val,
+                        "gen_hex": gen_hex,
+                        "peer": entry.get("peer"),
+                        "msg_ids": mids,
+                        "hash": str(entry.get("hash") or "").strip().lower(),
+                        "updated_at": float(entry.get("updated_at") or 0.0),
+                    }
+                    for p_idx, mid in enumerate(mids, start=1):
+                        _NEXTGEN_BUCKET_MSG_REFS[(b_id, p_idx)] = (entry.get("peer"), mid)
+                except (TypeError, ValueError):
+                    continue
+        _NEXTGEN_MANIFEST_LOADED = True
+        return True
+    except Exception as exc:
+        logger.warning("Failed to load nextgen_bucket_manifest (will retry on next cycle): %s", exc)
+        return False
+
+
+def _persist_nextgen_manifest() -> bool:
+    """Persist Telegram brain bucket generation manifest to cold_store and return real save status (U4-4/W4-1)."""
+    try:
+        from nexichat.database.cold_store import save_evolution_meta
+        payload = {str(k): v for k, v in _NEXTGEN_BUCKET_MANIFEST.items()}
+        ok = bool(save_evolution_meta("nextgen_bucket_manifest", payload))
+        if not ok:
+            logger.warning("Failed to persist nextgen_bucket_manifest to cold_store (%d buckets).", len(payload))
+        return ok
+    except Exception as exc:
+        logger.warning("Exception persisting nextgen_bucket_manifest: %s", exc)
+        return False
+
+
+async def _delete_tg_msg_ids(client: Optional[Client], peer: Any, msg_ids: List[int]) -> None:
+    """Best-effort delete superseded or orphaned Telegram bucket message IDs after/on failed generation flip."""
+    ids = [int(m) for m in (msg_ids or []) if int(m or 0) > 0]
+    if not ids or client is None or peer is None:
+        return
+    fn = getattr(client, "delete_messages", None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(peer, ids)
+        if inspect.isawaitable(res):
+            await asyncio.wait_for(res, timeout=8.0)
+    except Exception:
+        pass
+
+
+def _expire_stale_pending(store: BoundedDict, now: float) -> None:
+    """Evict stale incomplete multi-part ingest slots older than _NEXTGEN_PENDING_TTL_S (U4-17)."""
+    stale_keys = [
+        k for k, v in list(store.items())
+        if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) > _NEXTGEN_PENDING_TTL_S
+    ]
+    for k in stale_keys:
+        store.pop(k, None)
+
+
+def ingest_nextgen_brain_message_text(msg_text: str, *, forget_ts_map: Optional[Dict[Any, float]] = None) -> Dict[str, int]:
+    """Ingest single/multi-part #NEXTGEN_BRAIN_B<id> buckets or #NEXTGEN_BRAIN_V1 chunks keyed by (bucket, gen, part) with TTL (U4-17/18)."""
     txt = str(msg_text or "").strip()
+    now = time.time()
     if txt.startswith("#NEXTGEN_BRAIN_B"):
         try:
             from nexichat.database.nextgen_storage import decode_and_restore_nextgen_bucket_chunks
+            _expire_stale_pending(_NEXTGEN_BUCKET_PENDING, now)
             hdr = txt.splitlines()[0]
             bm = _RE_NEXTGEN_BUCKET_HDR.search(hdr)
             pm = _RE_NEXTGEN_PART_HDR.search(hdr)
+            gm = _RE_NEXTGEN_GEN_HDR.search(hdr)
+            hm = _RE_NEXTGEN_HASH_HDR.search(hdr)
+            gen_key = gm.group(1).lower() if gm else "legacy"
+            exp_hash = hm.group(1).lower() if hm else ""
             if bm and pm:
                 b_id, p_idx, p_tot = int(bm.group(1)), int(pm.group(1)), int(pm.group(2))
                 if not (0 <= b_id <= 255 and 1 <= p_idx <= p_tot <= _NEXTGEN_MAX_CHUNKS):
                     return {"users_restored": 0, "qa_restored": 0}
-                slot = _NEXTGEN_BUCKET_PENDING.get(b_id)
-                if not isinstance(slot, BoundedDict):
-                    slot = BoundedDict(max_size=_NEXTGEN_MAX_CHUNKS)
-                    _NEXTGEN_BUCKET_PENDING[b_id] = slot
-                slot[p_idx] = txt
-                if len(slot) >= p_tot and all(i in slot for i in range(1, p_tot + 1)):
-                    ordered = [slot[i] for i in range(1, p_tot + 1)]
-                    _NEXTGEN_BUCKET_PENDING.pop(b_id, None)
-                    return {"users_restored": decode_and_restore_nextgen_bucket_chunks(ordered), "qa_restored": 0}
+                slot_key = (b_id, gen_key, exp_hash)
+                slot = _NEXTGEN_BUCKET_PENDING.get(slot_key)
+                if not isinstance(slot, dict) or slot.get("total") != p_tot or (exp_hash and slot.get("hash") and slot.get("hash") != exp_hash):
+                    slot = {"total": p_tot, "hash": exp_hash, "parts": {}, "ts": now}
+                    _NEXTGEN_BUCKET_PENDING[slot_key] = slot
+                slot["ts"] = now
+                if exp_hash and not slot.get("hash"):
+                    slot["hash"] = exp_hash
+                slot["parts"][p_idx] = txt
+                if len(slot["parts"]) >= p_tot and all(i in slot["parts"] for i in range(1, p_tot + 1)):
+                    ordered = [slot["parts"][i] for i in range(1, p_tot + 1)]
+                    _NEXTGEN_BUCKET_PENDING.pop(slot_key, None)
+                    return {"users_restored": decode_and_restore_nextgen_bucket_chunks(ordered, forget_ts_map=forget_ts_map), "qa_restored": 0}
                 return {"users_restored": 0, "qa_restored": 0}
-            return {"users_restored": decode_and_restore_nextgen_bucket_chunks([txt]), "qa_restored": 0}
+            return {"users_restored": decode_and_restore_nextgen_bucket_chunks([txt], forget_ts_map=forget_ts_map), "qa_restored": 0}
         except Exception:
             return {"users_restored": 0, "qa_restored": 0}
     if not txt.startswith("#NEXTGEN_BRAIN_V1"):
         return {"users_restored": 0, "qa_restored": 0}
+    _expire_stale_pending(_NEXTGEN_BRAIN_PENDING_CHUNKS, now)
     first_line = txt.splitlines()[0]
     m = _RE_NEXTGEN_PART_HDR.search(first_line)
     if not m:
@@ -3534,24 +4492,184 @@ def ingest_nextgen_brain_message_text(msg_text: str) -> Dict[str, int]:
     idx, total = int(m.group(1)), int(m.group(2))
     if not (1 <= idx <= total <= _NEXTGEN_MAX_CHUNKS):
         return {"users_restored": 0, "qa_restored": 0}
-    _NEXTGEN_BRAIN_PENDING_CHUNKS[idx] = txt
-    if len(_NEXTGEN_BRAIN_PENDING_CHUNKS) >= total and all(
-        i in _NEXTGEN_BRAIN_PENDING_CHUNKS for i in range(1, total + 1)
-    ):
+    gm = _RE_NEXTGEN_GEN_HDR.search(first_line)
+    hm = _RE_NEXTGEN_HASH_HDR.search(first_line)
+    gen_key = gm.group(1).lower() if gm else "legacy"
+    exp_hash = hm.group(1).lower() if hm else ""
+    v1_key = (gen_key, exp_hash)
+    slot = _NEXTGEN_BRAIN_PENDING_CHUNKS.get(v1_key)
+    if not isinstance(slot, dict) or slot.get("total") != total:
+        slot = {"total": total, "hash": exp_hash, "parts": {}, "ts": now}
+        _NEXTGEN_BRAIN_PENDING_CHUNKS[v1_key] = slot
+    slot["ts"] = now
+    if exp_hash and not slot.get("hash"):
+        slot["hash"] = exp_hash
+    slot["parts"][idx] = txt
+    if len(slot["parts"]) >= total and all(i in slot["parts"] for i in range(1, total + 1)):
         try:
             from nexichat.database.nextgen_storage import decode_and_restore_nextgen_brain_chunks
-            ordered = [_NEXTGEN_BRAIN_PENDING_CHUNKS[i] for i in range(1, total + 1)]
-            res = decode_and_restore_nextgen_brain_chunks(ordered)
-            _NEXTGEN_BRAIN_PENDING_CHUNKS.clear()
+            ordered = [slot["parts"][i] for i in range(1, total + 1)]
+            res = decode_and_restore_nextgen_brain_chunks(ordered, forget_ts_map=forget_ts_map)
+            _NEXTGEN_BRAIN_PENDING_CHUNKS.pop(v1_key, None)
             return res
         except Exception:
             return {"users_restored": 0, "qa_restored": 0}
     return {"users_restored": 0, "qa_restored": 0}
 
 
+async def _prefetch_nextgen_forget_map_for_chunks(ordered_chunks: List[str]) -> Dict[Any, float]:
+    """9r4(g): Async Motor-safe tombstone prefetch for QA/nextgen chunks; fails CLOSED per uid on Mongo error."""
+    from nexichat.database.chatbot import get_dm_forget_ts
+    from nexichat.storage_engine.telegram_codec import _reassemble_gen_payload, _record_gen_part
+    fmap: Dict[Any, float] = {}
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for seq, raw in enumerate(ordered_chunks or []):
+        lines = str(raw or "").strip().splitlines()
+        if len(lines) < 2:
+            continue
+        header = lines[0]
+        m = re.search(r"P(\d+)/(\d+)", header)
+        idx, total = (int(m.group(1)), int(m.group(2))) if m else (1, 1)
+        gm = re.search(r"\bG=([0-9a-fA-F]+)\b", header)
+        hm = re.search(r"\bH=([0-9a-fA-F]{8,64})\b", header)
+        _record_gen_part(
+            grouped,
+            gm.group(1).lower() if gm else "legacy",
+            idx,
+            total,
+            hm.group(1).lower() if hm else "",
+            "".join(lines[1:]).strip(),
+            seq,
+        )
+    for info in grouped.values():
+        decoded = _reassemble_gen_payload(info)
+        if not isinstance(decoded, dict):
+            continue
+        pairs: List[Tuple[int, str]] = []
+        for u in decoded.get("users") or []:
+            if isinstance(u, dict) and u.get("user_id") is not None:
+                try:
+                    pairs.append((int(u["user_id"]), "main"))
+                except (TypeError, ValueError):
+                    pass
+        for q in decoded.get("qa") or []:
+            if isinstance(q, dict) and q.get("u") is not None:
+                try:
+                    _qi = int(q["u"])
+                    _qb = int(q.get("b", 0) or 0)
+                    pairs.append((_qi, "main" if not _qb else str(_qb)))
+                except (TypeError, ValueError):
+                    pass
+        for uid, bkey in pairs:
+            if (uid, bkey) in fmap:
+                continue
+            try:
+                fmap[(uid, bkey)] = await get_dm_forget_ts(uid, bot_id=(None if bkey == "main" else bkey))
+            except Exception:
+                fmap[(uid, bkey)] = float("inf")
+    return fmap
+
+
+async def ingest_nextgen_brain_message_text_async(text: str) -> Dict[str, int]:
+    """9r4(g): Async wrapper for ingest_nextgen_brain_message_text that prefetches Mongo tombstones via Motor."""
+    txt = str(text or "").strip()
+    if not txt:
+        return {"users_restored": 0, "qa_restored": 0}
+    chunks_to_prefetch = [txt]
+    first_line = txt.splitlines()[0]
+    pm = _RE_NEXTGEN_PART_HDR.search(first_line)
+    gm = _RE_NEXTGEN_GEN_HDR.search(first_line)
+    hm = _RE_NEXTGEN_HASH_HDR.search(first_line)
+    gen_key = gm.group(1).lower() if gm else "legacy"
+    exp_hash = hm.group(1).lower() if hm else ""
+    if txt.startswith("#NEXTGEN_BRAIN_B") and pm:
+        bm = _RE_NEXTGEN_BUCKET_HDR.search(first_line)
+        if bm:
+            slot = _NEXTGEN_BUCKET_PENDING.get((int(bm.group(1)), gen_key, exp_hash))
+            if isinstance(slot, dict) and isinstance(slot.get("parts"), dict):
+                chunks_to_prefetch = list(slot["parts"].values()) + [txt]
+    elif txt.startswith("#NEXTGEN_BRAIN_V1") and pm:
+        slot = _NEXTGEN_BRAIN_PENDING_CHUNKS.get((gen_key, exp_hash))
+        if isinstance(slot, dict) and isinstance(slot.get("parts"), dict):
+            chunks_to_prefetch = list(slot["parts"].values()) + [txt]
+    fmap = await _prefetch_nextgen_forget_map_for_chunks(chunks_to_prefetch)
+    return ingest_nextgen_brain_message_text(txt, forget_ts_map=fmap)
+
+
+async def restore_nextgen_buckets_from_manifest(client: Optional[Client] = None) -> int:
+    """Restore Nextgen user-graph buckets by consulting persisted manifest, fetching msg_ids, and verifying G=/H= & trusted sender (U4-4/W4-1)."""
+    _ensure_nextgen_manifest_loaded()
+    # Merge any durable manifest entries stored in #MASTER_INDEX["ng_manifest"]
+    idx_manifest = (_MASTER_INDEX_CACHE or {}).get("ng_manifest")
+    if isinstance(idx_manifest, dict):
+        for k, entry in idx_manifest.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                b_id = int(k)
+                cur = _NEXTGEN_BUCKET_MANIFEST.get(b_id) or {}
+                if int(entry.get("gen") or 0) > int(cur.get("gen") or 0):
+                    _NEXTGEN_BUCKET_MANIFEST[b_id] = dict(entry)
+            except (TypeError, ValueError):
+                continue
+    if not _NEXTGEN_BUCKET_MANIFEST:
+        return 0
+    try:
+        from nexichat.storage_engine.telegram_codec import decode_and_restore_nextgen_bucket_chunks
+    except Exception:
+        return 0
+
+    total_restored = 0
+    for b_id, entry in list(_NEXTGEN_BUCKET_MANIFEST.items()):
+        peer = entry.get("peer")
+        mids = [int(m) for m in (entry.get("msg_ids") or []) if isinstance(m, int) and m > 0]
+        if not peer or not mids:
+            continue
+        fetched = await fetch_telegram_messages_by_ids(peer, mids, client=client, return_none_on_error=True)
+        if not fetched:
+            continue
+        trusted_texts: List[str] = []
+        for m in fetched:
+            if not _is_trusted_db_message_sender(m, client=client):
+                continue
+            txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+            if txt.startswith("#NEXTGEN_BRAIN_B"):
+                trusted_texts.append(txt)
+        if not trusted_texts:
+            continue
+        exp_gen = str(entry.get("gen_hex") or (f"{int(entry.get('gen') or 0):x}" if int(entry.get("gen") or 0) > 0 else "")).strip().lower()
+        exp_hash = str(entry.get("hash") or "").strip().lower()
+        fmap = await _prefetch_nextgen_forget_map_for_chunks(trusted_texts)
+        total_restored += int(
+            decode_and_restore_nextgen_bucket_chunks(
+                trusted_texts,
+                expected_gen=exp_gen or None,
+                expected_hash=exp_hash or None,
+                forget_ts_map=fmap,
+            )
+            or 0
+        )
+    return total_restored
+
+
 async def save_nextgen_brain_to_telegram(client: Optional[Client] = None, *, force: bool = False) -> Dict[str, int]:
-    """Smart event-driven 16-bucket sharded Telegram DB in-place edit/upload (90s anti-FloodWait + 3,200+ users)."""
-    global _NEXTGEN_LAST_SYNC_TS
+    """Crash-safe locked 16-bucket sharded Telegram DB upload with atomic manifest flip (U4-4/W4-1)."""
+    async with _get_nextgen_save_lock():
+        return await _save_nextgen_brain_to_telegram_unlocked(client=client, force=force)
+
+
+async def _save_nextgen_brain_to_telegram_unlocked(client: Optional[Client] = None, *, force: bool = False) -> Dict[str, int]:
+    global _NEXTGEN_LAST_SYNC_TS, _MASTER_INDEX_DIRTY
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        _ng_tok = instance_leader_lease.fencing_token
+        _ng_fence_ok = bool(instance_leader_lease.check_fencing_token(expected_token=_ng_tok))
+    except Exception as _fence_err:
+        logger.error("Aborting nextgen bucket save: fencing check raised %s (N4-4).", _fence_err)
+        return {"chunks_saved": 0, "buckets_saved": 0, "fenced": True}
+    if not _ng_fence_ok:
+        logger.error("Aborting nextgen bucket save: instance lease fenced/unengaged (N4-4).")
+        return {"chunks_saved": 0, "buckets_saved": 0, "fenced": True}
     now = time.time()
     if not force and (now - _NEXTGEN_LAST_SYNC_TS) < 90.0:
         return {"chunks_saved": 0, "buckets_saved": 0}
@@ -3561,6 +4679,7 @@ async def save_nextgen_brain_to_telegram(client: Optional[Client] = None, *, for
             encode_nextgen_bucket_chunks,
             user_graph_store,
         )
+        from nexichat.storage_engine.telegram_codec import next_monotonic_generation_id
         from nexichat.framework.storage_failover import storage_coordinator
     except Exception:
         return {"chunks_saved": 0, "buckets_saved": 0}
@@ -3570,27 +4689,111 @@ async def save_nextgen_brain_to_telegram(client: Optional[Client] = None, *, for
         return {"chunks_saved": 0, "buckets_saved": 0}
     tg_role, target = tg_pair
 
+    _ensure_nextgen_manifest_loaded()
     buckets_saved = 0
-    dirty_buckets = user_graph_store.consume_dirty_buckets(max_buckets=16 if force else 4)
+    dirty_buckets = user_graph_store.peek_dirty_buckets(max_buckets=16 if force else 4) if hasattr(user_graph_store, "peek_dirty_buckets") else user_graph_store.consume_dirty_buckets(max_buckets=16 if force else 4)
+    all_buckets_ok = True
     for b_id in dirty_buckets:
-        b_chunks = encode_nextgen_bucket_chunks(b_id)
+        prev_entry = dict(_NEXTGEN_BUCKET_MANIFEST[b_id]) if b_id in _NEXTGEN_BUCKET_MANIFEST else None
+        prev_gen = int((prev_entry or {}).get("gen") or 0)
+        new_gen, new_gen_hex = next_monotonic_generation_id(min_gen=prev_gen)
+        b_chunks = encode_nextgen_bucket_chunks(b_id, gen_id=new_gen_hex)
         if not b_chunks:
+            logger.warning("Skipping empty export for dirty Telegram brain bucket %s; keeping bucket dirty.", b_id)
+            all_buckets_ok = False
             continue
+        # Extract exact chunk-header G= and H= so manifest hash == chunk hash (W4-1)
+        hdr0 = b_chunks[0].splitlines()[0]
+        gm0 = _RE_NEXTGEN_GEN_HDR.search(hdr0)
+        hm0 = _RE_NEXTGEN_HASH_HDR.search(hdr0)
+        chunk_gen_hex = gm0.group(1).lower() if gm0 else new_gen_hex
+        payload_hash = hm0.group(1).lower() if hm0 else hashlib.sha256("\n".join(b_chunks).encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+        written_refs: List[tuple] = []
         hit_flood = False
+        bucket_ok = True
         for p_idx, b_text in enumerate(b_chunks, start=1):
-            prev_peer, prev_mid = _NEXTGEN_BUCKET_MSG_REFS.get((b_id, p_idx), (target, 0))
-            use_mid = prev_mid if prev_peer == target else 0
             try:
-                ref = await _edit_or_send_db_message(client, target, use_mid, b_text)
-                if ref and isinstance(ref, tuple) and len(ref) == 2:
-                    _NEXTGEN_BUCKET_MSG_REFS[(b_id, p_idx)] = (ref[0], int(ref[1]))
+                from nexichat.storage_engine.instance_lease import instance_leader_lease
+                if not instance_leader_lease.check_fencing_token(expected_token=_ng_tok):
+                    logger.error("Aborting nextgen bucket %s save: fencing token changed/expired mid-flight (expected=%s) (N4-4).", b_id, _ng_tok)
+                    bucket_ok = False
+                    break
+                ref = await _edit_or_send_db_message(client, target, 0, b_text)
+                if ref and isinstance(ref, tuple) and len(ref) == 2 and int(ref[1] or 0) > 0:
+                    written_refs.append((ref[0], int(ref[1])))
                     storage_coordinator.tg_failover.record_success(tg_role)
-                    buckets_saved += 1
+                else:
+                    bucket_ok = False
+                    break
             except Exception as ex:
+                bucket_ok = False
                 if "FLOOD" in str(ex).upper():
                     storage_coordinator.tg_failover.record_flood_or_error(tg_role, wait_seconds=120.0, error=str(ex))
                     hit_flood = True
-                    break
+                break
+        if bucket_ok and len(written_refs) == len(b_chunks):
+            new_peer = written_refs[0][0]
+            new_mids = [m for _, m in written_refs]
+            old_peer = (prev_entry or {}).get("peer")
+            old_mids = [
+                int(m)
+                for m in ((prev_entry or {}).get("msg_ids") or [])
+                if int(m) > 0 and (str(old_peer) != str(new_peer) or int(m) not in new_mids)
+            ]
+            new_entry = {
+                "gen": new_gen,
+                "gen_hex": chunk_gen_hex,
+                "peer": new_peer,
+                "msg_ids": new_mids,
+                "hash": payload_hash,
+                "updated_at": now,
+            }
+            _NEXTGEN_BUCKET_MANIFEST[b_id] = new_entry
+            if not _persist_nextgen_manifest():
+                # W4-1: Manifest persist failed — roll back RAM manifest, do NOT delete old gen, keep bucket dirty!
+                if prev_entry is not None:
+                    _NEXTGEN_BUCKET_MANIFEST[b_id] = prev_entry
+                else:
+                    _NEXTGEN_BUCKET_MANIFEST.pop(b_id, None)
+                all_buckets_ok = False
+                if hasattr(user_graph_store, "mark_bucket_dirty"):
+                    user_graph_store.mark_bucket_dirty(b_id)
+                logger.warning("Manifest persist failed for bucket %s; keeping old generation intact and bucket dirty (W4-1).", b_id)
+                continue
+            for p_idx, (rp, rm) in enumerate(written_refs, start=1):
+                _NEXTGEN_BUCKET_MSG_REFS[(b_id, p_idx)] = (rp, rm)
+            # Mirror compact manifest ref into #MASTER_INDEX and durably flush BEFORE deleting old generation (W4-1/C2r)
+            mirror_flushed = False
+            if isinstance(_MASTER_INDEX_CACHE, dict) and _MASTER_INDEX_LOAD_STATE == "loaded":
+                ng_m = _MASTER_INDEX_CACHE.setdefault("ng_manifest", {})
+                if isinstance(ng_m, dict):
+                    ng_m[str(b_id)] = dict(new_entry)
+                    _MASTER_INDEX_DIRTY = True
+                    try:
+                        _flush_ref = await upsert_master_index(client)
+                        if _flush_ref is not None:
+                            mirror_flushed = True
+                        else:
+                            _MASTER_INDEX_DIRTY = True
+                            logger.warning("Manifest mirror flush to #MASTER_INDEX failed for bucket %s; deferring old-generation deletion (W4-1/C2r).", b_id)
+                    except Exception as _mf_err:
+                        _MASTER_INDEX_DIRTY = True
+                        logger.warning("Manifest mirror flush error for bucket %s (%s); deferring old-generation deletion (W4-1/C2r).", b_id, _mf_err)
+            else:
+                logger.warning("Master index not loaded while saving bucket %s; deferring old-generation deletion until mirror flushes (C2r).", b_id)
+            buckets_saved += len(written_refs)
+            if hasattr(user_graph_store, "mark_bucket_clean"):
+                user_graph_store.mark_bucket_clean(b_id)
+            # Delete superseded old generation ONLY AFTER durable manifest flip + mirror flush (works across peer switches too)
+            if old_mids and old_peer and mirror_flushed:
+                await _delete_tg_msg_ids(client, old_peer, old_mids)
+        else:
+            all_buckets_ok = False
+            if written_refs:
+                await _delete_tg_msg_ids(client, written_refs[0][0], [m for _, m in written_refs])
+            if hasattr(user_graph_store, "mark_bucket_dirty"):
+                user_graph_store.mark_bucket_dirty(b_id)
         if hit_flood:
             break
 
@@ -3610,7 +4813,7 @@ async def save_nextgen_brain_to_telegram(client: Optional[Client] = None, *, for
                 storage_coordinator.tg_failover.record_flood_or_error(tg_role, wait_seconds=120.0, error=str(ex))
                 break
 
-    if buckets_saved > 0 or chunks_saved > 0:
+    if (buckets_saved > 0 or chunks_saved > 0) and all_buckets_ok:
         _NEXTGEN_LAST_SYNC_TS = now
     return {"chunks_saved": chunks_saved, "buckets_saved": buckets_saved}
 
@@ -3636,10 +4839,19 @@ async def start_periodic_telegram_sync(client: Client, interval_seconds: int = 6
                 await sync_database_from_telegram(client)
         except asyncio.CancelledError:
             try:
+                await flush_master_index_if_dirty(client, force=True)
+            except Exception:
+                logger.debug("shutdown flush_master_index_if_dirty error", exc_info=True)
+            try:
                 await save_nextgen_brain_to_telegram(client, force=True)
             except Exception:
-                pass
+                logger.debug("shutdown save_nextgen_brain_to_telegram error", exc_info=True)
             break
         except Exception as e:
             logger.debug(f"Periodic Telegram DB sync cycle encountered note: {e}")
 
+from nexichat.database.tg_transcript_codec import (
+    _DM_FILLER_SUMMARY_RE as _DM_FILLER_SUMMARY_RE,
+    _strip_header_md as _strip_header_md,
+    build_smart_dm_summary as build_smart_dm_summary,
+)

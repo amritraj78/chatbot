@@ -51,6 +51,7 @@ class CloneFleetBrain:
             "auto_tunes": 0,
             "fleet_heals": 0,
         }
+        self._load_persisted_state()
 
     def _entry(self, cid: Any, kind: str = "bot") -> Dict[str, Any]:
         key = (str(kind or "bot"), cid)
@@ -75,6 +76,7 @@ class CloneFleetBrain:
                 "learned_vibe": "auto",
                 "cooldown_until": 0.0,
                 "cooldown_reason": "",
+                "scoped_cooldowns": {},
                 "backoff_level": 0,
                 "next_reconnect_ts": 0.0,
                 "zombie_strikes": 0,
@@ -85,8 +87,15 @@ class CloneFleetBrain:
         return self._profiles[key]
 
     # ── 1. Per-Clone Circuit Breaker & FloodWait Cooldown ─────────────────────
-    def is_in_cooldown(self, cid: Any, kind: str = "bot", *, now_ts: Optional[float] = None) -> Tuple[bool, str]:
-        """Return (True, reason) if this specific clone is temporarily isolated in cooldown."""
+    def is_in_cooldown(
+        self,
+        cid: Any,
+        kind: str = "bot",
+        *,
+        scope: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Return (True, reason) if this clone (or optional chat/provider scope) is in cooldown (T2-12)."""
         if not cid:
             return False, ""
         entry = self._profiles.get((str(kind or "bot"), cid))
@@ -101,6 +110,15 @@ class CloneFleetBrain:
             entry["cooldown_reason"] = ""
             entry["error_streak"] = 0
             self._fleet_stats["auto_recoveries"] += 1
+        skey = str(scope or "").strip()
+        if skey:
+            scoped = entry.setdefault("scoped_cooldowns", {})
+            sc = scoped.get(skey)
+            if isinstance(sc, dict):
+                sc_until = float(sc.get("until", 0.0) or 0.0)
+                if sc_until > now:
+                    return True, str(sc.get("reason") or "scoped_cooldown")
+                scoped.pop(skey, None)
         return False, ""
 
     def trigger_cooldown(
@@ -110,14 +128,27 @@ class CloneFleetBrain:
         *,
         seconds: float = _DEFAULT_BREAKER_COOLDOWN_S,
         reason: str = "error_streak",
+        scope: str = "",
         now_ts: Optional[float] = None,
     ) -> float:
-        """Isolate a struggling clone for `seconds` without affecting main bot or sibling clones."""
+        """Isolate a struggling clone (or specific chat/provider scope) for `seconds` (T2-12)."""
         now = time.time() if now_ts is None else float(now_ts)
         dur = max(10.0, min(_MAX_BREAKER_COOLDOWN_S, float(seconds)))
         entry = self._entry(cid, kind)
-        entry["cooldown_until"] = max(float(entry.get("cooldown_until", 0.0)), now + dur)
-        entry["cooldown_reason"] = str(reason or "cooldown")[:48]
+        skey = str(scope or "").strip()
+        if skey:
+            scoped = entry.setdefault("scoped_cooldowns", {})
+            prev_until = float((scoped.get(skey) or {}).get("until", 0.0) or 0.0)
+            scoped[skey] = {
+                "until": max(prev_until, now + dur),
+                "reason": str(reason or "cooldown")[:48],
+            }
+            if len(scoped) > 64:
+                oldest = min(scoped, key=lambda k: float((scoped[k] or {}).get("until", 0.0)))
+                scoped.pop(oldest, None)
+        else:
+            entry["cooldown_until"] = max(float(entry.get("cooldown_until", 0.0)), now + dur)
+            entry["cooldown_reason"] = str(reason or "cooldown")[:48]
         entry["last_seen_ts"] = now
         self._fleet_stats["breaker_trips"] += 1
         return dur
@@ -133,6 +164,7 @@ class CloneFleetBrain:
         tone: str = "",
         feedback: Optional[int] = None,
         flood_wait_s: float = 0.0,
+        scope: str = "",
         now_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Record a clone reply outcome to self-learn quality, latency, tone, and trip breaker if needed."""
@@ -171,10 +203,10 @@ class CloneFleetBrain:
             entry["error_streak"] = int(entry.get("error_streak", 0)) + 1
             score = max(10.0, score - 6.0)
             if flood_wait_s > 0:
-                self.trigger_cooldown(cid, kind, seconds=flood_wait_s + 5.0, reason="flood_wait", now_ts=now)
+                self.trigger_cooldown(cid, kind, seconds=flood_wait_s + 5.0, reason="flood_wait", scope=scope, now_ts=now)
             elif entry["error_streak"] >= _ERROR_BREAKER_THRESHOLD:
                 backoff = min(_MAX_BREAKER_COOLDOWN_S, _DEFAULT_BREAKER_COOLDOWN_S * (entry["error_streak"] - 2))
-                self.trigger_cooldown(cid, kind, seconds=backoff, reason="error_streak", now_ts=now)
+                self.trigger_cooldown(cid, kind, seconds=backoff, reason="error_streak", scope=scope, now_ts=now)
 
         if feedback is not None:
             if feedback > 0:
@@ -271,8 +303,10 @@ class CloneFleetBrain:
                     entry["last_probe_ts"] = now
                     try:
                         res = get_me()
-                        if asyncio.iscoroutine(res):
-                            await asyncio.wait_for(res, timeout=max(0.2, float(ping_timeout_s)))
+                        me_obj = await asyncio.wait_for(res, timeout=max(0.2, float(ping_timeout_s))) if asyncio.iscoroutine(res) else res
+                        me_id = getattr(me_obj, "id", None)
+                        if me_id is not None and isinstance(cid, int) and int(me_id) != int(cid):
+                            raise RuntimeError(f"get_me identity mismatch: expected {cid}, got {me_id}")
                         entry["zombie_strikes"] = 0
                         entry["backoff_level"] = 0
                         entry["next_reconnect_ts"] = 0.0
@@ -449,6 +483,13 @@ class CloneFleetBrain:
     def is_auto_evolve_enabled(self) -> bool:
         return bool(self._auto_mode)
 
+    @property
+    def auto_evolve_enabled(self) -> bool:
+        return bool(self._auto_mode)
+
+    def get_stats(self) -> Dict[str, Any]:
+        return self.get_fleet_report()
+
     def set_auto_evolve(self, enabled: bool) -> bool:
         self._auto_mode = bool(enabled)
         self._persist_fleet_state()
@@ -569,7 +610,7 @@ class CloneFleetBrain:
 
     def compute_fleet_grade(self) -> str:
         if not self._profiles:
-            return "A+"
+            return "N/A"
         avg_q = sum(float(e.get("quality_score", 85.0)) for e in self._profiles.values()) / max(1, len(self._profiles))
         if avg_q >= 88.0:
             return "A+"

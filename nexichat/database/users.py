@@ -1,3 +1,4 @@
+from typing import Optional
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -21,46 +22,50 @@ Kaise kaam karta hai?
 """
 
 import asyncio
+import logging
 from nexichat import db
+
+logger = logging.getLogger(__name__)
+from nexichat.utils.cache_utils import BoundedDict as _BoundedDict, stable_method_id
 from nexichat.utils.tg_compat import is_userbot_me
 
 usersdb = db.users
-_SEEN_SERVED_USERS: set = set()
-_SEEN_DM_USERS: set = set()
+_SEEN_SERVED_USERS: _BoundedDict = _BoundedDict(max_size=5000)
+_SEEN_DM_USERS: _BoundedDict = _BoundedDict(max_size=5000)
 
 
-def _cap_seen_set(s: set, cap: int = 5000) -> None:
-    if len(s) > cap:
-        s.clear()
+def _users_tok():
+    return (getattr(usersdb, 'name', 'users'), stable_method_id(usersdb, 'find_one'))
 
 
 async def is_served_user(user_id: int) -> bool:
-    if (id(usersdb), user_id) in _SEEN_SERVED_USERS:
+    if (_users_tok(), user_id) in _SEEN_SERVED_USERS:
         return True
     try:
         user = await asyncio.wait_for(usersdb.find_one({"user_id": user_id}), timeout=6.0)
         if user:
-            _cap_seen_set(_SEEN_SERVED_USERS)
-            _SEEN_SERVED_USERS.add((id(usersdb), user_id))
+            _SEEN_SERVED_USERS[(_users_tok(), user_id)] = True
             if user.get("dm_started") is not False:
-                _cap_seen_set(_SEEN_DM_USERS)
-                _SEEN_DM_USERS.add((id(usersdb), user_id))
+                _SEEN_DM_USERS[(_users_tok(), user_id)] = True
         return bool(user)
     except Exception:
         return False
 
 
-async def get_served_users(*, dm_only: bool = False) -> list:
+async def get_served_users(*, dm_only: bool = False, max_items: Optional[int] = 10000) -> list:
+    if max_items is not None and int(max_items) <= 0:
+        raise ValueError("max_items must be a positive integer or None")
     try:
         users_list = []
         filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
         async def _drain_users():
             async for user in usersdb.find(filt):
-                users_list.append(user)
-                if len(users_list) >= 10000:
+                if max_items is not None and len(users_list) >= max_items:
+                    logger.warning("get_served_users truncated at max_items=%s; pass max_items=None for full scan", max_items)
                     break
+                users_list.append(user)
 
-        await asyncio.wait_for(_drain_users(), timeout=10.0)
+        await asyncio.wait_for(_drain_users(), timeout=15.0)
         return users_list
     except Exception:
         return []
@@ -80,7 +85,7 @@ async def count_served_users(*, dm_only: bool = False) -> int:
 async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool = True):
     if not user_id:
         return None
-    db_tok = id(usersdb)
+    db_tok = _users_tok()
     if (not is_dm and (db_tok, user_id) in _SEEN_SERVED_USERS) or (is_dm and (db_tok, user_id) in _SEEN_DM_USERS):
         return None
     try:
@@ -99,11 +104,9 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
             ),
             timeout=6.0,
         )
-        _cap_seen_set(_SEEN_SERVED_USERS)
-        _SEEN_SERVED_USERS.add((db_tok, user_id))
+        _SEEN_SERVED_USERS[(db_tok, user_id)] = True
         if is_dm:
-            _cap_seen_set(_SEEN_DM_USERS)
-            _SEEN_DM_USERS.add((db_tok, user_id))
+            _SEEN_DM_USERS[(db_tok, user_id)] = True
         if not is_served and client and user and not is_userbot_me(getattr(client, "me", None)):
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
@@ -117,9 +120,9 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
 
 async def remove_served_user(user_id: int) -> None:
     """Remove a blocked/deactivated user cleanly from served_users."""
-    _SEEN_SERVED_USERS.discard((id(usersdb), user_id))
-    _SEEN_DM_USERS.discard((id(usersdb), user_id))
+    _SEEN_SERVED_USERS.pop((_users_tok(), user_id), None)
+    _SEEN_DM_USERS.pop((_users_tok(), user_id), None)
     try:
-        await asyncio.wait_for(usersdb.delete_one({"user_id": user_id}), timeout=6.0)
+        await asyncio.wait_for(usersdb.delete_many({"user_id": user_id}), timeout=6.0)
     except Exception:
         pass

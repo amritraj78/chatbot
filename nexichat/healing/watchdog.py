@@ -203,6 +203,18 @@ async def heal_disconnected_clones(
 
 
 # 5. Disk & Temp Bloat Auto-Cleaner
+_IN_FLIGHT_MEDIA_PATHS: set = set()
+
+
+def mark_media_in_flight(path: str) -> None:
+    if path:
+        _IN_FLIGHT_MEDIA_PATHS.add(os.path.abspath(path))
+
+
+def unmark_media_in_flight(path: str) -> None:
+    if path:
+        _IN_FLIGHT_MEDIA_PATHS.discard(os.path.abspath(path))
+
 def heal_disk_and_temp_bloat(
     cache_dir: str = "cache",
     *,
@@ -222,8 +234,12 @@ def heal_disk_and_temp_bloat(
         fpath = os.path.join(cache_dir, entry)
         if not os.path.isfile(fpath):
             continue
+        if os.path.abspath(fpath) in _IN_FLIGHT_MEDIA_PATHS:
+            continue
         try:
             st = os.stat(fpath)
+            if (now - st.st_atime) < 120.0 and (now - st.st_mtime) < 120.0:
+                continue
             files.append((st.st_mtime, st.st_size, fpath))
         except OSError:
             pass
@@ -272,11 +288,25 @@ def heal_stuck_chat_locks_and_batches(max_batch_age_s: float = 120.0, now_mono: 
         from nexichat.ai import chat_flow
         coord = getattr(chat_flow, "chat_turn_coordinator", None)
         batches = getattr(coord, "_batches", None)
+        tasks_map = getattr(coord, "_tasks", None)
         if isinstance(batches, dict):
             for key, bdata in list(batches.items()):
                 started = float(bdata.get("started_at", 0.0)) if isinstance(bdata, dict) else 0.0
                 if started > 0.0 and (now_m - started) >= max_batch_age_s:
-                    batches.pop(key, None)
+                    popped = batches.pop(key, None)
+                    cand_tasks = []
+                    if isinstance(popped, dict) and popped.get("task") is not None:
+                        cand_tasks.append(popped.get("task"))
+                    if isinstance(tasks_map, dict):
+                        t = tasks_map.pop(key, None)
+                        if t is not None:
+                            cand_tasks.append(t)
+                    for t in cand_tasks:
+                        if hasattr(t, "done") and not t.done():
+                            try:
+                                t.cancel()
+                            except Exception:
+                                pass
                     cleared += 1
     except Exception:
         pass
@@ -296,12 +326,17 @@ async def heal_mongodb_connection(mongo_client: Any = None, timeout_s: float = 4
         try:
             import sys as _sys
             import nexichat as _nx_pkg
-            _testing = bool(os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST") or ("unittest" in _sys.modules))
-            if not _testing and mongo_client is None and getattr(_nx_pkg.mongodb, "client", None) is None:
+            from config import is_env_true as _is_env_true
+            _testing = bool(_is_env_true("TESTING") or os.getenv("PYTEST_CURRENT_TEST") or ("unittest" in _sys.modules))
+            _mdb = getattr(_nx_pkg, "mongodb", None)
+            _is_in_mem = _mdb is None or getattr(_mdb, "is_in_memory", None) is True or type(_mdb).__name__ == "InMemoryDatabase"
+            if not _testing and mongo_client is None and _is_in_mem:
                 _retry_fn = getattr(_nx_pkg, "retry_primary_mongo_boot", None)
                 if callable(_retry_fn):
                     await _retry_fn()
-            cli = getattr(_nx_pkg.mongodb, "client", None)
+                _mdb = getattr(_nx_pkg, "mongodb", None)
+                _is_in_mem = _mdb is None or getattr(_mdb, "is_in_memory", None) is True or type(_mdb).__name__ == "InMemoryDatabase"
+            cli = None if _is_in_mem else getattr(_mdb, "client", None)
         except Exception:
             cli = None
 
@@ -375,6 +410,13 @@ async def heal_instagram_worker(ig_bot: Any = None) -> Dict[str, Any]:
         return {"status": "stopped_intentionally", "restarted": False}
     if getattr(ig_bot, "challenge_paused", False):
         return {"status": "paused_for_challenge", "restarted": False}
+    try:
+        from nexichat.healing.userbot_shield import userbot_shield as _ig_shield
+        _ig_paused, _ig_reason, _ig_rem = _ig_shield.is_paused("instagram")
+        if _ig_paused:
+            return {"status": "paused_for_challenge", "restarted": False, "reason": _ig_reason, "remaining_s": int(_ig_rem)}
+    except Exception:
+        LOGGER.debug("[Self-Heal] Instagram shield pause check notice", exc_info=True)
 
     task = getattr(ig_bot, "_worker_task", None) or getattr(ig_bot, "worker_task", None)
     if task is not None and not task.done():
@@ -408,14 +450,20 @@ def heal_floodwait_and_dead_models(reset_interval_s: float = 21600.0, now_ts: Op
             for m in expired:
                 dead_obj.pop(m, None)
                 dead_cleared += 1
-            if not expired and (now - _DEAD_MODEL_LAST_RESET_TS) >= reset_interval_s:
-                dead_cleared += len(dead_obj)
+            if not expired:
+                if _DEAD_MODEL_LAST_RESET_TS <= 0.0:
+                    _DEAD_MODEL_LAST_RESET_TS = now
+                elif (now - _DEAD_MODEL_LAST_RESET_TS) >= reset_interval_s:
+                    dead_cleared += len(dead_obj)
+                    dead_obj.clear()
+                    _DEAD_MODEL_LAST_RESET_TS = now
+        elif isinstance(dead_obj, set) and dead_obj:
+            if _DEAD_MODEL_LAST_RESET_TS <= 0.0:
+                _DEAD_MODEL_LAST_RESET_TS = now
+            elif (now - _DEAD_MODEL_LAST_RESET_TS) >= reset_interval_s:
+                dead_cleared = len(dead_obj)
                 dead_obj.clear()
                 _DEAD_MODEL_LAST_RESET_TS = now
-        elif isinstance(dead_obj, set) and dead_obj and (now - _DEAD_MODEL_LAST_RESET_TS) >= reset_interval_s:
-            dead_cleared = len(dead_obj)
-            dead_obj.clear()
-            _DEAD_MODEL_LAST_RESET_TS = now
     except Exception:
         pass
 
@@ -452,11 +500,12 @@ def heal_sqlite_fts_and_bloat() -> Dict[str, Any]:
     pruned = 0
     try:
         from nexichat.database.cold_store import (
+            archive_expired_timeline_rows,
             checkpoint_and_verify_cold_store,
             prune_expired_timeline,
         )
         ok = bool(checkpoint_and_verify_cold_store())
-        pruned = int(prune_expired_timeline() or 0)
+        pruned = int(prune_expired_timeline(archive_fn=archive_expired_timeline_rows) or 0)
     except Exception as ex:
         LOGGER.debug("[Self-Heal] SQLite FTS/bloat heal notice: %s", ex)
     return {"sqlite_ok": ok, "pruned_expired_timeline": pruned}
@@ -623,15 +672,12 @@ def heal_userbots_fleet() -> Dict[str, Any]:
 
 
 def heal_all_9_evolution_pillars() -> Dict[str, Any]:
-    """Pillar 16: Autonomous 12-Pillar Self-Evolution, Self-Healing & Live Self-Audit background pulse."""
+    """Pillar 16: Autonomous 12-Pillar Self-Evolution, Self-Healing & Live Self-Audit with per-pillar gating (T1-10)."""
     try:
         from nexichat.healing.auto_evolution_hub import (
-            is_api_runtime_auto_evolve_enabled,
             run_autonomous_self_audit,
             run_full_12_pillar_cycle,
         )
-        if not is_api_runtime_auto_evolve_enabled():
-            return {"pillars": 12, "skipped": True, "reason": "p9_auto_off"}
         cycle_res = run_full_12_pillar_cycle()
         audit_res = run_autonomous_self_audit()
         if isinstance(cycle_res, dict):
@@ -655,13 +701,17 @@ class SelfHealWatchdog:
         interval_s: float = 60.0,
         ram_threshold_mb: float = 380.0,
         extra_checks: Optional[List[Callable[[], Any]]] = None,
+        extra_check_timeout_s: float = 45.0,
     ):
         self.interval_s = max(5.0, float(interval_s))
         self.ram_threshold_mb = float(ram_threshold_mb)
         self.extra_checks = list(extra_checks or [])
+        self.extra_check_timeout_s = max(5.0, float(extra_check_timeout_s))
         self._task: Optional[asyncio.Task] = None
         self._running = False
         self._tick_count: int = 0
+        self._run_in_progress: bool = False
+        self._heavy_thread_running: bool = False
 
     def start(self) -> Optional[asyncio.Task]:
         if self._running:
@@ -682,73 +732,90 @@ class SelfHealWatchdog:
         self._task = None
 
     async def run_once(self, *, heavy: bool = True) -> Dict[str, Any]:
-        """Execute a single self-healing cycle (heavy=False skips SQLite/disk/audit work to save CPU on 0.1 vCPU)."""
-        _HEAL_STATS["cycles"] += 1
+        """Execute a single self-healing cycle under single-flight guard (A27, N4-18)."""
+        if self._run_in_progress:
+            return {"skipped": True, "reason": "already_running", "heavy": heavy, "status": get_self_heal_status()}
+        self._run_in_progress = True
         try:
-            ram = await asyncio.wait_for(
-                asyncio.to_thread(heal_ram_pressure, threshold_mb=self.ram_threshold_mb),
-                timeout=15.0,
-            )
-        except asyncio.TimeoutError:
-            ram = {"timeout": True}
-        ai_c = heal_ai_provider_circuits()
-        batches = heal_stuck_chat_locks_and_batches()
-        models = heal_floodwait_and_dead_models()
-        userbot_h = heal_userbots_fleet()
-        if heavy:
-            def _run_heavy_sync_pillars():
-                return (
-                    heal_disk_and_temp_bloat(),
-                    heal_sqlite_fts_and_bloat(),
-                    heal_unhealthy_reply_cache(),
-                    heal_database_tables_and_quarantine(),
-                    heal_all_9_evolution_pillars(),
-                )
-
-            async def _run_heavy_offloaded():
-                return await asyncio.to_thread(_run_heavy_sync_pillars)
-
+            _HEAL_STATS["cycles"] += 1
             try:
-                disk, sqlite_h, reply_h, quarantine_h, evo9_h = await asyncio.wait_for(
-                    _run_heavy_offloaded(),
-                    timeout=30.0,
+                ram = await asyncio.wait_for(
+                    asyncio.to_thread(heal_ram_pressure, threshold_mb=self.ram_threshold_mb),
+                    timeout=15.0,
                 )
             except asyncio.TimeoutError:
-                disk = {"timeout": True}
-                sqlite_h = {"timeout": True}
-                reply_h = {"timeout": True}
-                quarantine_h = {"timeout": True}
-                evo9_h = {"pillars": 12, "timeout": True}
-        else:
-            disk = {"skipped": True, "reason": "light_tick"}
-            sqlite_h = {"skipped": True, "reason": "light_tick"}
-            reply_h = {"skipped": True, "reason": "light_tick"}
-            quarantine_h = {"skipped": True, "reason": "light_tick"}
-            evo9_h = {"pillars": 12, "skipped": True, "reason": "light_tick"}
-        if heavy:
-            for fn in self.extra_checks:
-                try:
-                    res = fn()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception as ex:
-                    LOGGER.debug("[Self-Heal] Extra check error: %s", ex)
-        return {
-            "ram": ram,
-            "ai_circuits": ai_c,
-            "disk": disk,
-            "stuck_batches": batches,
-            "models": models,
-            "sqlite_fts": sqlite_h,
-            "reply_cache": reply_h,
-            "quarantine_heal": quarantine_h,
-            "userbot_heal": userbot_h,
-            "evolution_9_pillars": evo9_h,
-            "self_audit": evo9_h.get("self_audit", {}) if isinstance(evo9_h, dict) else {},
-            "heavy": heavy,
-            "status": get_self_heal_status(),
-        }
+                ram = {"timeout": True}
+            ai_c = heal_ai_provider_circuits()
+            batches = heal_stuck_chat_locks_and_batches()
+            models = heal_floodwait_and_dead_models()
+            userbot_h = heal_userbots_fleet()
+            if heavy:
+                if self._heavy_thread_running:
+                    disk = {"skipped": True, "reason": "previous_heavy_thread_alive"}
+                    sqlite_h = {"skipped": True, "reason": "previous_heavy_thread_alive"}
+                    reply_h = {"skipped": True, "reason": "previous_heavy_thread_alive"}
+                    quarantine_h = {"skipped": True, "reason": "previous_heavy_thread_alive"}
+                    evo9_h = {"pillars": 12, "skipped": True, "reason": "previous_heavy_thread_alive"}
+                else:
+                    self._heavy_thread_running = True
 
+                    def _run_heavy_sync_pillars():
+                        try:
+                            return (
+                                heal_disk_and_temp_bloat(),
+                                heal_sqlite_fts_and_bloat(),
+                                heal_unhealthy_reply_cache(),
+                                heal_database_tables_and_quarantine(),
+                                heal_all_9_evolution_pillars(),
+                            )
+                        finally:
+                            self._heavy_thread_running = False
+
+                    async def _run_heavy_offloaded():
+                        return await asyncio.to_thread(_run_heavy_sync_pillars)
+
+                    try:
+                        disk, sqlite_h, reply_h, quarantine_h, evo9_h = await asyncio.wait_for(
+                            _run_heavy_offloaded(),
+                            timeout=30.0,
+                        )
+                    except asyncio.TimeoutError:
+                        disk = {"timeout": True}
+                        sqlite_h = {"timeout": True}
+                        reply_h = {"timeout": True}
+                        quarantine_h = {"timeout": True}
+                        evo9_h = {"pillars": 12, "timeout": True}
+            else:
+                disk = {"skipped": True, "reason": "light_tick"}
+                sqlite_h = {"skipped": True, "reason": "light_tick"}
+                reply_h = {"skipped": True, "reason": "light_tick"}
+                quarantine_h = {"skipped": True, "reason": "light_tick"}
+                evo9_h = {"pillars": 12, "skipped": True, "reason": "light_tick"}
+            if heavy:
+                for fn in self.extra_checks:
+                    try:
+                        res = fn()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=self.extra_check_timeout_s)
+                    except Exception as ex:
+                        LOGGER.debug("[Self-Heal] Extra check error: %s", ex)
+            return {
+                "ram": ram,
+                "ai_circuits": ai_c,
+                "disk": disk,
+                "stuck_batches": batches,
+                "models": models,
+                "sqlite_fts": sqlite_h,
+                "reply_cache": reply_h,
+                "quarantine_heal": quarantine_h,
+                "userbot_heal": userbot_h,
+                "evolution_9_pillars": evo9_h,
+                "self_audit": evo9_h.get("self_audit", {}) if isinstance(evo9_h, dict) else {},
+                "heavy": heavy,
+                "status": get_self_heal_status(),
+            }
+        finally:
+            self._run_in_progress = False
     async def _loop(self) -> None:
         while self._running:
             try:

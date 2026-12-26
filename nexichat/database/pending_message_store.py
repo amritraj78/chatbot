@@ -10,6 +10,7 @@ from nexichat.database import cold_store
 from nexichat.database.cold_store import _lock
 
 logger = logging.getLogger(__name__)
+_SYNTHETIC_MID_SEQ: int = 0
 
 _SCHEMA_SQL = (
     """
@@ -51,14 +52,39 @@ class PendingMessageStore:
             cold_store.set_cold_db_path(db_path)
 
     def _ensure_tables(self, conn: Any) -> None:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_message_batches'"
-        ).fetchone()
-        if row is not None:
-            return
+        # Always ensure all tables & indexes exist (A36, N4-30)
         for stmt in _SCHEMA_SQL:
             conn.execute(stmt)
         conn.commit()
+
+    def delete_user_pending_batches(self, user_id: int, *, bot_id: Optional[Any] = None) -> int:
+        """Delete queued DM pending_message_batches for a forgotten user (bot-scoped when bot_id given) (9r(5,6))."""
+        uid = int(user_id or 0)
+        if not uid:
+            return 0
+        # Build matching conv_key patterns: main uses 'dm:{uid}' / '0:{uid}' / 'main:{uid}', clone uses '{bid}:{uid}' / 'dm:{bid}:{uid}'
+        is_global = bot_id is None or bot_id == "all"
+        bid_str = "" if is_global else ("0" if bot_id in ("", 0, "0", "main") else str(bot_id))
+        with _lock:
+            conn = cold_store._connect()
+            self._ensure_tables(conn)
+            if is_global:
+                cur = conn.execute(
+                    "DELETE FROM pending_message_batches WHERE conv_key = ? OR conv_key LIKE ? OR conv_key LIKE ?",
+                    (str(uid), f"%:{uid}", f"dm:{uid}:%"),
+                )
+            elif bid_str == "0":
+                cur = conn.execute(
+                    "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?, ?)",
+                    (str(uid), f"dm:{uid}", f"0:{uid}", f"main:{uid}"),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?)",
+                    (f"{bid_str}:{uid}", f"dm:{bid_str}:{uid}", f"clone:{bid_str}:{uid}"),
+                )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def close(self) -> None:
         self._schema_conn_id = 0
@@ -99,6 +125,7 @@ class PendingMessageStore:
         seq_order: int = 0,
     ) -> bool:
         """Persist a pending incoming message; returns False if duplicate or already processed."""
+        global _SYNTHETIC_MID_SEQ
         mid = int(message_id or 0)
         ck = str(conv_key)
         now = float(ts if ts is not None else time.time())
@@ -106,7 +133,10 @@ class PendingMessageStore:
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
-                if mid > 0:
+                if mid <= 0:
+                    _SYNTHETIC_MID_SEQ += 1
+                    mid = -(int(now * 1000) * 10000 + (_SYNTHETIC_MID_SEQ % 10000))
+                else:
                     seen = conn.execute(
                         "SELECT 1 FROM processed_message_ids WHERE conv_key = ? AND message_id = ?",
                         (ck, mid),
@@ -134,10 +164,14 @@ class PendingMessageStore:
                     ),
                 )
                 conn.commit()
-                return cur.rowcount > 0 or mid == 0
+                return cur.rowcount > 0
             except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 logger.debug("pending_message_store enqueue notice: %s", exc)
-                return True
+                return False
 
     def update_text(self, conv_key: str, message_id: int, new_text: str) -> bool:
         if not message_id:
@@ -177,28 +211,30 @@ class PendingMessageStore:
                 return 0
 
     def mark_processed(self, conv_key: str, message_ids: Sequence[int]) -> int:
-        """Atomically record processed IDs and delete them from the pending table."""
-        mids = [int(m) for m in message_ids if isinstance(m, int) and m > 0]
-        if not mids:
+        """Atomically record real processed IDs and delete all (including synthetic negative) IDs from pending (T4-1)."""
+        all_mids = [int(m) for m in message_ids if isinstance(m, int) and m != 0]
+        if not all_mids:
             return 0
+        pos_mids = [m for m in all_mids if m > 0]
         ck = str(conv_key)
         now = time.time()
         with _lock:
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
-                conn.executemany(
-                    "INSERT OR REPLACE INTO processed_message_ids (conv_key, message_id, processed_at) VALUES (?, ?, ?)",
-                    [(ck, m, now) for m in mids],
-                )
-                ph = ",".join("?" for _ in mids)
+                if pos_mids:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO processed_message_ids (conv_key, message_id, processed_at) VALUES (?, ?, ?)",
+                        [(ck, m, now) for m in pos_mids],
+                    )
+                ph = ",".join("?" for _ in all_mids)
                 conn.execute(
                     f"DELETE FROM pending_message_batches WHERE conv_key = ? AND message_id IN ({ph})",
-                    (ck, *mids),
+                    (ck, *all_mids),
                 )
                 conn.execute("DELETE FROM processed_message_ids WHERE processed_at < ?", (now - 7 * 86400,))
                 conn.commit()
-                return len(mids)
+                return len(all_mids)
             except Exception as exc:
                 logger.debug("pending_message_store mark_processed notice: %s", exc)
                 return 0
@@ -257,12 +293,18 @@ class PendingMessageStore:
                     """
                 )
                 conn.commit()
+                # U4-6: Single SQLite window-function fair-share query hard-bounded to <= cap rows (prevents cap*cap OOM)
                 rows = conn.execute(
                     """
                     SELECT conv_key, bot_id, chat_id, sender_id, message_id, text, caption, reply_to_id, media_type, ts, seq_order
-                    FROM pending_message_batches
-                    WHERE ts >= ?
-                    ORDER BY conv_key ASC, seq_order ASC, id ASC
+                    FROM (
+                        SELECT
+                            conv_key, bot_id, chat_id, sender_id, message_id, text, caption, reply_to_id, media_type, ts, seq_order, id,
+                            ROW_NUMBER() OVER (PARTITION BY conv_key ORDER BY ts ASC, seq_order ASC, id ASC) AS rn
+                        FROM pending_message_batches
+                        WHERE ts >= ?
+                    )
+                    ORDER BY rn ASC, ts ASC, id ASC
                     LIMIT ?
                     """,
                     (cutoff, cap),

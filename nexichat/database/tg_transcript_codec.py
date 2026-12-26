@@ -166,7 +166,7 @@ def _format_dm_transcript_block(
     header += (
         f"💬 **Transcript:**\n"
         f"{transcript_body}\n"
-        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
+        f"📅 **Date:** {datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3] + ' IST'}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     return header

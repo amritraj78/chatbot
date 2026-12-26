@@ -45,8 +45,17 @@ def is_low_value_junk_message(text: str) -> bool:
         return True
     if _IMPORTANT_FACT_RE.search(cleaned):
         return False
-    # Strip basic punctuation/emojis to inspect textual core
-    alpha_only = re.sub(r"[^a-zA-Z0-9\s]", "", cleaned).strip()
+    # U1-10: Never prune Unicode/Devanagari meaningful text or crisis messages
+    if any("\u0900" <= ch <= "\u097f" for ch in cleaned):
+        return len(cleaned) <= 3
+    try:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(cleaned):
+            return False
+    except Exception:
+        pass
+    # Strip basic punctuation/emojis while preserving Unicode word characters
+    alpha_only = re.sub(r"[^\w\s]", "", cleaned, flags=re.UNICODE).strip()
     if not alpha_only:
         return True
     if _JUNK_FILLER_RE.match(alpha_only):
@@ -75,15 +84,21 @@ def extract_deterministic_main_points(messages: List[str], *, max_points: int = 
 
 
 def detect_pre_reset_window(now_utc: Optional[datetime] = None) -> Optional[str]:
-    """Detect whether current UTC time is 10-60 min before a major free AI daily quota reset."""
+    """Detect whether current time is 10-60 min before a major free AI daily quota reset (N4-33: DST-accurate PT)."""
     dt = datetime.now(timezone.utc) if now_utc is None else now_utc.astimezone(timezone.utc)
     hh, mm = dt.hour, dt.minute
     # 1. UTC midnight reset (Groq, OpenRouter, Cloudflare Workers AI): 23:00 - 23:50 UTC (04:30 - 05:20 AM IST)
     if hh == 23 and 0 <= mm <= 50:
         return "utc_midnight"
-    # 2. Pacific midnight reset (Google Gemini AI Studio): 06:15 - 07:50 UTC (~11:45 AM - 01:20 PM IST)
-    if (hh == 6 and mm >= 15) or (hh == 7 and mm <= 50):
-        return "pt_midnight"
+    # 2. Pacific midnight reset (Google Gemini AI Studio): 23:00 - 23:50 America/Los_Angeles (handles PST & PDT)
+    try:
+        from zoneinfo import ZoneInfo
+        pt_dt = dt.astimezone(ZoneInfo("America/Los_Angeles"))
+        if pt_dt.hour == 23 and 0 <= pt_dt.minute <= 50:
+            return "pt_midnight"
+    except Exception:
+        if (hh == 6 and mm >= 15) or (hh == 7 and mm <= 50):
+            return "pt_midnight"
     return None
 
 
@@ -113,6 +128,7 @@ class NightlyQuotaDistiller:
         self.keep_recent_raw = max(5, int(keep_recent_raw))
         self.pace_sleep_s = max(0.0, float(pace_sleep_s))
         self._completed_keys: set[Tuple[str, str]] = set()
+        self._scan_cursor: int = 0
         self.stats = DistillerStats()
 
     def should_run_now(self, now_utc: Optional[datetime] = None) -> Optional[str]:
@@ -243,12 +259,19 @@ class NightlyQuotaDistiller:
                         continue
                     col = target_db[cname]
                     try:
-                        docs = await asyncio.wait_for(
+                        _all_docs = await asyncio.wait_for(
                             asyncio.to_thread(
-                                lambda c=col: list(c.find({"messages": {"$exists": True}}).limit(self.max_users_per_run))
+                                lambda c=col: list(c.find({"messages": {"$exists": True}}).limit(max(200, self.max_users_per_run * 4)))
                             ),
                             timeout=8.0,
                         )
+                        if _all_docs:
+                            _start = self._scan_cursor % len(_all_docs)
+                            _rotated = _all_docs[_start:] + _all_docs[:_start]
+                            docs = _rotated[:self.max_users_per_run]
+                            self._scan_cursor = (_start + len(docs)) % len(_all_docs)
+                        else:
+                            docs = []
                     except Exception:
                         docs = []
                     for doc in docs:
@@ -268,10 +291,11 @@ class NightlyQuotaDistiller:
                         existing_facts = doc.get("distilled_facts") if isinstance(doc.get("distilled_facts"), list) else []
                         merged_facts = list(dict.fromkeys([*existing_facts, *points]))[-25:]
                         try:
-                            await asyncio.wait_for(
+                            # T1-4: Conditional update so concurrent live messages appended during distillation are never clobbered
+                            _upd_res = await asyncio.wait_for(
                                 asyncio.to_thread(
                                     col.update_one,
-                                    {"_id": doc["_id"]},
+                                    {"_id": doc["_id"], "messages": raw_msgs},
                                     {
                                         "$set": {
                                             "messages": kept,
@@ -282,6 +306,9 @@ class NightlyQuotaDistiller:
                                 ),
                                 timeout=8.0,
                             )
+                            if getattr(_upd_res, "matched_count", 1) == 0:
+                                logger.debug("Nightly distill skipped overwrite for %s (document changed concurrently)", uid)
+                                continue
                             facts_distilled += len(points)
                             junk_deleted += len(junk)
                             try:
@@ -338,9 +365,10 @@ class NightlyQuotaDistiller:
             except Exception:
                 pass
 
-        self._completed_keys.add((date_str, window_name))
-        if len(self._completed_keys) > 30:
-            self._completed_keys = set(sorted(self._completed_keys)[-15:])
+        if users_scanned > 0:
+            self._completed_keys.add((date_str, window_name))
+            if len(self._completed_keys) > 30:
+                self._completed_keys = set(sorted(self._completed_keys)[-15:])
 
         self.stats.runs_completed += 1
         self.stats.last_run_window = window_name

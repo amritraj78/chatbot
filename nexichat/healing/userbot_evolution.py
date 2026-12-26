@@ -15,7 +15,6 @@ Built specifically for Telegram ID Clones (Userbots):
 from __future__ import annotations
 
 from nexichat.utils.cache_utils import BoundedDict
-import json
 import re
 import time
 from collections import Counter
@@ -39,12 +38,50 @@ _DEAD_PEER_ERR_RE = re.compile(
 )
 
 
+_UB_STATE_LOADED = False
+
+
+def _ensure_ub_loaded() -> None:
+    global _UB_STATE_LOADED, _UB_AUTO_MODE
+    if _UB_STATE_LOADED:
+        return
+    try:
+        from nexichat.database.cold_store import load_evolution_meta
+        saved = load_evolution_meta("userbot_evolution_state")
+        if isinstance(saved, dict):
+            if "ub_auto_mode" in saved:
+                _UB_AUTO_MODE = bool(saved["ub_auto_mode"])
+            styles = saved.get("owner_styles")
+            if isinstance(styles, dict):
+                for bid_str, st in styles.items():
+                    if not isinstance(st, dict):
+                        continue
+                    try:
+                        bid_key: Any = int(bid_str)
+                    except (TypeError, ValueError):
+                        bid_key = bid_str
+                    if bid_key not in _OWNER_STYLE_DNA:
+                        top_w = st.get("top_words") if isinstance(st.get("top_words"), list) else []
+                        _OWNER_STYLE_DNA[bid_key] = {
+                            "samples": int(st.get("samples", 0) or 0),
+                            "avg_words": float(st.get("avg_words", 5.0) or 5.0),
+                            "emoji_msgs": int(st.get("emoji_msgs", 0) or 0),
+                            "lowercase_msgs": int(st.get("lowercase_msgs", 0) or 0),
+                            "word_counts": Counter({str(w): 2 for w in top_w if w}),
+                        }
+        _UB_STATE_LOADED = True
+    except Exception:
+        pass
+
+
 def is_userbot_auto_evolve_enabled() -> bool:
+    _ensure_ub_loaded()
     return bool(_UB_AUTO_MODE)
 
 
 def set_userbot_auto_evolve(enabled: bool) -> bool:
     global _UB_AUTO_MODE
+    _ensure_ub_loaded()
     _UB_AUTO_MODE = bool(enabled)
     _persist_userbot_evolution()
     return _UB_AUTO_MODE

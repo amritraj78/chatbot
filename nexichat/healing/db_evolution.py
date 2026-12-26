@@ -39,6 +39,7 @@ _LOCK = threading.RLock()
 _STATE: Dict[str, Any] = {
     "auto_enabled": True,
     "loaded": False,
+    "load_failed": False,
     "self_heals": 0,
     "wal_checkpoints": 0,
     "fts_rebuilds": 0,
@@ -81,10 +82,12 @@ def _ensure_loaded() -> None:
                 if isinstance(saved.get("error_patterns"), dict):
                     _STATE["error_patterns"] = dict(list(saved["error_patterns"].items())[:_MAX_ERROR_PATTERNS])
         except Exception:
-            pass
+            _STATE["load_failed"] = True
 
 
 def _persist() -> None:
+    if _STATE.get("load_failed"):
+        return
     try:
         from nexichat.database.cold_store import _connect, _lock as _cs_lock
         payload = {

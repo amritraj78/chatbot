@@ -101,6 +101,14 @@ def record_reply_quality_signal(
     overshoot = bool(b_txt and len(b_txt) > max(260, len(u_txt) * 4))
 
     with _LOCK:
+        if not _STATE.get("auto_mode", True):
+            return {
+                "robotic_detected": robotic,
+                "overshoot_detected": overshoot,
+                "repeated": bool(repeated),
+                "adaptive_temp_delta": float(_STATE.get("adaptive_temp_delta", 0.0)),
+                "adaptive_brevity_bias": str(_STATE.get("adaptive_brevity_bias", "balanced")),
+            }
         _STATE["total_evaluated"] = int(_STATE.get("total_evaluated", 0)) + 1
         if repeated:
             _STATE["repetition_flags"] = int(_STATE.get("repetition_flags", 0)) + 1

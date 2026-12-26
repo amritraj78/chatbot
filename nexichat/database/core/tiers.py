@@ -52,6 +52,8 @@ class TelegramCloudTierAdapter(BaseTierAdapter):
             info["retry_queue"] = int(h.get("retry_queue_len", h.get("retry_queue", 0)) or 0)
             info["healthy"] = not info["floodwait_active"]
         except Exception as ex:
+            info["healthy"] = False
+            info["error"] = str(ex)[:120]
             logger.debug("Tier 1 Telegram Cloud health probe notice: %s", ex)
         return info
 
@@ -71,16 +73,18 @@ class SqliteColdTierAdapter(BaseTierAdapter):
 
     def probe_health(self) -> Dict[str, Any]:
         fts5_ok = False
+        probe_ok = False
         try:
             from nexichat.database.cold_store import is_fts5_enabled
 
             fts5_ok = bool(is_fts5_enabled())
+            probe_ok = True
         except Exception as ex:
             logger.debug("Tier 2 SQLite FTS5 probe notice: %s", ex)
         return {
             "tier": self.tier.value,
             "label": self.label,
-            "healthy": True,
+            "healthy": probe_ok and fts5_ok,
             "fts5_enabled": fts5_ok,
             "checked_ts": time.time(),
         }
@@ -117,7 +121,7 @@ class MongoRamHotTierAdapter(BaseTierAdapter):
         return {
             "tier": self.tier.value,
             "label": self.label,
-            "healthy": True,
+            "healthy": mode == "atlas",
             "mode": mode,
             "checked_ts": time.time(),
         }

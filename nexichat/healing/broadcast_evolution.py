@@ -18,8 +18,10 @@ Powers both main-bot (/gcast, /broadcast) and clone-bot broadcasts via execute_b
 
 from __future__ import annotations
 
-import json
+import logging
 import time
+
+logger = logging.getLogger(__name__)
 from nexichat.utils.cache_utils import BoundedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,12 +56,44 @@ _TRANSIENT_ERR_NAMES = {
 }
 
 
+_BC_STATE_LOADED = False
+
+
+def _ensure_bc_loaded() -> None:
+    global _BC_STATE_LOADED, _BC_AUTO_MODE
+    if _BC_STATE_LOADED:
+        return
+    try:
+        from nexichat.database.cold_store import load_evolution_meta
+        saved = load_evolution_meta("broadcast_evolution_state")
+        if isinstance(saved, dict):
+            # Support both nested save schema {"bc_auto_mode": ..., "state": {...}} and legacy flat keys
+            if "bc_auto_mode" in saved:
+                _BC_AUTO_MODE = bool(saved["bc_auto_mode"])
+            elif "auto_mode" in saved:
+                _BC_AUTO_MODE = bool(saved["auto_mode"])
+            st = saved.get("state") if isinstance(saved.get("state"), dict) else saved
+            if "concurrency" in st:
+                _BC_STATE["concurrency"] = max(1, min(10, int(st["concurrency"] or 5)))
+            if "delay_s" in st:
+                _BC_STATE["delay_s"] = max(0.03, min(0.65, float(st["delay_s"] or 0.03)))
+            for k in ("total_sent", "total_failed", "total_runs", "flood_hits", "transient_heals", "clean_streak"):
+                if k in st:
+                    _BC_STATE[k] = int(st[k] or 0)
+        _BC_STATE_LOADED = True
+    except Exception:
+        # Leave _BC_STATE_LOADED False so next call retries once cold_store is ready
+        pass
+
+
 def is_broadcast_auto_evolve_enabled() -> bool:
+    _ensure_bc_loaded()
     return bool(_BC_AUTO_MODE)
 
 
 def set_broadcast_auto_evolve(enabled: bool) -> bool:
     global _BC_AUTO_MODE
+    _ensure_bc_loaded()
     _BC_AUTO_MODE = bool(enabled)
     _persist_broadcast_state()
     return _BC_AUTO_MODE
@@ -75,6 +109,7 @@ def is_transient_broadcast_error(exc: Exception) -> bool:
 
 def get_adaptive_broadcast_params(*, default_concurrency: int = 5) -> Tuple[int, float]:
     """Return (concurrency, inter_message_delay_s) tuned automatically by recent FloodWait history."""
+    _ensure_bc_loaded()
     if not _BC_AUTO_MODE:
         return max(1, int(default_concurrency)), 0.03
     conc = max(1, min(int(default_concurrency), int(_BC_STATE.get("concurrency", 5))))
@@ -84,6 +119,7 @@ def get_adaptive_broadcast_params(*, default_concurrency: int = 5) -> Tuple[int,
 
 def record_broadcast_floodwait(wait_seconds: float, *, now_ts: Optional[float] = None) -> Tuple[int, float]:
     """Self-Heal on FloodWait: drop concurrency & increase pacing delay so broadcast finishes safely."""
+    _ensure_bc_loaded()
     now = float(now_ts if now_ts is not None else time.time())
     _BC_STATE["flood_hits"] = int(_BC_STATE.get("flood_hits", 0)) + 1
     _BC_STATE["clean_streak"] = 0
@@ -104,13 +140,18 @@ def record_broadcast_target_outcome(
     ok: bool,
     pruned: bool = False,
     transient_retried: bool = False,
+    sender_id: Any = None,
     now_ts: Optional[float] = None,
 ) -> None:
-    """Learn per-target reliability; quarantine repeatedly failing targets for 24h."""
+    """Learn strictly sender-scoped per-target reliability; quarantine repeatedly failing targets for 24h (T1-40/U2-6)."""
     if not target_id:
         return
+    if sender_id is None:
+        logger.debug("Skipping broadcast target outcome recording for target=%s: sender_id is None (U2-6).", target_id)
+        return
+    _ensure_bc_loaded()
     now = float(now_ts if now_ts is not None else time.time())
-    tid = int(target_id)
+    tid = (int(sender_id), int(target_id))
     if len(_TARGET_HEALTH) > 4096 and tid not in _TARGET_HEALTH:
         try:
             _TARGET_HEALTH.pop(next(iter(_TARGET_HEALTH)), None)
@@ -136,23 +177,28 @@ def prioritize_broadcast_targets(
     target_ids: List[int],
     *,
     now_ts: Optional[float] = None,
+    sender_id: Any = None,
 ) -> Tuple[List[int], int]:
     """
     Order broadcast targets with proven-healthy peers first and skip active quarantined targets.
     Returns (ordered_targets, skipped_quarantined_count).
     """
+    _ensure_bc_loaded()
     if not _BC_AUTO_MODE or not target_ids:
         return list(target_ids), 0
     now = float(now_ts if now_ts is not None else time.time())
     active: List[Tuple[float, int]] = []
     skipped = 0
     seen = set()
+    # U2-6: Expire/purge legacy bare-int global records so no sender ever inherits global quarantine
+    for _legacy_k in [k for k in list(_TARGET_HEALTH.keys()) if not isinstance(k, tuple)]:
+        _TARGET_HEALTH.pop(_legacy_k, None)
     for raw_tid in target_ids:
         tid = int(raw_tid)
         if tid in seen:
             continue
         seen.add(tid)
-        st = _TARGET_HEALTH.get(tid)
+        st = _TARGET_HEALTH.get((int(sender_id), tid)) if sender_id is not None else None
         if st and float(st.get("quarantine_until", 0.0)) > now:
             skipped += 1
             continue
@@ -176,6 +222,7 @@ def record_broadcast_run_summary(
     now_ist: Optional[datetime] = None,
 ) -> None:
     """Update aggregate broadcast stats, best IST hour learner, and heal pacing after clean runs."""
+    _ensure_bc_loaded()
     _BC_STATE["total_runs"] = int(_BC_STATE.get("total_runs", 0)) + 1
     _BC_STATE["total_sent"] = int(_BC_STATE.get("total_sent", 0)) + int(sent)
     _BC_STATE["total_pruned"] = int(_BC_STATE.get("total_pruned", 0)) + int(pruned)
@@ -200,6 +247,7 @@ def record_broadcast_run_summary(
 
 def run_broadcast_self_heal(*, now_ts: Optional[float] = None) -> Dict[str, int]:
     """Prune expired target quarantines and smoothly recover pacing after 30m clean."""
+    _ensure_bc_loaded()
     now = float(now_ts if now_ts is not None else time.time())
     pruned_q = 0
     for _tid, st in list(_TARGET_HEALTH.items()):
@@ -261,6 +309,7 @@ def _persist_broadcast_state() -> None:
 
 
 def get_broadcast_evolution_status() -> Dict[str, Any]:
+    _ensure_bc_loaded()
     sent = int(_BC_STATE.get("total_sent", 0))
     failed = int(_BC_STATE.get("total_failed", 0))
     total = sent + failed

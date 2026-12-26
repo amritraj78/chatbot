@@ -424,6 +424,7 @@ async def collect_live_api_quota_snapshot(*, live_ping: bool = False) -> Dict[st
         "total_remaining": total_rem,
         "total_quota": total_q,
         "checked_at_ist": now_ist,
+        "fetched_at": time.time(),
         "summary_text": "\n".join(summary_lines),
     }
     _LAST_LIVE_QUOTA_SNAPSHOT.clear()
@@ -456,6 +457,7 @@ async def maybe_send_live_low_api_alert(
 
 
 _LAST_SURPLUS_CYCLE_TS: float = 0.0
+_SURPLUS_USER_CURSOR: int = 0
 
 
 async def run_idle_surplus_cycle(
@@ -489,7 +491,8 @@ async def run_idle_surplus_cycle(
             burst_n = 0
 
     snap = _LAST_LIVE_QUOTA_SNAPSHOT or {}
-    if not snap:
+    _snap_age = now - float(snap.get("fetched_at", 0.0) or 0.0) if snap else 1e9
+    if (not snap) or _snap_age > 600.0 or _snap_age < 0.0:
         try:
             snap = await collect_live_api_quota_snapshot(live_ping=False)
         except Exception:
@@ -501,11 +504,21 @@ async def run_idle_surplus_cycle(
 
     _LAST_SURPLUS_CYCLE_TS = now
     budget = min(max(1, int(max_jobs)), int(ev.get("budget_jobs", 1) or 1))
+    global _SURPLUS_USER_CURSOR
     try:
         from nexichat.database.chatbot import _persist_vivid_memory, _user_vivid_memory
         from nexichat.healing.nightly_quota_distiller import extract_deterministic_main_points
+        all_items = list(_user_vivid_memory.items())
+        n_all = len(all_items)
+        if n_all:
+            start = _SURPLUS_USER_CURSOR % n_all
+            rotated = all_items[start:] + all_items[:start]
+            window = rotated[:25]
+            _SURPLUS_USER_CURSOR = (start + min(25, n_all)) % n_all
+        else:
+            window = []
         cand_items = [
-            (ck, mem) for ck, mem in list(_user_vivid_memory.items())[:25]
+            (ck, mem) for ck, mem in window
             if isinstance(mem, dict) and mem.get("user_id") and len(mem.get("dialogue") or []) >= 6
         ]
         jobs = build_surplus_enrichment_jobs(active_user_ids=[m["user_id"] for _, m in cand_items], max_jobs=budget)
@@ -521,19 +534,19 @@ async def run_idle_surplus_cycle(
                     pts = extract_deterministic_main_points(turns, max_points=6)
                     if pts:
                         existing = list(mem.get("facts") or [])
-                        merged = list(dict.fromkeys(existing + pts))[:10]
+                        cap = max(20, len(existing))
+                        merged = list(dict.fromkeys(existing + pts))[:cap]
                         if merged != existing:
-                            mem["facts"] = merged
+                            updated_mem = dict(mem)
+                            updated_mem["facts"] = merged
                             uid_key = int(uid) if str(uid).lstrip("-").isdigit() else str(uid)
                             await asyncio.wait_for(
-                                _persist_vivid_memory(ckey, uid_key, mem.get("bot_id"), mem, now),
+                                _persist_vivid_memory(ckey, uid_key, mem.get("bot_id"), updated_mem, now),
                                 timeout=6.0,
                             )
-                        record_surplus_job_completed("memory_digest_distill", now_ts=now)
-                        jobs_run += 1
-            elif job.get("type") == "offline_brain_enrich":
-                record_surplus_job_completed("offline_brain_enrich", now_ts=now)
-                jobs_run += 1
+                            mem["facts"] = merged
+                            record_surplus_job_completed("memory_digest_distill", now_ts=now)
+                            jobs_run += 1
         return {"ran": True, "reason": "ok", "jobs_run": jobs_run, "remaining_pct": rem_pct}
     except Exception as ex:
         return {"ran": False, "reason": f"error:{ex}", "jobs_run": 0}

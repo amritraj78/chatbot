@@ -3,7 +3,7 @@
 Designed for 100% free-tier lifetime hosting (e.g., Koyeb 0.1 vCPU / 512 MB RAM):
 - Tier 0 (Hot): Bounded RAM caches + local SQLite WAL (sub-ms reads).
 - Tier 1 (Primary Persistent): Multi-cluster MongoDB Atlas Free M0 pool (supports 1..10+ clusters via
-  MONGO_URL, comma-separated MONGO_URLS, or MONGO_URL_1..MONGO_URL_10 -> up to ~5 GB free with zero
+  MONGO_URL, comma-separated MONGO_URLS, or MONGO_URL_1..MONGO_URL_15 -> up to ~5 GB free with zero
   Telegram FloodWait risk and automatic circuit-breaker failover).
 - Tier 2 (Cold Cloud Mirror): Dual Telegram Channel (primary) + Telegram Group (secondary) backup
   with automatic FloodWait/error switching so snapshots never crash or stall.
@@ -60,17 +60,27 @@ class MongoClusterPool:
         found: List[str] = []
         seen = set()
 
-        def _push(val: str) -> None:
-            for part in str(val or "").split(","):
-                u = part.strip()
-                if u and u not in seen:
-                    seen.add(u)
-                    found.append(u)
+        import re as _re
 
-        _push(os.environ.get("MONGO_URL", ""))
-        _push(os.environ.get("MONGO_URLS", ""))
+        def _push_single(val: str) -> None:
+            # Never split single-URI env vars on commas — replica-set seed lists contain commas (N4-3)
+            u = str(val or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                found.append(u)
+
+        def _push_multi(val: str) -> None:
+            # Split MONGO_URLS only on newlines/semicolons/whitespace or commas preceding a new mongodb:// scheme
+            raw = str(val or "").strip()
+            if not raw:
+                return
+            for part in _re.split(r"[\n;\s]+|,(?=\s*mongodb(?:\+srv)?://)", raw):
+                _push_single(part)
+
+        _push_single(os.environ.get("MONGO_URL", ""))
+        _push_multi(os.environ.get("MONGO_URLS", ""))
         for idx in range(1, 16):
-            _push(os.environ.get(f"MONGO_URL_{idx}", ""))
+            _push_single(os.environ.get(f"MONGO_URL_{idx}", ""))
         return found
 
     def slot_count(self) -> int:
@@ -164,11 +174,53 @@ class TelegramTargetState:
 class TelegramBackupFailover:
     """Dual Telegram Channel (primary) + Group (secondary) failover coordinator for FloodWait resilience."""
 
+    @staticmethod
+    def _clean_target(raw: Any) -> str:
+        """Normalize Telegram DB target without mangling numeric IDs, invite links, or t.me/c/ links (V4-13)."""
+        import re as _re
+        val = str(raw or "").strip()
+        if not val:
+            return ""
+        # Numeric chat/channel IDs (-100..., -123, 123) pass through intact
+        if _re.fullmatch(r"-?\d+", val):
+            return val
+        m_link = _re.match(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(.+)$", val, flags=_re.IGNORECASE)
+        if m_link:
+            tail = m_link.group(1).strip().strip("/")
+            # Preserve private invite links (t.me/+hash, t.me/joinchat/hash) verbatim as canonical https://t.me/...
+            if tail.startswith("+") or tail.lower().startswith("joinchat/"):
+                return f"https://t.me/{tail}"
+            # Convert private channel/post links t.me/c/<id>(/<msg>)? -> -100<id>
+            m_priv = _re.match(r"^c/(\d+)(?:/\d+)?(?:[?#].*)?$", tail, flags=_re.IGNORECASE)
+            if m_priv:
+                return f"-100{m_priv.group(1)}"
+            # Public username link: strip trailing /post_id or ?query
+            uname = _re.split(r"[/?#]", tail, maxsplit=1)[0].strip().lstrip("@")
+            return uname
+        return val.lstrip("@").strip()
+
     def __init__(self, channel: Optional[str] = None, group: Optional[str] = None) -> None:
-        ch = channel if channel is not None else os.environ.get("DATABASE_CHANNEL", "")
-        grp = group if group is not None else os.environ.get("DATABASE_GROUP", "")
-        self._channel = TelegramTargetState(role="channel", target=str(ch or "").strip())
-        self._group = TelegramTargetState(role="group", target=str(grp or "").strip())
+        # U4-5: Delegate default target discovery to telegram_db.get_db_chats() so DATABASE_CHANNEL /
+        # DATABASE_GROUP / DATABASE_CHAT and @name/t.me/ normalization stay unified across both modules.
+        if channel is None and group is None:
+            env_has_override = any(k in os.environ for k in ("DATABASE_CHANNEL", "DATABASE_GROUP", "DATABASE_CHAT"))
+            if env_has_override:
+                ch_raw = os.environ.get("DATABASE_CHANNEL", "") or os.environ.get("DATABASE_CHAT", "")
+                grp_raw = os.environ.get("DATABASE_GROUP", "")
+            else:
+                resolved: List[str] = []
+                try:
+                    from nexichat.database.telegram_db import get_db_chats
+                    resolved = [self._clean_target(t) for t in (get_db_chats() or []) if self._clean_target(t)]
+                except Exception:
+                    resolved = []
+                ch_raw = resolved[0] if len(resolved) >= 1 else ""
+                grp_raw = resolved[1] if len(resolved) >= 2 else ""
+        else:
+            ch_raw = channel if channel is not None else (os.environ.get("DATABASE_CHANNEL", "") or os.environ.get("DATABASE_CHAT", ""))
+            grp_raw = group if group is not None else os.environ.get("DATABASE_GROUP", "")
+        self._channel = TelegramTargetState(role="channel", target=self._clean_target(ch_raw))
+        self._group = TelegramTargetState(role="group", target=self._clean_target(grp_raw))
         self._failover_events: int = 0
 
     def select_active_target(self, now: Optional[float] = None) -> Optional[Tuple[str, str]]:
@@ -204,9 +256,14 @@ class TelegramBackupFailover:
 
     def get_snapshot(self, now: Optional[float] = None) -> Dict[str, Any]:
         t = time.monotonic() if now is None else now
-        active = self.select_active_target(now=t)
+        if self._channel.is_available(t):
+            active_role = "channel"
+        elif self._group.is_available(t):
+            active_role = "group"
+        else:
+            active_role = "none"
         return {
-            "active_role": active[0] if active else "none",
+            "active_role": active_role,
             "channel_ready": self._channel.is_available(t),
             "group_ready": self._group.is_available(t),
             "failover_events": self._failover_events,

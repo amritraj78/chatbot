@@ -1,6 +1,7 @@
 """Anti-Ban Safety Shield, Persistent Ignore/VIP ACL, AFK Summary & Owner-Continuity Helpers for Telegram & Instagram Userbots."""
 
 import random
+import hashlib
 import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -42,6 +43,98 @@ class UserbotSafetyShield:
         self._last_flood_wait_ts: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
         self._user_hour_windows: Dict[Tuple[str, str], List[float]] = register_bounded_cache(BoundedDict(max_size=2000))
         self.max_per_user_busy_hour: int = max(8, min(30, int(self.max_per_hour // 12) or 20))
+        self._load_persisted_pauses()
+        self._load_persisted_quotas()
+
+    def _load_persisted_quotas(self) -> None:
+        try:
+            from nexichat.database.cold_store import load_evolution_meta
+            saved = load_evolution_meta("userbot_shield_quotas") or {}
+            if not isinstance(saved, dict):
+                return
+            now_ts = time.time()
+            hw_map = saved.get("hour_windows") or {}
+            if isinstance(hw_map, dict):
+                for cid, ts_list in hw_map.items():
+                    if isinstance(ts_list, list):
+                        fresh = [float(t) for t in ts_list if (now_ts - float(t)) <= 3600.0]
+                        if fresh:
+                            self._hour_windows[str(cid)] = deque(fresh[-600:], maxlen=600)
+            sw_map = saved.get("stranger_hour_windows") or {}
+            if isinstance(sw_map, dict):
+                for cid, ts_list in sw_map.items():
+                    if isinstance(ts_list, list):
+                        fresh = [float(t) for t in ts_list if (now_ts - float(t)) <= 3600.0]
+                        if fresh:
+                            self._stranger_hour_windows[str(cid)] = deque(fresh[-300:], maxlen=300)
+            fw_map = saved.get("flood_wait_counts") or {}
+            if isinstance(fw_map, dict):
+                for cid, rec in fw_map.items():
+                    if isinstance(rec, (list, tuple)) and len(rec) >= 2:
+                        cnt = int(rec[0] or 0)
+                        last_ts = float(rec[1] or 0.0)
+                        if cnt > 0 and (now_ts - last_ts) < 7200.0:
+                            self._flood_wait_counts[str(cid)] = cnt
+                            self._last_flood_wait_ts[str(cid)] = last_ts
+        except Exception:
+            pass
+
+    def _persist_quotas(self, *, now: Optional[float] = None) -> None:
+        try:
+            from nexichat.database.cold_store import save_evolution_meta
+            now_ts = time.time() if now is None else float(now)
+            hw_out = {}
+            for cid, dq in list(self._hour_windows.items()):
+                fresh = [float(t) for t in dq if (now_ts - float(t)) <= 3600.0]
+                if fresh:
+                    hw_out[str(cid)] = fresh[-600:]
+            sw_out = {}
+            for cid, dq in list(self._stranger_hour_windows.items()):
+                fresh = [float(t) for t in dq if (now_ts - float(t)) <= 3600.0]
+                if fresh:
+                    sw_out[str(cid)] = fresh[-300:]
+            fw_out = {}
+            for cid, cnt in list(self._flood_wait_counts.items()):
+                last_ts = float(self._last_flood_wait_ts.get(cid, 0.0) or 0.0)
+                if int(cnt or 0) > 0 and (now_ts - last_ts) < 7200.0:
+                    fw_out[str(cid)] = [int(cnt), last_ts]
+            save_evolution_meta(
+                "userbot_shield_quotas",
+                {
+                    "hour_windows": hw_out,
+                    "stranger_hour_windows": sw_out,
+                    "flood_wait_counts": fw_out,
+                },
+            )
+        except Exception:
+            pass
+
+    def _load_persisted_pauses(self) -> None:
+        try:
+            from nexichat.database.cold_store import load_evolution_meta
+            saved = load_evolution_meta("userbot_shield_pauses") or {}
+            if isinstance(saved, dict):
+                now_ts = time.time()
+                for cid, entry in saved.items():
+                    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                        until = float(entry[0] or 0.0)
+                        if until > now_ts:
+                            self._paused_until[str(cid)] = (until, str(entry[1])[:120])
+        except Exception:
+            pass
+
+    def _persist_pauses(self) -> None:
+        try:
+            from nexichat.database.cold_store import save_evolution_meta
+            now_ts = time.time()
+            payload = {
+                str(cid): [float(u), str(r)]
+                for cid, (u, r) in list(self._paused_until.items())
+                if float(u) > now_ts
+            }
+            save_evolution_meta("userbot_shield_pauses", payload)
+        except Exception:
+            pass
 
     @staticmethod
     def _cid(clone_id: Any) -> str:
@@ -67,12 +160,17 @@ class UserbotSafetyShield:
             # Never shorten an active longer pause (A27)
             return
         self._paused_until[cid] = (candidate_until, str(reason)[:120])
+        self._persist_pauses()
 
     def resume_clone(self, clone_id: Any) -> bool:
         cid = self._cid(clone_id)
         self._flood_wait_counts.pop(cid, None)
         self._last_flood_wait_ts.pop(cid, None)
-        return self._paused_until.pop(cid, None) is not None
+        removed = self._paused_until.pop(cid, None) is not None
+        if removed:
+            self._persist_pauses()
+        self._persist_quotas()
+        return removed
 
     def record_safety_event(
         self,
@@ -88,11 +186,11 @@ class UserbotSafetyShield:
         duration = 0.0
         reason = ""
 
-        if "peer_flood" in low or "peerflood" in low or "spam" in low:
+        if "peer_flood" in low or "peerflood" in low or "spam_bot" in low or "spambot" in low:
             should_pause = True
             duration = 1800.0
             reason = "PeerFlood protection (30m cooldown)"
-        elif "challenge" in low or "checkpoint" in low or "sentry" in low:
+        elif "challenge_required" in low or "checkpoint_required" in low or "checkpoint challenge" in low or "sentry_block" in low or "ig_checkpoint" in low:
             should_pause = True
             duration = 3600.0
             reason = "Instagram checkpoint/challenge protection (60m cooldown)"
@@ -115,6 +213,29 @@ class UserbotSafetyShield:
             self.pause_clone(clone_id, reason, duration_s=duration, now=now)
         return {"paused": should_pause, "duration_s": int(duration), "reason": reason}
 
+    def _decay_flood_wait_count(self, clone_id: Any, *, now: Optional[float] = None, decay_window_s: float = 3600.0) -> int:
+        """Decay stale FloodWait counts after calm window so read paths don't show stale counts (T2-13)."""
+        cid = self._cid(clone_id)
+        cnt = int(self._flood_wait_counts.get(cid, 0) or 0)
+        if cnt <= 0:
+            return 0
+        ts = time.time() if now is None else float(now)
+        last_ts = float(self._last_flood_wait_ts.get(cid, 0.0) or 0.0)
+        if last_ts > 0.0 and (ts - last_ts) >= decay_window_s:
+            steps = int((ts - last_ts) // decay_window_s)
+            new_cnt = max(0, cnt - steps)
+            if new_cnt == 0:
+                self._flood_wait_counts.pop(cid, None)
+                self._last_flood_wait_ts.pop(cid, None)
+            else:
+                self._flood_wait_counts[cid] = new_cnt
+                self._last_flood_wait_ts[cid] = last_ts + steps * decay_window_s
+            return new_cnt
+        return cnt
+
+    def get_flood_wait_count(self, clone_id: Any, *, now: Optional[float] = None) -> int:
+        return self._decay_flood_wait_count(clone_id, now=now)
+
     def record_flood_wait(
         self,
         clone_id: Any,
@@ -135,6 +256,7 @@ class UserbotSafetyShield:
             wait_seconds=secs,
             now=now,
         )
+        self._persist_quotas(now=ts_fw)
         res["flood_wait_count"] = hits
         return res
 
@@ -149,6 +271,7 @@ class UserbotSafetyShield:
     ) -> Tuple[bool, str]:
         """Check pause state + sliding per-minute, per-hour, and per-user fair-share caps."""
         ts = time.time() if now is None else float(now)
+        self._decay_flood_wait_count(clone_id, now=ts)
         paused, reason, rem = self.is_paused(clone_id, now=ts)
         if paused:
             return (False, f"paused:{reason} ({rem}s)")
@@ -196,6 +319,7 @@ class UserbotSafetyShield:
             if len(uw) > self.max_per_user_busy_hour + 10:
                 del uw[:-(self.max_per_user_busy_hour + 10)]
             self._user_hour_windows[ukey] = uw
+        self._persist_quotas(now=ts)
         return (True, "ok")
 
     def get_minute_retry_wait_s(
@@ -224,7 +348,8 @@ class UserbotSafetyShield:
         if not text:
             return
         ts = time.time() if now is None else float(now)
-        fp = f"{peer_id}:{' '.join(str(text).strip().lower().split())[:120]}"
+        norm_txt = " ".join(str(text).strip().lower().split())
+        fp = f"{peer_id}:{hashlib.sha256(norm_txt.encode('utf-8')).hexdigest()}"
         self._bot_sent_fps[(self._cid(clone_id), fp)] = ts
 
     def was_bot_sent(self, clone_id: Any, peer_id: Any, text: str, *, window_s: float = 90.0, now: Optional[float] = None) -> bool:
@@ -232,7 +357,8 @@ class UserbotSafetyShield:
         if not text:
             return False
         ts = time.time() if now is None else float(now)
-        fp = f"{peer_id}:{' '.join(str(text).strip().lower().split())[:120]}"
+        norm_txt = " ".join(str(text).strip().lower().split())
+        fp = f"{peer_id}:{hashlib.sha256(norm_txt.encode('utf-8')).hexdigest()}"
         key = (self._cid(clone_id), fp)
         sent_ts = self._bot_sent_fps.get(key)
         if sent_ts is None:
