@@ -18,7 +18,7 @@ import time
 import weakref
 import unicodedata
 from typing import Any, Coroutine, Dict, Optional, Set, Tuple
-from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType
+from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType as MessageEntityType
 from pyrogram.errors import FloodWait
 
 try:
@@ -1234,7 +1234,7 @@ def safe_env_int(name: str, default: int, *, low: int = 1, high: int = 16) -> in
 _BOT_SYSTEM_IDS: Set[int] = {777000, 42777, 429000, 1087968824, 136817688}
 _SMALLCAPS_TRANS = str.maketrans(
     "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢᗩᑎՏᕼ",
-    "abcdefghijklmnopqrstuvwxyzaans",
+    "abcdefghijklmnopqrstuvwxyzansh",
 )
 _BOT_USERNAME_MENTION_RE = re.compile(r"@([A-Za-z0-9_]{4,32})", re.IGNORECASE)
 _NON_ASCII_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
@@ -1327,6 +1327,38 @@ def is_group_directed_to_other_bot(
     return False
 
 
+def get_bot_usernames(bot_me: Any) -> Set[str]:
+    """Return all active lowercase usernames (primary + Fragment collectible usernames) for a bot/userbot."""
+    out: Set[str] = set()
+    if not bot_me:
+        return out
+    primary = getattr(bot_me, "username", None)
+    if isinstance(primary, str) and primary.strip():
+        out.add(primary.strip().lstrip("@").lower())
+    extra = getattr(bot_me, "usernames", None)
+    if isinstance(extra, (list, tuple, set)):
+        for item in extra:
+            if isinstance(item, str) and item.strip():
+                out.add(item.strip().lstrip("@").lower())
+            else:
+                u = getattr(item, "username", None)
+                active = getattr(item, "active", True)
+                if isinstance(u, str) and u.strip() and active is not False:
+                    out.add(u.strip().lstrip("@").lower())
+    return out
+
+
+def _entity_type_name(etype: Any) -> str:
+    """Normalize Pyrogram/Kurigram MessageEntityType enum or string to lowercase name."""
+    if etype is None:
+        return ""
+    val = getattr(etype, "value", etype)
+    s = str(val).strip().lower()
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    return s
+
+
 def detect_mention_reason(
     message: Any,
     bot_me: Any,
@@ -1338,7 +1370,7 @@ def detect_mention_reason(
     if not message or not bot_me:
         return ""
     bot_id = getattr(bot_me, "id", None)
-    bot_username = (getattr(bot_me, "username", None) or "").strip().lower()
+    bot_usernames = get_bot_usernames(bot_me)
     replied = getattr(message, "reply_to_message", None)
     ru = getattr(replied, "from_user", None) if replied is not None else None
     if ru is not None and bot_id and getattr(ru, "id", None) == bot_id:
@@ -1348,23 +1380,22 @@ def detect_mention_reason(
     msg_caption = getattr(message, "caption", None)
     scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
 
-    if bot_username and isinstance(scan_text, str) and scan_text:
-        if re.search(rf"(?<!\w)@{re.escape(bot_username)}\b", scan_text, re.IGNORECASE):
-            return "username_mention"
+    if bot_usernames and isinstance(scan_text, str) and scan_text:
+        for bu in bot_usernames:
+            if re.search(rf"(?<!\w)@{re.escape(bu)}\b", scan_text, re.IGNORECASE):
+                return "username_mention"
 
-    text_mention_type = getattr(MessageEntityType, "TEXT_MENTION", "text_mention")
-    mention_type = getattr(MessageEntityType, "MENTION", "mention")
     for src_text, ent_attr in ((msg_text, "entities"), (msg_caption, "caption_entities")):
         ents = getattr(message, ent_attr, None)
         if not isinstance(ents, (list, tuple)):
             continue
         for ent in ents:
-            etype = getattr(ent, "type", None)
-            if etype == text_mention_type:
+            ename = _entity_type_name(getattr(ent, "type", None))
+            if ename == "text_mention":
                 eu = getattr(ent, "user", None)
                 if eu is not None and bot_id and getattr(eu, "id", None) == bot_id:
                     return "text_mention"
-            elif etype == mention_type and bot_username and isinstance(src_text, str):
+            elif ename == "mention" and bot_usernames and isinstance(src_text, str):
                 off = getattr(ent, "offset", None)
                 ln = getattr(ent, "length", None)
                 if isinstance(off, int) and isinstance(ln, int) and off >= 0 and ln > 1:
@@ -1373,12 +1404,12 @@ def detect_mention_reason(
                         seg = utf16_bytes[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore")
                     except Exception:
                         seg = src_text[off : off + ln]
-                    if seg.lstrip("@").strip().lower() == bot_username:
+                    if seg.lstrip("@").strip().lower() in bot_usernames:
                         return "username_mention"
 
     msg_mentioned = getattr(message, "mentioned", None)
     if isinstance(msg_mentioned, bool) and msg_mentioned:
-        return "username_mention" if bot_username else "text_mention"
+        return "username_mention" if bot_usernames else "text_mention"
 
     is_ub = is_userbot_me(bot_me)
     if allow_name_when_no_username and is_ub and isinstance(scan_text, str) and scan_text.strip():
@@ -1412,7 +1443,7 @@ def is_message_mentioning_bot(
     if not message or not bot_me:
         return False
     bot_id = getattr(bot_me, "id", None)
-    bot_username = (getattr(bot_me, "username", None) or "").strip().lower()
+    bot_usernames = get_bot_usernames(bot_me)
     msg_mentioned = getattr(message, "mentioned", None)
     if isinstance(msg_mentioned, bool) and msg_mentioned:
         return True
@@ -1421,23 +1452,22 @@ def is_message_mentioning_bot(
     msg_caption = getattr(message, "caption", None)
     scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
 
-    if bot_username and isinstance(scan_text, str) and scan_text:
-        if re.search(rf"(?<!\w)@{re.escape(bot_username)}\b", scan_text, re.IGNORECASE):
-            return True
+    if bot_usernames and isinstance(scan_text, str) and scan_text:
+        for bu in bot_usernames:
+            if re.search(rf"(?<!\w)@{re.escape(bu)}\b", scan_text, re.IGNORECASE):
+                return True
 
-    text_mention_type = getattr(MessageEntityType, "TEXT_MENTION", "text_mention")
-    mention_type = getattr(MessageEntityType, "MENTION", "mention")
     for src_text, ent_attr in ((msg_text, "entities"), (msg_caption, "caption_entities")):
         ents = getattr(message, ent_attr, None)
         if not isinstance(ents, (list, tuple)):
             continue
         for ent in ents:
-            etype = getattr(ent, "type", None)
-            if etype == text_mention_type:
+            ename = _entity_type_name(getattr(ent, "type", None))
+            if ename == "text_mention":
                 eu = getattr(ent, "user", None)
                 if eu is not None and bot_id and getattr(eu, "id", None) == bot_id:
                     return True
-            elif etype == mention_type and bot_username and isinstance(src_text, str):
+            elif ename == "mention" and bot_usernames and isinstance(src_text, str):
                 off = getattr(ent, "offset", None)
                 ln = getattr(ent, "length", None)
                 if isinstance(off, int) and isinstance(ln, int) and off >= 0 and ln > 1:
@@ -1448,7 +1478,7 @@ def is_message_mentioning_bot(
                     except Exception:
                         seg = src_text[off : off + ln]
                     seg = seg.lstrip("@").strip().lower()
-                    if seg == bot_username:
+                    if seg in bot_usernames:
                         return True
 
     # Recognize @FirstName or direct name call (case + small-caps folded) for userbots even when username exists (GROUP-TAG-2)

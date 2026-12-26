@@ -451,5 +451,50 @@ class TestRealismWaveT1ToT29(unittest.TestCase):
         self.assertNotIn("how are you today", out2.lower())
 
 
+
+    def test_T34_userbot_group_mention_collectible_and_entity_types(self):
+        from types import SimpleNamespace
+        from nexichat.utils.tg_compat import (
+            detect_mention_reason,
+            is_message_mentioning_bot,
+            normalize_display_name_ascii,
+        )
+
+        # Collectible Fragment username when primary username is None
+        ub = SimpleNamespace(
+            id=777001,
+            is_bot=False,
+            first_name="ᗩᑎՏᕼIKA",
+            username=None,
+            usernames=[SimpleNamespace(username="anshika_frag", active=True)],
+        )
+        msg_frag = SimpleNamespace(
+            text="hey @anshika_frag kya haal",
+            caption=None,
+            entities=[],
+            caption_entities=[],
+            reply_to_message=None,
+            mentioned=False,
+        )
+        self.assertEqual(detect_mention_reason(msg_frag, ub, msg_frag.text), "username_mention")
+        self.assertTrue(is_message_mentioning_bot(msg_frag, ub, msg_frag.text))
+
+        # String entity type "text_mention" (fork/serialized compatibility)
+        ent_tm = SimpleNamespace(type="text_mention", user=SimpleNamespace(id=777001))
+        msg_tm = SimpleNamespace(
+            text="Anshika suno",
+            caption=None,
+            entities=[ent_tm],
+            caption_entities=[],
+            reply_to_message=None,
+            mentioned=False,
+        )
+        self.assertEqual(detect_mention_reason(msg_tm, ub, msg_tm.text), "text_mention")
+        self.assertTrue(is_message_mentioning_bot(msg_tm, ub, msg_tm.text))
+
+        # Stylized small-caps mapping fix (ᗩᑎՏᕼ -> ansh)
+        self.assertEqual(normalize_display_name_ascii("ᗩᑎՏᕼika"), "anshika")
+
+
 if __name__ == "__main__":
     unittest.main()

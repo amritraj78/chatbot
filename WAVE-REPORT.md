@@ -164,15 +164,16 @@
 | 29 | Strictly platonic lock (zero flirt/romantic/heart reactions) | **FIXED** | `nexichat/ai/persona_prompts.py:149`, `nexichat/ai/realism_guard.py:922-945`, `nexichat/ai/engine.py:2585` | Strips romantic/heart drift while preserving natural warm dosti. |
 | 30 | Explicit media guard (1 firm boundary, then silence; zero comment/reaction/store; crisis exempt) | **FIXED** | `nexichat/ai/realism_guard.py:555-595`, `nexichat/ai/chat_flow.py:1572-1589` | Wired in `_handle_photo` with `detect_self_harm_crisis` exemption; first explicit media gets 1 concise boundary, subsequent explicit media stays silent with zero storage/reaction. |
 
-### Post-Wave Live Screenshot Follow-Up Patches (T30–T33)
+### Post-Wave Live Screenshot & Userbot Group-Mention Follow-Up Patches (T30–T34)
 - **T30 — Raw LLM refusal interceptor** (`nexichat/ai/realism_guard.py`): Intercepts raw robotic refusals (`"Sorry, can't help with that"`, `"Sorry, is mein main madad nahin kar sakti"`, `"I cannot assist/help with that"`) in `apply_realism_post_guards` and rewrites them to natural Hinglish boundary text.
 - **T31 — Boundary / Refusal / Active-Abuse Sticker Suppression** (`nexichat/ai/chat_flow.py`): Expanded `_REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE` and added live `get_abuse_state` check in `maybe_send_spontaneous_sticker` so zero crying/cute stickers fire during refusal or active abuse cooldown.
 - **T32 — Stranger Hotel/Trip Soft-Yes Blocker + Boards Backstory Guard** (`nexichat/ai/realism_guard.py`): Blocks soft-yes replies (`"room alag hi rakhte"`, `"trip ka maza hi lete"`, `"hotel book kar"`) on hotel/trip/meetup prompts and blocks invented `"boards ki padhai"` / `"board exams"` backstory claims.
 - **T33 — Hinglish Devanagari Slip + Goodnight `❤️` + `"How are you today?"` Guard** (`nexichat/ai/realism_guard.py`): Transliterates stray Devanagari words in Latin Hinglish replies, strips heart/romantic emojis, and strips `"How are you today?"` on goodnight/bye turns.
+- **T34 — Userbot Group Mention Hardening** (`nexichat/utils/tg_compat.py`, `nexichat/mplugin/chat/chatbot.py`): Added `get_bot_usernames` (supports primary + Fragment collectible `bot_me.usernames`), normalized `MessageEntityType` Enum/string comparisons for `TEXT_MENTION`/`MENTION`, fixed `_SMALLCAPS_TRANS` (`ᗩᑎՏᕼ` -> `ansh`), and logged `reply_to_other_human` instead of silent return in `mplugin/chat/chatbot.py`.
 
-### Verification Summary (Realism Wave + T30–T33)
-- **Realism Acceptance Suite (`tests/test_realism_wave.py`)**: **Ran 33 tests (T1–T33) — OK**.
-- **Full Regression Suite**: `TESTING=1 python3 -m unittest discover -s tests -q` -> **Ran 1,389 tests — OK** (0 failures, 0 errors, 0 skipped; +33 new tests over 1,356 base).
+### Verification Summary (Realism Wave + T30–T34)
+- **Realism Acceptance Suite (`tests/test_realism_wave.py`)**: **Ran 34 tests (T1–T34) — OK**.
+- **Full Regression Suite**: `TESTING=1 python3 -m unittest discover -s tests -q` -> **Ran 1,390 tests — OK** (0 failures, 0 errors, 1 skipped; +34 new tests over 1,356 base).
 - **Static Lint**: `ruff check nexichat tests/test_realism_wave.py` -> **All checks passed (0 errors)**.
 - **Secret Scan**: `python3 scripts/secret_scan.py` -> **Secret scan OK (0 findings)**.
-- **Honest Limit (Post-Deploy Live Verification)**: All 30 points and T1–T33 are verified programmatically against the live wired callers and guards in sandbox; real-world LLM phrasing variance and live Koyeb/Mongo Atlas latency should be verified on Koyeb after deploying this ZIP.
+- **Honest Limit (Post-Deploy Live Verification)**: All 30 points and T1–T34 are verified programmatically against the live wired callers and guards in sandbox; real-world LLM phrasing variance and live Koyeb/Mongo Atlas latency should be verified on Koyeb after deploying this ZIP.

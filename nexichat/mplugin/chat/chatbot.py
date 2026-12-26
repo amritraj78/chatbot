@@ -1374,6 +1374,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         record_group_fight_signal(bot_id, chat_id, raw_text, is_abusive_fn=is_abusive)
         if replied_u and not replied_u.is_bot and replied_u.id != bot_id and replied_u.id != user_id:
             if not is_mentioned:
+                log_gate_reject(logger, "reply_to_other_human", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="human_reply_unmentioned")
                 return
         bot_first_name = getattr(bot_me, "first_name", None) or "anshika"
         if not should_reply_in_group(
@@ -1466,8 +1467,9 @@ async def auto_chatbot_listener(client: Client, message: Message):
         return
 
     clean_text = message.text
-    if bot_username:
-        clean_text = re.sub(rf"@{re.escape(bot_username)}\b", "", clean_text, flags=re.IGNORECASE).strip()
+    from nexichat.utils.tg_compat import get_bot_usernames
+    for _bu in get_bot_usernames(bot_me):
+        clean_text = re.sub(rf"@{re.escape(_bu)}\b", "", clean_text, flags=re.IGNORECASE).strip()
 
     if not clean_text:
         clean_text = "hello"
