@@ -50,7 +50,7 @@ def get_ist_vibe_hint(now_ts: Optional[float] = None) -> Dict[str, str]:
     if 5 <= hr < 11:
         return {"slot": "morning", "vibe": "fresh morning chai-time warmth, bright and cheerful"}
     if 11 <= hr < 17:
-        return {"slot": "afternoon", "vibe": "relaxed afternoon college/home chill vibe"}
+        return {"slot": "afternoon", "vibe": "relaxed afternoon home chill vibe"}
     if 17 <= hr < 22:
         return {"slot": "evening", "vibe": "lively evening snacks/music/chatty mood"}
     return {"slot": "late_night", "vibe": "cozy 24/7 late-night soft, heartfelt, and candid vibe (awake & attentive)"}
@@ -99,7 +99,7 @@ def update_emotional_state(
         elif _RE_EXCITED.search(text):
             state["mood"] = "excited"
         elif _RE_FLIRT.search(text):
-            state["mood"] = "shy"
+            state["mood"] = "normal"
         elif _RE_TEASING.search(text):
             state["mood"] = "playful"
         else:
@@ -129,7 +129,7 @@ def detect_intent(user_text: str, *, is_rude: bool = False) -> str:
     if _RE_GOODBYE.search(user_text):
         return "goodbye"
     if _RE_FLIRT.search(user_text):
-        return "flirty"
+        return "boundary_platonic"
     if _RE_TEASING.search(user_text):
         return "teasing"
     if "?" in user_text or re.search(r"\b(kya|kyu|kyun|kaise|kab|kaha|kahan|kaun|why|what|how|when|where)\b", user_text, re.I):
@@ -196,7 +196,7 @@ def analyze_chat_turn(
         "caring": "warm, deeply empathetic, comforting like a close Indian friend",
         "emotional_deep": "soft, heartfelt, affectionate, emotionally present",
         "excited": "super happy, enthusiastic, celebrating their good news naturally",
-        "shy": "blushing, playfully shy, cute tease without being cheesy",
+        "shy": "warm, polite, strictly platonic friend with clear boundaries",
         "playful": "witty, light teasing, fun masti energy",
         "normal": "natural, friendly, lively everyday Hinglish girl",
     }

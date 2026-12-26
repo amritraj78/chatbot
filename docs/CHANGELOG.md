@@ -12,7 +12,7 @@ All notable changes, optimizations, and upgrades to the VIP Reaction & AI Chatbo
   - Implemented Jaccard Token Overlap Similarity caching (`_jaccard_token_similarity >= 0.70`), answering frequent/similar queries from RAM in 0.001s with **zero API credit usage**.
   - History context pruned to last 3 conversational turns (100 characters max) with compressed system prompt (saving 80% input tokens).
 - **Callback Query & UI Button Repair**:
-  - Fixed raw `{}` string template placeholders on `START` callback query in `nexichat/modules/callback.py` and `nexichat/mplugin/callback.py`.
+  - Fixed raw `{}` string template placeholders on `START` callback query in `nexichat/modules/system/callback.py` and `nexichat/mplugin/system/callback.py`.
   - Added dedicated callback query handlers for `SBACK` and `soon` alerts with non-blocking feedback (`query.answer()`).
   - Added `query.continue_propagation()` across unhandled callback branches to prevent swallowing sub-module event listeners.
 - **Command Menu & Registration Completion**:
@@ -22,11 +22,11 @@ All notable changes, optimizations, and upgrades to the VIP Reaction & AI Chatbo
   - Removed artificial `MONGO_URL is None` guards in `sudoers.py`, enabling `/addsudo`, `/rmsudo`, and `/sudolist` to work seamlessly in both MongoDB Atlas and In-Memory modes.
   - Made `add_sudo` and `remove_sudo` safely await async mock collections while remaining backward-compatible with synchronous PyMongo.
 - **Diagnostics & Error Telemetry**:
-  - Added `report_exception_to_owner` in `nexichat.core.diagnostics` with 60-second rate-limiting to prevent notification floods while notifying `OWNER_ID` of runtime exceptions.
+  - Added `report_exception_to_owner` in `nexichat/healing/diagnostics.py` with 60-second rate-limiting to prevent notification floods while notifying `OWNER_ID` of runtime exceptions.
   - Added `get_system_health_report()` providing live RAM (MB), uptime, PID, and health status for `/health` endpoint.
 - **Automated Verification & Test Expansion**:
-  - Expanded unit test suite from 53 to 57 tests covering Jaccard similarity, sudoers operations, health reporting, and anti-flood rate limits.
-  - 100% test pass rate (`Ran 57 tests in 13.5s - OK`).
+  - Historical v3.0.0 milestone: expanded initial unit test suite (now 900+ tests in `tests/`) covering Jaccard similarity, sudoers operations, health reporting, and anti-flood rate limits.
+  - 100% test pass rate (superseded by current 900+ test suite via `python3 scripts/safe_check.py`).
 
 ---
 
@@ -39,7 +39,7 @@ All notable changes, optimizations, and upgrades to the VIP Reaction & AI Chatbo
 - **Koyeb Inactivity Sentinel**:
   - Built-in Flask microserver on `PORT 8000` with `/health` route.
   - Background asynchronous task pinging `KOYEB_PUBLIC_URL` every 25 minutes to prevent container sleep.
-  - RAM & Disk Sentinel (`nexichat/modules/sentinel.py`) monitoring resource thresholds and auto-running `gc.collect()` at 85% RAM.
+  - RAM & Disk Sentinel (`nexichat/modules/admin/sentinel.py`) monitoring resource thresholds and auto-running `gc.collect()` at 85% RAM.
 - **Personalization & Social Integration**:
   - Linked Amrit Raj's personal profiles across all modules: Instagram (`@ex_amrit`), Snapchat (`@ex_amrit`), Support (`@amrit_feel`), Channel (`@privatethink`).
 

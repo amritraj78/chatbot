@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 import re
-import threading
 from typing import Any, Dict, List, Optional, Sequence
 
 _EXIT_RE = re.compile(

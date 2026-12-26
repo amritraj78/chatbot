@@ -32,11 +32,22 @@ class OllamaProvider(AIProvider):
         self.model = (model or os.getenv("OLLAMA_MODEL") or "qwen2.5:1.5b").strip()
         self.timeout_s = float(timeout_s)
 
+    def _validate_base_url(self) -> None:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(self.base_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not host:
+            raise ValueError("Invalid Ollama base URL")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            from nexichat.utils.http_safety import validate_outbound_url
+            validate_outbound_url(self.base_url)
+
     def _check_sync(self) -> Dict[str, Any]:
         if not self.base_url:
             return {"provider": self.name, "available": False, "reason": "OLLAMA_BASE_URL not configured", "model": self.model}
         try:
-            resp = _OLLAMA_SESSION.get(f"{self.base_url}/api/tags", timeout=min(3.0, self.timeout_s))
+            self._validate_base_url()
+            resp = _OLLAMA_SESSION.get(f"{self.base_url}/api/tags", timeout=min(3.0, self.timeout_s), allow_redirects=False)
             if resp.status_code != 200:
                 return {"provider": self.name, "available": False, "reason": f"HTTP {resp.status_code}", "model": self.model}
             models = [m.get("name") for m in (resp.json().get("models") or []) if isinstance(m, dict)]
@@ -45,6 +56,7 @@ class OllamaProvider(AIProvider):
             return {"provider": self.name, "available": False, "reason": type(ex).__name__, "model": self.model}
 
     def _chat_sync(self, messages: List[Dict[str, str]]) -> str:
+        self._validate_base_url()
         resp = _OLLAMA_SESSION.post(
             f"{self.base_url}/api/chat",
             json={"model": self.model, "messages": messages, "stream": False},

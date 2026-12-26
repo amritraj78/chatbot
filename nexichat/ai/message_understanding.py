@@ -49,6 +49,13 @@ def _filter_allowed(values: Iterable[str], allowed: frozenset[str], default: Opt
     return out
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val) if val is not None and not isinstance(val, bool) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def validate_tag_envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Strictly validate a message or turn tag envelope against allowlisted vocabularies."""
     raw = payload if isinstance(payload, dict) else {}
@@ -91,9 +98,9 @@ def validate_tag_envelope(payload: Dict[str, Any]) -> Dict[str, Any]:
         rx_tag = "no_reaction"
 
     return {
-        "message_id": int(raw.get("message_id") or 0),
-        "chat_id": int(raw.get("chat_id") or 0),
-        "sender_id": int(raw.get("sender_id") or 0),
+        "message_id": _safe_int(raw.get("message_id")),
+        "chat_id": _safe_int(raw.get("chat_id")),
+        "sender_id": _safe_int(raw.get("sender_id")),
         "intent_tags": _filter_allowed(raw.get("intent_tags") or (), INTENT_TAGS, "unknown_intent"),
         "emotion_tags": emotions_clean,
         "situation_tags": _filter_allowed(raw.get("situation_tags") or (), SITUATION_TAGS, "casual_chat"),

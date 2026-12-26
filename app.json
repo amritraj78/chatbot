@@ -36,20 +36,20 @@
     "OWNER_USERNAME": {
       "description": "Your Telegram username without @",
       "required": false,
-      "value": "Villanns"
+      "value": ""
     },
     "SUPPORT_GRP": {
       "description": "Your support group username without @",
       "required": false,
-      "value": "amrit_feel"
+      "value": ""
     },
     "UPDATE_CHNL": {
       "description": "Your updates channel username without @",
       "required": false,
-      "value": "privatethink"
+      "value": ""
     },
     "MONGO_URL": {
-      "description": "Optional MongoDB connection URL (leave empty for in-memory DB)",
+      "description": "MongoDB Atlas URI (required for persistent storage; omitting falls back to ephemeral InMemoryDatabase).",
       "required": false,
       "value": ""
     },
@@ -69,9 +69,9 @@
       "value": ""
     },
     "PORT": {
-      "description": "Port for web health check on Koyeb",
+      "description": "Platform-injected port for web health check (leave blank; local default 8000)",
       "required": false,
-      "value": "8000"
+      "value": ""
     },
     "KOYEB_PUBLIC_URL": {
       "description": "Public URL of your Koyeb service for 24/7 automated keep-alive",
@@ -87,6 +87,59 @@
       "description": "Enable Instagram AI DM userbot (True/False)",
       "required": false,
       "value": "False"
+    },
+    "CLONE_SECRET_KEY": {
+      "description": "32+ char random encryption key for clone tokens/sessions",
+      "required": true
+    },
+    "TG_DB_HMAC_KEY": {
+      "description": "32+ char random HMAC key for Telegram Cloud DB authenticity",
+      "required": true
+    },
+    "CLONE_SECRET_KEY_LEGACY": {
+      "description": "Optional previous short CLONE_SECRET_KEY for zero-downtime decryption during key rotation",
+      "required": false,
+      "value": ""
+    },
+    "TG_DB_HMAC_KEY_LEGACY": {
+      "description": "Optional previous short TG_DB_HMAC_KEY for zero-downtime verification/decryption during key rotation",
+      "required": false,
+      "value": ""
+    },
+    "CLONE_ALLOW_LEGACY_PLAINTEXT": {
+      "description": "Allow decrypting pre-encryption plaintext clone records during migration (1=yes, 0=strict)",
+      "required": false,
+      "value": "1"
+    },
+    "CLONE_PLAINTEXT_DEADLINE": {
+      "description": "Optional ISO date (YYYY-MM-DD) after which legacy plaintext clone records are rejected",
+      "required": false,
+      "value": ""
+    },
+    "MONGO_AUTO_SWITCH_PRIMARY": {
+      "description": "Allow automatic primary MongoDB failover when primary exceeds 460MB (0=pinned primary, 1=auto-switch)",
+      "required": false,
+      "value": "0"
+    },
+    "MONGO_PRIMARY_INDEX": {
+      "description": "1-based index of the pinned primary MongoDB cluster when MONGO_AUTO_SWITCH_PRIMARY=0",
+      "required": false,
+      "value": "1"
+    },
+    "ALLOW_IN_MEMORY_LEADER": {
+      "description": "Allow single-instance in-memory leader lease when MongoDB is unavailable (0=safe default, 1=single-replica override)",
+      "required": false,
+      "value": "0"
+    },
+    "WEBAPP_ALLOWED_ORIGINS": {
+      "description": "Comma-separated allowed CORS origins for the Mini WebApp",
+      "required": false,
+      "value": ""
+    },
+    "TRUSTED_PROXY_IPS": {
+      "description": "Comma-separated trusted reverse proxy IPs for X-Forwarded-For rate limiting",
+      "required": false,
+      "value": ""
     }
   }
 }

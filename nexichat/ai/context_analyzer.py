@@ -153,13 +153,18 @@ def analyze_turn_context(
         if is_feature_enabled("multi_topic_coverage", True)
         else []
     )
-    topic_threads = update_topic_thread_state(
-        user_id,
-        chat_id,
-        topic=topic,
-        text=clean_text,
-        coverage_items=coverage_items,
-        now_ts=now_ts,
+    topic_threads = (
+        update_topic_thread_state(
+            user_id,
+            chat_id,
+            topic=topic,
+            text=clean_text,
+            coverage_items=coverage_items,
+            now_ts=now_ts,
+            bot_id=bot_id,
+        )
+        if persist
+        else {"active_topic": topic, "previous_topic": "", "coverage_items": coverage_items}
     )
     social_context = evaluate_social_context(
         user_id,
@@ -180,6 +185,9 @@ def analyze_turn_context(
             dialogue_act=str(pragmatics.get("dialogue_act") or "casual"),
             allow_followup=bool(situation_info.get("allow_followup", True)),
             now_ts=now_ts,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            consume=False,
         )
         if is_feature_enabled("curiosity_budget_enabled", True)
         else {"allow_followup_question": bool(situation_info.get("allow_followup", True))}
@@ -205,13 +213,18 @@ def analyze_turn_context(
     )
 
     _sit_name = str(situation_info.get("situation") or "casual")
+    _ctx_bid = 0 if bot_id in (None, "", 0, "0", "main") else (int(bot_id) if str(bot_id).lstrip("-").isdigit() else 0)
     _focus_cmd = detect_focus_mode_command(clean_text)
-    if _focus_cmd:
+    if persist and _focus_cmd:
         if _focus_cmd["action"] == "clear":
-            conversation_focus_manager.clear_user(user_id)
+            conversation_focus_manager.clear_user(user_id, bot_id=_ctx_bid)
         elif _focus_cmd["action"] == "set" and _focus_cmd.get("topic"):
-            conversation_focus_manager.set_focus(user_id, _focus_cmd["topic"], now_ts=now_ts)
-    _fmt_pref = user_format_preferences.detect_and_update(user_id, clean_text)
+            conversation_focus_manager.set_focus(user_id, _focus_cmd["topic"], now_ts=now_ts, bot_id=_ctx_bid)
+    _fmt_pref = (
+        user_format_preferences.detect_and_update(user_id, clean_text, bot_id=_ctx_bid)
+        if persist
+        else {}
+    )
     _prev_topic = str(topic_threads.get("previous_topic") or "")
     _topic_trans = build_topic_transition(_prev_topic, topic) if _prev_topic and _prev_topic != topic else ""
     _v4_signals = {
@@ -245,7 +258,7 @@ def analyze_turn_context(
         ),
         "temporal": resolve_temporal_reference(clean_text, anchor_ts=now_ts),
         "expertise_route": route_topic_expertise(clean_text, intent_tags=[intent]),
-        "focus_topic": conversation_focus_manager.get_focus(user_id),
+        "focus_topic": conversation_focus_manager.get_focus(user_id, bot_id=_ctx_bid),
         "format_pref": _fmt_pref,
         "summary_requested": detect_summary_request(clean_text),
         "topic_transition": _topic_trans,
@@ -281,7 +294,7 @@ def analyze_turn_context(
     _v6_signals = {
         "reciprocity": evaluate_conversational_reciprocity(clean_text, recent_history=recent_history),
         "neutrality": evaluate_conversational_neutrality(clean_text),
-        "formality_memory": user_formality_memory.detect_and_update(user_id, clean_text),
+        "formality_memory": user_formality_memory.detect_and_update(user_id, clean_text, bot_id=_ctx_bid),
     }
 
     return {

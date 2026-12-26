@@ -10,6 +10,7 @@ cache/*
 # Environments & sensitive configs
 .env
 .env.*
+!.env.example
 .venv/
 env/
 venv/
@@ -46,3 +47,20 @@ Thumbs.db
 *.pem
 *.key
 secrets.*
+
+# Tooling & test caches (U5-23 / R5-10)
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Credentials, keys & backup dumps (U5-23 — synced with .dockerignore)
+credentials.json
+service-account*.json
+*.p12
+*.pfx
+id_rsa*
+.envrc
+*.sqlite3
+*.dump
+backup*.zip

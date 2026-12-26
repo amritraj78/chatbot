@@ -15,8 +15,8 @@ Yahan sirf main configuration aur deployment files rakhi gayi hain:
 - `README.md` — Main project overview.
 - `PROJECT_STRUCTURE.md` — Ye guide file.
 - `docs/` — Documentation (`DEPLOYMENT.md`, `INSTALLATION.md`, `CONFIGURATION.md`, `DATABASE_SCHEMA.md`, `AI_PROVIDER_SETUP.md`, `OFFLINE_AI_SETUP.md`, `MEMORY_SYSTEM.md`, `TELEGRAM_INTEGRATION.md`, `TESTING.md`, `SECURITY.md`).
-- `scripts/` — Utility scripts (`generate_session.py`, `manage.sh`).
-- `tests/` — Saare 218 automated tests.
+- `scripts/` — Utility & CI scripts (`safe_check.py`, `secret_scan.py`, `docs_check.py`, `benchmark_v3_quality.py`, `generate_session.py`, `manage.sh`).
+- `tests/` — Automated unittest suite (900+ tests covering core, AI, storage, clones, security & CI parity).
 
 ---
 

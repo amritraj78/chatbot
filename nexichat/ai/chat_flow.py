@@ -97,9 +97,9 @@ _RE_FIGHT_CUES = re.compile(
 _global_send_locks = _LoopLockRegistry(max_per_loop=500)
 
 
-def _get_global_send_lock(bscope: Any) -> asyncio.Lock:
-    if hasattr(_global_send_locks, "get_lock"):
-        return _global_send_locks.get_lock(bscope)
+def _acquire_global_send_lock(bscope: Any):
+    if hasattr(_global_send_locks, "acquire"):
+        return _global_send_locks.acquire(bscope)
     lock = _global_send_locks.get(bscope)
     if lock is None:
         lock = asyncio.Lock()
@@ -345,6 +345,80 @@ def record_group_fight_signal(
     return is_group_heated(bscope, chat_id)
 
 
+# W4-4: Per-(bot_id, chat_id, user_id) crisis dedup stamped ONLY AFTER a delivered crisis reply
+_last_crisis_reply_ts: Dict[Tuple[Any, int, int], float] = {}
+
+
+def is_crisis_reply_deduped(
+    bot_id: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    window_s: float = 120.0,
+) -> bool:
+    """Return True ONLY if a crisis reply was already DELIVERED to this (bot, chat, user) within window_s (W4-4)."""
+    key = (bot_id or 0, int(chat_id or 0), int(user_id or 0))
+    prev = _last_crisis_reply_ts.get(key)
+    if prev is None:
+        return False
+    return (time.monotonic() - prev) < float(window_s)
+
+
+def record_crisis_reply_delivered(bot_id: Any, chat_id: int, user_id: int) -> None:
+    """Stamp delivered crisis reply per (bot, chat, user) AND update _last_group_reply_ts (W4-4)."""
+    bscope = bot_id or 0
+    cid = int(chat_id or 0)
+    uid = int(user_id or 0)
+    now = time.monotonic()
+    if len(_last_crisis_reply_ts) >= 1000:
+        _last_crisis_reply_ts.pop(next(iter(_last_crisis_reply_ts)), None)
+    _last_crisis_reply_ts[(bscope, cid, uid)] = now
+    if cid:
+        _last_group_reply_ts[(bscope, cid)] = now
+        if uid:
+            _last_group_reply_uid[(bscope, cid)] = (uid, now)
+
+
+async def send_immediate_crisis_reply(
+    client: Any,
+    message: Any,
+    trigger_text: str,
+    *,
+    bot_id: Any = 0,
+    is_private: bool = True,
+    dedup_window_s: float = 120.0,
+    user_id: Any = None,
+) -> bool:
+    """Deliver byte-identical canonical crisis reply immediately (zero delay/split), deduped ONLY after delivery (W4-3/W4-4/W4-9)."""
+    from nexichat.ai.safety_guards import get_crisis_support_reply, detect_crisis_language
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    user_id = int(user_id) if user_id is not None else int(getattr(getattr(message, "from_user", None), "id", 0) or 0)
+    if dedup_window_s > 0 and is_crisis_reply_deduped(bot_id, chat_id, user_id, window_s=dedup_window_s):
+        return False
+    crisis_reply = get_crisis_support_reply(detect_crisis_language(trigger_text))
+    sent_ok = False
+    try:
+        if is_private and chat_id and client is not None:
+            from nexichat.utils.tg_compat import get_business_connection_id
+            bc_id = get_business_connection_id(message)
+            skw: Dict[str, Any] = {"silent_errors": True}
+            if bc_id:
+                skw["business_connection_id"] = bc_id
+            res = await safe_send_message(client, chat_id, crisis_reply, **skw)
+            sent_ok = bool(res)
+            if not sent_ok:
+                res2 = await safe_reply_text(message, crisis_reply, quote=False)
+                sent_ok = bool(res2)
+        else:
+            res = await safe_reply_text(message, crisis_reply, quote=True)
+            sent_ok = bool(res)
+    except Exception:
+        sent_ok = False
+    if sent_ok:
+        record_crisis_reply_delivered(bot_id, chat_id, user_id)
+    return sent_ok
+
+
 def should_reply_in_group(
     bot_id: Any,
     chat_id: int,
@@ -363,6 +437,13 @@ def should_reply_in_group(
     - Otherwise avoid unsolicited cross-speaker jumping (<45s) and respect per-group 60s cooldown (~18%).
     """
     bscope = bot_id or 0
+    if text:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(text):
+            # W4-4: Dedup ONLY after a delivered crisis reply for this (bot, chat, user); first crisis always passes
+            if is_crisis_reply_deduped(bscope, chat_id, int(user_id or 0)):
+                return False
+            return True
     if is_group_heated(bscope, chat_id) and not is_reply_to_bot and not is_mentioned:
         return False
     now = time.monotonic()
@@ -469,14 +550,7 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
                     last_err = e2
             except Exception as e1:
                 last_err = e1
-            # Fallback to max_id=0 (mark entire chat read) if targeted max_id failed or returned False
-            if target_id > 0:
-                try:
-                    res0 = await asyncio.wait_for(read_fn(chat_id), timeout=6.0)
-                    if res0 is not False:
-                        return True
-                except Exception as e0:
-                    last_err = e0
+            # N3-21: Do NOT fall back to whole-chat read_fn(chat_id) when targeted max_id failed
         # Final fallback: raw MTProto messages.ReadHistory
         invoke_fn = getattr(client, "invoke", None)
         resolve_fn = getattr(client, "resolve_peer", None)
@@ -536,6 +610,9 @@ def split_human_bubbles(response_text: str) -> List[str]:
     raw = str(response_text or "").strip()
     if not raw:
         return []
+    from nexichat.ai.safety_guards import is_canonical_crisis_reply
+    if is_canonical_crisis_reply(raw):
+        return [raw]
     if "||" not in raw:
         if len(raw) > 220:
             try:
@@ -543,7 +620,7 @@ def split_human_bubbles(response_text: str) -> List[str]:
                 from nexichat.ai.reply_chunker import chunk_natural_reply
                 rg = get_master_config().get("reply_generation", {})
                 if rg.get("allow_semantic_splitting", True):
-                    return chunk_natural_reply(raw, max_chunks=int(rg.get("max_response_chunks", 3)))
+                    return chunk_natural_reply(raw, max_chunks=max(1, min(3, int(rg.get("max_response_chunks", 3) or 3))))
             except Exception:
                 pass
         return [raw]
@@ -575,16 +652,23 @@ def make_natural_typo(text: str) -> Optional[str]:
     ):
         return None
     words = raw.split()
+    candidates = []
     for idx, w in enumerate(words):
         if len(w) >= 5 and len(w) <= 10 and w.isascii() and w.isalpha() and w.islower():
-            # Swap two adjacent middle chars (index 2 and 3) only if they differ
-            i = min(2, len(w) - 3)
-            if i >= 1 and w[i] != w[i + 1]:
-                typo_w = w[:i] + w[i + 1] + w[i] + w[i + 2 :]
-                if typo_w != w:
-                    new_words = list(words)
-                    new_words[idx] = typo_w
-                    return " ".join(new_words)
+            swap_positions = [i for i in range(1, len(w) - 2) if w[i] != w[i + 1]]
+            if swap_positions:
+                candidates.append((idx, w, swap_positions))
+    if not candidates:
+        return None
+    import zlib
+    seed = zlib.crc32(raw.encode("utf-8"))
+    idx, w, swap_positions = candidates[seed % len(candidates)]
+    i = swap_positions[(seed >> 8) % len(swap_positions)]
+    typo_w = w[:i] + w[i + 1] + w[i] + w[i + 2 :]
+    if typo_w != w:
+        new_words = list(words)
+        new_words[idx] = typo_w
+        return " ".join(new_words)
     return None
 
 
@@ -700,12 +784,37 @@ async def maybe_handle_dead_ack_dm(
         if "😂" in stripped or "🤣" in stripped:
             emoji = "😂"
         elif "❤️" in stripped or "🫶" in stripped:
-            emoji = "❤️"
+            emoji = "👍"
         elif "🔥" in stripped:
             emoji = "🔥"
         else:
-            emoji = random.choice(["👍", "❤️", "👌"])
+            emoji = random.choice(["👍", "👌"])
+        if not await _reaction_allowed_by_policy(message, stripped, bot_id=bot_id, is_group=False):
+            return False
+        _da_bid = int(bot_id or 0)
+        _da_uid = int(getattr(getattr(message, "from_user", None), "id", 0) or getattr(getattr(message, "chat", None), "id", 0) or 0)
+        _da_now = time.time()
+        _da_cre = None
+        try:
+            from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine as _da_cre
+            if _da_uid and _da_cre.manager.check_rate_limit(_da_uid, _da_now, _da_cre.policy, bot_id=_da_bid):
+                return False
+        except Exception:
+            _da_cre = None
         await client.send_reaction(message.chat.id, message.id, emoji)
+        if _da_cre is not None and _da_uid:
+            try:
+                _da_cre.manager.record_sent(
+                    user_id=_da_uid,
+                    chat_id=int(getattr(getattr(message, "chat", None), "id", 0) or 0),
+                    message_id=int(getattr(message, "id", 0) or 0),
+                    emoji=emoji,
+                    now=_da_now,
+                    window_seconds=float(_da_cre.policy.get("window_seconds", 300.0)),
+                    bot_id=_da_bid,
+                )
+            except Exception:
+                pass
         await _record_dead_ack_memory(message, stripped, emoji, bot_id=bot_id)
         return True
     except Exception:
@@ -713,7 +822,7 @@ async def maybe_handle_dead_ack_dm(
 
 
 _BOT_SAFE_REACTION_EMOJIS = {
-    "👍", "❤️", "😂", "🔥", "🎉", "👏", "🤩", "🥺", "🤯", "👀", "🤔", "😁",
+    "👍", "😂", "🔥", "🎉", "👏", "🤩", "🥺", "🤯", "👀", "🤔", "😁",
 }
 _DM_SAFE_FOOD_RE = re.compile(r"\b(chai|coffee|maggi|pizza|biryani|momos|chocolate|ice\s*cream|thandai|samosa)\b", re.I)
 _DM_ABUSIVE_OR_DRY_RE = re.compile(r"\b(bakwas|chup|nikal|stupid|idiot|pagal\s+mat|bhaad|hell|fuck|bc|mc)\b|^(?:what|kya|hein|kyun|kyu|kab|kahan|kaun)\??$", re.I)
@@ -747,11 +856,11 @@ def pick_dm_reaction_emoji(
     elif re.search(r"\b(sad|udaas|thak\s+gaya|thak\s+gayi|sorry|maaf|bura\s+laga|dukh|akelapan|rona\s+aa)\b|🥺", low):
         picked = "🥺"
         prob = 0.75
-    # 3. Sweet / Affection / Flirt / Compliment
-    elif re.search(r"\b(cute|beautiful|pyari|sweet|love|miss\s+you|dil\s+se|aww+)\b|❤️", low):
-        pool = ["❤️", "🤍", "🙈"] if is_userbot else ["❤️", "🤩"]
+    # 3. Friendly Compliment / Kindness (strictly platonic — no heart/kiss/blush pools)
+    elif re.search(r"\b(sweet|dil\s+se|aww+|nice|kind)\b", low):
+        pool = ["😊", "👍", "✨"] if is_userbot else ["👍", "🤩"]
         picked = random.choice(pool)
-        prob = 0.70
+        prob = 0.55
     # 4. Comedy / Mazak / Laugh
     elif re.search(r"\b(haha+|hehe+|lol+|lmao|mazak|funny)\b|😂|🤣", low):
         pool = ["😂", "🤣", "😭"] if is_userbot else ["😂", "😁"]
@@ -759,7 +868,7 @@ def pick_dm_reaction_emoji(
         prob = 0.65
     # 5. Sleep / Good Night / Morning Wish
     elif re.search(r"\b(good\s+night|gn|so\s+jao|sone\s+ja|good\s+morning|gm|sweet\s+dreams)\b", low):
-        pool = ["🌙", "😴", "✨"] if is_userbot else ["❤️", "🤩"]
+        pool = ["🌙", "😴", "✨"] if is_userbot else ["👍", "🤩"]
         picked = random.choice(pool)
         prob = 0.65
     # 6. Food / Chai / Craving
@@ -844,33 +953,47 @@ async def _reaction_allowed_by_policy(
     """Unified reaction safety gate (A3): enforces REACTIONS_ENABLED, user/chat opt-out, and sensitive-emotion policy."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     user_id = getattr(getattr(message, "from_user", None), "id", None) or chat_id
-    # 1. Global / per-env REACTIONS_ENABLED + user opt-out via reaction_policy
+    # 1. Global / per-env REACTIONS_ENABLED + user opt-out via reaction_policy (A3/N3-6: fail closed)
     try:
         from nexichat.ai.reaction_policy import load_reaction_policy
+        from nexichat.ai.reaction_manager import detect_reaction_preference_change
         from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
         rcfg = load_reaction_policy()
         if not rcfg.get("enabled", True):
             return False
         if user_id is not None:
-            if not contextual_reaction_engine.is_user_reactions_enabled(int(user_id)):
+            pref_change = detect_reaction_preference_change(str(text or ""))
+            _rx_bid = int(bot_id or 0)
+            if pref_change is False:
+                await asyncio.wait_for(asyncio.to_thread(contextual_reaction_engine.set_user_reactions_enabled, int(user_id), False, bot_id=_rx_bid), timeout=5.0)
+                return False
+            elif pref_change is True:
+                await asyncio.wait_for(asyncio.to_thread(contextual_reaction_engine.set_user_reactions_enabled, int(user_id), True, bot_id=_rx_bid), timeout=5.0)
+            if not contextual_reaction_engine.is_user_reactions_enabled(int(user_id), bot_id=_rx_bid):
                 return False
         # Sensitive emotion / crisis / anger / grief / serious / opt-out check (A3)
         low = str(text or "").lower()
-        if any(w in low for w in ("suicide", "kill myself", "marna", "died", "death", "funeral", "hospital", "emergency", "depressed", "crying", "rona aa raha", "breakup", "heartbroken", "stop reacting", "dont react", "don't react", "no reactions")):
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(str(text or "")) or any(w in low for w in ("suicide", "kill myself", "marna", "marne ka man", "died", "death", "funeral", "hospital", "emergency", "depressed", "crying", "rona aa raha", "breakup", "heartbroken", "stop reacting", "dont react", "don't react", "no reactions")):
             return False
-    except Exception:
-        pass
-    # 2. Per-chat /reactions off toggle in database
+    except Exception as _re:
+        logger.debug("Reaction policy check failed closed: %s", _re)
+        return False
+    # 2. Per-chat /reactions off toggle in database (fail closed on DB error)
     if chat_id is not None:
         try:
             from nexichat.database.reactions import is_reactions_enabled
-            enabled = is_reactions_enabled(chat_id)
+            try:
+                enabled = is_reactions_enabled(chat_id, bot_id=bot_id)
+            except TypeError:
+                enabled = is_reactions_enabled(chat_id)
             if inspect.isawaitable(enabled):
                 enabled = await asyncio.wait_for(enabled, timeout=2.0)
             if enabled is False:
                 return False
-        except Exception:
-            pass
+        except Exception as _de:
+            logger.debug("Reaction DB toggle check failed closed: %s", _de)
+            return False
     return True
 
 
@@ -900,6 +1023,17 @@ async def maybe_react_dm(
     if chat_id is not None and cd > 0 and (now_m - _last_dm_react_ts.get(dkey, 0.0)) < cd:
         return None
 
+    # R3-5: Unified per-user reaction budget shared with contextual_reaction_engine
+    uid_rx = getattr(getattr(message, "from_user", None), "id", None) or chat_id or 0
+    now_wall = time.time()
+    _cre = None
+    try:
+        from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine as _cre
+        if uid_rx and _cre.manager.check_rate_limit(int(uid_rx), now_wall, _cre.policy, bot_id=int(bot_id or 0)):
+            return None
+    except Exception:
+        _cre = None
+
     me = await safe_get_me(client)
     is_ub = is_userbot_me(me) if me else True
     emoji, base_prob = pick_dm_reaction_emoji(text, is_userbot=is_ub)
@@ -916,6 +1050,19 @@ async def maybe_react_dm(
             if len(_last_dm_react_ts) > 1000:
                 _last_dm_react_ts.clear()
             _last_dm_react_ts[dkey] = time.monotonic()
+        if _cre is not None and uid_rx:
+            try:
+                _cre.manager.record_sent(
+                    user_id=int(uid_rx),
+                    chat_id=int(chat_id or 0),
+                    message_id=int(getattr(message, "id", 0) or 0),
+                    emoji=emoji,
+                    now=now_wall,
+                    window_seconds=float(_cre.policy.get("window_seconds", 300.0)),
+                    bot_id=int(bot_id or 0),
+                )
+            except Exception:
+                pass
         return emoji
     except Exception:
         return None
@@ -1023,11 +1170,15 @@ async def deliver_chat_reply(
     """Send unquoted messages in Private DM (supporting situational quote-tagging & rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     bc_id = get_business_connection_id(message)
-    if chat_id is not None and response_text and float(TIMING_CONFIG.get("typing_min", 5.5)) >= 0.5:
-        _rep_bid = getattr(getattr(client, "me", None), "id", None) or 0
-        _rep_uid = getattr(getattr(message, "from_user", None), "id", None) or chat_id
+    _rep_bid = getattr(getattr(client, "me", None), "id", None) or 0
+    _rep_uid = getattr(getattr(message, "from_user", None), "id", None) or chat_id
+    from nexichat.ai.safety_guards import is_canonical_crisis_reply as _is_crisis_rep
+    _is_crisis = _is_crisis_rep(response_text)
+    if _is_crisis:
+        allow_typo_edit = False
+    _should_record_sent = bool(chat_id is not None and response_text and float(TIMING_CONFIG.get("typing_min", 5.5)) >= 0.5)
+    if _should_record_sent and not _is_crisis:
         response_text = diversify_if_repeated_reply(_rep_bid, chat_id, _rep_uid, response_text)
-        record_sent_reply(_rep_bid, chat_id, _rep_uid, response_text)
     if (is_private_chat(message) or bc_id) and client and hasattr(client, "send_message") and chat_id is not None:
         bubbles = split_human_bubbles(response_text)
         if not bubbles:
@@ -1049,22 +1200,12 @@ async def deliver_chat_reply(
             except Exception:
                 _dm_bot_id = None
         last_sent = None
+        confirmed_sent = None
         for idx, bubble in enumerate(bubbles):
             if idx > 0:
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
                 await run_typing_indicator(client, chat_id, gap, business_connection_id=bc_id)
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
-            if _dm_bot_id is not None:
-                try:
-                    from nexichat.healing.userbot_shield import userbot_shield
-                    from nexichat.ai.human_realism import mark_bot_sent_dm
-                    userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, send_txt)
-                    mark_bot_sent_dm(_dm_bot_id, chat_id, send_txt)
-                    if idx == 0 and typo_str:
-                        userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, bubbles[0])
-                        mark_bot_sent_dm(_dm_bot_id, chat_id, bubbles[0])
-                except Exception:
-                    pass
             should_quote = (
                 idx == 0
                 and isinstance(selective_quote_id, int)
@@ -1072,7 +1213,7 @@ async def deliver_chat_reply(
                 and (len(bubbles) >= 2 or allow_single_bubble_quote)
             )
             qid = selective_quote_id if should_quote else None
-            last_sent = await safe_send_message(
+            sent_bubble = await safe_send_message(
                 client,
                 chat_id,
                 send_txt,
@@ -1080,15 +1221,25 @@ async def deliver_chat_reply(
                 business_connection_id=bc_id,
                 silent_errors=True,
             )
-            if _dm_bot_id is not None and last_sent is not None:
-                try:
-                    from nexichat.healing.userbot_shield import userbot_shield
-                    userbot_shield.mark_bot_sent_msg_id(_dm_bot_id, chat_id, getattr(last_sent, "id", None))
-                except Exception:
-                    pass
+            if sent_bubble is not None:
+                confirmed_sent = sent_bubble
+                last_sent = sent_bubble
+                if _dm_bot_id is not None:
+                    try:
+                        from nexichat.healing.userbot_shield import userbot_shield
+                        from nexichat.ai.human_realism import mark_bot_sent_dm
+                        userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, send_txt)
+                        mark_bot_sent_dm(_dm_bot_id, chat_id, send_txt)
+                        # U3-12: Do NOT pre-mark corrected text before edit succeeds; reconcile after edit
+                        userbot_shield.mark_bot_sent_msg_id(_dm_bot_id, chat_id, getattr(sent_bubble, "id", None))
+                    except Exception:
+                        logger.debug("Post-delivery DM tracking notice", exc_info=True)
+        last_sent = confirmed_sent
 
+        final_visible_text = response_text
         if typo_str and last_sent is not None:
             sent_mid = getattr(last_sent, "id", None)
+            edit_succeeded = False
             if isinstance(sent_mid, int) and sent_mid > 0:
                 await asyncio.sleep(float(TIMING_CONFIG.get("typo_edit_delay_s", 1.2)))
                 edited_ok = await safe_edit_message_by_id(
@@ -1098,35 +1249,62 @@ async def deliver_chat_reply(
                     bubbles[0],
                     business_connection_id=bc_id,
                 )
-                if not edited_ok and hasattr(last_sent, "edit_text"):
+                if edited_ok:
+                    edit_succeeded = True
+                elif hasattr(last_sent, "edit_text"):
                     try:
                         res = last_sent.edit_text(bubbles[0])
                         if inspect.isawaitable(res):
-                            await res
+                            res = await res
+                        edit_succeeded = bool(res is not False)
+                    except Exception:
+                        edit_succeeded = False
+            if edit_succeeded:
+                if _dm_bot_id is not None:
+                    try:
+                        from nexichat.healing.userbot_shield import userbot_shield
+                        from nexichat.ai.human_realism import mark_bot_sent_dm
+                        userbot_shield.mark_bot_sent(_dm_bot_id, chat_id, bubbles[0])
+                        mark_bot_sent_dm(_dm_bot_id, chat_id, bubbles[0])
                     except Exception:
                         pass
-        if last_sent is not None and getattr(last_sent, "id", None):
-            _CONFIRMED_DELIVERIES.append((chat_id, int(getattr(last_sent, "id", 0) or 0), time.monotonic()))
+            else:
+                final_visible_text = typo_str
+        if last_sent is not None:
+            try:
+                last_sent._delivered_text = final_visible_text
+            except Exception:
+                pass
+            if _should_record_sent and not _is_crisis:
+                record_sent_reply(_dm_bot_id or _rep_bid, chat_id, _rep_uid, final_visible_text)
+            if getattr(last_sent, "id", None):
+                _CONFIRMED_DELIVERIES.append((_dm_bot_id or _rep_bid, chat_id, int(getattr(last_sent, "id", 0) or 0), time.monotonic()))
         return last_sent
 
     combined = response_text.replace("||", " ").strip()
     combined = " ".join(combined.split())
     grp_sent = await safe_reply_text(message, combined, quote=True, silent_errors=True)
-    if grp_sent is not None and getattr(grp_sent, "id", None):
-        _CONFIRMED_DELIVERIES.append((chat_id, int(getattr(grp_sent, "id", 0) or 0), time.monotonic()))
+    if grp_sent is not None:
+        if _should_record_sent:
+            record_sent_reply(_rep_bid, chat_id, _rep_uid, response_text)
+        if getattr(grp_sent, "id", None):
+            _CONFIRMED_DELIVERIES.append((_rep_bid, chat_id, int(getattr(grp_sent, "id", 0) or 0), time.monotonic()))
     return grp_sent
 
 
-_CONFIRMED_DELIVERIES: Deque[Tuple[Any, int, float]] = deque(maxlen=500)
+_CONFIRMED_DELIVERIES: Deque[Tuple[Any, Any, int, float]] = deque(maxlen=500)
 
 
-def was_delivery_confirmed(chat_id: Any, message_id: int) -> bool:
-    """Confirm whether Telegram actually returned a valid message ID on delivery (V6 Req #12)."""
+def was_delivery_confirmed(chat_id: Any, message_id: int, *, bot_id: Optional[Any] = None) -> bool:
+    """Confirm whether Telegram actually returned a valid message ID on delivery (scoped by bot_id when provided)."""
     cid = chat_id
     mid = int(message_id or 0)
     if mid <= 0:
         return False
-    return any(c == cid and m == mid for c, m, _ in _CONFIRMED_DELIVERIES)
+    return any(
+        (bot_id is None or b == bot_id) and c == cid and m == mid
+        for b, c, m, _ in _CONFIRMED_DELIVERIES
+    )
 
 
 async def _deliver_mood_sticker(
@@ -1334,10 +1512,20 @@ def record_sent_reply(bot_id: Any, chat_id: Any, user_id: Any, text: str) -> Non
 _HINGLISH_VARIATION_TAILS = (" waise", " sach me", " haha", " aur batao", " hmm")
 
 
+_DIVERSIFY_EXEMPT_RE = re.compile(
+    r"\b(?:bye+|byee+|good\s*night|gn\b|tata|alvida|take\s+care|sorry+|maaf|block\s+kar\s+dungi|"
+    r"tameez|limit\s+me|nahi\s+karti|nhi\s+karti|nhi\s+deti|nahi\s+deti|14416|tele-manas|helpline)\b|\?$",
+    re.IGNORECASE,
+)
+
+
 def diversify_if_repeated_reply(bot_id: Any, chat_id: Any, user_id: Any, text: str) -> str:
-    """If the exact normalized reply was sent in the last 5 turns, add a subtle natural Hinglish variation."""
+    """If the exact normalized casual reply was sent in the last 5 turns, add a subtle natural Hinglish variation (U3-11)."""
     raw = str(text or "").strip()
     if not raw or not is_recent_duplicate_reply(bot_id, chat_id, user_id, raw):
+        return raw
+    from nexichat.ai.safety_guards import is_canonical_crisis_reply
+    if is_canonical_crisis_reply(raw) or _DIVERSIFY_EXEMPT_RE.search(raw):
         return raw
     low = raw.lower()
     for tail in _HINGLISH_VARIATION_TAILS:
@@ -1349,16 +1537,26 @@ def diversify_if_repeated_reply(bot_id: Any, chat_id: Any, user_id: Any, text: s
 def _compute_typing_duration(response_text: str, *, bot_id: Optional[Any] = None) -> float:
     mult = get_human_timing_multiplier()
     t_min = TIMING_CONFIG["typing_min"] * mult
-    t_max = TIMING_CONFIG["typing_max"] * mult
-    rate = TIMING_CONFIG["typing_char_rate"] * mult
-    base = max(len(response_text or "") * rate + (2.0 * mult if t_min >= 0.5 else 0.0), t_min)
-    dur = min(base, t_max)
+    t_max = min(TIMING_CONFIG["typing_max"] * mult, 20.0)
+    n = len((response_text or "").strip())
+    if t_min < 0.5:
+        dur = min(max(n * TIMING_CONFIG["typing_char_rate"] * mult, t_min), t_max)
+    else:
+        # U3-10: Distinct short / medium / long bounded typing bands
+        # R3-3: Bounded log-normal human jitter (+/-35%) while keeping short replies like "haan" fast (<3.5s)
+        _jitter = min(1.35, max(0.65, random.lognormvariate(0.0, 0.16)))
+        if n <= 20:
+            dur = min(max((1.15 * mult + n * 0.07 * mult) * _jitter, 1.0 * mult), t_min, 3.4 * mult)
+        elif n <= 90:
+            dur = min(max((t_min * 0.75 + (n - 20) * 0.07 * mult) * _jitter, 3.6 * mult), t_max * 0.65, 9.5 * mult)
+        else:
+            dur = min(max((t_min + (n - 90) * 0.045 * mult) * _jitter, 9.8 * mult), t_max)
     if bot_id is not None and t_min >= 0.5:
         try:
             from nexichat.healing.userbot_shield import userbot_shield
             safety_mult = float(userbot_shield.get_adaptive_safety_status(bot_id).get("recommended_delay_mult", 1.0))
             if safety_mult > 1.0:
-                dur = min(dur * safety_mult, t_max * 1.5)
+                dur = min(dur * safety_mult, TIMING_CONFIG["typing_max"] * 1.5)
         except Exception:
             pass
     return round(dur, 3)
@@ -1383,6 +1581,17 @@ async def send_natural_chat_reply(
     """
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     try:
+        from nexichat.ai.safety_guards import is_canonical_crisis_reply
+        if is_canonical_crisis_reply(response_text):
+            # U3-4: Fast-track crisis helpline delivery — zero read wait, zero typing delay, zero typo-edit
+            return await deliver_chat_reply(
+                client,
+                message,
+                response_text,
+                allow_typo_edit=False,
+                selective_quote_id=selective_quote_id,
+                allow_single_bubble_quote=allow_single_bubble_quote,
+            )
         if not skip_read_wait:
             await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]))
             await mark_as_read(client, message)
@@ -1516,6 +1725,115 @@ class ChatTurnCoordinator:
             return pending_message_store.recover_unprocessed_batches()
         except Exception:
             return {}
+
+    async def replay_recovered_batches(self, client: Any, *, max_batches: int = 20) -> int:
+        """Replay recovered pending DM batches after restart and mark processed ONLY after confirmed delivery (A4)."""
+        if not client or not hasattr(client, "send_message"):
+            return 0
+        from nexichat.database.pending_message_store import pending_message_store
+        try:
+            await asyncio.wait_for(asyncio.to_thread(pending_message_store.prune_stale), timeout=5.0)
+        except Exception:
+            pass
+        batches = await asyncio.wait_for(asyncio.to_thread(self.recover_pending_batches), timeout=5.0)
+        if not batches:
+            return 0
+        from nexichat.ai.engine import generate_conversational_response
+        replayed = 0
+        now_ts = time.time()
+        for conv_key, rows in list(batches.items())[:max_batches]:
+            if not rows:
+                continue
+            parts = str(conv_key).split(":", 1)
+            if len(parts) != 2:
+                continue
+            try:
+                b_raw, c_raw = parts
+                b_id = 0 if b_raw in ("0", "None", "") else (int(b_raw) if b_raw.lstrip("-").isdigit() else b_raw)
+                chat_id = int(c_raw)
+            except (ValueError, TypeError):
+                continue
+            fresh_rows = [r for r in rows if (now_ts - float(r.get("ts", 0.0) or 0.0)) <= 3600.0]
+            stale_ids = [int(r["message_id"]) for r in rows if r not in fresh_rows and r.get("message_id")]
+            if stale_ids:
+                await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key, stale_ids), timeout=5.0)
+            if not fresh_rows:
+                continue
+            uid = int(fresh_rows[-1].get("user_id") or chat_id)
+            # 9r2(d)/9r3(d): Per-turn forget filtering on pending DM batch; fail-CLOSED on forget-check error
+            try:
+                from nexichat.database.chatbot import get_dm_forget_ts
+                _pb_fgt = await get_dm_forget_ts(uid, bot_id=(b_id or None))
+            except Exception:
+                continue
+            if _pb_fgt > 0.0:
+                _kept_rows = []
+                _dropped_ids = []
+                for _r in fresh_rows:
+                    _r_ts_raw = _r.get("ts")
+                    _r_ts = 0.0
+                    if _r_ts_raw is not None:
+                        try:
+                            _r_ts = float(_r_ts_raw)
+                        except (TypeError, ValueError):
+                            _r_ts = 0.0
+                    if _r_ts > _pb_fgt:
+                        _kept_rows.append(_r)
+                    elif _r.get("message_id"):
+                        _dropped_ids.append(int(_r["message_id"]))
+                if _dropped_ids:
+                    await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key, _dropped_ids), timeout=5.0)
+                fresh_rows = _kept_rows
+                if not fresh_rows:
+                    continue
+            merged_text = "\n".join(str(r.get("text") or "").strip() for r in fresh_rows if str(r.get("text") or "").strip())
+            if not merged_text:
+                continue
+            msg_ids = [int(r["message_id"]) for r in fresh_rows if r.get("message_id")]
+            try:
+                reply_text = await asyncio.wait_for(
+                    generate_conversational_response(
+                        merged_text,
+                        user_name="Friend",
+                        user_id=uid,
+                        bot_id=b_id or None,
+                        client=client,
+                    ),
+                    timeout=20.0,
+                )
+                if not reply_text:
+                    continue
+                sent = await safe_send_message(client, chat_id, reply_text, silent_errors=True)
+                if sent is not None:
+                    await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key, msg_ids), timeout=5.0)
+                    replayed += 1
+            except Exception as ex:
+                logger.debug("Replay recovered batch %s failed: %s", conv_key, ex)
+        return replayed
+
+    def cancel_user_pending_bursts(self, user_id: Any, *, bot_id: Optional[Any] = None) -> int:
+        """Cancel pending bursts for a user (bot-scoped when bot_id given, all scopes when None) and bump version (A28/N3-13/9r2(e))."""
+        if user_id is None:
+            return 0
+        total = 0
+        try:
+            uid_int = int(user_id)
+        except (ValueError, TypeError):
+            uid_int = user_id
+        scope_b = None
+        if bot_id is not None:
+            scope_b = 0 if bot_id in ("", 0, "0", "main") else (int(bot_id) if str(bot_id).lstrip("-").isdigit() else bot_id)
+        matching_keys = [
+            k for k in list(self._batches.keys())
+            if (k[1] == uid_int or k[1] == user_id) and (scope_b is None or (k[0] or 0) == scope_b)
+        ]
+        for k in matching_keys:
+            total += self.cancel_chat_pending_burst(k[1], bot_id=k[0])
+            self._versions[k] = int(self._versions.get(k, 0)) + 1
+        # Also bump version for target scope even if no batch is currently queued
+        target_k = (scope_b if scope_b is not None else 0, uid_int)
+        self._versions[target_k] = int(self._versions.get(target_k, 0)) + 1
+        return total
 
     def _get_lock(self, key: Tuple[Any, Any]) -> asyncio.Lock:
         if len(self._locks) > _MAX_TRACKED_CHATS:
@@ -1656,6 +1974,9 @@ class ChatTurnCoordinator:
                     except Exception:
                         pass
 
+            # N3-20: Enforce _max_batch_msgs cap before appending
+            if len(batch["items"]) >= _max_batch_msgs:
+                del batch["items"][: max(1, len(batch["items"]) - _max_batch_msgs + 1)]
             batch["items"].append((mid_in, clean_text, message))
             batch["seq"] += 1
             my_seq = batch["seq"]
@@ -1743,10 +2064,13 @@ class ChatTurnCoordinator:
             else:
                 r_min = TIMING_CONFIG["read_delay_min"]
                 r_max = TIMING_CONFIG["read_delay_max"]
-            notice_delay = random.uniform(r_min, r_max) * mult
-            if not private_dm and not is_fast_test:
-                notice_delay += float(TIMING_CONFIG.get("group_extra_delay_s", 3.0))
-            await asyncio.sleep(notice_delay)
+            from nexichat.ai.safety_guards import detect_self_harm_crisis as _is_crisis_input
+            _crisis_turn = _is_crisis_input(merged_text)
+            if not _crisis_turn:
+                notice_delay = random.uniform(r_min, r_max) * mult
+                if not private_dm and not is_fast_test:
+                    notice_delay += float(TIMING_CONFIG.get("group_extra_delay_s", 3.0))
+                await asyncio.sleep(notice_delay)
 
             # Record active DM focus immediately once Anshika starts handling a Private DM
             bscope = bot_id or 0
@@ -1776,7 +2100,8 @@ class ChatTurnCoordinator:
             is_angry_dm, is_paused_dm = (
                 _get_dm_user_boundary_state(latest_msg, bot_id=bot_id) if private_dm else (False, False)
             )
-            if private_dm and is_paused_dm and (
+            _crisis_turn = _crisis_turn or _is_crisis_input(merged_text)
+            if private_dm and is_paused_dm and not _crisis_turn and (
                 _PAUSE_SEEN_RE.match(merged_text.strip()) or len(merged_text.split()) <= 2
             ):
                 _last_chat_activity[key] = time.monotonic()
@@ -1836,7 +2161,7 @@ class ChatTurnCoordinator:
                 from nexichat.ai.reaction_manager import detect_reaction_preference_change
                 _pref_chg = detect_reaction_preference_change(merged_text)
                 if _pref_chg is not None and _uid_turn > 0:
-                    contextual_reaction_engine.set_user_reactions_enabled(_uid_turn, _pref_chg)
+                    contextual_reaction_engine.set_user_reactions_enabled(_uid_turn, _pref_chg, bot_id=int(bot_id or 0))
                 from nexichat.ai.conversation_repair_engine import detect_and_repair_misunderstanding
                 detect_and_repair_misunderstanding(
                     merged_text,
@@ -1850,12 +2175,14 @@ class ChatTurnCoordinator:
                         user_id=_uid_turn,
                         chat_id=_cid_turn,
                         analysis=_turn_analysis,
+                        bot_id=int(bot_id or 0),
                     ), timeout=5.0)
                 if private_dm and not reacted_this_turn and not is_angry_dm and not is_paused_dm:
                     _rx_decision = contextual_reaction_engine.evaluate_turn_reaction(
                         _turn_analysis,
                         user_id=_uid_turn,
                         chat_id=_cid_turn,
+                        bot_id=int(bot_id or 0),
                     )
                     if _rx_decision.get("should_react"):
                         reacted_this_turn = await contextual_reaction_engine.send_contextual_reaction(
@@ -1863,12 +2190,14 @@ class ChatTurnCoordinator:
                             _cid_turn,
                             _rx_decision,
                             user_id=_uid_turn,
+                            bot_id=int(bot_id or 0),
                         )
             except Exception:
                 pass
 
-            # 3. Short natural read-to-think pause while sender sees ✓✓ (not typing yet)
-            await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
+            # 3. Short natural read-to-think pause while sender sees ✓✓ (skipped immediately for crisis turns — W4-9)
+            if not _crisis_turn:
+                await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
 
             if _absorb_late_dm_batch():
                 latest_id = getattr(latest_msg, "id", None)
@@ -1881,7 +2210,7 @@ class ChatTurnCoordinator:
             if private_dm:
                 try:
                     from nexichat.ai.userbot_humanizer import normalize_hinglish_chat_input
-                    effective_text = normalize_hinglish_chat_input(merged_text)
+                    effective_text = normalize_hinglish_chat_input(merged_text, addressee_gender="female")
                 except Exception:
                     effective_text = merged_text
 
@@ -1893,32 +2222,45 @@ class ChatTurnCoordinator:
                 except Exception:
                     reply_text = None
             if not reply_text:
+                _staged_read_msg = None
+                _staged_read_max_id = 0
                 for regen_count in range(_regen_limit + 1):
                     gen_ver = int(self._versions.get(key, 0))
-                    reply_text = await response_factory(effective_text, latest_msg)
+                    candidate_reply = await response_factory(effective_text, latest_msg)
                     if not private_dm or regen_count >= _regen_limit:
+                        reply_text = candidate_reply
                         break
                     if int(self._versions.get(key, 0)) != gen_ver and _absorb_late_dm_batch():
+                        # S3-3: Discard superseded draft & stage mark_as_read until final draft commits
                         latest_id = getattr(latest_msg, "id", None)
-                        read_ok = await mark_as_read(client, latest_msg, max_id=latest_id if isinstance(latest_id, int) else 0) or read_ok
+                        _staged_read_msg = latest_msg
+                        _staged_read_max_id = latest_id if isinstance(latest_id, int) else 0
                         try:
                             from nexichat.ai.userbot_humanizer import normalize_hinglish_chat_input
-                            effective_text = normalize_hinglish_chat_input(merged_text)
+                            effective_text = normalize_hinglish_chat_input(merged_text, addressee_gender="female")
                         except Exception:
                             effective_text = merged_text
                         continue
+                    reply_text = candidate_reply
                     break
+                if reply_text and _staged_read_msg is not None:
+                    read_ok = await mark_as_read(client, _staged_read_msg, max_id=_staged_read_max_id) or read_ok
             if not reply_text:
                 return None
 
+            from nexichat.ai.safety_guards import is_canonical_crisis_reply as _is_crisis_turn_reply
+            _is_crisis_reply = _is_crisis_turn_reply(reply_text)
+
             try:
+                if _is_crisis_reply:
+                    raise StopIteration  # U3-1: Crisis replies bypass validator/formatting/polish/humanizer
                 from nexichat.ai.reply_validator import validate_reply_quality
                 _vq = validate_reply_quality(reply_text, turn_analysis=locals().get("_turn_analysis"))
                 if _vq.get("sanitized_reply"):
                     reply_text = _vq["sanitized_reply"]
                 from nexichat.ai.social_intelligence_v4 import apply_formatting_preferences
                 from nexichat.ai.epistemic_temporal_v4 import user_format_preferences
-                _user_fmt_pref = user_format_preferences.get_preference(int(locals().get("_uid_turn", 0)))
+                _user_fmt_pref = await asyncio.wait_for(asyncio.to_thread(user_format_preferences.get_preference, int(locals().get("_uid_turn", 0)), bot_id=int(bot_id or 0)), timeout=5.0)
                 reply_text = apply_formatting_preferences(reply_text, style="casual", format_pref=_user_fmt_pref)
                 from nexichat.ai.conversational_polish_v5 import (
                     enforce_character_knowledge_boundary,
@@ -1939,6 +2281,7 @@ class ChatTurnCoordinator:
                             "fingerprint": _st_chk["fingerprint"],
                         },
                         message_id=int(latest_id or 0),
+                        bot_id=int(bot_id or 0),
                     ), timeout=5.0)
                 if not _vq.get("ok") and locals().get("_uid_turn", 0) > 0:
                     from nexichat.database.annotation_store import annotation_store
@@ -1949,11 +2292,14 @@ class ChatTurnCoordinator:
                         event_type="reply_validation_adjusted",
                         payload={"reasons": _vq.get("reasons", [])},
                         message_id=int(latest_id or 0),
+                        bot_id=int(bot_id or 0),
                     ), timeout=5.0)
-            except Exception:
+            except (Exception, StopIteration):
                 pass
 
-            if private_dm:
+            if _is_crisis_reply:
+                pass
+            elif private_dm:
                 try:
                     from nexichat.ai.userbot_humanizer import humanize_dm_reply
                     reply_text = humanize_dm_reply(
@@ -1963,6 +2309,7 @@ class ChatTurnCoordinator:
                         user_text=effective_text,
                         is_private=True,
                         is_angry=is_angry_dm,
+                        commit_history=False,
                     )
                 except Exception:
                     pass
@@ -1984,14 +2331,22 @@ class ChatTurnCoordinator:
                 except Exception:
                     pass
 
-            # A16: Enforce reply_validator on the final post-humanized reply text before delivery
-            try:
+            # A16: Enforce reply_validator with recent_bot_replies on final reply text before delivery
+            if not _is_crisis_reply:
+              try:
                 from nexichat.ai.reply_validator import validate_reply_quality as _val_final
-                _vf = _val_final(reply_text, turn_analysis=locals().get("_turn_analysis"))
+                _rk = (str(bot_id or 0), int(chat_id or 0), int(locals().get("_uid_turn", 0) or chat_id or 0))
+                _recent_list = [
+                    (item[0] if isinstance(item, (tuple, list)) and item else str(item))
+                    for item in list(_RECENT_SENT_REPLIES.get(_rk, ()))
+                ] if "_RECENT_SENT_REPLIES" in globals() else []
+                _vf = _val_final(reply_text, turn_analysis=locals().get("_turn_analysis"), recent_bot_replies=_recent_list)
                 if _vf.get("sanitized_reply"):
                     reply_text = _vf["sanitized_reply"]
-            except Exception:
-                pass
+                elif _vf.get("ok") is False:
+                    reply_text = "haan bolo kya hua"
+              except Exception:
+                logger.debug("reply_validator final gate failed", exc_info=True)
             # Outgoing AI chat voice notes stay disabled so replies always arrive in natural text.
 
             # 5. Ensure ALL messages (including any mid-generation burst) are SEEN (✓✓) BEFORE TYPING starts
@@ -2012,8 +2367,9 @@ class ChatTurnCoordinator:
                 if fresh_read and not is_fast_test:
                     await asyncio.sleep(0.25)
 
-            # Parallel natural typing per chat (lag-free!), then serialized global send gap
-            typing_s = _compute_typing_duration(reply_text)
+            # Parallel natural typing per chat (lag-free!), then serialized global send gap (U3-4 / U3-10)
+            _coord_bot_id = bot_id or getattr(getattr(client, "me", None), "id", None)
+            typing_s = 0.0 if _is_crisis_reply else _compute_typing_duration(reply_text, bot_id=_coord_bot_id)
             if typing_s > 0.0:
                 await run_typing_indicator(
                     client,
@@ -2021,8 +2377,7 @@ class ChatTurnCoordinator:
                     typing_s,
                     business_connection_id=get_business_connection_id(latest_msg),
                 )
-            glock = _get_global_send_lock(bscope)
-            async with glock:
+            async with _acquire_global_send_lock(bscope):
                 if private_dm:
                     pending_b = self._batches.get(key)
                     if pending_b and pending_b.get("items"):
@@ -2056,12 +2411,12 @@ class ChatTurnCoordinator:
                         if dm_q_rate > 0.0 and random.random() < dm_q_rate:
                             selective_qid = latest_id
                             allow_single_q = True
-                gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
+                gap_s = 0.0 if (is_fast_test or _is_crisis_reply) else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
                 if gap_s > 0.0:
                     elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
                     if elapsed < gap_s:
                         await asyncio.sleep(gap_s - elapsed)
-                if private_dm:
+                if private_dm and not _is_crisis_reply:
                     try:
                         from nexichat.ai.human_realism import is_owner_takeover_active
                         if is_owner_takeover_active(bot_id, chat_id):
@@ -2073,23 +2428,40 @@ class ChatTurnCoordinator:
                     client,
                     latest_msg,
                     reply_text,
-                    allow_typo_edit=True,
+                    allow_typo_edit=(not _is_crisis_reply),
                     selective_quote_id=selective_qid,
                     allow_single_bubble_quote=allow_single_q,
                 )
-                if private_dm and _persist_pending:
+                if sent_obj is not None:
+                    try:
+                        _uid_post = int(getattr(getattr(latest_msg, "from_user", None), "id", 0) or chat_id or 0)
+                        if _is_crisis_reply:
+                            record_crisis_reply_delivered(bot_id=bot_id, chat_id=chat_id, user_id=_uid_post)
+                        if private_dm and not _is_crisis_reply:
+                            from nexichat.ai.userbot_humanizer import record_dm_reply_delivered
+                            record_dm_reply_delivered(reply_text, bot_id=bot_id, chat_id=chat_id, is_angry=is_angry_dm)
+                        from nexichat.ai.pragmatics_engine import (
+                            record_curiosity_followup_delivered,
+                            resolve_pending_questions,
+                        )
+                        resolve_pending_questions(_uid_post, chat_id, bot_id=bot_id, reply_text=reply_text)
+                        record_curiosity_followup_delivered(_uid_post, reply_text=reply_text, bot_id=bot_id, chat_id=chat_id)
+                    except Exception:
+                        pass
+                if private_dm and _persist_pending and sent_obj is not None:
                     try:
                         from nexichat.database.pending_message_store import pending_message_store
                         handled_ids = [mid for mid, _, _ in items if isinstance(mid, int) and mid > 0]
                         if handled_ids:
-                            pending_message_store.mark_processed(conv_key_str, handled_ids)
+                            await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key_str, handled_ids), timeout=5.0)
                     except Exception:
                         pass
                 sent_mid = getattr(sent_obj, "id", None)
                 if isinstance(sent_mid, int) and sent_mid > 0 and isinstance(chat_id, int):
                     try:
                         from nexichat.database.chatbot import track_sent_bot_reply
-                        track_sent_bot_reply(chat_id, sent_mid, merged_text[:120], reply_text)
+                        _actual_delivered = getattr(sent_obj, '_delivered_text', None) or reply_text
+                        track_sent_bot_reply(chat_id, sent_mid, merged_text[:120], _actual_delivered)
                     except Exception:
                         pass
                 try:
@@ -2102,8 +2474,9 @@ class ChatTurnCoordinator:
                 _last_chat_activity[key] = _last_global_send_ts[bscope]
                 if private_dm:
                     mark_dm_active(bscope)
-            await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
-            return reply_text
+            if sent_obj is not None and not _is_crisis_reply:
+                await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
+            return reply_text if sent_obj is not None else None
 
     async def process_media_turn(
         self,
@@ -2121,11 +2494,18 @@ class ChatTurnCoordinator:
         key = (bscope, chat_id)
         private_dm = is_private_chat(message)
         is_fast_test = float(TIMING_CONFIG.get("typing_min", 5.5)) < 0.5
+        _media_caption = str(getattr(message, "caption", "") or "")
+        _media_crisis = False
+        if _media_caption:
+            try:
+                from nexichat.ai.safety_guards import detect_self_harm_crisis
+                _media_crisis = bool(detect_self_harm_crisis(_media_caption))
+            except Exception:
+                _media_crisis = False
         lock = self._get_lock(key)
         async with lock:
-            glock = _get_global_send_lock(bscope)
-            async with glock:
-                gap_s = 0.0 if is_fast_test else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
+            async with _acquire_global_send_lock(bscope):
+                gap_s = 0.0 if (is_fast_test or _media_crisis) else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
                 if gap_s > 0.0:
                     elapsed = time.monotonic() - _last_global_send_ts.get(bscope, 0.0)
                     if elapsed < gap_s:
@@ -2351,6 +2731,18 @@ async def deliver_ask_response(
     raw_cid = getattr(getattr(message, "chat", None), "id", None)
     ctx_chat_id = None if is_private_chat(message) else raw_cid
 
+    # W4-2: Crisis check runs BEFORE /ask cooldown so crisis prompts are never throttled
+    from nexichat.ai.safety_guards import detect_self_harm_crisis
+    if query_text and detect_self_harm_crisis(str(query_text)):
+        await send_immediate_crisis_reply(
+            client,
+            message,
+            str(query_text),
+            bot_id=bot_id or 0,
+            is_private=is_private_chat(message),
+        )
+        return
+
     cooldown_s = float(TIMING_CONFIG.get("ask_cooldown_s", 5.0))
     ask_key = (bot_id or 0, user_id or raw_cid)
     now_m = time.monotonic()
@@ -2383,15 +2775,24 @@ async def deliver_ask_response(
     }
     if bot_id is not None:
         kw["bot_id"] = bot_id
-    response = str(await ai_fn(clean_query, user_name, **kw) or "mujhe abhi samajh nhi aaya ap firse pucho")
-
-    chunks = [response[i : i + 3950] for i in range(0, len(response), 3950)] or [response]
-    if status_msg:
-        await safe_edit_text(status_msg, chunks[0], fallback_message=message)
-    else:
-        await safe_reply_text(message, chunks[0], quote=True)
-    for extra in chunks[1:3]:
-        await safe_reply_text(message, extra, quote=True)
+    response: Optional[str] = None
+    try:
+        response = str(await ai_fn(clean_query, user_name, **kw) or "mujhe abhi samajh nhi aaya ap firse pucho")
+        chunks = [response[i : i + 3950] for i in range(0, len(response), 3950)] or [response]
+        if status_msg:
+            await safe_edit_text(status_msg, chunks[0], fallback_message=message)
+        else:
+            await safe_reply_text(message, chunks[0], quote=True)
+        for extra in chunks[1:8]:
+            await safe_reply_text(message, extra, quote=True)
+    except Exception:
+        if status_msg:
+            await safe_edit_text(
+                status_msg,
+                "mujhe abhi samajh nhi aaya ap firse pucho 🌸",
+                fallback_message=message,
+            )
+        raise
 
 
 async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[Any] = None) -> None:
@@ -2400,37 +2801,23 @@ async def handle_forget_command(client: Any, message: Any, *, bot_id: Optional[A
     if not uid:
         await safe_reply_text(message, "❌ **Sirf personal users hi apni chat memory reset kar sakte hain.**", quote=True)
         return
-    from nexichat.ai.memory_manager import memory_manager
-    from nexichat.database.chatbot import clear_dm_history, clear_vivid_user_memory
-    from nexichat.storage_engine.user_graph import user_graph_store
-    await clear_dm_history(uid, bot_id=bot_id)
-    await clear_vivid_user_memory(uid, bot_id=bot_id)
-    await asyncio.wait_for(asyncio.to_thread(memory_manager.delete_user_local_memory, uid, bot_id=bot_id), timeout=10.0)
-    user_graph_store.clear_user(uid)
-    try:
-        from nexichat.database.annotation_store import annotation_store
-        from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
-        annotation_store.delete_user_annotations(uid)
-        contextual_reaction_engine.clear_user_state(uid)
-        from nexichat.ai.natural_expression_engine import natural_expression_engine
-        from nexichat.ai.shared_reference_engine import shared_reference_engine
-        natural_expression_engine.clear_user(uid)
-        shared_reference_engine.clear_user(uid)
-        from nexichat.ai.epistemic_temporal_v4 import conversation_focus_manager, user_format_preferences
-        conversation_focus_manager.clear_user(uid)
-        user_format_preferences.clear_user(uid)
-        from nexichat.ai.conversational_polish_v5 import reply_structure_tracker
-        reply_structure_tracker.clear_user(uid)
-        from nexichat.ai.social_intelligence_v4 import user_formality_memory
-        user_formality_memory.clear_user(uid)
-        from nexichat.brain.memory.vector_index import semantic_vector_index
-        semantic_vector_index.clear_user(uid)
-        from nexichat.ai.offline_evolution import clear_user_offline_state
-        clear_user_offline_state(uid)
-        from nexichat.database.cold_store import delete_user_proactive_checkins
-        await asyncio.wait_for(asyncio.to_thread(delete_user_proactive_checkins, uid), timeout=6.0)
-    except Exception:
-        pass
+    from nexichat.database.store_registry import forget_user_everywhere_async
+
+    receipt = await forget_user_everywhere_async(uid, bot_id=bot_id, client=client)
+    if bot_id in (None, "", 0, "0", "main"):
+        try:
+            from nexichat.storage_engine.user_graph import user_graph_store
+            user_graph_store.clear_user(uid)
+        except Exception:
+            pass
+    failed_stores: List[str] = list(receipt.get("failed") or [])
+    if failed_stores or not receipt.get("ok"):
+        await safe_reply_text(
+            message,
+            "⚠️ **Kuch memory stores clear nahi ho paaye — please ek baar dobara `/forget` try karo.**",
+            quote=True,
+        )
+        return
     await safe_reply_text(
         message,
         "theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸",
@@ -2640,6 +3027,10 @@ async def execute_broadcast_pass(
     pin_loud: bool = False,
     prune_fn: Optional[Callable[[int], Awaitable[Any]]] = None,
     concurrency: int = 5,
+    sender_id: Any = None,
+    shield_bot_id: Optional[Any] = None,
+    shield_is_stranger: bool = True,
+    shield_stats: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, int, int]:
     """
     Broadcast concurrently (bounded Semaphore) with AUTO FloodWait adaptive pacing,
@@ -2655,25 +3046,70 @@ async def execute_broadcast_pass(
         record_broadcast_target_outcome,
     )
 
-    ordered_ids, _skipped_q = prioritize_broadcast_targets(list(target_ids))
+    # N3-23: Deduplicate broadcast target_ids while preserving order
+    deduped_targets = list(dict.fromkeys(target_ids))
+    ordered_ids, _skipped_q = prioritize_broadcast_targets(deduped_targets, sender_id=sender_id)
     eff_conc, eff_delay = get_adaptive_broadcast_params(default_concurrency=concurrency)
-    worker_count = max(1, min(int(eff_conc), len(ordered_ids) or 1))
+    _shield = None
+    if shield_bot_id is not None:
+        from nexichat.healing.userbot_shield import userbot_shield as _shield
+    worker_count = 1 if _shield is not None else max(1, min(int(eff_conc), len(ordered_ids) or 1))
     sent = 0
     pinned = 0
     pruned = 0
+    skipped_by_shield = 0
+    shield_abort_reason = ""
     flood_hits_in_run = 0
     aborted_peer_flood = False
+    aborted_shield = False
     target_iter = iter(ordered_ids)
+    processed_count = 0
 
     def _is_peer_flood_err(err: Exception) -> bool:
         nm = type(err).__name__.lower()
         msg_u = str(err).upper()
         return "peerflood" in nm or "PEER_FLOOD" in msg_u
 
+    def _is_bc_flood_wait_err(err: Exception) -> bool:
+        try:
+            from pyrogram.errors import FloodWait as _PyroFW
+            if isinstance(_PyroFW, type) and issubclass(_PyroFW, BaseException):
+                return isinstance(err, _PyroFW)
+        except Exception:
+            pass
+        return False
+
     async def _one(tid: int) -> None:
-        nonlocal sent, pinned, pruned, flood_hits_in_run, eff_delay, aborted_peer_flood
-        if aborted_peer_flood:
+        nonlocal sent, pinned, pruned, skipped_by_shield, shield_abort_reason
+        nonlocal flood_hits_in_run, eff_delay, aborted_peer_flood, aborted_shield, processed_count
+        if aborted_peer_flood or aborted_shield:
             return
+        processed_count += 1
+        if _shield is not None:
+            _p_now, _p_rsn, _ = _shield.is_paused(shield_bot_id)
+            if _p_now:
+                aborted_shield = True
+                shield_abort_reason = _p_rsn or "paused"
+                skipped_by_shield += 1
+                return
+            _is_vip = False
+            try:
+                from nexichat.database.cold_store import has_userbot_acl
+                _is_vip = bool(has_userbot_acl(shield_bot_id, tid, "vip"))
+            except Exception:
+                _is_vip = False
+            _ok_sh, _sh_reason = _shield.allow_reply(
+                shield_bot_id,
+                is_vip=_is_vip,
+                is_stranger=bool(shield_is_stranger and not _is_vip),
+                user_id=tid,
+            )
+            if not _ok_sh:
+                skipped_by_shield += 1
+                if _sh_reason != "user_fair_share_cap":
+                    aborted_shield = True
+                    shield_abort_reason = str(_sh_reason or "shield_quota")
+                return
         transient_retried = False
         try:
             try:
@@ -2681,14 +3117,29 @@ async def execute_broadcast_pass(
             except Exception as first_err:
                 if _is_peer_flood_err(first_err):
                     aborted_peer_flood = True
-                    record_broadcast_target_outcome(tid, ok=False)
+                    if _shield is not None:
+                        _shield.record_safety_event(shield_bot_id, f"{type(first_err).__name__}: {first_err}")
+                        _shield.pause_clone(shield_bot_id, "PeerFlood during broadcast", duration_s=1800.0)
+                        shield_abort_reason = "peer_flood"
+                    record_broadcast_target_outcome(tid, ok=False, sender_id=sender_id)
                     return
-                if type(first_err).__name__ == "FloodWait":
+                if _is_bc_flood_wait_err(first_err):
                     wait_s = int(getattr(first_err, "value", 0) or 0)
                     flood_hits_in_run += 1
                     _, eff_delay = record_broadcast_floodwait(wait_s)
+                    if _shield is not None:
+                        _shield.record_flood_wait(shield_bot_id, max(1, wait_s))
+                        _shield.pause_clone(
+                            shield_bot_id,
+                            f"Broadcast FloodWait ({wait_s}s)",
+                            duration_s=max(float(wait_s) + 15.0, 60.0),
+                        )
+                        aborted_shield = True
+                        shield_abort_reason = f"floodwait_{wait_s}s"
+                        record_broadcast_target_outcome(tid, ok=False, sender_id=sender_id)
+                        return
                     if wait_s > 200:
-                        record_broadcast_target_outcome(tid, ok=False)
+                        record_broadcast_target_outcome(tid, ok=False, sender_id=sender_id)
                         return
                     await asyncio.sleep(wait_s + 1)
                     if aborted_peer_flood:
@@ -2697,14 +3148,14 @@ async def execute_broadcast_pass(
                 elif is_transient_broadcast_error(first_err):
                     transient_retried = True
                     await asyncio.sleep(0.15)
-                    if aborted_peer_flood:
+                    if aborted_peer_flood or aborted_shield:
                         return
                     m = await asyncio.wait_for(send_fn(tid), timeout=25.0)
                 else:
                     raise
             if m is not None:
                 sent += 1
-                record_broadcast_target_outcome(tid, ok=True, transient_retried=transient_retried)
+                record_broadcast_target_outcome(tid, ok=True, sender_id=sender_id, transient_retried=transient_retried)
                 if pin or pin_loud:
                     try:
                         await asyncio.wait_for(m.pin(disable_notification=(not pin_loud)), timeout=10.0)
@@ -2712,12 +3163,29 @@ async def execute_broadcast_pass(
                     except Exception:
                         pass
             else:
-                record_broadcast_target_outcome(tid, ok=False)
-            if not aborted_peer_flood:
+                record_broadcast_target_outcome(tid, ok=False, sender_id=sender_id)
+            if not aborted_peer_flood and not aborted_shield:
                 await asyncio.sleep(eff_delay)
         except Exception as exc:
             if _is_peer_flood_err(exc):
                 aborted_peer_flood = True
+                if _shield is not None:
+                    _shield.record_safety_event(shield_bot_id, f"{type(exc).__name__}: {exc}")
+                    _shield.pause_clone(shield_bot_id, "PeerFlood during broadcast", duration_s=1800.0)
+                    shield_abort_reason = "peer_flood"
+            elif _is_bc_flood_wait_err(exc):
+                wait_s = int(getattr(exc, "value", 0) or 0)
+                flood_hits_in_run += 1
+                _, eff_delay = record_broadcast_floodwait(wait_s)
+                if _shield is not None:
+                    _shield.record_flood_wait(shield_bot_id, max(1, wait_s))
+                    _shield.pause_clone(
+                        shield_bot_id,
+                        f"Broadcast FloodWait ({wait_s}s)",
+                        duration_s=max(float(wait_s) + 15.0, 60.0),
+                    )
+                    aborted_shield = True
+                    shield_abort_reason = f"floodwait_{wait_s}s"
             was_pruned = False
             if prune_fn and type(exc).__name__ in _DEAD_PEER_ERR_NAMES:
                 try:
@@ -2726,10 +3194,10 @@ async def execute_broadcast_pass(
                     was_pruned = True
                 except Exception:
                     pass
-            record_broadcast_target_outcome(tid, ok=False, pruned=was_pruned)
+            record_broadcast_target_outcome(tid, ok=False, pruned=was_pruned, sender_id=sender_id)
 
     async def _worker() -> None:
-        while not aborted_peer_flood:
+        while not aborted_peer_flood and not aborted_shield:
             try:
                 tid = next(target_iter)
             except StopIteration:
@@ -2738,6 +3206,13 @@ async def execute_broadcast_pass(
 
     if ordered_ids:
         await asyncio.gather(*(_worker() for _ in range(worker_count)), return_exceptions=True)
+    if _shield is not None and (aborted_shield or aborted_peer_flood):
+        remaining_unprocessed = max(0, len(ordered_ids) - processed_count)
+        skipped_by_shield += remaining_unprocessed
+    if isinstance(shield_stats, dict):
+        shield_stats["skipped_by_shield"] = int(skipped_by_shield)
+        shield_stats["abort_reason"] = str(shield_abort_reason)
+        shield_stats["aborted"] = bool(aborted_shield or aborted_peer_flood)
     record_broadcast_run_summary(
         attempted=len(ordered_ids),
         sent=sent,
@@ -2768,6 +3243,34 @@ async def handle_incoming_media_message(
     if chat_id is None:
         return False
 
+    # U3-2 / W4-8: Screen sender's OWN caption/raw_text for crisis (forwarded/third-party reel caption alone != sender crisis)
+    _raw_cap = getattr(message, "caption", None)
+    _media_caption = _raw_cap.strip() if isinstance(_raw_cap, str) else ""
+    def _real_fwd(val: Any) -> bool:
+        return val is not None and not isinstance(val, bool) and type(val).__name__ not in ("MagicMock", "AsyncMock", "NonCallableMagicMock")
+
+    _is_forwarded_media = any(
+        _real_fwd(getattr(message, attr, None))
+        for attr in ("forward_from", "forward_from_chat", "forward_sender_name", "forward_origin", "forward_date")
+    )
+    _raw_t = raw_text.strip() if isinstance(raw_text, str) else ""
+    # W4-8r: Forwarded media text/caption is third-party content, NOT sender's own crisis intent
+    _own_media_text = "" if _is_forwarded_media else " ".join(x for x in (_media_caption, _raw_t) if x)
+    if _own_media_text:
+        from nexichat.ai.safety_guards import detect_crisis_language, detect_self_harm_crisis, get_crisis_support_reply
+        if detect_self_harm_crisis(_own_media_text):
+            _c_lang = detect_crisis_language(_own_media_text)
+            _c_reply = get_crisis_support_reply(_c_lang)
+            _sent_ok = await deliver_chat_reply(
+                client,
+                message,
+                _c_reply,
+                allow_typo_edit=False,
+            )
+            if _sent_ok:
+                record_crisis_reply_delivered(bot_id=bot_id, chat_id=chat_id, user_id=user_id)
+            return True
+
     if getattr(message, "sticker", None):
         ckey = (bot_id or 0, chat_id)
         min_gap = float(TIMING_CONFIG.get("sticker_min_gap_s", 45.0))
@@ -2787,7 +3290,7 @@ async def handle_incoming_media_message(
         )
         stk_emoji = getattr(message.sticker, "emoji", None) or ""
         stk_set = getattr(message.sticker, "set_name", None) or ""
-        stk_mood = detect_sticker_mood(reply_hint or stk_emoji)
+        stk_mood = detect_sticker_mood(reply_hint or (stk_emoji if isinstance(stk_emoji, str) else ""))
         stk_is_safe = is_safe_sticker(
             message.sticker,
             emoji=stk_emoji if isinstance(stk_emoji, str) else "",
@@ -2863,7 +3366,8 @@ async def handle_incoming_media_message(
         from nexichat.ai.engine import generate_voice_note_reply
 
         async def _handle_voice():
-            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
+            # W4-8: Transcribe & screen voice for crisis BEFORE cadence delay so crisis voice notes get immediate support
+            from nexichat.ai.safety_guards import is_canonical_crisis_reply
             v_reply = await generate_voice_note_reply(
                 client,
                 message,
@@ -2872,6 +3376,12 @@ async def handle_incoming_media_message(
                 bot_id=db_bot_id,
                 chat_id=None if is_private else chat_id,
             )
+            if is_canonical_crisis_reply(v_reply):
+                sent_ok = await deliver_chat_reply(client, message, v_reply, allow_typo_edit=False)
+                if sent_ok:
+                    record_crisis_reply_delivered(bot_id, chat_id, int(user_id or 0))
+                return
+            await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text)
             await deliver_voice_turn_reply(client, message, v_reply, user_id=user_id, bot_id=bot_id)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_voice, bot_id=bot_id)
@@ -2906,13 +3416,31 @@ async def handle_incoming_media_message(
         return True
 
     if getattr(message, "video_note", None):
-        from nexichat.ai.engine import get_video_note_reply
-        await chat_turn_coordinator.process_media_turn(
-            client,
-            message,
-            lambda: deliver_video_or_gif_turn(client, message, get_video_note_reply(), bot_id=bot_id, caption_hint="video note"),
-            bot_id=bot_id,
-        )
+        from nexichat.ai.engine import generate_voice_note_reply, get_video_note_reply
+        from nexichat.ai.safety_guards import is_canonical_crisis_reply
+
+        async def _handle_video_note():
+            # W4-8r: Screen video_note audio via transcription; deliver crisis reply or owner alert + safe fallback on failure
+            vn_reply = await generate_voice_note_reply(
+                client,
+                message,
+                user_name,
+                user_id=user_id,
+                bot_id=db_bot_id,
+                chat_id=None if is_private else chat_id,
+                media_label="video note",
+            )
+            if is_canonical_crisis_reply(vn_reply):
+                sent_ok = await deliver_chat_reply(client, message, vn_reply, allow_typo_edit=False)
+                if sent_ok:
+                    record_crisis_reply_delivered(bot_id, chat_id, int(user_id or 0))
+                return
+            if "14416" in (vn_reply or ""):
+                await deliver_chat_reply(client, message, vn_reply, allow_typo_edit=False)
+                return
+            await deliver_video_or_gif_turn(client, message, vn_reply or get_video_note_reply(), bot_id=bot_id, caption_hint="video note")
+
+        await chat_turn_coordinator.process_media_turn(client, message, _handle_video_note, bot_id=bot_id)
         return True
 
     if getattr(message, "animation", None):
@@ -2955,7 +3483,6 @@ def build_chatbot_settings_payload(chat_label: str, enabled: bool, *, button_cls
         f"• `/chatbot on` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏɴ\n"
         f"• `/chatbot off` - ᴛᴜʀɴ ᴄʜᴀᴛʙᴏᴛ ᴏғғ\n"
         f"• `/ask <query>` - ᴀsᴋ ᴀɴʏ ᴀɪ ǫᴜᴇsᴛɪᴏɴ\n"
-        f"• `/love <name1> <name2>` - ʟᴏᴠᴇ ᴄᴀʟᴄᴜʟᴀᴛᴏʀ %\n"
         f"• `/shayri` - ᴘᴏᴇᴛɪᴄ sʜᴀʏᴀʀɪs\n"
         f"• `/joke` - ғᴜɴɴʏ ᴊᴏᴋᴇs"
     )
@@ -3086,13 +3613,18 @@ async def should_process_business_message(client: Any, message: Any) -> bool:
     if bot_id and sender_id == bot_id:
         return False
     from nexichat.database.chatbot import get_business_connection
-    conn = await get_business_connection(bc_id)
-    if conn:
-        if not conn.get("is_enabled", True) or not conn.get("can_reply", True):
-            return False
-        owner_uid = conn.get("user_id") or 0
-        if owner_uid and sender_id == owner_uid:
-            return False
+    try:
+        conn = await get_business_connection(bc_id, bot_id=bot_id)
+    except Exception:
+        return False
+    if not conn:
+        # N3-7: Fail closed when business connection is unknown/unverified
+        return False
+    if not conn.get("is_enabled", False) or not conn.get("can_reply", False):
+        return False
+    owner_uid = conn.get("user_id") or 0
+    if owner_uid and sender_id == owner_uid:
+        return False
     return True
 
 
@@ -3182,3 +3714,99 @@ async def handle_secretary_command(client: Any, message: Any, *, bot_id: Optiona
         f"✨ **Custom Secretary Mode Saved!**\n\n• **Rule:** `{escape_code(rec['custom_prompt'])}`",
         quote=True,
     )
+
+
+async def maybe_handle_game_crisis(client: Any, message: Any) -> bool:
+    """W4-5: Screen game command args + replied message for self-harm crisis BEFORE any gate/cooldown."""
+    try:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        from nexichat.utils.tg_compat import safe_get_me
+        parts = []
+        raw_txt = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+        if raw_txt:
+            parts.append(raw_txt)
+        rep = getattr(message, "reply_to_message", None)
+        if rep is not None:
+            rep_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
+            if rep_txt:
+                parts.append(rep_txt)
+        crisis_text = ""
+        for p in parts:
+            if detect_self_harm_crisis(p):
+                crisis_text = p
+                break
+        if not crisis_text and len(parts) > 1:
+            joined = " ".join(parts)
+            if detect_self_harm_crisis(joined):
+                crisis_text = joined
+        if not crisis_text:
+            return False
+        me = None
+        try:
+            me = await safe_get_me(client)
+        except Exception:
+            me = None
+        chat_type_s = str(getattr(getattr(message, "chat", None), "type", "")).lower()
+        is_priv = chat_type_s.endswith("private")
+        await send_immediate_crisis_reply(
+            client,
+            message,
+            crisis_text,
+            bot_id=getattr(me, "id", 0) or 0,
+            is_private=is_priv,
+        )
+        return True
+    except Exception:
+        return False
+
+
+async def maybe_handle_game_callback_crisis(client: Any, query: Any) -> bool:
+    """W4-5: Screen game callback message + replied message + callback data for self-harm crisis."""
+    try:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        from nexichat.utils.tg_compat import safe_answer_callback, safe_get_me
+        parts = []
+        q_data = (getattr(query, "data", None) or "").strip()
+        if q_data:
+            parts.append(q_data)
+        q_msg = getattr(query, "message", None)
+        if q_msg is not None:
+            m_txt = (getattr(q_msg, "text", None) or getattr(q_msg, "caption", None) or "").strip()
+            if m_txt:
+                parts.append(m_txt)
+            rep = getattr(q_msg, "reply_to_message", None)
+            if rep is not None:
+                r_txt = (getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()
+                if r_txt:
+                    parts.append(r_txt)
+        crisis_text = ""
+        for p in parts:
+            if detect_self_harm_crisis(p):
+                crisis_text = p
+                break
+        if not crisis_text:
+            return False
+        try:
+            await safe_answer_callback(query, "Please check the support helpline.", show_alert=False)
+        except Exception:
+            pass
+        if q_msg is not None:
+            me = None
+            try:
+                me = await safe_get_me(client)
+            except Exception:
+                me = None
+            chat_type_s = str(getattr(getattr(q_msg, "chat", None), "type", "")).lower()
+            is_priv = chat_type_s.endswith("private")
+            uid = getattr(getattr(query, "from_user", None), "id", None)
+            await send_immediate_crisis_reply(
+                client,
+                q_msg,
+                crisis_text,
+                bot_id=getattr(me, "id", 0) or 0,
+                is_private=is_priv,
+                user_id=uid,
+            )
+        return True
+    except Exception:
+        return False

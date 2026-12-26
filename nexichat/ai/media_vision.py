@@ -67,6 +67,8 @@ async def react_to_image_via_gemini(
     user_name: str = "Friend",
     mime_type: str = "image/jpeg",
     allow_casual_tum: bool = False,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
 ) -> Optional[str]:
     """Use Gemini Vision multimodal API to actually look at a sent photo and give a casual girl reaction."""
     import config
@@ -78,13 +80,14 @@ async def react_to_image_via_gemini(
     if not keys:
         return None
 
+    from nexichat.ai.vision_engine import build_vision_prompt
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    ask_txt = (
-        f"Look at this photo sent by {user_name}. "
-        + (f"Caption: '{caption}'. " if caption else "No caption was included. ")
-        + "React like a real 17-year-old Indian girl friend in 3-10 casual lowercase Hinglish words without '!' or ending '.', naturally mentioning what is visibly in the photo."
+    ask_txt = build_vision_prompt(
+        caption=caption,
+        user_name=user_name,
+        lang=lang,
     )
-    sys_prompt = _eng.get_base_system_prompt()
+    sys_prompt = _eng.get_compact_system_prompt(lang=lang, rel_stage=rel_stage)
     loop = asyncio.get_running_loop()
 
     for _, api_key in _eng._iter_rotated_keys("gemini", keys):

@@ -75,7 +75,7 @@
 | :--- | :--- | :--- |
 | `bash scripts/manage.sh test` | `tests/` | Automated unit test suite covering core, modules, clones & security |
 | `bash scripts/manage.sh check` | `nexichat/healing/diagnostics.py` | Validates environment, port availability & tokens |
-| `/storage` | `nexichat/modules/sentinel.py` | Real-time RAM, CPU, and disk usage report |
-| `/ping` | `nexichat/modules/ping.py` | Telegram MTProto ping and gateway latency |
-| `/exportdb` | `nexichat/modules/broadcast.py` | Complete JSON database export for backup |
+| `/storage` | `nexichat/modules/admin/sentinel.py` | Real-time RAM, CPU, and disk usage report |
+| `/ping` | `nexichat/modules/system/ping.py` | Telegram MTProto ping and gateway latency |
+| `/exportdb` | `nexichat/modules/admin/broadcast.py` | Complete JSON database export for backup |
 | `/health` | `nexichat/web/keepalive.py` | JSON HTTP health check endpoint for Koyeb |

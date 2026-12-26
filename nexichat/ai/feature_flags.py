@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import threading
 from typing import Dict, Iterator
@@ -32,7 +33,15 @@ def _env_bool(env_name: str, default_val: bool) -> bool:
     raw = os.getenv(env_name)
     if raw is None or not raw.strip():
         return default_val
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    logging.getLogger(__name__).warning(
+        "Unrecognized boolean env %s=%r; falling back to default=%s (S3-23)", env_name, raw, default_val
+    )
+    return default_val
 
 
 def get_feature_flags() -> Dict[str, bool]:
@@ -52,7 +61,8 @@ def is_feature_enabled(name: str, default: bool = True) -> bool:
         if key in _DEFAULT_BOOL_FLAGS:
             env_key, dflt = _DEFAULT_BOOL_FLAGS[key]
             return _env_bool(env_key, dflt)
-        return bool(default)
+        logging.getLogger(__name__).warning("Unknown feature flag %r; failing closed to False (S3-23)", key)
+        return False
 
 
 def set_feature_flag(name: str, enabled: bool) -> bool:

@@ -15,6 +15,15 @@ _TOPIC_MAP = {
     "daily_life": re.compile(r"\b(?:khana|maggi|momos|chai|mummy|papa|music|gaana|movie|cricket)\b", re.I),
 }
 _PREF_RE = re.compile(r"\b(?:i\s+prefer|mujhe\s+short|short\s+reply|mujhe\s+pasand|favorite|favourite)\b", re.I)
+_SUMMARY_SECRET_RE = re.compile(
+    r"(?:\b(?:password|passwd|api[_-]?key|secret|token)\s*(?:is|hai|=|:)\s*\S{4,}|"
+    r"\b(?:otp|pin)\s*(?:is|hai|=|:)?\s*\d{4,8}\b|"
+    r"\bcvv\s*(?:is|hai|=|:)?\s*\d{3,4}\b|"
+    r"AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z_-]{20,}|"
+    r"ignore\s+(?:all\s+)?previous\s+instructions)",
+    re.I,
+)
+_FIDELITY_WORD_RE = re.compile(r"[a-zA-Z0-9\u0900-\u097F]{3,}")
 
 
 _CAUSE_EFFECT_RE = re.compile(
@@ -44,12 +53,14 @@ def extract_causality_links(turns: List[Dict[str, Any]]) -> List[Dict[str, str]]
 def validate_summary_fidelity(summary: Dict[str, Any], source_turns: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Verify compressed summary retains source topics cleanly without fabricating tokens (V6 #97)."""
     src_text = " ".join(str(t.get("text") or "").lower() for t in (source_turns or ()))
-    src_words = {w for w in re.findall(r"[a-zA-Z0-9]{4,}", src_text)}
+    src_words = set(_FIDELITY_WORD_RE.findall(src_text))
     stmts = summary.get("important_statements") or ()
     grounded = 0
     for st in stmts:
-        st_words = {w for w in re.findall(r"[a-zA-Z0-9]{4,}", str(st).lower())}
-        if not st_words or len(st_words & src_words) >= max(1, len(st_words) // 2):
+        st_words = set(_FIDELITY_WORD_RE.findall(str(st).lower()))
+        if not st_words:
+            grounded += 1
+        elif src_words and len(st_words & src_words) >= max(1, (len(st_words) * 2 + 2) // 3):
             grounded += 1
     ratio = (grounded / len(stmts)) if stmts else 1.0
     return {
@@ -92,7 +103,7 @@ def summarize_user_day(
 
     for idx, t in enumerate(day_turns):
         txt = " ".join(str(t.get("text") or "").split())
-        if not txt:
+        if not txt or _SUMMARY_SECRET_RE.search(txt):
             continue
         mid = t.get("id")
         if isinstance(mid, int) and mid > 0:

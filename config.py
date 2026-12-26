@@ -1,46 +1,56 @@
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
-#  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
-#  Support Group : https://t.me/amrit_feel
-#  Updates Channel: https://t.me/privatethink
 #  Licensed under Proprietary Terms. Unauthorized copying is strictly prohibited.
 # ---------------------------------------------------------------------------------
 """
-================================================================================
-  FILE EXPLANATION & HINTS (Student Friendly Guide)
-================================================================================
-Is file ka kya kaam hai?
-  Ye pooray project ki Central Configuration file hai.
-  Isme:
-  1. Telegram API credentials (API_ID, API_HASH, BOT_TOKEN) load hote hain.
-  2. Owner ID, Support Group aur Updates Channel set hote hain.
-  3. Environment variables (.env file ya Koyeb Environment settings) se values
-     fetch ki jaati hain.
-================================================================================
+Central Configuration Loader (env-only, zero hardcoded credentials or personal handles).
 """
 
+import importlib.util
 import os
 from os import getenv
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    if os.path.exists(".env"):
-        with open(".env", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                if line.startswith("export "):
-                    line = line[7:].strip()
-                k, v = line.split("=", 1)
-                v = v.strip()
-                if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
-                    v = v[1:-1]
-                elif " #" in v:
-                    v = v.split(" #", 1)[0].strip()
-                os.environ.setdefault(k.strip(), v)
+
+def _load_shared_is_env_true():
+    _mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nexichat", "utils", "env_bool.py")
+    _spec = importlib.util.spec_from_file_location("_nexichat_env_bool_standalone", _mod_path)
+    if _spec is not None and _spec.loader is not None:
+        _mod = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        return _mod.is_env_true
+    raise ImportError(f"Could not load env_bool from {_mod_path}")
+
+
+_shared_is_env_true = _load_shared_is_env_true()
+
+
+def is_env_true(key: str, default: bool = False) -> bool:
+    return _shared_is_env_true(key, default=default)
+
+_SKIP_DOTENV = is_env_true("NEXICHAT_NO_DOTENV", False) or is_env_true("TESTING", False)
+if not _SKIP_DOTENV:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        if os.path.exists(".env"):
+            _parsed_env = {}
+            with open(".env", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    k, v = line.split("=", 1)
+                    v = v.strip()
+                    if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                        v = v[1:-1]
+                    elif " #" in v:
+                        v = v.split(" #", 1)[0].strip()
+                    _parsed_env[k.strip()] = v
+            for _ek, _ev in _parsed_env.items():
+                os.environ.setdefault(_ek, _ev)
 
 
 def _safe_int(env_key: str, default: int) -> int:
@@ -51,8 +61,10 @@ def _safe_int(env_key: str, default: int) -> int:
         return default
 
 
-def _clean_env_handle(env_key: str, default: str) -> str:
-    raw = getenv(env_key) or default
+def _clean_env_handle(env_key: str, default: str = "") -> str:
+    raw = getenv(env_key)
+    if raw is None or not str(raw).strip():
+        return default
     s = str(raw).strip()
     for p in ("https://t.me/", "http://t.me/", "t.me/", "https://instagram.com/", "https://snapchat.com/add/"):
         if s.lower().startswith(p):
@@ -61,24 +73,23 @@ def _clean_env_handle(env_key: str, default: str) -> str:
 
 
 API_ID = _safe_int("API_ID", 0)
-# -------------------------------------------------------------
 API_HASH = (getenv("API_HASH") or "").strip()
-# --------------------------------------------------------------
 BOT_TOKEN = (getenv("BOT_TOKEN") or "").strip() or None
 MONGO_URL = (getenv("MONGO_URL") or "").strip() or None
 RAW_OWNER_ID = (getenv("OWNER_ID") or "").strip()
 OWNER_ID = _safe_int("OWNER_ID", 0)
 
-SUPPORT_GRP = _clean_env_handle("SUPPORT_GRP", "amrit_feel")
-UPDATE_CHNL = _clean_env_handle("UPDATE_CHNL", "privatethink")
+# Social/support handles default to empty (N4-57: no personal defaults in public repo)
+SUPPORT_GRP = _clean_env_handle("SUPPORT_GRP", "")
+UPDATE_CHNL = _clean_env_handle("UPDATE_CHNL", "")
 DATABASE_GROUP = (getenv("DATABASE_GROUP") or "").strip()
 DATABASE_CHANNEL = _clean_env_handle("DATABASE_CHANNEL", "")
 DATABASE_CHAT = (getenv("DATABASE_CHAT") or "").strip()
-OWNER_USERNAME = _clean_env_handle("OWNER_USERNAME", "Villanns")
-INSTAGRAM = _clean_env_handle("INSTAGRAM", "ex_amrit")
-SNAPCHAT = _clean_env_handle("SNAPCHAT", "ex_amrit")
+OWNER_USERNAME = _clean_env_handle("OWNER_USERNAME", "")
+INSTAGRAM = _clean_env_handle("INSTAGRAM", "")
+SNAPCHAT = _clean_env_handle("SNAPCHAT", "")
 
-# Multi-Provider AI API Keys with Automatic Failover
+
 def _collect_env_keys(*env_names: str):
     keys = []
     for name in env_names:
@@ -96,13 +107,16 @@ GROQ_API_KEY = GROQ_API_KEYS[0] if GROQ_API_KEYS else None
 GEMINI_API_KEYS = _collect_env_keys("GEMINI_API_KEYS", "GEMINI_API_KEYS_EXTRA", "GEMINI_API_KEY")
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else None
 
-NVIDIA_API_KEY = (getenv("NVIDIA_API_KEY") or "").strip() or None
+NVIDIA_API_KEYS = _collect_env_keys("NVIDIA_API_KEYS", "NVIDIA_API_KEY")
+NVIDIA_API_KEY = NVIDIA_API_KEYS[0] if NVIDIA_API_KEYS else None
 OPENROUTER_API_KEYS = _collect_env_keys("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")
 OPENROUTER_API_KEY = OPENROUTER_API_KEYS[0] if OPENROUTER_API_KEYS else None
 MISTRAL_API_KEYS = _collect_env_keys("MISTRAL_API_KEYS", "MISTRAL_API_KEY")
 MISTRAL_API_KEY = MISTRAL_API_KEYS[0] if MISTRAL_API_KEYS else None
 CEREBRAS_API_KEYS = _collect_env_keys("CEREBRAS_API_KEYS", "CEREBRAS_API_KEY")
 CEREBRAS_API_KEY = CEREBRAS_API_KEYS[0] if CEREBRAS_API_KEYS else None
+SAMBANOVA_API_KEYS = _collect_env_keys("SAMBANOVA_API_KEYS", "SAMBANOVA_API_KEY")
+SAMBANOVA_API_KEY = SAMBANOVA_API_KEYS[0] if SAMBANOVA_API_KEYS else None
 
 
 def _collect_cloudflare_accounts():
@@ -143,7 +157,7 @@ KOYEB_PUBLIC_URL = (getenv("KOYEB_PUBLIC_URL") or getenv("PING_URL") or "").stri
 STORAGE_THRESHOLD = max(50, min(99, _safe_int("STORAGE_THRESHOLD", 90)))
 
 # Instagram AI Userbot Configuration
-INSTAGRAM_BOT_ENABLED = (getenv("INSTAGRAM_BOT_ENABLED") or "False").strip().lower() in ("true", "1", "yes")
+INSTAGRAM_BOT_ENABLED = is_env_true("INSTAGRAM_BOT_ENABLED", False)
 INSTAGRAM_USERNAME = (getenv("INSTAGRAM_USERNAME") or getenv("INSTAGRAM_USER") or "").strip() or None
 INSTAGRAM_PASSWORD = (getenv("INSTAGRAM_PASSWORD") or getenv("INSTAGRAM_PASS") or "").strip() or None
 INSTAGRAM_POLL_INTERVAL = max(5, _safe_int("INSTAGRAM_POLL_INTERVAL", 15))

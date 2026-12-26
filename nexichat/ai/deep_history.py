@@ -52,13 +52,16 @@ def analyze_power_user_500_turn_history(
     if not full_turns:
         return [], ""
 
-    safe_window = max(8, int(live_window))
-    if len(full_turns) <= safe_window:
+    safe_window = max(8, min(450, int(live_window)))
+    true_total_turns = len(full_turns)
+    if true_total_turns <= safe_window:
         return list(full_turns), ""
 
     live_turns = list(full_turns[-safe_window:])
-    older_turns = full_turns[:-safe_window][-240:]
-    total_turns = len(full_turns)
+    max_older = max(0, 500 - safe_window)
+    older_turns = full_turns[:-safe_window][-max_older:] if max_older > 0 else []
+    scanned_turns = len(live_turns) + len(older_turns)
+    total_turns = true_total_turns
 
     q_kw = _extract_keywords(current_query)
     scored: List[Tuple[float, int, str, str]] = []
@@ -86,13 +89,14 @@ def analyze_power_user_500_turn_history(
                 if role == "user" and (idx + 1) < len(older_turns):
                     nxt = older_turns[idx + 1]
                     if isinstance(nxt, dict) and str(nxt.get("role") or "") != "user":
-                        pair_reply = str(nxt.get("text") or "").strip()[:90]
-                scored.append((score, idx, f"{role}: {txt[:110]}", pair_reply))
+                        pair_reply = " ".join(str(nxt.get("text") or "").split()).replace("[", "(").replace("]", ")")[:90]
+                safe_txt = " ".join(txt.split()).replace("[", "(").replace("]", ")")[:110]
+                scored.append((score, idx, f"{role}: {safe_txt}", pair_reply))
 
     lines: List[str] = []
     tier_lbl = "Power Chatter (Active Marathon Chat)" if total_turns >= 60 else "Extended Chat History"
     top_topics = [w for w, cnt in topic_counter.most_common(6) if cnt >= 2]
-    header = f"[Deep 500-Turn History Analysis — {tier_lbl} | {total_turns} turns scanned]"
+    header = f"[Deep 500-Turn History Analysis — {tier_lbl} | {scanned_turns} of {true_total_turns} turns scanned]"
     lines.append(header)
     if top_topics:
         lines.append(f"• Recurring User Topics: {', '.join(top_topics)}")

@@ -46,7 +46,7 @@ In the **Environment variables** section, add the following key-value pairs:
 | `OWNER_ID` | **YES** | Numeric ID of Bot Owner | `123456789` |
 | `API_ID` | Recommended | Telegram API ID from [my.telegram.org](https://my.telegram.org) | `12345678` |
 | `API_HASH` | Recommended | Telegram API Hash from [my.telegram.org](https://my.telegram.org) | `0123456789abcdef...` |
-| `PORT` | Optional | Web server port for health checks & Mini App | `8000` (default) |
+| `PORT` | Optional | Web server port (platform-injected on Render/Koyeb; leave unset) | Platform-injected (local default `8000`) |
 | `KOYEB_PUBLIC_URL`| Optional | Koyeb public service URL for keep-alive ping & WebApp | `https://vip-reaction-bot-xyz.koyeb.app` |
 | `GROQ_API_KEY` | Optional | Groq API Key (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`) | From [Groq Console](https://console.groq.com) |
 | `GEMINI_API_KEY` | Optional | Google Gemini API Key (`gemini-3.8-flash` / `3.5-flash-lite` / `3.1-flash-lite`) | From [Google AI Studio](https://aistudio.google.com) |
@@ -63,7 +63,7 @@ In the **Environment variables** section, add the following key-value pairs:
 Under **Health checks**:
 - **Protocol:** `HTTP`
 - **Path:** `/health`
-- **Port:** `8000`
+- **Port:** Platform-injected `$PORT` (local fallback `8000`)
 - **Interval:** `60s`
 - **Timeout:** `5s`
 - **Unhealthy threshold:** `3`
@@ -103,3 +103,8 @@ Once deployed:
 2. Open Telegram and send `/start` to your bot.
 3. Send `/storage` from the owner account to inspect RAM usage, disk space, and process statistics.
 4. Send `/help` to view all interactive commands and buttons.
+
+## Health & Liveness Probes
+
+- `GET /livez` — Lightweight liveness probe (always returns `200 OK` while the process event loop is alive; use for container/Koyeb liveness checks so transient DB degradation does not cause restart loops).
+- `GET /health` — Full readiness/health probe (returns `200 OK` when healthy, `503 Service Unavailable` when MongoDB, Telegram DB, or unique-index invariants are degraded).

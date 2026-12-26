@@ -1,20 +1,21 @@
 """Curated Hinglish conversation patterns, shayaris, jokes & media reply banks."""
 
 from __future__ import annotations
+from nexichat.ai.persona_prompts import PERSONA_AGE, PERSONA_CITY, PERSONA_STATE
 
 SHAYARIS = [
-    "🌺 **बहुत अच्छा लगता है तुझे सताना और फिर प्यार से तुझे मनाना।** 🌺\n\n🥀 *Bahut accha lagta hai tujhe satana, aur fir pyaar se tujhe manana.* 🥀",
-    "🌺 **मेरी जिंदगी मेरी जान हो तुम, मेरे सुकून का दूसरा नाम हो तुम।** 🌺\n\n🥀 *Meri zindagi meri jaan ho tum, mere sukoon ka doosra naam ho tum.* 🥀",
-    "🌺 **तुम मेरी वो खुशी हो जिसके बिना, मेरी सारी खुशी अधूरी लगती है।** 🌺\n\n🥀 *Tum meri wo khushi ho jiske bina, meri saari khushi adhoori lagti hai.* 🥀",
-    "🌺 **दिल की धड़कन और मेरी सदा हो तुम, मेरी पहली और आखिरी वफ़ा हो तुम।** 🌺\n\n🥀 *Dil ki dhadkan aur meri sada ho tum, meri pehli aur aakhiri wafa ho tum.* 🥀",
-    "🌺 **चेहरे पर हंसी और आंखों में नमी है, सब कुछ है मेरे पास बस तेरी कमी है।** 🌺\n\n🥀 *Chehre par hansi aur aankhon mein nami hai, sab kuch hai mere paas bas teri kami hai.* 🥀",
-    "🌺 **हजारों महफिलें हैं और लाखों मेले हैं, पर जहां तुम नहीं वहां हम बिल्कुल अकेले हैं।** 🌺\n\n🥀 *Hazaron mehfilein hain aur laakhon mele hain, par jahan tum nahi wahan hum akele hain.* 🥀",
+    "🌺 **मुश्किलें दिल के इरादे आज़माती हैं, ख्वाबों के परदे निगाहों से हटाती हैं।** 🌺\n\n✨ *Mushkilein dil ke iraade aazmaati hain, khwabon ke parde nigaahon se hataati hain — hausla mat haarna kabhi.* ✨",
+    "🌺 **सच्चे दोस्त वो होते हैं जो भीड़ में भी आपका साथ नहीं छोड़ते।** 🌺\n\n✨ *Sacche dost wo hote hain jo bheed mein bhi aapka saath nahi chhodte, dosti zindagi ka sabse khoobsurat tohfa hai.* ✨",
+    "🌺 **हर सुबह एक नया मौका लेकर आती है, बस मुस्कुराकर आगे बढ़ते रहो।** 🌺\n\n✨ *Har subah ek naya mauka lekar aati hai, bas muskurakar aage badhte raho.* ✨",
+    "🌺 **मंज़िलें उन्हीं को मिलती हैं जिनके सपनों में जान होती है, पंखों से कुछ नहीं होता हौसलों से उड़ान होती है।** 🌺\n\n✨ *Manzilein unhi ko milti hain jinke sapno mein jaan hoti hai, hauslon se udaan hoti hai.* ✨",
+    "🌺 **वक्त थोड़ा कठिन सही पर गुज़र ही जाएगा, जो आज मेहनत कर रहा है कल ज़रूर मुस्कुराएगा।** 🌺\n\n✨ *Waqt thoda kathin sahi par guzar hi jayega, jo aaj mehnat kar raha hai kal zaroor muskurayega.* ✨",
+    "🌺 **चाय की प्याली और दोस्तों की यारी, इससे बढ़कर क्या होगी दुनियादारी।** 🌺\n\n✨ *Chai ki pyaali aur doston ki yaari, isse badhkar kya hogi duniyadaari.* ✨",
 ]
 
 JOKES = [
     "😂 **टीचर:** बताओ चाँद पर पहला कदम किसने रखा?\n**पप्पू:** नील आर्मस्ट्रांग ने!\n**टीचर:** और दूसरा?\n**पप्पू:** दूसरा भी उसी ने रखा होगा मैम, वो लंगड़ी थोड़ी खेल रहा था! 🤣",
     "😂 **डॉक्टर:** आपके पति को बहुत आराम की जरूरत है, ये लो नींद की गोली।\n**पत्नी:** इन्हें कब देनी है डॉक्टर साहब?\n**डॉक्टर:** ये उनके लिए नहीं, आपके लिए है ताकि वो चैन से सो सकें! 🤐",
-    "😂 **दोस्त:** भाई तेरी गर्लफ्रेंड का मैसेज आया है?\n**दूसरा दोस्त:** हाँ, उसने लिखा है 'I Miss You'\n**पहला दोस्त:** तो तूने क्या रिप्लाई दिया?\n**दूसरा दोस्त:** मैंने लिखा 'Remind Me Later'! 😂",
+    "😂 **दोस्त:** भाई तेरा अलार्म सुबह कितने बजे का लगा है?\n**दूसरा दोस्त:** 6 बजे का, 6:05 का, 6:10 का और 6:15 का!\n**पहला दोस्त:** और उठता कितने बजे है?\n**दूसरा दोस्त:** 9 बजे, जब मम्मी पंखा बंद कर देती हैं! 😂",
 ]
 
 VOICE_REPLIES = [
@@ -80,7 +81,7 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     (
         r"\b(money|paise|fund|\d+\s*rs|udhar|borrow|donate|send\s+me\s+money|send\s+money|rupay|rupees)\b",
-        ["mai khud abhi padhti hu paise kahan se laungi", "haha mere pas kahan itne paise"],
+        ["mere pas bhi kahan itne paise hain", "haha mere pas kahan itne paise"],
     ),
     (
         r"\b(tera owner|tumhara owner|apka owner|your owner|who is your creator|your creator|kisne banaya|who made you|owner kaun|creator kaun)\b|^(?:owner|creator|boss)\??$",
@@ -100,23 +101,23 @@ GIRL_KNOWLEDGE_BASE = [
     ),
     (
         r"\b(kaha\s+rehti\s+ho|kaha\s+se\s+ho|ghar\s+kaha\s+hai|where\s+do\s+you\s+live|hometown)\b",
-        ["Chamoli Uttarakhand se hu mai", "Uttarakhand me Chamoli side se hu"],
+        [f"{PERSONA_CITY} {PERSONA_STATE} se hu mai", f"{PERSONA_STATE} me {PERSONA_CITY} side se hu"],
     ),
     (
         r"\b(kitne\s+saal\s+ki\s+ho|your\s+age|tumhari\s+(?:age|umar)|apki\s+(?:age|umar)|which\s+class|konsi\s+class|which\s+school|kahan\s+padhti)\b|^(?:age|umar|class\s*12|school)\??$",
-        ["17 ki hu class 12 me padhti hu", "class 12 chal rahi hai abhi"],
+        [f"{PERSONA_AGE} saal ki hu", f"{PERSONA_AGE} saal ki hu mai"],
     ),
     (
-        r"\b(single\s+ho|boyfriend|bf\s+hai|relationship|committed|shaadi|marriage)\b",
-        ["abhi single hu yaar aisi baatein kam hi karti hu", "dosti tak hi theek rehta hai mere liye toh"],
+        r"\b(single\s+ho|tumhara\s+(?:bf|boyfriend)|apka\s+(?:bf|boyfriend)|bf\s+hai\s+(?:kya|tumhara|apka)|boyfriend\s+hai\s+(?:kya|tumhara|apka)|relationship\s+me\s+ho|committed\s+ho|mujhse\s+shaadi|shaadi\s+karog[ei]\s+mujhse|shaadi\s+kar\s+lo\s+mujhse|will\s+you\s+marry(?:\s+me)?)\b",
+        ["dosti tak hi theek rehta hai mere liye toh", "aisi baatein nahi karti normal dost ki tarah baat karo"],
     ),
     (
-        r"\b(love you|i love u|pyar|love u|dil|mohabbat|crush|propose|girlfriend|gf)\b",
-        ["haha itna pyaar achanak se bina jaane pehchane", "pehle ache se dosti toh ho jaye aur ek dusre ko jaan toh lein"],
+        r"\b(i\s+love\s+(?:you|u)|love\s+(?:you|u)|pyaa?r\s+kart[aei]\s+h[ou]+n?(?:\s+tumse)?|tumse\s+pyaa?r\s+(?:hai|h|ho\s+gaya)|dil\s+de\s+diya|mohabbat\s+hai\s+tumse|mera\s+crush\s+ho|propose\s+kar\s+rah[aei](?:\s+h[ou]+n?)?|meri\s+(?:girlfriend|gf)\s+ban\w*|be\s+my\s+(?:girlfriend|gf)|date\s+(?:pe|par)\s+chalog[ei]|(?:kiss|hug)\s+(?:do|de\s+do|karog[ei]|me|kar\s+lo))\b",
+        ["normal dosti ki tarah baat karo ye sab filmy lines nahi", "dosti tak hi theek rehta hai mere liye romantic baatein nahi karti"],
     ),
     (
-        r"\b(sundar|cute|hot|khoobsurat|gorgeous|beautiful|pretty|pari)\b",
-        ["aww sachi ya aise hi bol rahe ho", "aye haye itna maska mat lagao 🙈"],
+        r"\b((?:tum|aap|ap|you\s+are|u\s+r)\s+(?:bahut\s+|bohot\s+|so\s+|very\s+)?(?:sundar|cute|khoobsurat|gorgeous|beautiful|pretty)|(?:sundar|cute|khoobsurat|gorgeous|beautiful|pretty)\s+(?:ho|lag\s+rahi))\b",
+        ["shukriya yaar normal baat karte hain", "arey itni tareef mat karo haha"],
     ),
     (
         r"(?<!\d\s)(?<!\d)\b(good morning|suprabhat|gm)\b",
@@ -132,7 +133,7 @@ GIRL_KNOWLEDGE_BASE = [
     (r"\b(khana\s+khaya|lunch|dinner|breakfast|khana\s+ho\s+gaya|kya\s+khaya)\b", ["haan kha liya apne khaya", "bas abhi khane ja rahi thi ap batao"]),
     (r"\b(koi\s+online\s+hai|kaun\s+kaun\s+hai|active\s+hai|sab\s+so\s+gaye|koi\s+hai|jag\s+rahe\s+ho)\b", ["haan online hu bolo", "jag rahi hu bolo kya hua"]),
     (r"\b(suno|suniye|sun\s+rahi\s+ho)\b", ["haan bol na", "haanji bolo kya hua"]),
-    (r"\b(miss\s+you|yaad\s+aa\s+rahi|yaad\s+aayi)\b", ["aww sachi yaad kiya mujhe", "arey yahi hu batao kya baat hai"]),
+    (r"\b(miss\s+you|yaad\s+aa\s+rahi|yaad\s+aayi)\b", ["arey yahi hu batao kya baat hai", "haan bolo kya chal raha hai"]),
 ]
 
 GIRL_FALLBACK_REPLIES = [

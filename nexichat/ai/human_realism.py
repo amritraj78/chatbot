@@ -79,31 +79,51 @@ def detect_user_gender(
 
 def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
     """
-    Prevent addressing a confirmed male user with female-directed Hindi verbs
-    (e.g. 'sunana chahegi tu?' -> 'sunana chahoge?', 'kya kar rahi ho' -> 'kya kar rahe ho').
+    Prevent addressing a confirmed male or female user with mismatched Hindi verbs (R3-2).
     """
-    if not reply or user_gender != "male":
+    if not reply or user_gender not in ("male", "female"):
         return reply
     t = reply
-    replacements = (
-        (r"\bchahegi\b", "chahoge"),
-        (r"\bkarogi\b", "karoge"),
-        (r"\bbologi\b", "bologe"),
-        (r"\bjaogi\b", "jaoge"),
-        (r"\bsunogi\b", "sunoge"),
-        (r"\bdekhogi\b", "dekhoge"),
-        (r"\bkhaogi\b", "khaoge"),
-        (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
-        (r"\bkar\s+rahi\s+ho\b", "kar rahe ho"),
-        (r"\bja\s+rahi\s+ho\b", "ja rahe ho"),
-        (r"\bbol\s+rahi\s+ho\b", "bol rahe ho"),
-        (r"\bdekh\s+rahi\s+ho\b", "dekh rahe ho"),
-        (r"\bsoch\s+rahi\s+ho\b", "soch rahe ho"),
-        (r"\bkarti\s+ho\b", "karte ho"),
-        (r"\brehti\s+ho\b", "rehte ho"),
-        (r"\bpadhti\s+ho\b", "padhte ho"),
-        (r"\bpagal\s+ladki\b", "pagal ladke"),
-    )
+    if user_gender == "male":
+        replacements = (
+            (r"\bchahegi\b", "chahoge"),
+            (r"\bkarogi\b", "karoge"),
+            (r"\bbologi\b", "bologe"),
+            (r"\bjaogi\b", "jaoge"),
+            (r"\bsunogi\b", "sunoge"),
+            (r"\bdekhogi\b", "dekhoge"),
+            (r"\bkhaogi\b", "khaoge"),
+            (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
+            (r"\bkar\s+rahi\s+ho\b", "kar rahe ho"),
+            (r"\bja\s+rahi\s+ho\b", "ja rahe ho"),
+            (r"\bbol\s+rahi\s+ho\b", "bol rahe ho"),
+            (r"\bdekh\s+rahi\s+ho\b", "dekh rahe ho"),
+            (r"\bsoch\s+rahi\s+ho\b", "soch rahe ho"),
+            (r"\bkarti\s+ho\b", "karte ho"),
+            (r"\brehti\s+ho\b", "rehte ho"),
+            (r"\bpadhti\s+ho\b", "padhte ho"),
+            (r"\bpagal\s+ladki\b", "pagal ladke"),
+        )
+    else:
+        replacements = (
+            (r"\bchahoge\b", "chahegi"),
+            (r"\bkaroge\b", "karogi"),
+            (r"\bbologe\b", "bologi"),
+            (r"\bjaoge\b", "jaogi"),
+            (r"\bsunoge\b", "sunogi"),
+            (r"\bdekhoge\b", "dekhogi"),
+            (r"\bkhaoge\b", "khaogi"),
+            (r"\bso\s+gaye\s+ho\b", "so gayi ho"),
+            (r"\bkar\s+rahe\s+ho\b", "kar rahi ho"),
+            (r"\bja\s+rahe\s+ho\b", "ja rahi ho"),
+            (r"\bbol\s+rahe\s+ho\b", "bol rahi ho"),
+            (r"\bdekh\s+rahe\s+ho\b", "dekh rahi ho"),
+            (r"\bsoch\s+rahe\s+ho\b", "soch rahi ho"),
+            (r"\bkarte\s+ho\b", "karti ho"),
+            (r"\brehte\s+ho\b", "rehti ho"),
+            (r"\bpadhte\s+ho\b", "padhti ho"),
+            (r"\bpagal\s+ladke\b", "pagal ladki"),
+        )
     for pat, rep in replacements:
         t = re.sub(pat, rep, t, flags=re.IGNORECASE)
     return t
@@ -395,7 +415,7 @@ def record_owner_manual_takeover(
             pass
     clean_ot = str(owner_text or "").strip()[:300]
     if clean_ot:
-        _OWNER_TAKEOVER_CONTEXT[key] = (clean_ot, now)
+        _OWNER_TAKEOVER_CONTEXT[key] = (clean_ot, now, time.monotonic())
     if len(_OWNER_TAKEOVER_UNTIL) > 512:
         try:
             evicted = next(iter(_OWNER_TAKEOVER_UNTIL))
@@ -444,12 +464,33 @@ def get_owner_takeover_remaining_sec(
     return max(0.0, round(until - now, 1))
 
 
-def get_last_owner_manual_message(bot_id: Any, user_id: int) -> str:
-    """Return the most recent manual message sent by the Owner in this DM for context continuity."""
+def get_last_owner_manual_message(
+    bot_id: Any,
+    user_id: int,
+    *,
+    now_ts: Optional[float] = None,
+    max_age_sec: float = 1800.0,
+) -> str:
+    """Return the most recent non-expired manual message sent by the Owner in this DM for context continuity."""
     if not user_id:
         return ""
-    entry = _OWNER_TAKEOVER_CONTEXT.get((bot_id or "main", int(user_id)))
-    return str(entry[0]) if entry else ""
+    key = (bot_id or "main", int(user_id))
+    entry = _OWNER_TAKEOVER_CONTEXT.get(key)
+    if not entry:
+        return ""
+    # N3-29: Expire owner manual context once pause window & max_age_sec have elapsed
+    if now_ts is not None:
+        now = float(now_ts)
+        expired = len(entry) >= 2 and (now - float(entry[1] or 0.0)) > float(max_age_sec) and not is_owner_takeover_active(bot_id, user_id, now_ts=now)
+    elif len(entry) >= 3:
+        expired = (time.monotonic() - float(entry[2] or 0.0)) > float(max_age_sec) and not is_owner_takeover_active(bot_id, user_id)
+    else:
+        now = time.time()
+        expired = len(entry) >= 2 and (now - float(entry[1] or 0.0)) > float(max_age_sec) and not is_owner_takeover_active(bot_id, user_id, now_ts=now)
+    if expired:
+        _OWNER_TAKEOVER_CONTEXT.pop(key, None)
+        return ""
+    return str(entry[0])
 
 
 def clear_owner_takeover(bot_id: Any, user_id: int) -> None:
@@ -490,7 +531,8 @@ def get_ready_owner_resume_targets(
     for (bid, uid), rec in list(_OWNER_RESUME_WATCH.items()):
         if bid != scope:
             continue
-        if float(rec.get("resume_after") or 0.0) <= now and not is_owner_takeover_active(scope, uid, now_ts=now):
+        # N3-29: Only resume chats where the user actually texted while owner was paused
+        if bool(rec.get("user_waiting")) and float(rec.get("resume_after") or 0.0) <= now and not is_owner_takeover_active(scope, uid, now_ts=now):
             ready.append(int(uid))
     return ready
 

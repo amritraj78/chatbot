@@ -1,10 +1,10 @@
 """
 Games AUTO Self-Improvement, Self-Learning, Self-Healing & Self-Evolve Engine.
 
-Powers both main-bot and clone-bot games (/truth, /dare, /flirt, /roast, /quote, /dice, /dart,
+Powers both main-bot and clone-bot games (/truth, /dare, /roast, /quote, /dice, /dart,
 /basket, /football, /slot, /bowling, /toss):
 1. AUTO Anti-Repeat Smart Prompt Picker (Self-Improvement):
-   Eliminates repetitive Truth/Dare/Flirt/Roast/Quote lines per chat using a sliding memory
+   Eliminates repetitive Truth/Dare/Roast/Quote lines per chat using a sliding memory
    window + quality-weighted selection.
 2. AUTO Player Rivalry, Win-Streak & Adaptive Banter Learner (Self-Learning):
    Tracks wins, losses, ties, streaks, and player tiers (Rookie -> Challenger -> Pro -> Legend)
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from nexichat.utils.cache_utils import BoundedDict
 from nexichat.healing.watchdog import register_bounded_cache
-import json
 import random
 import re
 import time
@@ -33,7 +32,6 @@ _CHAT_RECENT_PROMPTS: Dict[Tuple[int, str], Deque[str]] = register_bounded_cache
 _EVOLVED_PROMPTS: Dict[str, List[str]] = {
     "truth": [],
     "dare": [],
-    "flirt": [],
     "roast": [],
     "quote": [],
 }
@@ -68,22 +66,44 @@ def pick_evolved_game_prompt(
     chat_id: int,
     category: str,
     base_pool: List[str],
+    *,
+    commit: bool = True,
 ) -> str:
-    """Pick a fresh non-repeating prompt from base_pool + evolved prompts for this chat."""
+    """Pick a fresh non-repeating prompt from deduplicated base_pool + evolved prompts for this chat (T3-38)."""
     cat = (category or "truth").strip().lower()
-    combined = list(base_pool or []) + list(_EVOLVED_PROMPTS.get(cat) or [])
+    raw_combined = list(base_pool or []) + list(_EVOLVED_PROMPTS.get(cat) or [])
+    # Deduplicate case-insensitively while preserving order so duplicate entries don't defeat freshness
+    seen_low = set()
+    combined: List[str] = []
+    for item in raw_combined:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            combined.append(s)
     if not combined:
         return ""
     if not _GAMES_AUTO_MODE:
         return random.choice(combined)
 
     key = (int(chat_id or 0), cat)
-    recent = _CHAT_RECENT_PROMPTS.setdefault(key, deque(maxlen=min(12, max(2, len(combined) - 1))))
-    if len(_CHAT_RECENT_PROMPTS) > 512 and key not in _CHAT_RECENT_PROMPTS:
-        try:
-            _CHAT_RECENT_PROMPTS.pop(next(iter(_CHAT_RECENT_PROMPTS)), None)
-        except Exception:
-            pass
+    target_maxlen = min(12, max(2, len(combined) - 1)) if len(combined) > 1 else 1
+    existing = _CHAT_RECENT_PROMPTS.get(key)
+    if existing is None:
+        if len(_CHAT_RECENT_PROMPTS) >= 512:
+            try:
+                _CHAT_RECENT_PROMPTS.pop(next(iter(_CHAT_RECENT_PROMPTS)), None)
+            except Exception:
+                pass
+        recent = deque(maxlen=target_maxlen)
+        _CHAT_RECENT_PROMPTS[key] = recent
+    elif existing.maxlen != target_maxlen:
+        recent = deque(existing, maxlen=target_maxlen)
+        _CHAT_RECENT_PROMPTS[key] = recent
+    else:
+        recent = existing
 
     fresh = [item for item in combined if item not in recent]
     if fresh:
@@ -94,9 +114,31 @@ def pick_evolved_game_prompt(
         recent.clear()
         choice = random.choice(combined)
 
-    recent.append(choice)
-    _GAME_STATE["total_prompts_served"] = int(_GAME_STATE["total_prompts_served"]) + 1
+    if commit:
+        recent.append(choice)
+        _GAME_STATE["total_prompts_served"] = int(_GAME_STATE["total_prompts_served"]) + 1
     return choice
+
+
+def commit_evolved_game_prompt(chat_id: int, category: str, choice: str, pool_size: int = 12) -> None:
+    """Commit a picked game prompt only after confirmed delivery (T3-38)."""
+    if not choice:
+        return
+    cat = (category or "truth").strip().lower()
+    key = (int(chat_id or 0), cat)
+    target_maxlen = min(12, max(2, int(pool_size) - 1)) if int(pool_size) > 1 else 1
+    existing = _CHAT_RECENT_PROMPTS.get(key)
+    if existing is None:
+        recent = deque(maxlen=target_maxlen)
+        _CHAT_RECENT_PROMPTS[key] = recent
+    elif existing.maxlen != target_maxlen:
+        recent = deque(existing, maxlen=target_maxlen)
+        _CHAT_RECENT_PROMPTS[key] = recent
+    else:
+        recent = existing
+    if choice not in recent:
+        recent.append(choice)
+    _GAME_STATE["total_prompts_served"] = int(_GAME_STATE["total_prompts_served"]) + 1
 
 
 # ==============================================================================
@@ -169,7 +211,9 @@ def record_game_match_outcome(
         st["name"] = str(user_name)[:24]
     st["last_ts"] = now
 
-    out = (outcome or "tie").strip().lower()
+    out = (outcome or "").strip().lower()
+    if out not in ("win", "loss", "tie"):
+        return {}
     if out == "win":
         st["wins"] = int(st["wins"]) + 1
         st["streak"] = max(1, int(st["streak"]) + 1) if int(st["streak"]) >= 0 else 1
@@ -179,6 +223,7 @@ def record_game_match_outcome(
         st["streak"] = min(-1, int(st["streak"]) - 1) if int(st["streak"]) <= 0 else -1
     else:
         st["ties"] = int(st["ties"]) + 1
+        st["streak"] = 0
 
     _GAME_STATE["total_matches"] = int(_GAME_STATE["total_matches"]) + 1
     if _GAME_STATE["total_matches"] % 5 == 0:
@@ -221,13 +266,16 @@ def check_game_cooldown(
         return True
     now = float(now_ts if now_ts is not None else time.time())
     key = (int(chat_id or 0), int(user_id))
+    eff_cd = max(0.0, float(cooldown_s))
     last = float(_GAME_COOLDOWNS.get(key, 0.0))
-    if (now - last) < float(cooldown_s):
+    if (now - last) < eff_cd:
         _GAME_STATE["spam_blocked"] = int(_GAME_STATE["spam_blocked"]) + 1
         return False
     _GAME_COOLDOWNS[key] = now
-    if len(_GAME_COOLDOWNS) > 1024:
-        _GAME_COOLDOWNS.clear()
+    # N3-30: Evict oldest entries instead of wiping the entire cooldown map
+    while len(_GAME_COOLDOWNS) > 1024:
+        oldest_key = min(_GAME_COOLDOWNS, key=lambda k: float(_GAME_COOLDOWNS.get(k, 0.0)))
+        _GAME_COOLDOWNS.pop(oldest_key, None)
     return True
 
 

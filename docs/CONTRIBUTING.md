@@ -22,18 +22,18 @@ The codebase is organized following clean architectural separation:
 
 1. Clone your fork and enter the directory:
    ```bash
-   git clone https://github.com/<your-username>/VIP-REACTION-BOT.git
-   cd VIP-REACTION-BOT
+   git clone https://github.com/<your-username>/chatbot.git
+   cd chatbot
    ```
 
-2. Run pre-flight check:
+2. Install dependencies:
    ```bash
-   bash scripts/manage.sh check
+   pip install -r requirements.txt -r requirements-dev.txt
    ```
 
-3. Run the full unit test suite:
+3. Run the full offline safety & test gate (works without live credentials):
    ```bash
-   bash scripts/manage.sh test
+   python3 scripts/safe_check.py
    ```
 
 ---

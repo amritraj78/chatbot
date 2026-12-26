@@ -21,12 +21,11 @@
 <details><summary>Tap On Me For Bot Features</summary>
 
 - ⚡ **Auto-Reactions**: Reacts instantly to messages, photos, videos, stickers in groups, channels, and private chats.
-- 🎨 **Custom Emojis**: Set custom reaction emojis per chat using `/setreactions 👍 ❤️ 🔥`.
+- 🎨 **Custom Emojis**: Set custom reaction emojis per chat using `/setreactions 👍 🔥 🎉`.
 - 🤖 **AI Chatbot**: Intelligent conversational engine (Hinglish/English) powered by Groq, Google Gemini, NVIDIA NIM, and Pollinations multi-provider waterfall.
 - 💬 **Interactive Chatbot Toggle**: Enable/disable chatbot with inline buttons or `/chatbot on|off`.
 - 🧠 **Self-Learning**: Learns replies from group chats automatically.
-- 💖 **Love Compatibility Calculator**: Test love match percentage with `/love <name1> <name2>`.
-- 🌹 **Shayari Generator**: Beautiful romantic and inspirational shayaris with `/shayri`.
+- 🌹 **Shayari Generator**: Beautiful inspirational and dosti shayaris with `/shayri`.
 - 😂 **Joke Generator**: Hilarious Hindi/English jokes with `/joke`.
 - 🤖 **Bot Cloning**: Users can clone their own copy of the bot via `/clone <bot_token>`.
 - 📢 **Broadcast**: Sudoers can broadcast messages to all served users and groups via `/broadcast`.
@@ -43,9 +42,9 @@
 
 * `BOT_TOKEN` - (Required) Get from [@BotFather](https://t.me/BotFather)
 * `OWNER_ID` - (Required) Your Telegram numeric User ID (e.g. `123456789`)
-* `OWNER_USERNAME` - (Optional) Your Telegram username without @ (default: `Villanns`)
-* `SUPPORT_GRP` - (Optional) Support group username without @ (default: `amrit_feel`)
-* `UPDATE_CHNL` - (Optional) Updates channel username without @ (default: `privatethink`)
+* `OWNER_USERNAME` - (Optional) Your Telegram username without @ (default: empty)
+* `SUPPORT_GRP` - (Optional) Support group username without @ (default: empty)
+* `UPDATE_CHNL` - (Optional) Updates channel username without @ (default: empty)
 * `MONGO_URL` - (Optional) MongoDB connection URI (leave empty for built-in in-memory + SQLite + Telegram DB)
 * `GROQ_API_KEY` / `GROQ_API_KEYS` - (Optional) Groq API key(s) for fast conversational inference
 * `GEMINI_API_KEY` / `GEMINI_API_KEYS` - (Optional) Google AI Gemini key(s)
@@ -73,8 +72,6 @@
 /forget or /forget_memory or /clear_history - Clear your personal 14-day DM history & local intelligence state
 /memory_status - Inspect your saved 14-day memory, relationship tier & topic boundaries
 /ai_info - View AI transparency info, active personality profile & privacy controls
-/couples - Group couple of the day game 💍
-/propose - Propose to group member with Accept/Reject buttons 💕
 /afk <reason> - Set AFK status & auto-notify mentions 😴
 /tagall <msg> - Safe batch mention for group members 📢
 /cancel - Cancel active tagall process 🛑
@@ -96,13 +93,11 @@
 /exportdb - Download full database JSON backup (Owner)
 /truth - Fun spicy truth questions
 /dare - Exciting dares & challenges
-/flirt - Sweet romantic flirts
 /roast - Friendly roasts
 /toss - Coin toss (heads/tails)
 /roll or /dice - Interactive dice match vs Anshika 🎲
 /quote - Motivational quotes
-/love <name1> <name2> - Calculate love compatibility percentage
-/shayri - Get romantic or motivational shayari
+/shayri - Get Hindi or motivational shayari
 /joke - Get a funny joke
 /clone <token> - Clone your own reaction & chatbot
 /cloned - List all active cloned bots
@@ -138,14 +133,14 @@
 6. Under **Environment Variables**, add:
    - `BOT_TOKEN`: Your Telegram Bot Token from [@BotFather](https://t.me/BotFather)
    - `OWNER_ID`: Your Telegram numeric User ID (`123456789`)
-   - `PORT`: `8000`
+   - `PORT`: *(Leave unset — injected by platform; local default `8000`)*
    - `KOYEB_PUBLIC_URL`: Your Koyeb app public URL (e.g., `https://your-app.koyeb.app`) *(Keeps free tier alive 24/7)*
    - `MONGO_URL`: *(Optional)* Leave empty for built-in in-memory database + Telegram backup
    - `GEMINI_API_KEY`: *(Optional)* Free Google Gemini key for smart AI
 7. Under **Health Checks**:
    - Protocol: `HTTP`
    - Path: `/health`
-   - Port: `8000`
+   - Port: Platform-injected `$PORT` (local default `8000`)
 8. Click **"Deploy"**! Your bot is now active 24/7 for life with automated keep-alive and 90% storage sentinel alerts!
 
 </details>
@@ -190,5 +185,3 @@ bash start
 - **Snapchat:** [@ex_amrit](https://snapchat.com/add/ex_amrit) 👻
 - **Support Group:** [Amrit Feel](https://t.me/amrit_feel) 👥
 - **Updates Channel:** [Private Think](https://t.me/privatethink) 📢
-- **Database Group:** [Chatbot Saved](https://t.me/<your_database_chat>) ☁️
-- **Database Channel:** [Yaarwin Profits](https://t.me/your_backup_channel) 📈

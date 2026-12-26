@@ -179,7 +179,8 @@ def retrieve_14day_context(
         txt = str(t.get("text") or "").strip()
         if not txt or txt.lower() == q_low or len(txt.split()) < 3:
             continue
-        if not include_dm and t.get("role") == "dm":
+        # N3-12: Fail closed in group mode (include_dm=False) unless turn is explicitly group-scoped
+        if not include_dm and str(t.get("scope") or "").strip().lower() != "group":
             continue
         t_toks = _extract_query_tokens(txt)
         overlap = len(tokens & t_toks)
@@ -188,10 +189,12 @@ def retrieve_14day_context(
             continue
         ts_val = float(t.get("ts") or ref_now)
         fresh = assess_memory_freshness(txt, ts_val, now_ts=ref_now)
+        if fresh.get("freshness") == "expired":
+            continue
         age_days = max(0.0, (ref_now - ts_val) / 86400.0)
         recency = max(0.05, 1.0 - (age_days / 16.0))
         importance_boost = 0.65 if _IMPORTANT_EVENT_RE.search(txt) else 0.0
-        fresh_mult = 0.55 if fresh["freshness"] == "expired" else 1.0
+        fresh_mult = 1.0
         role_boost = 0.25 if t.get("role") == "user" else 0.0
         score = (overlap * 2.0 + anchor_overlap * 1.4 + recency + role_boost + importance_boost) * fresh_mult
         scored_matches.append((score, {**t, "_freshness": fresh}))
@@ -255,6 +258,7 @@ def retrieve_14day_context(
             raw_q,
             current_scope="dm" if include_dm else "group",
             top_k=3,
+            bot_id=bot_id,
         )
         if (user_id and raw_q)
         else []

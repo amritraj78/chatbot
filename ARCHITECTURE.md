@@ -52,9 +52,14 @@ nexichat/
 │   └── voice_policy.py            # Strict Text-Only policy guard (outgoing voice disabled)
 │
 scripts/
-└── safe_check.py                  # One-command pre-deploy safety check
+├── safe_check.py                  # One-command pre-deploy safety & CI-parity check
+├── secret_scan.py                 # Fail-closed repository secret scanner
+├── docs_check.py                  # Verifies repo paths referenced in Markdown docs exist
+├── benchmark_v3_quality.py        # Standalone synthetic pipeline consistency evaluator
+├── generate_session.py            # Pyrogram session generator
+└── manage.sh                      # Shell lifecycle helper
 .github/workflows/
-└── ci_guard.yml                   # Auto-runs Ruff + full unittest suite on every GitHub push
+└── tests.yml                      # Auto-runs Ruff, secret scan, docs check & full unittest suite
 ```
 
 ## Quick Edit Guide
