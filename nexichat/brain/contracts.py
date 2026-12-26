@@ -62,3 +62,17 @@ class BrainStageSpec:
             "errors": self.consecutive_errors,
             "description": self.description,
         }
+
+
+def send_stage_isolation_alert_async(stage_name: str, error_text: str) -> None:
+    """Best-effort one-time owner alert when a brain pipeline stage is isolated (Point 14)."""
+    try:
+        from config import OWNER_ID
+        import nexichat as _nx
+        app = getattr(_nx, "nexichat", None)
+        if app is not None and OWNER_ID:
+            from nexichat.utils.tg_compat import track_task
+            msg = f"⚠️ NexiBrainPipeline isolated faulty stage `{stage_name}`: {error_text[:160]}"
+            track_task(app.send_message(int(OWNER_ID), msg), name="pipeline_isolation_alert")
+    except Exception:
+        pass

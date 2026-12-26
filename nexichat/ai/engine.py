@@ -3868,13 +3868,26 @@ async def _generate_conversational_response_core(
     if is_abusive(cleaned):
         if user_id:
             st = await record_user_anger_strike(user_id, bot_id=bot_id, reason="abusive", severity=2, user_name=user_name)
-            if int(st.get("anger_strikes", 0) or 0) >= 3:
+            _st_cnt = int(st.get("anger_strikes", 0) or 0)
+            if _st_cnt >= 5:
+                return ""
+            if _st_cnt >= 3:
                 return "ek baar tameez se samjhaya samajh nhi aaya kya || ab bilkul baat nhi karungi block kar rahi hu"
         return get_abuse_refusal()
     anger_reply = detect_harassment_or_anger(user_text)
     if anger_reply:
         if user_id:
-            await record_user_anger_strike(user_id, bot_id=bot_id, reason="harassment", severity=2, user_name=user_name)
+            st_h = await record_user_anger_strike(user_id, bot_id=bot_id, reason="harassment", severity=2, user_name=user_name)
+            _sth_cnt = int(st_h.get("anger_strikes", 0) or 0)
+            if _sth_cnt >= 5:
+                return ""
+            if _sth_cnt >= 3:
+                return await _finalize(
+                    "ek baar tameez se samjhaya samajh nhi aaya kya || ab bilkul baat nhi karungi block kar rahi hu",
+                    apply_quirks=False,
+                    update_vivid=False,
+                    max_words=max(reply_word_cap, 36),
+                )
         return await _finalize(anger_reply, apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 36))
     if not is_question_mode and _RUDE_INSULT_RE.search(cleaned):
         if user_id:
@@ -3935,6 +3948,8 @@ async def _generate_conversational_response_core(
                 forgiven, _rem = await soften_user_anger_on_apology(user_id, bot_id=bot_id)
                 return await _finalize(get_apology_response(forgiven), apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 36))
             strikes_now = int(vivid_mem.get("anger_strikes", 1) or 1)
+            if strikes_now >= 5:
+                return ""
             return await _finalize(get_grudge_anger_reply(strikes_now), apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 36))
 
     _raw_dm_history = await get_dm_history(user_id, limit=500, bot_id=bot_id, client=client) if (user_id and not is_group_turn) else []

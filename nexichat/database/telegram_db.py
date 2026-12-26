@@ -35,6 +35,7 @@ import hashlib
 import inspect
 import logging
 import asyncio
+import copy
 from nexichat.utils.cache_utils import BoundedDict
 from datetime import datetime, timedelta, timezone
 
@@ -1321,10 +1322,80 @@ async def _upsert_master_index_unlocked(
             )
             return None
 
-    # Preserve sl_vault and any forward-compatible keys across upserts (N4-1)
+    from nexichat.storage_engine.mongo_concurrency import get_forget_tombstone_ts_async
+    from nexichat.storage_engine.shard_router import mongo_shard_router as _msr_mi
+
+    # Point 2/8: Verify live DB fencing token when coordination DB is active and lease is engaged
+    _coord_db = _msr_mi.get_coordination_async_db()
+    if _coord_db is not None and "inmemory" not in type(_coord_db).__name__.lower():
+        try:
+            from nexichat.storage_engine.instance_lease import instance_leader_lease as _ill_mi
+            _lease_engaged = bool(
+                _ill_mi.is_leader
+                or getattr(_ill_mi, "_holder_id", "")
+                or getattr(_ill_mi, "_fencing_token", 0) > 0
+                or getattr(_ill_mi, "_config_mismatch", False)
+                or getattr(_ill_mi, "_index_guard_failed", False)
+            )
+            if _lease_engaged and not await _ill_mi.verify_fencing_from_db_async(_coord_db, expected_token=_expected_tok):
+                _MASTER_INDEX_DIRTY = True
+                logger.error("Aborting #MASTER_INDEX upsert: DB lease doc fencing verification failed.")
+                return None
+        except Exception:
+            pass
+
+    # Point 8: Reload remote #MASTER_INDEX before merging when location is known so concurrent writes merge cleanly
+    if int(_MASTER_INDEX_LOC[1] or 0) > 0 and client is not None:
+        try:
+            _local_pre = copy.deepcopy(_MASTER_INDEX_CACHE) if isinstance(_MASTER_INDEX_CACHE, dict) else {}
+            _remote_fresh = await load_master_index_from_telegram(client, force=True, _inside_upsert_lock=True)
+            if isinstance(_remote_fresh, dict) and _remote_fresh:
+                _merged_idx = copy.deepcopy(_remote_fresh)
+                # Merge users by newer ts
+                _m_users = dict(_merged_idx.get("users") or {})
+                for _uk, _uv in (_local_pre.get("users") or {}).items():
+                    if not isinstance(_uv, dict):
+                        continue
+                    _cur = _m_users.get(_uk)
+                    if not isinstance(_cur, dict) or int(_uv.get("ts") or 0) >= int(_cur.get("ts") or 0):
+                        _m_users[_uk] = dict(_uv)
+                _merged_idx["users"] = _m_users
+                # Merge dict maps (bucket_refs, shard_refs, timeline_bucket_refs, manifest_buckets)
+                for _mk in ("bucket_refs", "shard_refs", "timeline_bucket_refs", "manifest_buckets"):
+                    _rm = dict(_merged_idx.get(_mk) or {})
+                    _lm = _local_pre.get(_mk) or {}
+                    if isinstance(_lm, dict):
+                        for _k, _v in _lm.items():
+                            if _k not in _rm:
+                                _rm[_k] = _v
+                            elif isinstance(_v, dict) and isinstance(_rm[_k], dict):
+                                if int(_v.get("ts") or 0) >= int(_rm[_k].get("ts") or 0):
+                                    _rm[_k] = _v
+                    if _rm:
+                        _merged_idx[_mk] = _rm
+                for _sk in ("group_vault", "sticker_vault", "sl_vault", "snapshot"):
+                    if _local_pre.get(_sk) and not _merged_idx.get(_sk):
+                        _merged_idx[_sk] = _local_pre[_sk]
+                _merged_idx["gen"] = max(int(_remote_fresh.get("gen") or 0), int(_local_pre.get("gen") or 0))
+                _MASTER_INDEX_CACHE = _merged_idx
+        except Exception:
+            pass
+
+    _seen_gen = int((_MASTER_INDEX_CACHE or {}).get("gen") or 0)
+    _prev_writer = str((_MASTER_INDEX_CACHE or {}).get("writer_id") or "")
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease as _ill_w
+        _cur_writer = str(_ill_w.instance_id)
+    except Exception:
+        _cur_writer = "local"
+    _same_writer_gen = (not _prev_writer) or (_prev_writer == _cur_writer)
+
+    # Preserve sl_vault and any forward-compatible keys across upserts (N4-1) + stamp gen & writer_id (Point 8)
     idx = dict(_MASTER_INDEX_CACHE or {})
     idx.update({
         "v": 5,
+        "gen": _seen_gen + 1,
+        "writer_id": _cur_writer,
         "snap": dict(_MASTER_INDEX_CACHE.get("snap") or {}),
         "snap_hist": list(_MASTER_INDEX_CACHE.get("snap_hist") or []),
         "shards": dict(_MASTER_INDEX_CACHE.get("shards") or {}),
@@ -1377,7 +1448,8 @@ async def _upsert_master_index_unlocked(
         idx["grp"] = group_vault_ref
     if user_ref:
         uid, u_peer, u_mid = user_ref
-        if uid and u_peer and isinstance(u_mid, int) and u_mid > 0:
+        _u_fts = await get_forget_tombstone_ts_async(int(uid), bot_id=0) if uid else 0.0
+        if uid and u_peer and isinstance(u_mid, int) and u_mid > 0 and (_u_fts <= 0.0 or time.time() > _u_fts):
             key = str(int(uid))
             cur = idx["users"].get(key) or {"peer": str(u_peer), "msg_ids": [], "ts": 0}
             mids = [int(x) for x in cur.get("msg_ids", []) if isinstance(x, int)]
@@ -1447,12 +1519,13 @@ async def _upsert_master_index_unlocked(
         ), timeout=6.0)
     except Exception:
         pass
-    for obs_peer, obs_ids in obsolete_msgs.items():
-        if obs_peer and obs_ids:
-            try:
-                await delete_telegram_messages_safe(client, obs_peer, obs_ids)
-            except Exception:
-                pass
+    if _same_writer_gen:
+        for obs_peer, obs_ids in obsolete_msgs.items():
+            if obs_peer and obs_ids:
+                try:
+                    await delete_telegram_messages_safe(client, obs_peer, obs_ids)
+                except Exception:
+                    pass
     return ref
 
 
@@ -1753,6 +1826,7 @@ async def save_user_buckets_to_telegram(
 
     idx_users = dict(_MASTER_INDEX_CACHE.get("users") or {})
     buckets_payload: Dict[str, Dict[str, Any]] = {}
+    from nexichat.storage_engine.mongo_concurrency import get_forget_tombstone_ts_async, next_bucket_generation_async
     for prof in profiles_list:
         uid = prof.get("user_id")
         if not uid:
@@ -1760,6 +1834,10 @@ async def save_user_buckets_to_telegram(
         try:
             uid_int = int(uid)
         except (TypeError, ValueError):
+            continue
+        _p_fts = await get_forget_tombstone_ts_async(uid_int, bot_id=prof.get("bot_id"))
+        _p_ts = float(prof.get("last_seen") or prof.get("updated_at") or 0.0)
+        if _p_fts > 0.0 and (_p_ts <= 0.0 or _p_ts <= _p_fts):
             continue
         b_key = str(uid_int % 10)
         b_map = buckets_payload.setdefault(b_key, {})
@@ -1930,7 +2008,8 @@ async def save_user_buckets_to_telegram(
                 if len(_LAST_BUCKET_STATE) >= 512 and b_key not in _LAST_BUCKET_STATE:
                     _LAST_BUCKET_STATE.pop(next(iter(_LAST_BUCKET_STATE)), None)
                 _LAST_BUCKET_STATE[b_key] = (ref[1], body_sig)
-                changed_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(merged_users)}
+                _b_gen = await next_bucket_generation_async(f"user_bucket:{b_key}")
+                changed_refs[b_key] = {"peer": str(ref[0]), "msg_id": ref[1], "cnt": len(merged_users), "gen": _b_gen, "ts": int(time.time())}
                 returned_mids[b_key] = ref[1]
 
     if changed_refs:
@@ -3137,7 +3216,13 @@ _TL_RECALL_LOCKS = _LoopLockRegistry(max_per_loop=2000)
 
 
 def mark_timeline_bucket_dirty(bucket_id: int) -> None:
-    """Flag a 0..9 14-day timeline bucket so the next periodic offload syncs it to Telegram DB."""
+    """Flag a 0..9 14-day timeline bucket so the next periodic offload syncs it to Telegram DB (leader only)."""
+    try:
+        from nexichat.utils.tg_compat import is_instance_leader_for_reply
+        if not is_instance_leader_for_reply():
+            return
+    except Exception:
+        pass
     _DIRTY_TL_BUCKETS.add(abs(int(bucket_id)) % 10)
 
 
@@ -3610,9 +3695,29 @@ async def log_dm_chat_to_telegram(
         # Use main bot via send_to_telegram_db fallback so ID clones never fail channel write permissions
         dispatch_client = None
 
+    from nexichat.storage_engine.mongo_concurrency import normalize_bot_id, occ_update_doc_async
+    nbid_es = normalize_bot_id(bot_id)
     key = (bot_id, int(user_id))
     edit_state = _USER_DM_EDIT_STATE.get(key)
     now = time.time()
+    if edit_state is None:
+        try:
+            from nexichat.database.chatbot import _get_user_shard_col, tg_archive_db
+            _es_col = _get_user_shard_col("tg_archive", tg_archive_db, int(user_id), is_write=False)
+            if _es_col is not None and hasattr(_es_col, "find_one"):
+                _es_res = _es_col.find_one({"_meta": "dm_edit_state", "user_id": int(user_id), "bot_id": nbid_es})
+                _es_doc = await asyncio.wait_for(_es_res, timeout=3.0) if inspect.isawaitable(_es_res) else _es_res
+                if isinstance(_es_doc, dict) and isinstance(_es_doc.get("mid"), int) and _es_doc["mid"] > 0:
+                    edit_state = {
+                        "peer": _es_doc.get("peer"),
+                        "mid": int(_es_doc["mid"]),
+                        "turns": list(_es_doc.get("turns") or []),
+                        "edits": int(_es_doc.get("edits") or 0),
+                        "ts": float(_es_doc.get("ts") or 0.0),
+                    }
+                    _USER_DM_EDIT_STATE[key] = edit_state
+        except Exception:
+            pass
 
     ref = None
     # Edit active rolling #DM_CHAT message in place while <= 24 turns, < 18 edits, < 6h, and <= 3600 chars
@@ -3653,6 +3758,29 @@ async def log_dm_chat_to_telegram(
                     edit_state["edits"] = int(edit_state.get("edits", 0)) + 1
                     edit_state["ts"] = now
                     ref = edited_ref
+                    try:
+                        from nexichat.database.chatbot import _get_user_shard_col, tg_archive_db
+                        _es_wcol = _get_user_shard_col("tg_archive", tg_archive_db, int(user_id), is_write=True)
+                        await occ_update_doc_async(
+                            _es_wcol,
+                            {"_meta": "dm_edit_state", "user_id": int(user_id), "bot_id": nbid_es},
+                            build_merged_fn=lambda rem: {
+                                "_meta": "dm_edit_state",
+                                "user_id": int(user_id),
+                                "bot_id": nbid_es,
+                                "peer": str(edit_state["peer"]),
+                                "mid": int(edit_state["mid"]),
+                                "turns": list(merged_turns)[-24:],
+                                "edits": int(edit_state["edits"]),
+                                "ts": now,
+                            },
+                            user_id=int(user_id),
+                            bot_id=nbid_es,
+                            write_ts=now,
+                            enqueue_on_fail=False,
+                        )
+                    except Exception:
+                        pass
 
     if ref is None:
         # Chunk turns into sealed 12-turn #DM_CHAT segments so long sessions never drop older turns

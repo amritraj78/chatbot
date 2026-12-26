@@ -8,6 +8,8 @@
 """Shared Kurigram/Pyrogram compatibility, safety, escaping, and async task helpers."""
 
 import asyncio
+import hashlib
+import hmac
 import inspect
 import logging
 import os
@@ -119,32 +121,95 @@ def is_group_or_channel(chat: Any) -> bool:
 _SAFE_GET_ME_CACHE: dict = {}
 _SAFE_GET_ME_CACHE_MAX = 256
 _SAFE_GET_ME_TTL_S = 300.0
+_LOGGED_CLONE_IDENTITIES: set = set()
 
 
-async def safe_get_me(client: Any, timeout_s: float = 8.0) -> Any:
-    """Safely return client.me or fetch via client.get_me() with retry, TTL cache, and failure log (GROUP-TAG-2)."""
+def hash_log_id(value: Any, *, prefix: str = "") -> str:
+    """Stable credential-free HMAC-SHA256 8-hex-char prefix for log IDs (Point 13: never log raw IDs/usernames)."""
+    if value is None or value == 0 or value == "" or value == "0":
+        return f"{prefix}=0" if prefix else "0"
+    salt = (os.getenv("LOG_HASH_SALT") or "nexichat-log-id-v1").encode("utf-8", errors="ignore")
+    raw = str(value).strip().encode("utf-8", errors="ignore")
+    digest = hmac.new(salt, raw, hashlib.sha256).hexdigest()[:8]
+    return f"{prefix}={digest}" if prefix else digest
+
+
+def _client_identity_cache_key(client: Any) -> Tuple[Any, ...]:
+    """Bind safe_get_me cache key to client instance + name + credential fingerprint (Point 19)."""
+    cname = str(getattr(client, "name", "") or "")
+    cred = str(getattr(client, "bot_token", "") or getattr(client, "session_string", "") or "")
+    cred_fp = hashlib.sha256(cred.encode("utf-8", errors="ignore")).hexdigest()[:10] if cred else ""
+    return ("client_obj", id(client), cname, cred_fp)
+
+
+def invalidate_safe_get_me_cache(client: Any = None) -> None:
+    """Purge cached identity for a stopped/replaced clone client (or all when client is None) (Point 19)."""
+    if client is None:
+        _SAFE_GET_ME_CACHE.clear()
+        _LOGGED_CLONE_IDENTITIES.clear()
+        return
+    cid = id(client)
+    for k in list(_SAFE_GET_ME_CACHE.keys()):
+        if isinstance(k, tuple) and len(k) >= 2 and k[1] == cid:
+            _SAFE_GET_ME_CACHE.pop(k, None)
+    try:
+        if hasattr(client, "_nexi_cached_me"):
+            delattr(client, "_nexi_cached_me")
+        if hasattr(client, "_nexi_cached_me_ts"):
+            delattr(client, "_nexi_cached_me_ts")
+    except Exception:
+        pass
+
+
+def log_clone_identity_once(logger_obj: Any, me: Any, *, stage: str = "boot") -> None:
+    """Log hashed clone identity (bot_id + username hash) once per (stage, bot_id, username) (Point 19)."""
+    if not me:
+        return
+    try:
+        bid = int(getattr(me, "id", 0) or 0)
+        uname = str(getattr(me, "username", "") or "").strip().lower()
+        key = (stage, bid, uname)
+        if key in _LOGGED_CLONE_IDENTITIES:
+            return
+        if len(_LOGGED_CLONE_IDENTITIES) > 512:
+            _LOGGED_CLONE_IDENTITIES.clear()
+        _LOGGED_CLONE_IDENTITIES.add(key)
+        logger_obj.info(
+            "clone_identity stage=%s %s uname=%s is_userbot=%s",
+            stage,
+            hash_log_id(bid, prefix="b"),
+            hash_log_id(uname) if uname else "none",
+            is_userbot_me(me),
+        )
+    except Exception:
+        pass
+
+
+async def safe_get_me(client: Any, timeout_s: float = 8.0, *, force_refresh: bool = False) -> Any:
+    """Safely return client.me or fetch via client.get_me() with identity-bound cache & failure log (Point 19)."""
     if not client:
         return None
     me = getattr(client, "me", None)
-    if me is not None:
+    if me is not None and not force_refresh:
         return me
     cname = getattr(client, "name", None)
-    ckey = ("client_obj", id(client))
+    ckey = _client_identity_cache_key(client)
     now_m = time.monotonic()
-    cached = _SAFE_GET_ME_CACHE.get(ckey)
-    if cached is not None:
-        if len(cached) == 3:
-            c_ref, c_me, c_ts = cached
-            if c_ref is not None and c_ref() is client and (now_m - c_ts) < _SAFE_GET_ME_TTL_S and c_me is not None:
-                return c_me
-            if c_ref is not None and c_ref() is not client:
-                _SAFE_GET_ME_CACHE.pop(ckey, None)
-        elif (now_m - cached[1]) < _SAFE_GET_ME_TTL_S and cached[0] is not None:
-            return cached[0]
-    cached_attr = getattr(client, "_nexi_cached_me", None)
-    cached_ts = getattr(client, "_nexi_cached_me_ts", 0.0)
-    if cached_attr is not None and isinstance(cached_ts, (int, float)) and (now_m - cached_ts) < _SAFE_GET_ME_TTL_S:
-        return cached_attr
+    if not force_refresh:
+        cached = _SAFE_GET_ME_CACHE.get(ckey)
+        if cached is not None:
+            if len(cached) == 3:
+                c_ref, c_me, c_ts = cached
+                if c_ref is not None and c_ref() is client and (now_m - c_ts) < _SAFE_GET_ME_TTL_S and c_me is not None:
+                    return c_me
+                if c_ref is not None and c_ref() is not client:
+                    _SAFE_GET_ME_CACHE.pop(ckey, None)
+            elif (now_m - cached[1]) < _SAFE_GET_ME_TTL_S and cached[0] is not None:
+                return cached[0]
+        cached_attr = getattr(client, "_nexi_cached_me", None)
+        cached_ts = getattr(client, "_nexi_cached_me_ts", 0.0)
+        if cached_attr is not None and isinstance(cached_ts, (int, float)) and (now_m - cached_ts) < _SAFE_GET_ME_TTL_S:
+            return cached_attr
     last_exc = None
     for attempt in range(2):
         try:
@@ -171,9 +236,11 @@ async def safe_get_me(client: Any, timeout_s: float = 8.0) -> Any:
                 await asyncio.sleep(0.05)
             except Exception:
                 pass
+    if me is not None:
+        return me
     logger.warning(
         "safe_get_me returned None for client=%s err=%s",
-        cname or type(client).__name__,
+        hash_log_id(cname or type(client).__name__, prefix="cli"),
         type(last_exc).__name__ if last_exc else "empty",
     )
     return None
@@ -204,6 +271,71 @@ def is_instance_leader_for_reply() -> bool:
         return True
 
 
+# Point 11 & 13: Routine gate_reject throttling + hashed IDs
+_ROUTINE_GATE_REJECTS = frozenset({
+    "userbot_unmentioned",
+    "sender_filter",
+    "self_message",
+    "reply_to_other_human",
+    "clone_sender",
+    "dice_or_command",
+})
+_ROUTINE_REJECT_REASONS = frozenset({
+    "group_not_mentioned",
+    "bot_or_service",
+    "no_from_user",
+    "own_message",
+    "clone_sender_unmentioned",
+    "human_reply_unmentioned",
+    "dice_or_command",
+})
+_GATE_REJECT_WINDOW_S = 60.0
+_GATE_REJECT_BUCKETS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+
+def reset_gate_reject_throttle() -> None:
+    """Reset gate_reject throttle buckets (for tests)."""
+    _GATE_REJECT_BUCKETS.clear()
+
+
+def _is_gate_reject_verbose() -> bool:
+    val = (os.getenv("GATE_REJECT_VERBOSE_LOG") or os.getenv("LOG_GATE_REJECT_VERBOSE") or "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+def flush_gate_reject_summaries(logger_obj: Any = None, *, force: bool = False, now_mono: Optional[float] = None) -> int:
+    """Emit throttled gate_reject_summary INFO lines for expired (or forced) 60s windows (Point 11 & 13)."""
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    emitted = 0
+    for key, bucket in list(_GATE_REJECT_BUCKETS.items()):
+        cnt = int(bucket.get("count", 0) or 0)
+        if cnt <= 0:
+            continue
+        win_start = float(bucket.get("window_start", now_m) or now_m)
+        if not force and (now_m - win_start) < _GATE_REJECT_WINDOW_S:
+            continue
+        gate, reason = key
+        target_log = logger_obj or bucket.get("logger") or logger
+        try:
+            target_log.info(
+                "gate_reject_summary gate=%s reason=%s count=%d window=%ds %s %s %s",
+                gate,
+                reason,
+                cnt,
+                int(_GATE_REJECT_WINDOW_S),
+                bucket.get("last_b", "b=0"),
+                bucket.get("last_c", "c=0"),
+                bucket.get("last_u", "u=0"),
+            )
+            emitted += 1
+        except Exception:
+            pass
+        bucket["count"] = 0
+        bucket["window_start"] = now_m
+        bucket["summary_emitted"] = True
+    return emitted
+
+
 def log_gate_reject(
     logger_obj: Any,
     gate: str,
@@ -212,19 +344,160 @@ def log_gate_reject(
     chat_id: Any = 0,
     user_id: Any = 0,
     reason: str = "",
+    always_log: bool = False,
 ) -> None:
-    """Emit structured 1-line gate rejection log with zero message content or secrets (GROUP-TAG-2)."""
+    """Emit hashed-ID gate rejection log, throttling routine high-volume rejects to 1 summary/60s (Points 11, 13, 17)."""
+    try:
+        r_clean = reason or "rejected"
+        hb = hash_log_id(bot_id, prefix="b")
+        hc = hash_log_id(chat_id, prefix="c")
+        hu = hash_log_id(user_id, prefix="u")
+        verbose = _is_gate_reject_verbose()
+        is_routine = (not always_log) and (gate in _ROUTINE_GATE_REJECTS or r_clean in _ROUTINE_REJECT_REASONS)
+        if verbose or not is_routine:
+            logger_obj.info(
+                "gate_reject gate=%s %s %s %s reason=%s",
+                gate,
+                hb,
+                hc,
+                hu,
+                r_clean,
+            )
+            return
+        # Routine quiet mode: per-message at DEBUG only, plus <=1 summary INFO per (gate, reason) per 60s
+        logger_obj.debug(
+            "gate_reject gate=%s %s %s %s reason=%s",
+            gate,
+            hb,
+            hc,
+            hu,
+            r_clean,
+        )
+        now_m = time.monotonic()
+        bkey = (str(gate), str(r_clean))
+        bucket = _GATE_REJECT_BUCKETS.get(bkey)
+        if bucket is None:
+            if len(_GATE_REJECT_BUCKETS) > 128:
+                _GATE_REJECT_BUCKETS.pop(next(iter(_GATE_REJECT_BUCKETS)), None)
+            _GATE_REJECT_BUCKETS[bkey] = {
+                "count": 1,
+                "window_start": now_m,
+                "logger": logger_obj,
+                "last_b": hb,
+                "last_c": hc,
+                "last_u": hu,
+                "summary_emitted": False,
+            }
+            return
+        bucket["count"] = int(bucket.get("count", 0)) + 1
+        bucket["logger"] = logger_obj
+        bucket["last_b"] = hb
+        bucket["last_c"] = hc
+        bucket["last_u"] = hu
+        if (now_m - float(bucket.get("window_start", now_m))) >= _GATE_REJECT_WINDOW_S:
+            flush_gate_reject_summaries(logger_obj, force=False, now_mono=now_m)
+    except Exception:
+        pass
+
+
+def log_gate_pass(
+    logger_obj: Any,
+    gate: str,
+    *,
+    bot_id: Any = 0,
+    chat_id: Any = 0,
+    user_id: Any = 0,
+    reason: str = "",
+) -> None:
+    """Emit hashed-ID gate_pass INFO log for mentions/tags (Points 13, 17)."""
     try:
         logger_obj.info(
-            "gate_reject gate=%s bot_id=%s chat_id=%s user_id=%s reason=%s",
+            "gate_pass gate=%s %s %s %s reason=%s",
             gate,
-            bot_id or 0,
-            chat_id or 0,
-            user_id or 0,
-            reason or "rejected",
+            hash_log_id(bot_id, prefix="b"),
+            hash_log_id(chat_id, prefix="c"),
+            hash_log_id(user_id, prefix="u"),
+            reason or "passed",
         )
     except Exception:
         pass
+
+
+# Point 12: Per-(bot_id, chat_id, message_id) TTL dedupe so modules+mplugin or duplicate updates process once
+_INCOMING_MSG_DEDUPE: Dict[Tuple[int, int, int], float] = {}
+_INCOMING_MSG_DEDUPE_MAX = 4096
+
+
+def reset_incoming_message_dedupe() -> None:
+    """Clear incoming message dedupe cache (for tests)."""
+    _INCOMING_MSG_DEDUPE.clear()
+
+
+def claim_incoming_message_once(
+    bot_id: Any,
+    chat_id: Any,
+    message_id: Any,
+    *,
+    ttl_s: float = 30.0,
+) -> bool:
+    """Return True on first arrival of (bot_id, chat_id, message_id) within ttl_s; False on duplicates (Point 12)."""
+    try:
+        mid = int(message_id or 0)
+        cid = int(chat_id or 0)
+        bid = int(bot_id or 0)
+    except Exception:
+        return True
+    if mid <= 0:
+        return True
+    now_m = time.monotonic()
+    key = (bid, cid, mid)
+    exp = _INCOMING_MSG_DEDUPE.get(key)
+    if exp is not None and exp > now_m:
+        return False
+    if len(_INCOMING_MSG_DEDUPE) >= _INCOMING_MSG_DEDUPE_MAX:
+        expired_ks = [k for k, v in list(_INCOMING_MSG_DEDUPE.items())[:256] if v <= now_m]
+        for ek in expired_ks:
+            _INCOMING_MSG_DEDUPE.pop(ek, None)
+        if len(_INCOMING_MSG_DEDUPE) >= _INCOMING_MSG_DEDUPE_MAX:
+            _INCOMING_MSG_DEDUPE.pop(next(iter(_INCOMING_MSG_DEDUPE)), None)
+    _INCOMING_MSG_DEDUPE[key] = now_m + max(1.0, float(ttl_s))
+    return True
+
+
+# Point 15: Clone-to-clone ping-pong loop breaker (bounded replies per (chat_id, bot_a, bot_b) pair per window)
+_CLONE_PAIR_WINDOW: Dict[Tuple[int, int, int], list] = {}
+
+
+def reset_clone_pair_loop_guard() -> None:
+    """Reset clone-to-clone loop guard (for tests)."""
+    _CLONE_PAIR_WINDOW.clear()
+
+
+def check_clone_pair_loop_guard(
+    bot_id: Any,
+    sender_id: Any,
+    chat_id: Any,
+    *,
+    max_replies: int = 4,
+    window_s: float = 60.0,
+) -> bool:
+    """Return True if a clone-to-clone mention/reply is within bounded quota; False if ping-pong cap reached (Point 15)."""
+    try:
+        a, b = sorted((int(bot_id or 0), int(sender_id or 0)))
+        cid = int(chat_id or 0)
+    except Exception:
+        return True
+    now_m = time.monotonic()
+    key = (cid, a, b)
+    ts_list = [t for t in _CLONE_PAIR_WINDOW.get(key, []) if (now_m - t) < window_s]
+    if len(ts_list) >= max(1, int(max_replies)):
+        _CLONE_PAIR_WINDOW[key] = ts_list
+        return False
+    ts_list.append(now_m)
+    if len(_CLONE_PAIR_WINDOW) > 512:
+        _CLONE_PAIR_WINDOW.pop(next(iter(_CLONE_PAIR_WINDOW)), None)
+    _CLONE_PAIR_WINDOW[key] = ts_list
+    return True
 
 
 def is_userbot_me(me: Any) -> bool:
@@ -1031,7 +1304,9 @@ def is_group_directed_to_other_bot(
     is_reply_to_bot: bool = False,
     is_mentioned: bool = False,
 ) -> bool:
-    """Return True if a group message replies to another bot or explicitly @mentions a ...bot username."""
+    """Return True if a group message replies to another bot or explicitly @mentions a ...bot username (Point 18)."""
+    if is_mentioned or is_reply_to_bot:
+        return False
     replied = getattr(message, "reply_to_message", None)
     if replied is not None and type(replied).__name__ != "MagicMock":
         ru = getattr(replied, "from_user", None)
@@ -1044,12 +1319,86 @@ def is_group_directed_to_other_bot(
         rs = getattr(replied, "sender_chat", None)
         if rs is not None and type(rs).__name__ != "MagicMock" and not is_reply_to_bot:
             return True
-    if not is_reply_to_bot and not is_mentioned and isinstance(raw_text, str) and "@" in raw_text:
+    if isinstance(raw_text, str) and "@" in raw_text:
         own_uname = (bot_username or "").strip().lower()
         mentions = [m.lower() for m in _BOT_USERNAME_MENTION_RE.findall(raw_text)]
         if mentions and any(m.endswith("bot") and m != own_uname for m in mentions):
             return True
     return False
+
+
+def detect_mention_reason(
+    message: Any,
+    bot_me: Any,
+    raw_text: str = "",
+    *,
+    allow_name_when_no_username: bool = True,
+) -> str:
+    """Return exact mention reason: username_mention / text_mention / reply_to_bot / name_call / '' (Point 17)."""
+    if not message or not bot_me:
+        return ""
+    bot_id = getattr(bot_me, "id", None)
+    bot_username = (getattr(bot_me, "username", None) or "").strip().lower()
+    replied = getattr(message, "reply_to_message", None)
+    ru = getattr(replied, "from_user", None) if replied is not None else None
+    if ru is not None and bot_id and getattr(ru, "id", None) == bot_id:
+        return "reply_to_bot"
+
+    msg_text = getattr(message, "text", None)
+    msg_caption = getattr(message, "caption", None)
+    scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
+
+    if bot_username and isinstance(scan_text, str) and scan_text:
+        if re.search(rf"(?<!\w)@{re.escape(bot_username)}\b", scan_text, re.IGNORECASE):
+            return "username_mention"
+
+    text_mention_type = getattr(MessageEntityType, "TEXT_MENTION", "text_mention")
+    mention_type = getattr(MessageEntityType, "MENTION", "mention")
+    for src_text, ent_attr in ((msg_text, "entities"), (msg_caption, "caption_entities")):
+        ents = getattr(message, ent_attr, None)
+        if not isinstance(ents, (list, tuple)):
+            continue
+        for ent in ents:
+            etype = getattr(ent, "type", None)
+            if etype == text_mention_type:
+                eu = getattr(ent, "user", None)
+                if eu is not None and bot_id and getattr(eu, "id", None) == bot_id:
+                    return "text_mention"
+            elif etype == mention_type and bot_username and isinstance(src_text, str):
+                off = getattr(ent, "offset", None)
+                ln = getattr(ent, "length", None)
+                if isinstance(off, int) and isinstance(ln, int) and off >= 0 and ln > 1:
+                    try:
+                        utf16_bytes = src_text.encode("utf-16-le")
+                        seg = utf16_bytes[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore")
+                    except Exception:
+                        seg = src_text[off : off + ln]
+                    if seg.lstrip("@").strip().lower() == bot_username:
+                        return "username_mention"
+
+    msg_mentioned = getattr(message, "mentioned", None)
+    if isinstance(msg_mentioned, bool) and msg_mentioned:
+        return "username_mention" if bot_username else "text_mention"
+
+    is_ub = is_userbot_me(bot_me)
+    if allow_name_when_no_username and is_ub and isinstance(scan_text, str) and scan_text.strip():
+        fname_norm = normalize_display_name_ascii(getattr(bot_me, "first_name", "") or "")
+        first_tok = (fname_norm.split()[:1] or [""])[0]
+        folded_scan = normalize_display_name_ascii(scan_text)
+        candidates = []
+        if len(first_tok) >= 3:
+            candidates.append(first_tok)
+        if "anshika" in scan_text.lower() or "anshika" in folded_scan:
+            if "anshika" not in candidates:
+                candidates.append("anshika")
+        for cand in candidates:
+            if (
+                re.search(rf"(?<!\w)@{re.escape(cand)}\b", scan_text, re.IGNORECASE)
+                or re.search(rf"(?<!\w)@{re.escape(cand)}\b", folded_scan, re.IGNORECASE)
+                or re.search(rf"\b{re.escape(cand)}\b", folded_scan, re.IGNORECASE)
+            ):
+                return "name_call"
+    return ""
 
 
 def is_message_mentioning_bot(

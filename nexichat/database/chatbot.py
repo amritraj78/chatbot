@@ -100,12 +100,17 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_wr
     except Exception:
         return default_col
     try:
-        from nexichat import get_async_mongo_shard_db
         from nexichat.storage_engine.shard_router import mongo_shard_router
         uid_int = int(user_id)
+        if is_write and mongo_shard_router._total_shards() > 1:
+            _sidx, shard_db = mongo_shard_router.get_async_db_with_index(uid_int, for_write=True)
+            if shard_db is None:
+                return None
+            mongo_shard_router.record_shard_io(uid_int, is_write=True, ok=None, shard_idx=_sidx)
+            return shard_db[coll_name]
+        from nexichat import get_async_mongo_shard_db
         shard_db = get_async_mongo_shard_db(uid_int)
         if shard_db is not None:
-            # U4-14: Pass ok=None so selection does not pre-credit ok=True before op completion.
             mongo_shard_router.record_shard_io(uid_int, is_write=is_write, ok=None)
             return shard_db[coll_name]
     except Exception:
@@ -174,11 +179,14 @@ _mongo_backfilled = False
 
 
 def _scoped_key(item_id: Any, bot_id: Optional[Union[int, str]] = None) -> Any:
-    return item_id if bot_id is None else (bot_id, item_id)
+    from nexichat.storage_engine.mongo_concurrency import CANONICAL_MAIN_BOT_ID, normalize_bot_id
+    nbid = normalize_bot_id(bot_id)
+    return item_id if nbid == CANONICAL_MAIN_BOT_ID else (nbid, item_id)
 
 
 def _scoped_filter(field: str, item_id: Any, bot_id: Optional[Union[int, str]] = None) -> Dict[str, Any]:
-    return {field: item_id, "bot_id": {"$exists": False}} if bot_id is None else {field: item_id, "bot_id": bot_id}
+    from nexichat.storage_engine.mongo_concurrency import normalize_bot_id
+    return {field: item_id, "bot_id": normalize_bot_id(bot_id)}
 
 
 MODE_PERSIST_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "cache", "chatbot_mode.txt")
@@ -308,14 +316,17 @@ async def is_chatbot_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool
 
 
 async def set_chatbot_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
-    """Enable or disable chatbot for a given chat."""
+    """Enable or disable chatbot for a given chat (OCC versioned)."""
+    from nexichat.storage_engine.mongo_concurrency import normalize_bot_id, occ_update_doc_async
     skey = _scoped_key(chat_id, bot_id)
     _chat_status_cache.pop(skey, None)
-    await asyncio.wait_for(chatbot_status_db.update_one(
+    nbid = normalize_bot_id(bot_id)
+    await occ_update_doc_async(
+        chatbot_status_db,
         _scoped_filter("chat_id", chat_id, bot_id),
-        {"$set": {"enabled": enabled}},
-        upsert=True
-    ), timeout=6.0)
+        build_merged_fn=lambda rem: {**(rem or {}), "chat_id": int(chat_id), "bot_id": nbid, "enabled": enabled},
+        enqueue_on_fail=False,
+    )
 
 
 async def is_voicemode_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
@@ -328,14 +339,17 @@ async def is_voicemode_enabled(chat_id: int, bot_id: Optional[int] = None) -> bo
 
 
 async def set_voicemode_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
-    """Enable or disable voice note mode for a given chat."""
+    """Enable or disable voice note mode for a given chat (OCC versioned)."""
+    from nexichat.storage_engine.mongo_concurrency import normalize_bot_id, occ_update_doc_async
     skey = _scoped_key(chat_id, bot_id)
     _chat_status_cache.pop(skey, None)
-    await asyncio.wait_for(chatbot_status_db.update_one(
+    nbid = normalize_bot_id(bot_id)
+    await occ_update_doc_async(
+        chatbot_status_db,
         _scoped_filter("chat_id", chat_id, bot_id),
-        {"$set": {"voicemode": enabled}},
-        upsert=True
-    ), timeout=6.0)
+        build_merged_fn=lambda rem: {**(rem or {}), "chat_id": int(chat_id), "bot_id": nbid, "voicemode": enabled},
+        enqueue_on_fail=False,
+    )
 
 
 async def is_db_fallback_enabled() -> bool:
@@ -368,7 +382,7 @@ _DEDUPE_QUARANTINE_REPORT: list[dict] = []
 _FAILED_UNIQUE_INDEXES: list[str] = []
 
 
-async def ensure_database_indexes():
+async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None):
     """Create essential MongoDB indexes asynchronously to guarantee ultra-fast, lag-free queries."""
     _FAILED_UNIQUE_INDEXES.clear()
     try:
@@ -552,10 +566,11 @@ async def ensure_database_indexes():
                         pass
 
         index_tasks = [
-            _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)]),
-            _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)]),
-            _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)]),
-            _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)], unique=True),
+            _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)], unique=True),
+            _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)], unique=True),
+            _safe_index(db["user_graph"], [("user_id", 1), ("bot_id", 1)], unique=True),
+            _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)], unique=True),
             _safe_index(qa_cache_db, "q", unique=True),
             _safe_index(qa_cache_db, "q_norm"),
             _safe_index(chatai_db, "word"),
@@ -583,7 +598,21 @@ async def ensure_database_indexes():
                 len(_FAILED_UNIQUE_INDEXES),
                 ", ".join(_FAILED_UNIQUE_INDEXES),
             )
+            try:
+                from nexichat.storage_engine.instance_lease import instance_leader_lease
+                from nexichat.utils.env_bool import is_env_true as _ie_guard
+                _should_guard = (not _ie_guard("TESTING")) if enforce_leader_guard is None else bool(enforce_leader_guard)
+                if _should_guard and getattr(db, "is_in_memory", None) is not True:
+                    instance_leader_lease.set_index_guard_failed(True, ",".join(_FAILED_UNIQUE_INDEXES[:4]))
+            except Exception:
+                pass
         else:
+            try:
+                from nexichat.storage_engine.instance_lease import instance_leader_lease
+                if enforce_leader_guard is True:
+                    instance_leader_lease.set_index_guard_failed(False)
+            except Exception:
+                pass
             logger.info("MongoDB high-performance indexes verified.")
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
@@ -592,8 +621,13 @@ async def ensure_database_indexes():
     if getattr(db, "is_in_memory", None) is not True and not _is_env_true("TESTING"):
         try:
             from nexichat.storage_engine.shard_router import mongo_shard_router
-            warm_res = await mongo_shard_router.warmup_all_shards()
-            logger.info(f"MongoDB multi-shard warmup: {warm_res}")
+            warm_res = await mongo_shard_router.warmup_all_shards(ensure_indexes=True)
+            idx_stat = await mongo_shard_router.ensure_all_cluster_unique_indexes()
+            failed_clusters = [f"c{k}:{v.get('failed')}" for k, v in idx_stat.items() if isinstance(v, dict) and not v.get("ok", True)]
+            logger.info("MongoDB multi-shard warmup=%s per_cluster_index_status=%s", warm_res, idx_stat)
+            if failed_clusters:
+                from nexichat.storage_engine.instance_lease import instance_leader_lease
+                instance_leader_lease.set_index_guard_failed(True, ";".join(failed_clusters[:4]))
         except Exception as we:
             logger.warning(f"MongoDB multi-shard warmup notice: {we}")
 
@@ -2067,22 +2101,30 @@ async def save_dm_message(
     *,
     client: Optional[Any] = None,
     upload_to_channel: bool = True,
+    message_id: Optional[int] = None,
 ):
     """
-    Persistently save user and Anshika messages in 14-Day Timeline + MongoDB Atlas + Telegram DB channel queue.
-    Caps hot RAM cache at 120 active turns per user (with full 14d backed by SQLite + Telegram Cloud).
+    Persistently save user and Anshika messages in 14-Day Timeline + MongoDB Atlas (append-only idempotent OCC) + Telegram DB channel queue.
     """
     global _dm_history_cache
     if not user_id or not text:
         return
+    from nexichat.storage_engine.mongo_concurrency import (
+        get_forget_tombstone_ts_async,
+        make_dm_turn_id,
+        merge_dm_history_docs,
+        occ_update_doc_async,
+        user_write_lock,
+    )
 
     ckey = _scoped_key(user_id, bot_id)
     now = time.time()
-    forget_ts = _DM_FORGET_TIMESTAMPS.get(ckey, 0.0)
+    forget_ts = max(float(_DM_FORGET_TIMESTAMPS.get(ckey, 0.0) or 0.0), await get_forget_tombstone_ts_async(int(user_id), bot_id=bot_id))
     if forget_ts > 0 and now <= forget_ts:
         now = forget_ts + 0.001
     clean_msg = text.strip()
-    turn = {"role": role, "text": clean_msg, "time": now}
+    turn_id = make_dm_turn_id(bot_id, int(user_id), role, clean_msg, now, message_id=message_id)
+    turn = {"id": turn_id, "role": role, "text": clean_msg, "time": now}
 
     if _is_safe_timeline_turn(role, clean_msg):
         if ckey not in _dm_history_cache:
@@ -2127,26 +2169,27 @@ async def save_dm_message(
     if not _is_safe_timeline_turn(role, clean_msg):
         return
     try:
-        update_doc = {
-            "$push": {
-                "messages": {
-                    "$each": [turn],
-                    "$slice": -120
-                }
-            },
-            "$set": {
-                "updated_at": now
-            }
-        }
-        if user_name:
-            update_doc["$set"]["user_name"] = user_name
-
-        dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-        await asyncio.wait_for(dm_col.update_one(
-            _scoped_filter("user_id", user_id, bot_id),
-            update_doc,
-            upsert=True
-        ), timeout=6.0)
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        sidx = mongo_shard_router.shard_index_for_user(int(user_id))
+        dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id, is_write=True)
+        async with user_write_lock(bot_id, int(user_id)):
+            await occ_update_doc_async(
+                dm_col,
+                _scoped_filter("user_id", int(user_id), bot_id),
+                build_merged_fn=lambda rem: merge_dm_history_docs(
+                    rem,
+                    [turn],
+                    user_id=int(user_id),
+                    bot_id=bot_id,
+                    user_name=user_name,
+                    forget_ts=forget_ts,
+                ),
+                user_id=int(user_id),
+                bot_id=bot_id,
+                write_ts=now,
+                shard_idx=sidx,
+                coll_name="dm_history",
+            )
     except Exception as e:
         logger.debug(f"Failed to save DM message to MongoDB: {e}")
 
@@ -2344,12 +2387,29 @@ async def register_dm_telegram_ref(
         except Exception:
             pass
     try:
-        tg_col = _get_user_shard_col("tg_archive", tg_archive_db, user_id)
-        await asyncio.wait_for(tg_col.update_one(
-            _scoped_filter("user_id", user_id, bot_id),
-            {"$set": {"chat_target": str(chat_target), "msg_ids": ids, "updated_at": time.time()}},
-            upsert=True,
-        ), timeout=6.0)
+        from nexichat.storage_engine.mongo_concurrency import normalize_bot_id, occ_update_doc_async
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        sidx = mongo_shard_router.shard_index_for_user(int(user_id))
+        tg_col = _get_user_shard_col("tg_archive", tg_archive_db, user_id, is_write=True)
+        nbid = normalize_bot_id(bot_id)
+        def _merge_tg_ref(rem):
+            r_ids = [int(x) for x in ((rem or {}).get("msg_ids") or []) if isinstance(x, int)]
+            merged_ids = list(dict.fromkeys([*r_ids, *ids]))[-48:]
+            return {
+                "user_id": int(user_id),
+                "bot_id": nbid,
+                "chat_target": str(chat_target),
+                "msg_ids": merged_ids,
+            }
+        await occ_update_doc_async(
+            tg_col,
+            _scoped_filter("user_id", int(user_id), bot_id),
+            build_merged_fn=_merge_tg_ref,
+            user_id=int(user_id),
+            bot_id=bot_id,
+            shard_idx=sidx,
+            coll_name="tg_archive",
+        )
     except Exception:
         pass
 
@@ -2696,18 +2756,29 @@ async def hydrate_telegram_dm_turns(
     _dm_history_cache[ckey] = merged[-80:]
     _dm_history_hydrated[ckey] = True
     try:
-        dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-        await asyncio.wait_for(dm_col.update_one(
-            _scoped_filter("user_id", user_id, bot_id),
-            {
-                "$set": {
-                    "user_name": user_name or "Friend",
-                    "messages": merged,
-                    "updated_at": time.time(),
-                }
-            },
-            upsert=True,
-        ), timeout=6.0)
+        from nexichat.storage_engine.mongo_concurrency import make_dm_turn_id, merge_dm_history_docs, occ_update_doc_async
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        for _t in added_turns:
+            if not _t.get("id"):
+                _t["id"] = make_dm_turn_id(bot_id, int(user_id), _t.get("role", "user"), _t.get("text", ""), float(_t.get("time") or 0.0))
+        sidx = mongo_shard_router.shard_index_for_user(int(user_id))
+        dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id, is_write=True)
+        await occ_update_doc_async(
+            dm_col,
+            _scoped_filter("user_id", int(user_id), bot_id),
+            build_merged_fn=lambda rem: merge_dm_history_docs(
+                rem,
+                added_turns,
+                user_id=int(user_id),
+                bot_id=bot_id,
+                user_name=user_name or "Friend",
+                forget_ts=forget_ts,
+            ),
+            user_id=int(user_id),
+            bot_id=bot_id,
+            shard_idx=sidx,
+            coll_name="dm_history",
+        )
     except Exception:
         pass
     return len(added_turns)
@@ -2768,12 +2839,30 @@ async def restore_dm_chat_from_telegram(
         _dm_history_cache[ckey] = merged
         if added:
             try:
-                dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id)
-                await asyncio.wait_for(dm_col.update_one(
-                    _scoped_filter("user_id", user_id, bot_id),
-                    {"$set": {"messages": merged, "user_name": user_name or "Friend", "updated_at": now}},
-                    upsert=True,
-                ), timeout=6.0)
+                from nexichat.storage_engine.mongo_concurrency import make_dm_turn_id, merge_dm_history_docs, occ_update_doc_async
+                from nexichat.storage_engine.shard_router import mongo_shard_router
+                for _m in merged:
+                    if isinstance(_m, dict) and not _m.get("id"):
+                        _m["id"] = make_dm_turn_id(bot_id, int(user_id), _m.get("role", "user"), _m.get("text", ""), float(_m.get("time") or now))
+                sidx = mongo_shard_router.shard_index_for_user(int(user_id))
+                dm_col = _get_user_shard_col("dm_history", dm_history_db, user_id, is_write=True)
+                await occ_update_doc_async(
+                    dm_col,
+                    _scoped_filter("user_id", int(user_id), bot_id),
+                    build_merged_fn=lambda rem: merge_dm_history_docs(
+                        rem,
+                        merged,
+                        user_id=int(user_id),
+                        bot_id=bot_id,
+                        user_name=user_name or "Friend",
+                        forget_ts=forget_ts,
+                    ),
+                    user_id=int(user_id),
+                    bot_id=bot_id,
+                    write_ts=now,
+                    shard_idx=sidx,
+                    coll_name="dm_history",
+                )
             except Exception:
                 pass
 
@@ -2893,6 +2982,8 @@ async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None) -> int:
                 {"$set": {"ts": now_forget}},
                 upsert=True,
             ), timeout=6.0)
+        from nexichat.storage_engine.mongo_concurrency import write_forget_tombstone_async
+        await write_forget_tombstone_async(uid_int, bot_id=bot_id, forget_ts=now_forget)
     except Exception as e:
         logger.debug(f"Failed to clear DM history from MongoDB: {e}")
     return deleted_count
@@ -3187,6 +3278,17 @@ async def _persist_vivid_memory(ckey: Any, user_id: int, bot_id: Optional[Any], 
     if mem.get("_db_read_error"):
         # N4-10: Never overwrite persisted vivid memory with a blank default after a DB read error.
         return
+    from nexichat.storage_engine.mongo_concurrency import (
+        get_forget_tombstone_ts_async,
+        merge_vivid_docs,
+        normalize_bot_id,
+        occ_update_doc_async,
+        user_write_lock,
+    )
+    fts = await get_forget_tombstone_ts_async(int(user_id), bot_id=bot_id)
+    if fts > 0.0 and float(now) <= fts:
+        _user_vivid_memory.pop(ckey, None)
+        return
     _user_vivid_memory[ckey] = mem
     if len(_user_vivid_memory) > 400:
         try:
@@ -3200,39 +3302,53 @@ async def _persist_vivid_memory(ckey: Any, user_id: int, bot_id: Optional[Any], 
     except Exception:
         pass
     try:
-        vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id)
-        await asyncio.wait_for(vm_col.update_one(
-            _scoped_filter("user_id", user_id, bot_id),
-            {"$set": {
-                "name": mem.get("name"),
-                "username": mem.get("username"),
-                "created_at": mem.get("created_at") or now,
-                "interactions": mem.get("interactions"),
-                "last_seen": mem.get("last_seen"),
-                "topics": mem.get("topics", []),
-                "facts": mem.get("facts", []),
-                "group_notes": mem.get("group_notes", []),
-                "last_group_chat": mem.get("last_group_chat"),
-                "call_names": mem.get("call_names", []),
-                "mood": mem.get("mood", "normal"),
-                "mood_arc": mem.get("mood_arc", ["normal"]),
-                "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
-                "engagement_score": mem.get("engagement_score", 0),
-                "paused_until": float(mem.get("paused_until", 0.0) or 0.0),
-                "angry_until": float(mem.get("angry_until", 0.0) or 0.0),
-                "anger_strikes": int(mem.get("anger_strikes", 0) or 0),
-                "anger_reason": str(mem.get("anger_reason") or ""),
-                "relationship_stage": mem.get("relationship_stage", "new"),
-                "style_pref": mem.get("style_pref") or {"lang": "hinglish", "len": "short"},
-                "ai_life_notes": mem.get("ai_life_notes", []),
-                "last_distilled_turns": mem.get("last_distilled_turns", 0),
-                "diary_card": mem.get("diary_card", ""),
-                "last_summary": mem.get("last_summary", ""),
-                "scheduled_events": mem.get("scheduled_events", []),
-                "dialogue": mem.get("dialogue", []),
-            }},
-            upsert=True,
-        ), timeout=6.0)
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        sidx = mongo_shard_router.shard_index_for_user(int(user_id))
+        vm_col = _get_user_shard_col("user_vivid_memory", user_vivid_memory_db, user_id, is_write=True)
+        nbid = normalize_bot_id(bot_id)
+        local_payload = {
+            "user_id": int(user_id),
+            "bot_id": nbid,
+            "name": mem.get("name"),
+            "username": mem.get("username"),
+            "created_at": mem.get("created_at") or now,
+            "interactions": mem.get("interactions"),
+            "last_seen": mem.get("last_seen"),
+            "topics": mem.get("topics", []),
+            "facts": mem.get("facts", []),
+            "group_notes": mem.get("group_notes", []),
+            "last_group_chat": mem.get("last_group_chat"),
+            "call_names": mem.get("call_names", []),
+            "mood": mem.get("mood", "normal"),
+            "mood_arc": mem.get("mood_arc", ["normal"]),
+            "chat_vibe": mem.get("chat_vibe", "warm/friendly"),
+            "engagement_score": mem.get("engagement_score", 0),
+            "paused_until": float(mem.get("paused_until", 0.0) or 0.0),
+            "angry_until": float(mem.get("angry_until", 0.0) or 0.0),
+            "anger_strikes": int(mem.get("anger_strikes", 0) or 0),
+            "anger_reason": str(mem.get("anger_reason") or ""),
+            "relationship_stage": mem.get("relationship_stage", "new"),
+            "style_pref": mem.get("style_pref") or {"lang": "hinglish", "len": "short"},
+            "ai_life_notes": mem.get("ai_life_notes", []),
+            "last_distilled_turns": mem.get("last_distilled_turns", 0),
+            "diary_card": mem.get("diary_card", ""),
+            "last_summary": mem.get("last_summary", ""),
+            "scheduled_events": mem.get("scheduled_events", []),
+            "dialogue": mem.get("dialogue", []),
+        }
+        async with user_write_lock(bot_id, int(user_id)):
+            ok, updated = await occ_update_doc_async(
+                vm_col,
+                _scoped_filter("user_id", int(user_id), bot_id),
+                build_merged_fn=lambda rem: merge_vivid_docs(rem, local_payload, forget_ts=fts),
+                user_id=int(user_id),
+                bot_id=bot_id,
+                write_ts=now,
+                shard_idx=sidx,
+                coll_name="user_vivid_memory",
+            )
+            if ok and isinstance(updated, dict):
+                _user_vivid_memory[ckey] = updated
     except Exception:
         pass
 
@@ -4791,9 +4907,12 @@ async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) ->
         if _user_vivid_memory.pop(_pk, None) is not None:
             deleted_count += 1
     try:
+        from nexichat.storage_engine.mongo_concurrency import build_legacy_main_bot_or, is_main_bot_id, write_forget_tombstone_async
+        del_f = {"user_id": int(user_id), "$or": build_legacy_main_bot_or()} if is_main_bot_id(bot_id) else _scoped_filter("user_id", int(user_id), bot_id)
         for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
-            _vres = await asyncio.wait_for(vm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
+            _vres = await asyncio.wait_for(vm_col.delete_many(del_f) if hasattr(vm_col, "delete_many") else vm_col.delete_one(del_f), timeout=6.0)
             deleted_count += int(getattr(_vres, "deleted_count", 0) or 0)
+        await write_forget_tombstone_async(int(user_id), bot_id=bot_id, forget_ts=time.time())
     except Exception:
         pass
     return deleted_count

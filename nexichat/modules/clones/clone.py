@@ -757,6 +757,11 @@ async def id_clone_txt(client, message):
             except Exception:
                 logger.debug("suppressed error in %s", __name__, exc_info=True)
         USER_CLONES[me.id] = user_client
+        try:
+            from nexichat.utils.tg_compat import log_clone_identity_once
+            log_clone_identity_once(logging.getLogger(__name__), me, stage="boot")
+        except Exception:
+            pass
         registered_uid = me.id
         mark_clone_online("id", me.id)
         try:
@@ -1705,6 +1710,11 @@ async def stop_all_clones_on_lease_loss(kind: Optional[str] = None) -> Dict[str,
     async def _stop_one(k: str, cid: Any, cli: Any) -> tuple:
         if cli is None or not hasattr(cli, "stop"):
             return (k, cid, True)
+        try:
+            from nexichat.utils.tg_compat import invalidate_safe_get_me_cache
+            invalidate_safe_get_me_cache(cli)
+        except Exception:
+            pass
         try:
             await asyncio.wait_for(cli.stop(), timeout=3.0)
             return (k, cid, True)

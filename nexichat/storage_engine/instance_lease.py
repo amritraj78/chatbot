@@ -1,7 +1,5 @@
-"""Rolling-deploy distributed leader lease (async Motor + sync fallback, expiry-aware, fencing token)."""
-
+"""Rolling-deploy distributed leader lease (async Motor + sync fallback, expiry-aware, DB-verified fencing token)."""
 from __future__ import annotations
-
 import asyncio
 import inspect
 import logging
@@ -11,15 +9,14 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
-
+from nexichat.database.mongo_concurrency_core import lease_allow_in_memory_self_elect, lease_release_mongo_async, lease_release_mongo_sync, lease_try_acquire_mongo_async, lease_try_acquire_mongo_sync
 logger = logging.getLogger(__name__)
 _DEFAULT_LEASE_TTL_S = 90.0
-_SINGLE_INSTANCE_BANNER_LOGGED = False
+_SINGLE_INSTANCE_BANNER_FLAG = [False]
 
 
 class InstanceLeaderLease:
-    """Distributed leader lease backed by MongoDB atomic find_one_and_update (expiry-aware, fencing token)."""
-
+    """Distributed leader lease backed by MongoDB atomic find_one_and_update (expiry-aware, DB-checked fencing token)."""
     def __init__(self, lease_name: str = "nexichat_primary_worker", *, ttl_s: float = _DEFAULT_LEASE_TTL_S, instance_id: Optional[str] = None) -> None:
         self.lease_name = str(lease_name or "nexichat_primary_worker")
         self.ttl_s = max(15.0, float(ttl_s))
@@ -32,22 +29,42 @@ class InstanceLeaderLease:
         self._holder_id: str = ""
         self._last_error: str = ""
         self._state_listeners: List[Callable[[bool], None]] = []
-
-    def add_state_listener(self, callback: Callable[[bool], None]) -> None:
-        """Register immediate callback invoked whenever leadership flips (0s lease-loss notification)."""
-        if not callable(callback):
-            return
+        self._config_mismatch: bool = False
+        self._config_fingerprint: str = ""
+        self._remote_config_fingerprint: str = ""
+        self._index_guard_failed: bool = False
+        self._index_guard_reason: str = ""
+    def set_config_mismatch(self, mismatch: bool, *, local_fp: str = "", remote_fp: str = "") -> None:
         with self._lock:
-            if callback not in self._state_listeners:
-                self._state_listeners.append(callback)
-
+            self._config_mismatch = bool(mismatch)
+            if local_fp:
+                self._config_fingerprint = str(local_fp)
+            if remote_fp:
+                self._remote_config_fingerprint = str(remote_fp)
+        if mismatch:
+            self.force_step_down(f"config_mismatch(local={local_fp},remote={remote_fp})")
+    def set_index_guard_failed(self, failed: bool, reason: str = "") -> None:
+        with self._lock:
+            self._index_guard_failed = bool(failed)
+            self._index_guard_reason = str(reason or "")[:120]
+        if failed:
+            self.force_step_down(f"unique_index_failed:{self._index_guard_reason}")
+    def _is_leadership_blocked(self) -> Optional[str]:
+        with self._lock:
+            if self._config_mismatch:
+                return f"config_mismatch(local={self._config_fingerprint},remote={self._remote_config_fingerprint})"
+            if self._index_guard_failed:
+                return f"unique_index_failed:{self._index_guard_reason}"
+        return None
+    def add_state_listener(self, callback: Callable[[bool], None]) -> None:
+        if callable(callback):
+            with self._lock:
+                if callback not in self._state_listeners:
+                    self._state_listeners.append(callback)
     def remove_state_listener(self, callback: Callable[[bool], None]) -> None:
         with self._lock:
-            try:
+            if callback in self._state_listeners:
                 self._state_listeners.remove(callback)
-            except ValueError:
-                pass
-
     def _notify_state_listeners(self, is_leader: bool) -> None:
         with self._lock:
             listeners = list(self._state_listeners)
@@ -56,207 +73,169 @@ class InstanceLeaderLease:
                 cb(bool(is_leader))
             except Exception:
                 logger.debug("InstanceLeaderLease state listener error", exc_info=True)
-
     def _step_down_local(self, reason: str = "") -> None:
         with self._lock:
             changed = bool(self._is_leader)
-            self._is_leader = False
-            self._last_renewed_mono = 0.0
+            self._is_leader, self._last_renewed_mono = False, 0.0
             if reason:
                 self._last_error = str(reason)[:120]
         if changed:
             self._notify_state_listeners(False)
-
     def force_step_down(self, reason: str = "lease_lost") -> None:
-        """Immediately step down from leadership and notify all listeners with zero delay."""
         self._step_down_local(reason)
-
     @property
     def is_leader(self) -> bool:
-        """Return True only when this instance holds an unexpired lease (A2, N4-46)."""
         lost = False
         with self._lock:
-            if not self._is_leader:
+            if self._config_mismatch or self._index_guard_failed:
+                if self._is_leader:
+                    self._is_leader, self._last_renewed_mono, lost = False, 0.0, True
+                else:
+                    return False
+            elif not self._is_leader:
                 return False
-            if self._last_renewed_mono <= 0.0 or (time.monotonic() - self._last_renewed_mono) > self.ttl_s:
-                self._is_leader = False
-                lost = True
+            elif self._last_renewed_mono <= 0.0 or (time.monotonic() - self._last_renewed_mono) > self.ttl_s:
+                self._is_leader, lost = False, True
             else:
                 return True
         if lost:
             self._notify_state_listeners(False)
         return False
-
     @property
     def fencing_token(self) -> int:
         with self._lock:
             return int(self._fencing_token)
-
-    def check_fencing_token(self, expected_token: Optional[int] = None) -> bool:
-        """Verify this instance holds a valid, unfenced leader lease before critical writes (N4-4)."""
+    def check_fencing_token(self, expected_token: Optional[int] = None, *, mongo_db: Any = None) -> bool:
+        if self._is_leadership_blocked():
+            return False
+        if mongo_db is not None and not self._is_in_memory_db(mongo_db):
+            return self.verify_fencing_from_db_sync(mongo_db, expected_token=expected_token)
         with self._lock:
             if self.is_leader:
                 return expected_token is None or int(self._fencing_token) == int(expected_token)
             if not self._holder_id and self._fencing_token == 0:
-                if expected_token is not None and int(expected_token) != 0:
-                    return False
-                return self._allow_in_memory_self_elect(None)
+                return False if (expected_token is not None and int(expected_token) != 0) else self._allow_in_memory_self_elect(None)
             return False
-
+    def verify_fencing_from_db_sync(self, mongo_db: Any, *, expected_token: Optional[int] = None) -> bool:
+        if self._is_leadership_blocked():
+            return False
+        if self._is_in_memory_db(mongo_db):
+            return self.check_fencing_token(expected_token=expected_token)
+        try:
+            doc = mongo_db["instance_leases"].find_one({"_id": self.lease_name})
+            if inspect.isawaitable(doc):
+                if hasattr(doc, "close"):
+                    doc.close()
+                return False
+            return self._validate_remote_lease_doc(doc, expected_token=expected_token)
+        except Exception as exc:
+            return self._handle_db_error(exc)
+    async def verify_fencing_from_db_async(self, mongo_db: Any, *, expected_token: Optional[int] = None, timeout_s: float = 3.0) -> bool:
+        if self._is_leadership_blocked():
+            return False
+        if self._is_in_memory_db(mongo_db):
+            return self.check_fencing_token(expected_token=expected_token)
+        try:
+            res = mongo_db["instance_leases"].find_one({"_id": self.lease_name})
+            doc = await asyncio.wait_for(res, timeout=timeout_s) if inspect.isawaitable(res) else res
+            return self._validate_remote_lease_doc(doc, expected_token=expected_token)
+        except Exception as exc:
+            return self._handle_db_error(exc)
+    def _validate_remote_lease_doc(self, doc: Any, *, expected_token: Optional[int] = None) -> bool:
+        if not isinstance(doc, dict):
+            self.force_step_down("lease_doc_missing")
+            return False
+        owner, exp, tok = str(doc.get("owner") or ""), float(doc.get("expires_at") or 0.0), int(doc.get("fencing_token") or 0)
+        if owner != self.instance_id or exp <= time.time():
+            self.force_step_down(f"lease_fenced(owner={owner[:24]})")
+            return False
+        if expected_token is not None and tok != int(expected_token):
+            self.force_step_down(f"token_mismatch(remote={tok},expected={expected_token})")
+            return False
+        with self._lock:
+            self._fencing_token, self._holder_id = tok, owner
+        return True
     @property
     def renew_interval_s(self) -> float:
         return max(5.0, self.ttl_s / 3.0)
-
     @staticmethod
     def _is_in_memory_db(mongo_db: Any) -> bool:
         return mongo_db is None or "inmemory" in type(mongo_db).__name__.lower()
-
     @staticmethod
     def _allow_in_memory_self_elect(mongo_db: Any) -> bool:
-        """Fail closed if MongoDB is configured unless explicit single-instance mode is enabled (A2, N4-4)."""
-        global _SINGLE_INSTANCE_BANNER_LOGGED
-        from nexichat.storage_engine.shard_helpers import has_any_mongo_env_configured
-        single = (os.getenv("SINGLE_INSTANCE_MODE") or "").strip().lower()
-        explicit = (os.getenv("ALLOW_IN_MEMORY_LEADER") or "").strip().lower()
-        if single in ("1", "true", "yes") or explicit in ("1", "true", "yes"):
-            if not _SINGLE_INSTANCE_BANNER_LOGGED:
-                _SINGLE_INSTANCE_BANNER_LOGGED = True
-                logger.warning("SINGLE-INSTANCE MODE ACTIVE: leader lease fencing bypassed by explicit configuration (N4-4).")
-            return True
-        if explicit in ("0", "false", "no") or single in ("0", "false", "no"):
-            return False
-        return not has_any_mongo_env_configured()
-
+        return lease_allow_in_memory_self_elect(mongo_db, banner_flag=_SINGLE_INSTANCE_BANNER_FLAG, log=logger)
     def _acquire_in_memory(self, mongo_db: Any, now: float) -> bool:
-        if not self._allow_in_memory_self_elect(mongo_db):
-            self._step_down_local("in-memory fallback fail-closed (MONGO_URL configured)")
+        blocked = self._is_leadership_blocked()
+        if blocked or not self._allow_in_memory_self_elect(mongo_db):
+            self._step_down_local(blocked or "in-memory fallback fail-closed (MONGO_URL configured)")
             return False
         with self._lock:
             changed = not self._is_leader
-            self._is_leader = True
-            self._holder_id = self.instance_id
-            self._last_renewed_ts = now
-            self._last_renewed_mono = time.monotonic()
-            self._fencing_token += 1
-            self._last_error = ""
+            self._is_leader, self._holder_id, self._last_renewed_ts, self._last_renewed_mono, self._last_error = True, self.instance_id, now, time.monotonic(), ""
+            if changed:
+                self._fencing_token += 1
         if changed:
             self._notify_state_listeners(True)
         return True
-
-    def _query_and_update_args(self, now: float) -> tuple[dict, dict]:
-        filt = {"_id": self.lease_name, "$or": [{"owner": self.instance_id}, {"expires_at": {"$lte": now}}]}
-        upd = {"$set": {"owner": self.instance_id, "expires_at": now + self.ttl_s, "updated_at": now}, "$inc": {"fencing_token": 1}}
-        return filt, upd
-
+    def _renewal_args(self, now: float) -> tuple[dict, dict]:
+        return {"_id": self.lease_name, "owner": self.instance_id, "expires_at": {"$gt": now}}, {"$set": {"expires_at": now + self.ttl_s, "updated_at": now}}
+    def _acquire_args(self, now: float) -> tuple[dict, dict]:
+        return {"_id": self.lease_name, "$or": [{"owner": ""}, {"owner": {"$exists": False}}, {"expires_at": {"$lte": now}}, {"owner": self.instance_id}]}, {"$set": {"owner": self.instance_id, "expires_at": now + self.ttl_s, "updated_at": now}, "$inc": {"fencing_token": 1}}
     def _apply_doc_result(self, doc: Any, now: float) -> bool:
         owner = str((doc or {}).get("owner") or "") if isinstance(doc, dict) else ""
-        won = owner == self.instance_id
-        token = int((doc or {}).get("fencing_token") or 0) if isinstance(doc, dict) else 0
+        won, token = owner == self.instance_id, int((doc or {}).get("fencing_token") or 0) if isinstance(doc, dict) else 0
         with self._lock:
-            changed = (self._is_leader != won)
-            self._is_leader = won
-            self._holder_id = owner or self._holder_id
-            self._last_error = ""
+            changed = self._is_leader != won
+            self._is_leader, self._holder_id, self._last_error = won, owner or self._holder_id, ""
             if won:
-                self._last_renewed_ts = now
-                self._last_renewed_mono = time.monotonic()
-                self._fencing_token = max(self._fencing_token, token)
+                self._last_renewed_ts, self._last_renewed_mono, self._fencing_token = now, time.monotonic(), max(self._fencing_token, token)
             else:
                 self._last_renewed_mono = 0.0
         if changed:
             self._notify_state_listeners(won)
         return won
-
     def _handle_db_error(self, exc: Exception) -> bool:
-        err_low = str(exc).lower()
         self._step_down_local(f"{type(exc).__name__}: {str(exc)[:120]}")
-        if "duplicate" not in err_low and "e11000" not in err_low:
+        if "duplicate" not in str(exc).lower() and "e11000" not in str(exc).lower():
             logger.warning("InstanceLeaderLease fail-closed on DB error: %s", self._last_error)
         return False
-
     async def try_acquire_or_renew_async(self, mongo_db: Any = None, *, now_ts: Optional[float] = None, timeout_s: float = 5.0) -> bool:
-        """Async leader acquisition/renewal supporting Motor async DBs and fail-closed error handling."""
-        now = time.time() if now_ts is None else float(now_ts)
-        if self._is_in_memory_db(mongo_db):
-            return self._acquire_in_memory(mongo_db, now)
-        filt, upd = self._query_and_update_args(now)
-        try:
-            coll = mongo_db["instance_leases"]
-            if not hasattr(coll, "find_one_and_update"):
-                raise RuntimeError("instance_leases collection missing find_one_and_update")
-            res = coll.find_one_and_update(filt, upd, upsert=True, return_document=True)
-            doc = await asyncio.wait_for(res, timeout=timeout_s) if inspect.isawaitable(res) else res
-            return self._apply_doc_result(doc, now)
-        except Exception as exc:
-            return self._handle_db_error(exc)
-
+        now, blocked = time.time() if now_ts is None else float(now_ts), self._is_leadership_blocked()
+        if blocked:
+            self._step_down_local(blocked)
+            return False
+        return self._acquire_in_memory(mongo_db, now) if self._is_in_memory_db(mongo_db) else await lease_try_acquire_mongo_async(self, mongo_db, now, timeout_s)
     def try_acquire_or_renew(self, mongo_db: Any = None, *, now_ts: Optional[float] = None) -> bool:
-        """Sync leader acquisition/renewal for PyMongo sync DBs; fails closed on DB error or async Motor."""
-        now = time.time() if now_ts is None else float(now_ts)
-        if self._is_in_memory_db(mongo_db):
-            return self._acquire_in_memory(mongo_db, now)
-        filt, upd = self._query_and_update_args(now)
-        try:
-            coll = mongo_db["instance_leases"]
-            res = coll.find_one_and_update(filt, upd, upsert=True, return_document=True)
-            if inspect.isawaitable(res):
-                if hasattr(res, "close"):
-                    res.close()
-                raise TypeError("Async Motor DB passed to sync try_acquire_or_renew(); use try_acquire_or_renew_async()")
-            return self._apply_doc_result(res, now)
-        except Exception as exc:
-            return self._handle_db_error(exc)
-
+        now, blocked = time.time() if now_ts is None else float(now_ts), self._is_leadership_blocked()
+        if blocked:
+            self._step_down_local(blocked)
+            return False
+        return self._acquire_in_memory(mongo_db, now) if self._is_in_memory_db(mongo_db) else lease_try_acquire_mongo_sync(self, mongo_db, now)
     async def release_async(self, mongo_db: Any = None, *, timeout_s: float = 4.0) -> bool:
-        """Release lease asynchronously on graceful shutdown so incoming container takes over immediately."""
         self._step_down_local()
-        if self._is_in_memory_db(mongo_db):
-            return True
-        try:
-            coll = mongo_db["instance_leases"]
-            res = coll.update_one({"_id": self.lease_name, "owner": self.instance_id}, {"$set": {"expires_at": 0.0, "owner": "", "released_at": time.time()}}) if hasattr(coll, "update_one") else coll.delete_one({"_id": self.lease_name, "owner": self.instance_id})
-            if inspect.isawaitable(res):
-                await asyncio.wait_for(res, timeout=timeout_s)
-            return True
-        except Exception:
-            return False
-
+        return True if self._is_in_memory_db(mongo_db) else await lease_release_mongo_async(self, mongo_db, timeout_s)
     def release(self, mongo_db: Any = None) -> bool:
-        """Sync release for PyMongo sync DBs."""
         self._step_down_local()
-        if self._is_in_memory_db(mongo_db):
-            return True
-        try:
-            coll = mongo_db["instance_leases"]
-            res = coll.update_one({"_id": self.lease_name, "owner": self.instance_id}, {"$set": {"expires_at": 0.0, "owner": "", "released_at": time.time()}}) if hasattr(coll, "update_one") else coll.delete_one({"_id": self.lease_name, "owner": self.instance_id})
-            if inspect.isawaitable(res) and hasattr(res, "close"):
-                res.close()
-                return False
-            return True
-        except Exception:
-            return False
-
+        return True if self._is_in_memory_db(mongo_db) else lease_release_mongo_sync(self, mongo_db)
     async def run_renewal_loop(self, mongo_db_getter: Any, stop_event: Optional[asyncio.Event] = None) -> None:
-        """Periodically renew lease every TTL/3 using a live DB getter until cancelled or stopped (N4-4)."""
-        interval = self.renew_interval_s
         while True:
             if stop_event is not None and stop_event.is_set():
                 return
-            await asyncio.sleep(interval)
+            await asyncio.sleep(self.renew_interval_s)
             if stop_event is not None and stop_event.is_set():
                 return
             try:
-                db_obj = mongo_db_getter() if callable(mongo_db_getter) else mongo_db_getter
-                await self.try_acquire_or_renew_async(db_obj)
+                await self.try_acquire_or_renew_async(mongo_db_getter() if callable(mongo_db_getter) else mongo_db_getter)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._handle_db_error(exc)
-
     def snapshot(self) -> Dict[str, Any]:
         leader_now = self.is_leader
         with self._lock:
-            return {"lease_name": self.lease_name, "instance_id": self.instance_id, "is_leader": leader_now, "holder_id": self._holder_id, "ttl_s": self.ttl_s, "fencing_token": self._fencing_token, "last_renewed_ts": round(self._last_renewed_ts, 2), "last_error": self._last_error}
+            return {"lease_name": self.lease_name, "instance_id": self.instance_id, "is_leader": leader_now, "holder_id": self._holder_id, "ttl_s": self.ttl_s, "fencing_token": self._fencing_token, "last_renewed_ts": round(self._last_renewed_ts, 2), "last_error": self._last_error, "config_mismatch": self._config_mismatch, "config_fingerprint": self._config_fingerprint, "index_guard_failed": self._index_guard_failed}
 
 
 instance_leader_lease = InstanceLeaderLease()
+from nexichat.database.mongo_concurrency_core import on_leader_acquired_reset_caches as _on_leader_reset
+instance_leader_lease.add_state_listener(_on_leader_reset)

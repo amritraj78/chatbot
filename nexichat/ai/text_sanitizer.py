@@ -77,22 +77,25 @@ _ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]")
 _ALNUM_INDIC_RE = re.compile(r"[^a-z0-9\u0900-\u097F]")
 
 _DEVANAGARI_SLIP_MAP = {
-    "समझ गया": "samajh gayi",
-    "समझ गई": "samajh gayi",
-    "ठीक है": "theek hai",
-    "ऐसा नहीं कर सकती": "aisa nahi kar sakti",
-    "कोई बात नहीं": "koi baat nahi",
-    "अच्छा ठीक है": "achha theek hai",
-    "हाँ": "haan",
-    "नहीं": "nahi",
+    "समझ गया": "samajh gayi", "समझ गई": "samajh gayi", "ठीक है": "theek hai",
+    "ऐसा नहीं कर सकती": "aisa nahi kar sakti", "कोई बात नहीं": "koi baat nahi", "अच्छा ठीक है": "achha theek hai",
+    "तुम्हें": "tumhe", "तुम्हारा": "tumhara", "तुम्हारी": "tumhari", "तुम्हारे": "tumhare", "तुम": "tum",
+    "आप": "aap", "मैं": "main", "क्या": "kya", "क्यों": "kyun", "कैसे": "kaise", "कर": "kar",
+    "रहे": "rahe", "रहा": "raha", "रही": "rahi", "हूँ": "hu", "हूं": "hu", "हो": "ho", "हैं": "hain", "है": "hai",
+    "अच्छा": "achha", "यार": "yaar", "बस": "bas", "अभी": "abhi", "मेरा": "mera", "मेरी": "meri",
+    "तेरा": "tera", "तेरी": "teri", "हाँ": "haan", "हां": "haan", "नहीं": "nahi", "नही": "nahi",
+    "अगली": "agli", "अगले": "agle", "अगला": "agla", "चाहिए": "chahiye", "कल": "kal", "आज": "aaj",
 }
+_DEV_CHAR_CHECK_RE = re.compile(r"[\u0900-\u097F]")
+_LAT_CHAR_CHECK_RE = re.compile(r"[A-Za-z]")
+_TUMHE_KYA_KAR_RE = re.compile(r"\btumhe\s+(kya\s+kar\s+rahe\s+ho)\b", re.IGNORECASE)
 
 _FEMALE_SELF_VERB_RULES = (
     (re.compile(r"\bsamajh\s+g(?:aya|ya)\b", re.IGNORECASE), "samajh gayi"),
     (re.compile(r"\b([a-z]{2,18})\s+g(?:aya|ya)\s+h[ou]+n?\b", re.IGNORECASE), r"\1 gayi hu"),
     (re.compile(r"\b(main|mai|me)\s+(thak|so|aa|ja|bhool|ruk|ban)\s+g(?:aya|ya)\b", re.IGNORECASE), r"\1 \2 gayi"),
-    (re.compile(r"\b([a-z]{2,18})\s+r[ae]?h[ae]?\s+h[ou]+n?\b", re.IGNORECASE), r"\1 rahi hu"),
-    (re.compile(r"\brah?a\s+h[ou]+n?\b", re.IGNORECASE), "rahi hu"),
+    (re.compile(r"\b([a-z]{2,18})\s+ra?ha\s+h(?:u+n?|oo+n?)\b", re.IGNORECASE), r"\1 rahi hu"),
+    (re.compile(r"\bra?ha\s+h(?:u+n?|oo+n?)\b", re.IGNORECASE), "rahi hu"),
     (re.compile(r"\b(kar|padh|reh|soch|samajh|jaan|jan|dekh|bol|sun|likh|bhej|chah|sak|paa|bat|puch|maan|man|kha|pi|rakh)ta\s+h[ou]+n?\b", re.IGNORECASE), r"\1ti hu"),
     (re.compile(r"\b(kar|bol|ja|dekh|bhej|soch|likh|aa|kha|pi|rakh|padh|sun|mil|d|l|samjh|bata)unga\b", re.IGNORECASE), r"\1ungi"),
     (re.compile(r"\b(busy|free|online|offline|bimar|tired|pareshan|ready|khush|udaas|late)\s+tha\b", re.IGNORECASE), r"\1 thi"),
@@ -103,6 +106,8 @@ _FEMALE_SELF_VERB_RULES = (
     (re.compile(r"\bover[- ]flattery\b", re.IGNORECASE), "itni tareef"),
     (re.compile(r"\bsaktai\b", re.IGNORECASE), "sakte"),
     (re.compile(r"\b(arey|arre|oye)\s+beta\b", re.IGNORECASE), r"\1"),
+    (re.compile(r"\b(arey|arre|oye)\s+pagli\b", re.IGNORECASE), r"\1 pagal"),
+    (re.compile(r"\bchalna[- ]firna\s+ho\s+gayi\s+thi\b", re.IGNORECASE), "chalna-firna ho gaya tha"),
     (re.compile(r"\bAashika\b"), "Anshika"),
     (re.compile(r"\bAnshika\s+(?:Sharma|Bisht|Verma|Singh)\b", re.IGNORECASE), "Anshika"),
 )
@@ -184,9 +189,14 @@ def _fix_glued_and_duplicate_phrases(text: str) -> str:
 
 
 _HINGLISH_NATURAL_RULES = (
+    (re.compile(r"\bchill\s+mode\b", re.IGNORECASE), "relax mode"),
+    (re.compile(r"\bchill\s+maar\w*\b", re.IGNORECASE), "relax kar"),
+    (re.compile(r"\bchill\s+out\b", re.IGNORECASE), "relax kar"),
+    (re.compile(r"\bchill\s+champ\b", re.IGNORECASE), "cool champ"),
+    (re.compile(r"\bhum\s+dono\s+chill\b", re.IGNORECASE), "hum dono relax karein"),
     (re.compile(r"\bchill\s+(?:karte|karenge|kar\s+rahe|kar\s+rahi)\b", re.IGNORECASE), "aaram se baat karte"),
     (re.compile(r"\bchill\s+karo?\b", re.IGNORECASE), "aaram karo"),
-    (re.compile(r"\bchill\b", re.IGNORECASE), "aaram"),
+    (re.compile(r"\bchill\b", re.IGNORECASE), "relax"),
     (re.compile(r"\bdinner\b", re.IGNORECASE), "raat ka khana"),
     (re.compile(r"\blunch\b", re.IGNORECASE), "dopahar ka khana"),
     (re.compile(r"\bbreakfast\b", re.IGNORECASE), "nashta"),
@@ -207,9 +217,15 @@ def _sanitize_gender_and_script_slips(
     t = text.strip()
     if t in _DEVANAGARI_SLIP_MAP:
         return _DEVANAGARI_SLIP_MAP[t]
-    for dev, rom in _DEVANAGARI_SLIP_MAP.items():
-        if dev in t and prefer_roman_hinglish:
-            t = t.replace(dev, rom)
+    _is_mixed_roman = bool(
+        _DEV_CHAR_CHECK_RE.search(t)
+        and len(_LAT_CHAR_CHECK_RE.findall(t)) >= len(_DEV_CHAR_CHECK_RE.findall(t))
+    )
+    if prefer_roman_hinglish or _is_mixed_roman:
+        for dev, rom in _DEVANAGARI_SLIP_MAP.items():
+            if dev in t:
+                t = t.replace(dev, rom)
+        t = _TUMHE_KYA_KAR_RE.sub(r"tum \1", t)
     for pat, repl in _FEMALE_SELF_VERB_RULES:
         t = pat.sub(repl, t)
     for pat, repl in _ROBOTIC_ASSISTANT_RULES:

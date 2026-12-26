@@ -129,21 +129,60 @@ async def anony_boot():
     except Exception as _mc_err:
         LOGGER.debug("Master config validation notice: %s", _mc_err)
 
-    # Acquire distributed rolling-deploy leader lease asynchronously + start renewal loop with live DB getter (A2, N4-4)
+    # Acquire distributed leader lease on fixed hash-ring coordination cluster + fail-closed config identity guard
     def _live_mongo_db():
+        try:
+            from nexichat.storage_engine.shard_router import mongo_shard_router as _msr
+            _cdb = _msr.get_coordination_async_db()
+            if _cdb is not None:
+                return _cdb
+        except Exception:
+            pass
         import nexichat as _nx_live
         return getattr(_nx_live, "db", None)
 
+    _cfg_fp = ""
+    _cfg_mismatch_alert = ""
     try:
         from nexichat.storage_engine.instance_lease import instance_leader_lease
+        from nexichat.storage_engine.mongo_concurrency import (
+            on_leader_acquired_reset_caches,
+            verify_or_register_cluster_config_async,
+        )
+        from nexichat.storage_engine.shard_router import mongo_shard_router as _msr_boot
+
+        instance_leader_lease.add_state_listener(on_leader_acquired_reset_caches)
+        _cfg_fp = _msr_boot.get_config_fingerprint()
+        _coord_db = _live_mongo_db()
+        _cfg_ok, _remote_fp = await asyncio.wait_for(
+            verify_or_register_cluster_config_async(
+                _coord_db,
+                _cfg_fp,
+                instance_id=instance_leader_lease.instance_id,
+                cluster_count=max(1, _msr_boot._total_shards()),
+                coord_cluster_idx=_msr_boot.get_coordination_cluster_index(),
+            ),
+            timeout=3.0,
+        )
+        if not _cfg_ok:
+            instance_leader_lease.set_config_mismatch(True, local_fp=_cfg_fp, remote_fp=_remote_fp)
+            _cfg_mismatch_alert = (
+                "⚠️ **Cluster Config Identity Mismatch Detected**\n"
+                "Instance forced to **STANDBY** (fail-closed).\n"
+                f"• Local FP: `{_cfg_fp}`\n• Remote FP: `{_remote_fp or 'unknown'}`"
+            )
+        else:
+            instance_leader_lease.set_config_mismatch(False, local_fp=_cfg_fp, remote_fp=_remote_fp)
         _won_lease = await asyncio.wait_for(
-            instance_leader_lease.try_acquire_or_renew_async(_live_mongo_db()),
+            instance_leader_lease.try_acquire_or_renew_async(_coord_db),
             timeout=3.0,
         )
         LOGGER.info(
-            "👑 Instance Leader Lease: %s (id=%s)",
+            "👑 Instance Leader Lease: %s (id=%s, reply_gate=%s, cfg_fp=%s)",
             "ACTIVE" if _won_lease else "STANDBY",
             instance_leader_lease.instance_id,
+            "OPEN" if _won_lease else "CLOSED",
+            _cfg_fp or "none",
         )
         track_task(
             instance_leader_lease.run_renewal_loop(_live_mongo_db),
@@ -167,18 +206,28 @@ async def anony_boot():
     try:
         await nexichat.start()
         db_mode = "MongoDB Atlas" if config.MONGO_URL else "In-Memory RAM Engine + Telegram Cloud DB"
-        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=safe_env_int("PYROGRAM_WORKERS", 2, low=1, high=16))
+        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=safe_env_int("PYROGRAM_WORKERS", 2, low=1, high=16), config_fp=_cfg_fp)
 
-        try:
-            await nexichat.send_message(
-                int(OWNER_ID),
-                f"**{nexichat.mention} Is started✅**\n\n"
-                f"✦ **Persona:** Anshika\n"
-                f"✦ **Health Port:** `{port}`\n"
-                f"✦ **RAM & Storage Sentinel:** Active 🛡️"
-            )
-        except Exception:
-            LOGGER.info("@%s Started. (Tip: Send /start from owner account %s to enable private alerts).", nexichat.username, OWNER_ID)
+        from nexichat.storage_engine.instance_lease import instance_leader_lease as _boot_lease
+        if _cfg_mismatch_alert:
+            try:
+                await nexichat.send_message(int(OWNER_ID), _cfg_mismatch_alert)
+            except Exception:
+                pass
+        elif _boot_lease.is_leader:
+            try:
+                await nexichat.send_message(
+                    int(OWNER_ID),
+                    f"**{nexichat.mention} Is started✅**\n\n"
+                    f"✦ **Persona:** Anshika\n"
+                    f"✦ **Health Port:** `{port}`\n"
+                    f"✦ **Config FP:** `{_cfg_fp or 'none'}`\n"
+                    f"✦ **RAM & Storage Sentinel:** Active 🛡️"
+                )
+            except Exception:
+                LOGGER.info("@%s Started. (Tip: Send /start from owner account %s to enable private alerts).", nexichat.username, OWNER_ID)
+        else:
+            LOGGER.info("Standby minimalism: skipping owner-started message (cfg_fp=%s).", _cfg_fp or "none")
 
     except Exception as ex:
         diag = explain_telegram_login_error(ex)
@@ -370,25 +419,24 @@ async def anony_boot():
             restore_from_telegram_master_index,
         )
 
-        # Tier 1: Zero-wait boot if local SQLite already has warm data; otherwise fast 5s cloud hydration
-        try:
-            from nexichat.database.cold_store import get_cold_store_stats
-            _cs_stats = get_cold_store_stats()
-            _is_warm = int(_cs_stats.get("replies", 0) or 0) > 0 or int(_cs_stats.get("timeline", 0) or 0) > 0
-            if _is_warm:
-                track_task(restore_from_telegram_master_index(nexichat), name="tg_cloud_warm_sync")
-            else:
-                await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=5.0)
-        except Exception as ex:
-            LOGGER.debug("Telegram Cloud Master Index startup notice: %s", ex)
+        # Point 10 Standby Minimalism: ONLY leader restores master index, creates indexes, or preloads caches
+        async def _leader_restore_and_runtime_state():
+            try:
+                from nexichat.database.cold_store import get_cold_store_stats
+                _cs_stats = get_cold_store_stats()
+                _is_warm = int(_cs_stats.get("replies", 0) or 0) > 0 or int(_cs_stats.get("timeline", 0) or 0) > 0
+                if _is_warm:
+                    await restore_from_telegram_master_index(nexichat)
+                else:
+                    await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=5.0)
+            except Exception as ex:
+                LOGGER.debug("Telegram Cloud Master Index startup notice: %s", ex)
+            try:
+                from nexichat.ai.engine import load_runtime_state_from_db
+                await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
+            except Exception as ex:
+                LOGGER.debug("AI runtime state restore notice: %s", ex)
 
-        try:
-            from nexichat.ai.engine import load_runtime_state_from_db
-            await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
-        except Exception as ex:
-            LOGGER.debug("AI runtime state restore notice: %s", ex)
-
-        # Tier 2 & 3: Recover live MongoDB if cold-boot timed out, then ensure indexes & warm 8 shards
         async def _boot_mongo_and_shards():
             import nexichat as _nx_mod
             if getattr(_nx_mod.db, "is_in_memory", None) is True and not config.is_env_true("TESTING"):
@@ -396,17 +444,14 @@ async def anony_boot():
                     await asyncio.wait_for(_nx_mod.retry_primary_mongo_boot(), timeout=24.0)
                 except Exception as _re:
                     LOGGER.debug("Background Mongo boot recovery notice: %s", _re)
-            if _boot_delays["phase_b_indexes"] > 0.0:
-                await asyncio.sleep(_boot_delays["phase_b_indexes"])
             await ensure_database_indexes()
 
         async def _staggered_cache_preload():
-            if _boot_delays["phase_b_cache"] > 0.0:
-                await asyncio.sleep(_boot_delays["phase_b_cache"])
             await load_replies_cache(client=nexichat)
 
-        track_task(_boot_mongo_and_shards(), name="db_indexes_and_shard_warmup")
-        track_task(_staggered_cache_preload(), name="db_cache_preload")
+        track_task(_run_when_leader(_leader_restore_and_runtime_state, "tg_master_index_restore", restart_on_exit=False), name="tg_master_index_restore")
+        track_task(_run_when_leader(_boot_mongo_and_shards, "db_indexes_and_shard_warmup", restart_on_exit=False, initial_delay_s=_boot_delays["phase_b_indexes"]), name="db_indexes_and_shard_warmup")
+        track_task(_run_when_leader(_staggered_cache_preload, "db_cache_preload", restart_on_exit=False, initial_delay_s=_boot_delays["phase_b_cache"]), name="db_cache_preload")
 
         async def _initial_tg_sync():
             await asyncio.sleep(_boot_delays["phase_d_tg_initial"] if _boot_delays["phase_d_tg_initial"] > 0.0 else 2.0)
@@ -573,6 +618,28 @@ async def anony_boot():
         from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
 
         async def _periodic_live_checks():
+            try:
+                from nexichat.utils.tg_compat import flush_gate_reject_summaries
+                flush_gate_reject_summaries(LOGGER, force=False)
+            except Exception:
+                pass
+            try:
+                from nexichat.database.missed_reply_catchup import report_clone_ownership_and_check_mismatch_async
+                _conn_cids = list(CLONE_CLIENTS.keys()) + list(USER_CLONES.keys())
+                async def _alert_owner(msg_txt: str):
+                    try:
+                        await nexichat.send_message(int(OWNER_ID), msg_txt)
+                    except Exception:
+                        pass
+                await report_clone_ownership_and_check_mismatch_async(
+                    _live_mongo_db(),
+                    instance_id=_bg_lease.instance_id,
+                    is_leader=bool(_bg_lease.is_leader),
+                    connected_clone_ids=_conn_cids,
+                    owner_alert_fn=_alert_owner,
+                )
+            except Exception:
+                pass
             if not _bg_lease.is_leader:
                 return
             m_heal = await heal_mongodb_connection()

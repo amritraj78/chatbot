@@ -10,7 +10,7 @@ ABUSE_WORDS = {
     "bhenchod", "chutiya", "chutiye", "chut", "lodu", "lauda",
     "loda", "gand", "gaand", "gandu", "gaandu", "randi", "rndi", "harami",
     "kamina", "kamine", "kutti", "kutta", "saale", "fuck", "fucking",
-    "bitch", "asshole", "bastard", "cunt", "dick", "pussy", "tatte", "jhant",
+    "bitch", "asshole", "bastard", "cunt", "dick", "pussy", "tatte", "jhant", "mc",
 }
 
 ABUSE_REFUSALS = [
@@ -33,8 +33,9 @@ _SLEEP_SIGNOFF_RE = re.compile(r"\b(so+ne|sleep|good\s*night|goodnight|sweet\s*d
 _BUSY_SIGNOFF_RE = re.compile(r"\b(busy|kaam)\b", re.IGNORECASE)
 
 _HARASSMENT_OR_RUDE_RE = re.compile(
-    r"\b(?:nude|nudes|boobs?|tits|nipples?|(?:apni|your|show|dikha\w*|bhej\w*|send|utaro|kholo)\s+(?:bra|panty)|(?:have\s+sex\s+with\s+me|sex\s+(?:karo|krna|karenge|chat|talk|video|call)|send\s+(?:nude|sex|sexy))|sexy\s+pic|hot\s+pic|"
+    r"\b(?:nude|nudes|boobs?|tits|nipples?|(?:apni|your|show|dikha\w*|bhej\w*|send|utaro|kholo)\s+(?:bra|panty)|(?:have\s+sex\s+with\s+me|sex\s+(?:karo|karna|krna|karenge|chat|talk|video|call)|send\s+(?:nude|sex|sexy))|sexy\s+pic|hot\s+pic|"
     r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
+    r"ek\s+room\s+me\s+(?:maje|private|\.{2,})|fuck\s+karenge|s\.x(?:\s+(?:kiya|gf|karna|karo))?|mutthi\s+marn\w*|hila\s*ti\s+h(?:e|ai)|condom|"
     r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
     r"(?:meri\s+)?(?:babu|baby|jaan|girlfriend|gf|patni|wife)\s+ban(?:o|ogi|egi|jao?)|"
     r"ban\s+jao?\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan|patni|wife)|"

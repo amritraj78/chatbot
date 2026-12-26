@@ -26,6 +26,7 @@ class UnifiedUserGraphStore:
         self._max_ram = max(100, int(max_ram_entries))
         self._cache: Dict[int, UserGraphRecord] = BoundedDict(max_size=self._max_ram)
         self._bot_cache: Dict[tuple, UserGraphRecord] = BoundedDict(max_size=self._max_ram)
+        self._ephemeral_topic_locks: Dict[int, UserGraphRecord] = BoundedDict(max_size=256)
         self._lock = threading.RLock()
         self._dirty_ids: OrderedIdSet = OrderedIdSet()
         self._dirty_pin: Dict[int, UserGraphRecord] = {}
@@ -36,6 +37,12 @@ class UnifiedUserGraphStore:
         self._docs_flushed_total: int = 0
 
     def _mark_dirty(self, uid: int) -> None:
+        try:
+            from nexichat.utils.tg_compat import is_instance_leader_for_reply
+            if not is_instance_leader_for_reply():
+                return
+        except Exception:
+            pass
         u = int(uid)
         with self._lock:
             self._dirty_ids.add(u)
@@ -186,25 +193,30 @@ class UnifiedUserGraphStore:
             return []
         uid = int(user_id)
         rec = self._cache.get(uid)
+        ephemeral = False
         if rec is None:
             _, tdb = mongo_shard_router.get_db_with_index(uid)
-            if tdb is not None and not getattr(tdb, "is_in_memory", False) and (
+            is_async = tdb is not None and not getattr(tdb, "is_in_memory", False) and (
                 inspect.iscoroutinefunction(getattr(tdb["user_graph"], "find_one", None))
                 or "motor" in type(tdb["user_graph"]).__module__.lower()
-            ):
-                return lock_reply_topics(UserGraphRecord(user_id=uid), bot_reply, now_ts=now_ts)
-            rec = self.get_user(uid) or UserGraphRecord(user_id=uid)
-            self._cache[uid] = rec
+            )
+            if is_async:
+                rec, ephemeral = self._ephemeral_topic_locks.setdefault(uid, UserGraphRecord(user_id=uid)), True
+            else:
+                rec = self.get_user(uid) or UserGraphRecord(user_id=uid)
+                self._cache[uid] = rec
         locked = lock_reply_topics(rec, bot_reply, now_ts=now_ts)
-        if locked:
+        if locked and not ephemeral:
             self._mark_dirty(uid)
         return locked
 
     def get_locked_topics(self, user_id: int, *, now_ts: Optional[float] = None, bot_id: Any = 0) -> List[str]:
-        return get_active_locked_topics(self._cache.get(int(user_id)) if user_id else None, now_ts=now_ts)
+        rec = (self._cache.get(int(user_id)) or self._ephemeral_topic_locks.get(int(user_id))) if user_id else None
+        return get_active_locked_topics(rec, now_ts=now_ts)
 
     def is_reply_repeating_locked_topic(self, user_id: int, candidate_reply: str, *, now_ts: Optional[float] = None) -> bool:
-        return is_candidate_repeating_locked_topic(self._cache.get(int(user_id)) if user_id else None, candidate_reply, now_ts=now_ts)
+        rec = (self._cache.get(int(user_id)) or self._ephemeral_topic_locks.get(int(user_id))) if user_id else None
+        return is_candidate_repeating_locked_topic(rec, candidate_reply, now_ts=now_ts)
 
     async def get_user_async(self, user_id: int, *, mongo_db: Any = None, bot_id: Any = 0) -> Optional[UserGraphRecord]:
         bid = int(bot_id or 0)
@@ -238,6 +250,7 @@ class UnifiedUserGraphStore:
             if _is_clone:
                 removed = int(self._bot_cache.pop((_norm_bid, uid), None) is not None)
             else:
+                self._ephemeral_topic_locks.pop(uid, None)
                 removed = int(uid in self._cache) + (sum(1 for bk in list(self._bot_cache) if isinstance(bk, tuple) and len(bk) == 2 and bk[1] == uid and self._bot_cache.pop(bk, None) is not None) if bot_id is None else 0)
         db_del = int(clear_user_everywhere(self, uid, mongo_shard_router, dispatch_sync_or_async_db_write, bot_id=bot_id) or 0)
         return max(removed, db_del) if (removed > 0 and db_del > 0) else (removed + db_del)

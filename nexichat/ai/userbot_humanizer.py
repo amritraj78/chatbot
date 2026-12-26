@@ -43,10 +43,13 @@ _STATS: Dict[str, int] = {
 
 _ANGRY_RE = re.compile(
     r"(?i)\b(maafi\s+mango|niklo\s+yahan\s+se|sharam\s+nahi|sharam\s+nhi|gandi\s+soch|"
-    r"badtameezi|block\s+kar\s+dungi|mood\s+off\s+hai|baat\s+mat\s+karo|dur\s+raho)\b"
+    r"badtameezi|block\s+kar\s+dungi|mood\s+(?:off|kharab)\s+hai|baat\s+(?:mat\s+karo|n[ahi]+\s+karni)|gandi\s+baat|dur\s+raho)\b"
 )
 _APOLOGY_RE = re.compile(
     r"(?i)\b(sorry|sry|soory|maaf|maafi|galti\s+ho\s+gayi|galti\s+maani|solly)\b"
+)
+_SIGNOFF_AFTER_SCOLD_RE = re.compile(
+    r"(?i)^\s*(?:ok+|okk+|bye+|byee+|tata|tc|take\s+care|theek\s+hai|good\s*night|gn|achha\s+bye)[\s!.,👋👌👍🙏]*$"
 )
 _EXPLAIN_REQ_RE = re.compile(
     r"(?i)\b(explain|code|python|formula|essay|steps|points|list|details|syllabus|chapter|story|shayari|poem)\b"
@@ -236,7 +239,7 @@ def flatten_ai_lists_in_dm(reply_text: str, *, user_text: str = "") -> str:
     return reply_text
 
 
-def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: int = 240) -> str:
+def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: int = 175) -> str:
     """Trim long AI essay walls in casual DM while preserving answer-bearing sentences (T3-16)."""
     if not reply_text or not isinstance(reply_text, str):
         return reply_text or ""
@@ -310,18 +313,22 @@ def diversify_overused_cliches(
 
 
 def should_drop_stale_angry_for_pending_apology(reply_text: str, pending_texts: Iterable[str]) -> bool:
-    """If an angry reply is about to send while a fresh apology burst is already waiting, drop the stale scolding."""
+    """If an angry reply is about to send while a fresh apology or signoff burst is already waiting, drop the stale scolding."""
     if not reply_text or not _ANGRY_RE.search(reply_text):
         return False
-    combined_pending = " ".join(str(t or "") for t in pending_texts)
-    if combined_pending and _APOLOGY_RE.search(combined_pending):
+    texts_list = [str(t or "").strip() for t in pending_texts if str(t or "").strip()]
+    combined_pending = " ".join(texts_list)
+    if combined_pending and (
+        _APOLOGY_RE.search(combined_pending)
+        or any(_SIGNOFF_AFTER_SCOLD_RE.match(t) for t in texts_list)
+    ):
         with _LOCK:
             _STATS["stale_angry_dropped"] += 1
         return True
     return False
 
 
-_DEDUP_TTL_S: float = 1800.0
+_DEDUP_TTL_S: float = 300.0
 
 
 def record_dm_reply_delivered(
@@ -407,14 +414,24 @@ def humanize_dm_reply(
 
     # 2. Anti-repetition check against recent (TTL-bounded) replies in this chat (T3-6)
     _now = float(now_ts if now_ts is not None else time.time())
-    _is_factual_reask = bool("?" in (user_text or "") and re.search(r"\b(?:kya|kab|kahan|kaun|kitna|what|when|where|who|capital|formula|full\s+form|naam|name|age|umar)\b", user_text or "", re.I))
+    _u_low = (user_text or "").strip().lower()
+    _is_factual_reask = bool(
+        "?" in _u_low
+        or re.search(
+            r"\b(?:kya|kab|kaha|kahan|kaun|kitna|kyu|kyun|kaise|mtlb|matlab|what|when|where|who|why|how|"
+            r"capital|formula|full\s+form|naam|name|age|umar|malum|batao|ladka|khana|khaya|class|"
+            r"sex|s\.x|nude|nudes|boobs|mutthi|fuck|condom)\b",
+            _u_low,
+            re.I,
+        )
+    )
     norm_now = " ".join(text.lower().split())
     is_dup = False
     if not _is_factual_reask:
-        for prev_ts, prev_norm, _, _ in recent_list:
+        for prev_ts, prev_norm, _, _ in recent_list[-4:]:
             if (_now - float(prev_ts or 0.0)) > _DEDUP_TTL_S:
                 continue
-            if norm_now == prev_norm or (len(norm_now) >= 18 and _jaccard_similarity(norm_now, prev_norm) >= 0.72):
+            if norm_now == prev_norm or (len(norm_now) >= 18 and _jaccard_similarity(norm_now, prev_norm) >= 0.85):
                 is_dup = True
                 break
 

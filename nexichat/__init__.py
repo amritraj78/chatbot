@@ -680,11 +680,13 @@ def _setup_primary_mongo_indexes_and_shards(mongodb, async_db, candidate_uris, p
     """Configure multi-cluster shard router cleanly and isolate legacy index conflicts per collection."""
     try:
         from nexichat.storage_engine.shard_router import mongo_shard_router
+        _auto_sw = (os.getenv("MONGO_AUTO_SWITCH_PRIMARY") or "").strip().lower() in ("1", "true", "yes")
         mongo_shard_router.configure(
             candidate_uris,
             primary_db=mongodb,
             primary_async_db=async_db,
             primary_index=primary_index,
+            auto_switch=_auto_sw,
         )
         mongo_shard_router._sync_pool_status(primary_index, ok=True, used_mb=round(float(used_mb or 0.0), 3))
     except Exception:

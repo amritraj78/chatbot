@@ -59,6 +59,12 @@ from nexichat.utils.tg_compat import (
     is_group_directed_to_other_bot,
     is_message_mentioning_bot,
     is_instance_leader_for_reply,
+    check_clone_pair_loop_guard,
+    claim_incoming_message_once,
+    detect_mention_reason,
+    hash_log_id,
+    log_clone_identity_once,
+    log_gate_pass,
     log_gate_reject,
     safe_edit_text,
     is_userbot_me,
@@ -683,88 +689,137 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
     _chat_id_early = getattr(getattr(message, "chat", None), "id", 0) or 0
     _uid_early = getattr(getattr(message, "from_user", None), "id", 0) or 0
+    _mid_early = getattr(message, "id", 0) or 0
+    is_priv_chat = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
+    _pre_raw_text = get_msg_text(message)
+
+    # W4-3 / Point 5 / Point 12: Crisis NEVER suppressed by standby or dedupe (claim_crisis_delivery deduplicates across instances)
+    if _pre_raw_text and getattr(message, "from_user", None):
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(_pre_raw_text):
+            _me_c = await safe_get_me(client)
+            _bid_c = getattr(_me_c, "id", 0) or 0
+            if not (_me_c and message.from_user.id == _bid_c):
+                from nexichat.ai.chat_flow import send_immediate_crisis_reply
+                await send_immediate_crisis_reply(
+                    client,
+                    message,
+                    _pre_raw_text,
+                    bot_id=_bid_c,
+                    is_private=is_priv_chat,
+                )
+                from nexichat.ai.stop_forget_guard import apply_post_crisis_stop_forget
+                _crisis_addr = is_priv_chat or is_message_mentioning_bot(message, _me_c, _pre_raw_text) or bool(
+                    getattr(getattr(message, "reply_to_message", None), "from_user", None)
+                    and _bid_c
+                    and getattr(message.reply_to_message.from_user, "id", None) == _bid_c
+                )
+                await apply_post_crisis_stop_forget(
+                    client,
+                    message,
+                    _pre_raw_text,
+                    bot_id=_bid_c,
+                    is_private=is_priv_chat,
+                    is_addressed=_crisis_addr,
+                    is_main_bot=True,
+                )
+                return
+
     if not is_instance_leader_for_reply():
+        _me_st = getattr(client, "me", None)
+        _bid_st = getattr(_me_st, "id", 0) or 0
+        _st_tagged = bool(not is_priv_chat and _me_st and is_message_mentioning_bot(message, _me_st, _pre_raw_text))
         log_gate_reject(
             logger,
             "leader_standby",
-            bot_id=getattr(getattr(client, "me", None), "id", 0) or 0,
+            bot_id=_bid_st,
             chat_id=_chat_id_early,
             user_id=_uid_early,
             reason="standby",
+            always_log=_st_tagged or True,
         )
         return
 
-    is_priv_chat = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
+    me = await safe_get_me(client)
+    bot_id = getattr(me, "id", 0) or 0
     if not getattr(message, "from_user", None):
         _reason = "anonymous_admin" if getattr(message, "sender_chat", None) is not None else "no_from_user"
-        log_gate_reject(logger, "sender_filter", chat_id=_chat_id_early, user_id=0, reason=_reason)
+        log_gate_reject(logger, "sender_filter", bot_id=bot_id, chat_id=_chat_id_early, user_id=0, reason=_reason, always_log=(_reason == "anonymous_admin"))
+        return
+
+    # Point 12: Deduplicate per (bot_id, chat_id, message_id) so modules+mplugin or duplicate updates process once
+    if not claim_incoming_message_once(bot_id, _chat_id_early, _mid_early):
         return
     if (
         getattr(message.from_user, "id", None) in {777000, 42777, 429000}
         or getattr(message.from_user, "is_support", False) is True
         or is_bot_or_automated_sender(message, allow_private_channel=is_priv_chat)
     ):
-        log_gate_reject(logger, "sender_filter", chat_id=_chat_id_early, user_id=_uid_early, reason="bot_or_service")
+        log_gate_reject(logger, "sender_filter", bot_id=bot_id, chat_id=_chat_id_early, user_id=_uid_early, reason="bot_or_service")
         return
 
-    # 3. Ignore own messages
-    me = await safe_get_me(client)
+    # 3. Ignore own messages (loop-breaker; never remove)
     if me and message.from_user.id == me.id:
-        log_gate_reject(logger, "self_message", bot_id=getattr(me, "id", 0) or 0, chat_id=_chat_id_early, user_id=_uid_early, reason="own_message")
+        log_gate_reject(logger, "self_message", bot_id=bot_id, chat_id=_chat_id_early, user_id=_uid_early, reason="own_message")
         return
 
-    # 4. Ignore cloned bots or userbots running on this system
+    raw_text = _pre_raw_text
+    bot_username = (getattr(me, "username", None) or "").lower()
+    replied_msg = getattr(message, "reply_to_message", None)
+    replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
+    is_reply_to_bot = bool(replied_u and bot_id and getattr(replied_u, "id", None) == bot_id)
+    mention_reason = detect_mention_reason(message, me, raw_text) if not is_priv_chat else ""
+    is_mentioned = bool(mention_reason in {"username_mention", "text_mention", "name_call"} or is_message_mentioning_bot(message, me, raw_text))
+    is_tagged_group = bool((not is_priv_chat) and (is_mentioned or is_reply_to_bot))
+    if not is_priv_chat and me:
+        log_clone_identity_once(logger, me, stage="first_group")
+    if is_tagged_group:
+        log_gate_pass(
+            logger,
+            "mention_pass",
+            bot_id=bot_id,
+            chat_id=_chat_id_early,
+            user_id=_uid_early,
+            reason=mention_reason or ("reply_to_bot" if is_reply_to_bot else "username_mention"),
+        )
+
+    # 4. Point 15: Clone-sender gate — allow explicit mention/reply from another clone (e.g. owner's 2nd ID), block unmentioned clone chatter & loops
     try:
         from nexichat.modules.clones.clone import CLONES, USER_CLONES
         if message.from_user.id in CLONES or message.from_user.id in USER_CLONES:
-            return
+            if not is_priv_chat and not is_mentioned and not is_reply_to_bot:
+                log_gate_reject(
+                    logger,
+                    "clone_sender",
+                    bot_id=bot_id,
+                    chat_id=_chat_id_early,
+                    user_id=_uid_early,
+                    reason="clone_sender_unmentioned",
+                )
+                return
+            if not check_clone_pair_loop_guard(bot_id, _uid_early, _chat_id_early):
+                log_gate_reject(
+                    logger,
+                    "clone_sender",
+                    bot_id=bot_id,
+                    chat_id=_chat_id_early,
+                    user_id=_uid_early,
+                    reason="clone_loop_guard",
+                    always_log=True,
+                )
+                return
     except Exception:
         pass
 
-    # W4-3: Immediate crisis pre-check BEFORE group-directed/command/disabled/flood/reply-to-other-human gates
-    bot_id = getattr(me, "id", 0) or 0
-    _pre_raw_text = get_msg_text(message)
-    if _pre_raw_text:
-        from nexichat.ai.safety_guards import detect_self_harm_crisis
-        if detect_self_harm_crisis(_pre_raw_text):
-            from nexichat.ai.chat_flow import send_immediate_crisis_reply
-            await send_immediate_crisis_reply(
-                client,
-                message,
-                _pre_raw_text,
-                bot_id=bot_id,
-                is_private=is_priv_chat,
-            )
-            from nexichat.ai.stop_forget_guard import apply_post_crisis_stop_forget
-            _crisis_addr = is_priv_chat or is_message_mentioning_bot(message, me, _pre_raw_text) or bool(
-                getattr(getattr(message, "reply_to_message", None), "from_user", None)
-                and bot_id
-                and getattr(message.reply_to_message.from_user, "id", None) == bot_id
-            )
-            await apply_post_crisis_stop_forget(
-                client,
-                message,
-                _pre_raw_text,
-                bot_id=bot_id,
-                is_private=is_priv_chat,
-                is_addressed=_crisis_addr,
-                is_main_bot=True,
-            )
-            return
-
-    # 5. In groups: if message was a reply to another bot/inline/channel-bot (and not to our bot), do not reply
-    if is_group_chat(message.chat):
-        if is_group_directed_to_other_bot(message, bot_id=bot_id):
-            return
-
     # Ignore animated dice and game triggers so games module processes them
     if getattr(message, "dice", None):
+        log_gate_reject(logger, "dice_or_command", bot_id=bot_id, chat_id=_chat_id_early, user_id=_uid_early, reason="dice_or_command", always_log=is_tagged_group)
         return
 
     # Ignore bot commands so commands are handled by their own handlers (preserve '..' ellipsis!)
-    raw_text = get_msg_text(message)
     is_dot_cmd = raw_text.startswith(".") and len(raw_text) > 1 and raw_text[1].isalpha()
     if raw_text.startswith(("/", "!")) or is_dot_cmd or raw_text.lower().strip() in ["dice", "roll", "dart", "basket", "football", "slot", "bowling"]:
+        log_gate_reject(logger, "dice_or_command", bot_id=bot_id, chat_id=_chat_id_early, user_id=_uid_early, reason="dice_or_command", always_log=is_tagged_group)
         return
 
     user_id = message.from_user.id
@@ -778,26 +833,19 @@ async def auto_chatbot_listener(client: Client, message: Message):
     else:
         await add_served_chat(chat_id, client=client, chat=message.chat)
 
-    bot_id = getattr(me, "id", 0) or 0
-    bot_username = (getattr(me, "username", None) or "").lower()
-    is_mentioned = is_message_mentioning_bot(message, me, raw_text)
-    replied_msg = getattr(message, "reply_to_message", None)
-    replied_u = getattr(replied_msg, "from_user", None) if replied_msg else None
-    is_reply_to_bot = bool(replied_u and bot_id and getattr(replied_u, "id", None) == bot_id)
-
     # Check if chatbot is enabled for this chat (GROUP-TAG-2: direct mention/reply override when enabled)
     if not await is_chatbot_enabled(chat_id):
         from nexichat.utils.env_bool import is_env_true
         _mention_override = is_env_true("CHATBOT_MENTION_OVERRIDE_WHEN_OFF", default=True)
         if not is_private and _mention_override and (is_mentioned or is_reply_to_bot):
             logger.info(
-                "gate_override gate=chatbot_disabled bot_id=%s chat_id=%s user_id=%s reason=direct_mention_override",
-                bot_id,
-                chat_id,
-                user_id,
+                "gate_override gate=chatbot_disabled %s %s %s reason=direct_mention_override",
+                hash_log_id(bot_id, prefix="b"),
+                hash_log_id(chat_id, prefix="c"),
+                hash_log_id(user_id, prefix="u"),
             )
         else:
-            log_gate_reject(logger, "chatbot_disabled", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="disabled_in_chat")
+            log_gate_reject(logger, "chatbot_disabled", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="disabled_in_chat", always_log=is_tagged_group)
             return
 
     # LIVE-FORGET-STOP-1: Unified STOP/FORGET/cooldown gate (cancels active typing/generation immediately)
@@ -811,6 +859,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         is_addressed=(is_private or is_mentioned or is_reply_to_bot),
         is_main_bot=True,
     ):
+        log_gate_reject(logger, "stop_cooldown", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="stop_or_cooldown", always_log=is_tagged_group)
         return
 
     # O(1) lazy expiry check + bounded eviction per (chat_id, user_id) (T1-25)
@@ -879,7 +928,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
         is_reply_to_bot=is_reply_to_bot,
         is_mentioned=is_mentioned,
     ):
-        log_gate_reject(logger, "other_bot", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="directed_to_other_bot")
+        log_gate_reject(logger, "other_bot", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="directed_to_other_bot", always_log=is_tagged_group)
         return
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
@@ -1072,13 +1121,46 @@ async def auto_chatbot_listener(client: Client, message: Message):
             logger.error(f"Error generating conversational reply: {e}", exc_info=True)
             return ""
 
-    await chat_turn_coordinator.process_text_turn(
+    _pending_db = None
+    try:
+        from nexichat.storage_engine.shard_router import mongo_shard_router as _msr_p
+        _pending_db = _msr_p.get_coordination_db()
+    except Exception:
+        _pending_db = None
+    if _pending_db is not None and (is_private or is_mentioned or is_reply_to_bot):
+        try:
+            from nexichat.database.missed_reply_catchup import enqueue_pending_reply_async, mark_pending_done_async
+            await enqueue_pending_reply_async(
+                _pending_db,
+                bot_id=bot_id,
+                chat_id=chat_id,
+                message_id=getattr(message, "id", 0) or 0,
+                user_id=user_id,
+                text=clean_text,
+                is_private=is_private,
+                is_mentioned=is_mentioned,
+                is_reply_to_bot=is_reply_to_bot,
+            )
+        except Exception:
+            pass
+    _sent_res = await chat_turn_coordinator.process_text_turn(
         client,
         message,
         clean_text,
         _build_reply,
         bot_id=bot_id,
     )
+    if _pending_db is not None and _sent_res is not None and (is_private or is_mentioned or is_reply_to_bot):
+        try:
+            from nexichat.database.missed_reply_catchup import mark_pending_done_async
+            await mark_pending_done_async(
+                _pending_db,
+                bot_id=bot_id,
+                chat_id=chat_id,
+                message_id=getattr(message, "id", 0) or 0,
+            )
+        except Exception:
+            pass
 
 
 async def auto_edited_chatbot_listener(client: Client, message: Message):

@@ -29,11 +29,14 @@ _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _THOUGHT_RE = re.compile(r"<thought>.*?(?:</thought>|$)", re.DOTALL | re.IGNORECASE)
 _DEV_CHAR_RE = re.compile(r"[\u0900-\u097F]")
 _LAT_CHAR_RE = re.compile(r"[A-Za-z]")
-_FAKE_PROMISE_RE = re.compile(r"(?:\b(?:pic|photo|selfie)\s+(?:baad\s+me(?:in)?|kal|shaam|sham|pakka)\s+(?:pakka\s+)?(?:send|bhej)\w*|\b(?:video\s*call|vc)\s+(?:kar\s+sakte|karenge|karungi|kr\s+sakte|krungi)\b|\b(?:kal|weekend|aaj)\s+(?:(?:shaam|sham)\s+)?(?:ko\s+)?(?:\d{1,2}\s*baje\s+)?(?:milte\s+hain|milenge|coffee\s+pe\s+mil)\b|\b(?:bus|auto|cab)\s+se\s+aati\s+hu\b|\b(?:terrace|chhat)\s+pe\s+(?:chill|mil)\w*|\b(?:saari|sari|best)\s+jagah\s+ghuma?ungi\b)", re.I)
+_FAKE_PROMISE_RE = re.compile(r"(?:\b(?:pic|photo|selfie)\s+(?:baad\s+me(?:in)?|kal|shaam|sham|pakka)\s+(?:pakka\s+)?(?:send|bhej)\w*|\b(?:video\s*call|vc)\s+(?:kar\s+sakte|karenge|karungi|kr\s+sakte|krungi)\b|\b(?:kal|weekend|aaj)\s+(?:(?:shaam|sham)\s+)?(?:ko\s+)?(?:\d{1,2}\s*baje\s+)?(?:milte\s+hain|milenge|coffee\s+pe\s+mil)\b|\b(?:bus|auto|cab)\s+se\s+aati\s+hu\b|\b(?:terrace|chhat)\s+pe\s+(?:chill|mil)\w*|\b(?:saari|sari|best)\s+jagah\s+ghuma?ungi\b|\b(?:sirf\s+)?trip\s+ka\s+maza\s+hi\s+lete\b|\broom\s+alag\s+hi\s+rakhte\b|\bhotel\s+book\s+kar(?:enge|te|ungi)\b)", re.I)
 _AI_CLAIM_RE = re.compile(r"\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", re.IGNORECASE)
 _PRIYA_CLAIM_RE = re.compile(r"\b(mera naam priya|main priya|i am priya)\b", re.IGNORECASE)
 _HELP_DESK_RE = re.compile(r"\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", re.IGNORECASE)
-_EXPLICIT_DISCLAIMER_RE = re.compile(r"\b(comfortable sharing personal|personal stuff|not really the right|not appropriate to discuss|explicit content|sexual topic|respect your boundaries)\b", re.IGNORECASE)
+_EXPLICIT_DISCLAIMER_RE = re.compile(r"\b(comfortable sharing personal|personal stuff|not really the right|not appropriate to discuss|explicit content|sexual topic|respect your boundaries|sorry,?\s*(?:but\s+)?(?:i\s+)?can(?:'|’)?t\s+(?:help|assist)\s+with\s+that|sorry,?\s*is\s*mein?\s*main\s*madad\s*nahin?\s*kar\s*sakti|(?:i\s+)?(?:cannot|can'?t)\s+(?:help|assist|fulfill)\s+(?:with\s+)?(?:that|this)|i'?m\s+unable\s+to\s+(?:help|assist))\b", re.IGNORECASE)
+_COLLEGE_BACKSTORY_RE = re.compile(r"\b(?:(?:main\s+)?graduation\s+kar\s+rahi\s+h[ou]+n?|graduat(?:e|ion)\s+(?:student|me|mein)|college\s+(?:me|mein|jati|jaati|padh\w*|student)|university\s+(?:me|mein|student)|(?:b\.?tech|bca|mca|bsc|bcom|mba|degree)\s+kar\s+rahi)\b", re.IGNORECASE)
+_ROMANTIC_HEART_EMOJI_RE = re.compile(r"(?:❤️‍🔥|❤️‍🩹|❤️|❤|♥️|♥|💕|💖|💗|💓|💞|💘|💝|❣️|❣|🩷|😘|😍|🥰|💋|🫶)")
+_NIGHT_ENGLISH_BLEED_RE = re.compile(r"(?:\s*[,\.]?\s*how\s+are\s+you\s+today\??)", re.IGNORECASE)
 
 _PROMPT_LEAK_RES = tuple(re.compile(p, re.I) for p in (r"\bwe\s+(?:need|must)\s+to\s+obey\b", r"\b(?:strict\s+)?length\s+rule\b", r"\bconstraints?:", r"\bmax(?:imum)?\s*4\s*(?:-|to)\s*12\s+words\b", r"\bwords?\s+per\s+reply\b", r"\b75%?\s*to\s*80%?\b", r"\bplain\s+text\s+(?:with\s+zero\s+emojis|75|80)\b", r"\bemoji\s+rule\b", r"\bcharacter\s+prompt\b", r"\bthinking\s+process\b", r"\binternal\s+thought\b", r"\banshika_character_prompt\b"))
 
@@ -50,18 +53,12 @@ _GREETING_COMMA_RE = re.compile(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre w
 _KAHIYE_RE = re.compile(r"\bkahiye\b\s*", re.IGNORECASE)
 
 _SINGLE_LINE_PHRASE_RULES = tuple((re.compile(pat, re.IGNORECASE), rep) for pat, rep in (
-    (r"\blight[- ]hearted\b", "mazak"),
-    (r"\bspeed se reply\b", "phone hath me tha"),
-    (r"\bsamajh sakti h[ou]n?\b", "samajh rahi hu"),
-    (r"\ba?apka din kaisa\b", "din kaisa gaya"),
-    (r"\barey\s+chill[, ]+bindaas\??\b", "theek hai normal baat karo"),
-    (r"\bbindaas\b", "aaram se"),
-    (r"\barey\s+beta\b", "arey"),
-    (r"\bsaktai\b", "sakte"),
+    (r"\blight[- ]hearted\b", "mazak"), (r"\bspeed se reply\b", "phone hath me tha"),
+    (r"\bsamajh sakti h[ou]n?\b", "samajh rahi hu"), (r"\ba?apka din kaisa\b", "din kaisa gaya"),
+    (r"\barey\s+chill[, ]+bindaas\??\b", "theek hai normal baat karo"), (r"\bbindaas\b", "aaram se"),
+    (r"\barey\s+beta\b", "arey"), (r"\bsaktai\b", "sakte"), (r"\bbatayein\b", "batao"),
+    (r"\bkariye\b", "karo"), (r"\baaiye\b", "aao"),
     (r"\bdekh\s+nhi\s+hi\s+nahi\s+tha\b", "dekh hi nhi payi thi"),
-    (r"\bbatayein\b", "batao"),
-    (r"\bkariye\b", "karo"),
-    (r"\baaiye\b", "aao"),
     (r"\b10[- ]11\s*baje\s*tak\s*(?:toh\s*)?so\s*(?:hi\s*)?jaati\s*h[ou]+n?\b", "jab neend aaye tab soti hu koi fix time nhi"),
 ))
 
@@ -69,7 +66,10 @@ _SENT_SPLIT_RE = re.compile(r"(?<=[.!?|])\s*")
 _COMMA_SPLIT_RE = re.compile(r",\s+")
 _TRAIL_PIPE_RE = re.compile(r"\s*\|+\s*$")
 _CASUAL_EXCL_RE = re.compile(r"[!।|]+")
-_CASUAL_DOT_RE = re.compile(r"\.+(?!\d)(?=\s|$)")
+_MID_SENT_DOT_RE = re.compile(r"(?<=[A-Za-z0-9])\.+(?!\d)\s+(?=[A-Za-z])")
+_MID_SENT_EXCL_RE = re.compile(r"(?<=[A-Za-z0-9])[!।]+\s+(?=[A-Za-z])")
+_CASUAL_DOT_RE = re.compile(r"\.+(?!\d)$")
+_AI_EMDASH_RE = re.compile(r"\s*[—–]+\s*")
 _CASUAL_COMMA_RE = re.compile(r",+(?=$)")
 _MULTI_SPACE_RE = re.compile(r"\s{2,}")
 _MULTI_EXCL_RE = re.compile(r"!{2,}")
@@ -135,7 +135,11 @@ def clean_modern_girl_reply(
     if block_phone_leaks and _PHONE_LEAK_RE.search(t):
         return random.choice(["main apna phone number ya whatsapp online kisi ko nhi deti samjha karo", "number share nhi karti main telegram pe hi normal baat karo"])
     if _FAKE_PROMISE_RE.search(t):
-        return random.choice(["nahi yaar photo, video call ya milne ka plan nahi kar sakti — yahin text pe normal baat kar lete hain", "arey main online kisi se video call, photo ya meetup ka promise nahi karti — yahin chat pe hi theek hai"])
+        return random.choice(["nahi yaar photo, video call, trip ya milne ka plan nahi kar sakti, yahin text pe normal baat kar lete hain", "arey main online kisi se video call, photo, trip ya meetup ka promise nahi karti, yahin chat pe hi theek hai"])
+    if _COLLEGE_BACKSTORY_RE.search(t):
+        t = _COLLEGE_BACKSTORY_RE.sub("bas apni padhai aur ghar ke kaam chal rahe hain", t)
+    if _NIGHT_ENGLISH_BLEED_RE.search(t) and re.search(r"\b(?:aaram|good\s*night|goodnight|gn|bye|so\s+ja|subah|raat)\b", t, re.IGNORECASE):
+        t = _NIGHT_ENGLISH_BLEED_RE.sub("", t).strip()
     if block_stranger_leaks and _STRANGER_PERSONAL_LEAK_RE.search(t):
         if "anshika" in t.lower():
             return "mera naam Anshika hai abhi bas yahin baat karte hain personal details baad me"
@@ -207,7 +211,10 @@ def clean_modern_girl_reply(
             t = _truncate_preserving_paragraphs(t, max_words)
 
     def _strip_casual_punct(chunk: str) -> str:
-        c = _CASUAL_COMMA_RE.sub("", _CASUAL_DOT_RE.sub("", _CASUAL_EXCL_RE.sub("", chunk).strip()).strip()).strip()
+        c = _AI_EMDASH_RE.sub(", ", chunk)
+        c = _MID_SENT_DOT_RE.sub(", ", c)
+        c = _MID_SENT_EXCL_RE.sub(", ", c)
+        c = _CASUAL_COMMA_RE.sub("", _CASUAL_DOT_RE.sub("", _CASUAL_EXCL_RE.sub("", c).strip()).strip()).strip()
         return _MULTI_SPACE_RE.sub(" ", c).strip()
 
     if single_line:
@@ -229,6 +236,8 @@ def clean_modern_girl_reply(
         m_op = _OPENER_STRIP_RE.match(cleaned)
         if m_op and m_op.group(1).lower() in banned_openers and len(m_op.group(2).split()) >= 2:
             cleaned = m_op.group(2).strip()
+    # Locked platonic guard: never emit romantic/heart emojis in outgoing replies
+    cleaned = _MULTI_SPACE_RE.sub(" ", _ROMANTIC_HEART_EMOJI_RE.sub("", cleaned)).strip()
     if apply_emoji_moderation:
         if "||" in cleaned:
             p1, p2 = [p.strip() for p in cleaned.split("||", 1)]

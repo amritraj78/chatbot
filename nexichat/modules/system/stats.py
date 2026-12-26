@@ -353,10 +353,33 @@ async def perf_diagnostics_cmd(client: Client, message: Message):
             bg_jobs_str = "; ".join(parts)
     except Exception:
         pass
+    cfg_fp = "none"
+    shard_q = 0
+    reply_gate_str = "CLOSED"
+    connected_clone_hashes = "none"
+    catchup_metrics = {"pending_count": 0, "oldest_pending_age_s": 0, "catchup_replied_count": 0}
+    try:
+        from nexichat.storage_engine.shard_router import mongo_shard_router
+        from nexichat.storage_engine.mongo_concurrency import shard_write_queue
+        from nexichat.utils.tg_compat import hash_log_id, is_instance_leader_for_reply
+        from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
+        from nexichat.database.missed_reply_catchup import get_catchup_metrics_async
+
+        cfg_fp = mongo_shard_router.get_config_fingerprint() or "none"
+        shard_q = shard_write_queue.pending_count()
+        reply_gate_str = "OPEN" if is_instance_leader_for_reply() else "CLOSED"
+        _all_cids = list(CLONE_CLIENTS.keys()) + list(USER_CLONES.keys())
+        if _all_cids:
+            connected_clone_hashes = ",".join(sorted({hash_log_id(c, prefix="b") for c in _all_cids}))
+        _coord_db = mongo_shard_router.get_coordination_db()
+        catchup_metrics = await get_catchup_metrics_async(_coord_db)
+    except Exception:
+        pass
     text = (
         f"⚡ **ʀᴜɴᴛɪᴍᴇ ᴘᴇʀғᴏʀᴍᴀɴᴄᴇ (/perf)**\n\n"
         f"• **RAM (RSS):** `{rss_mb} MB` | **CPU:** `{cpu_pct}%` | **Uptime:** `{uptime_str}`\n"
-        f"• **Instance Role:** `{lease_state}` | **Active Clones:** `{clone_count}`\n"
+        f"• **Instance Role:** `{lease_state}` | **Reply Gate:** `{reply_gate_str}` | **Active Clones:** `{clone_count}` (`{connected_clone_hashes}`) | **Cfg FP:** `{cfg_fp}`\n"
+        f"• **Shard Write Queue:** `{shard_q}` | **Catchup Queue:** `pending={catchup_metrics.get('pending_count', 0)} oldest={catchup_metrics.get('oldest_pending_age_s', 0)}s replied={catchup_metrics.get('catchup_replied_count', 0)}`\n"
         f"• **AI Load:** `in_flight={lc_snap.get('in_flight', 0)} waiting={lc_snap.get('waiting', 0)} completed={lc_snap.get('completed', 0)} busy_rej={lc_snap.get('rejected_busy', 0)}`\n"
         f"• **DB Write Queues:** `user_graph_dirty={dirty_graph_q} | tg_retry_queue={retry_q}`\n"
         f"• **Top-5 Caches:** `{top_caches_str}`\n"

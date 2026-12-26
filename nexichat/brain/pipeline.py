@@ -9,7 +9,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-from nexichat.brain.contracts import BrainStageSpec, BrainTurnInput, BrainTurnOutput
+from nexichat.brain.contracts import BrainStageSpec, BrainTurnInput, BrainTurnOutput, send_stage_isolation_alert_async
 
 logger = logging.getLogger(__name__)
 MAX_PIPELINE_TEXT_CHARS = 4000
@@ -18,8 +18,7 @@ VALID_BRAIN_PHASES = frozenset({"pre_reply", "offline_recall", "post_reply"})
 
 
 def _read_disabled_stages() -> set[str]:
-    raw = os.getenv("NEXI_DISABLE_STAGES", "")
-    return {s.strip().lower() for s in str(raw).split(",") if s.strip()}
+    return {s.strip().lower() for s in str(os.getenv("NEXI_DISABLE_STAGES", "")).split(",") if s.strip()}
 
 
 class NexiBrainPipeline:
@@ -32,14 +31,13 @@ class NexiBrainPipeline:
         self._order: List[str] = []
         self._quarantine_cooldown_s = max(1.0, float(quarantine_cooldown_s))
         self._quarantine_until: Dict[str, float] = {}
+        self._isolation_alerted: set[str] = set()
+        self._on_stage_isolated_cb: Optional[Any] = None
 
     def register_stage(self, spec: BrainStageSpec) -> None:
         phase = str(getattr(spec, "phase", "") or "").strip()
         if phase not in VALID_BRAIN_PHASES:
-            raise ValueError(
-                f"Invalid brain stage phase '{phase}' for stage '{getattr(spec, 'name', '')}'; "
-                f"expected one of {sorted(VALID_BRAIN_PHASES)}"
-            )
+            raise ValueError(f"Invalid brain stage phase '{phase}' for stage '{getattr(spec, 'name', '')}'; expected one of {sorted(VALID_BRAIN_PHASES)}")
         key = spec.name.strip().lower()
         if dataclasses.is_dataclass(spec) and id(spec) in _CLAIMED_SPEC_IDS:
             spec = dataclasses.replace(spec)
@@ -53,11 +51,26 @@ class NexiBrainPipeline:
         spec = self._stages.get(key)
         if spec is None:
             return False
-        spec.quarantined = False
-        spec.consecutive_errors = 0
-        spec.last_error = ""
+        spec.quarantined, spec.consecutive_errors, spec.last_error = False, 0, ""
         self._quarantine_until.pop(key, None)
+        self._isolation_alerted.discard(key)
         return True
+
+    def set_isolation_alert_callback(self, cb: Optional[Any]) -> None:
+        self._on_stage_isolated_cb = cb
+
+    def _notify_stage_isolated_once(self, stage_name: str, error_text: str) -> None:
+        key = stage_name.strip().lower()
+        if key in self._isolation_alerted:
+            return
+        self._isolation_alerted.add(key)
+        if callable(self._on_stage_isolated_cb):
+            try:
+                self._on_stage_isolated_cb(stage_name, error_text)
+                return
+            except Exception:
+                pass
+        send_stage_isolation_alert_async(stage_name, error_text)
 
     def _can_run(self, spec: BrainStageSpec, disabled_env: set[str]) -> bool:
         key = spec.name.strip().lower()
@@ -77,15 +90,11 @@ class NexiBrainPipeline:
                 if inspect.iscoroutine(res):
                     res.close()
                 elif hasattr(res, "cancel"):
-                    try:
-                        res.cancel()
-                    except Exception:
-                        pass
+                    res.cancel()
                 raise RuntimeError(f"Sync brain stage '{spec.name}' returned awaitable ({type(res).__name__})")
             spec.consecutive_errors = 0
             if spec.quarantined:
-                spec.quarantined = False
-                spec.last_error = ""
+                spec.quarantined, spec.last_error = False, ""
                 self._quarantine_until.pop(key, None)
             return res
         except Exception as ex:
@@ -94,10 +103,8 @@ class NexiBrainPipeline:
             if spec.consecutive_errors >= max(1, int(spec.max_consecutive_errors)):
                 spec.quarantined = True
                 self._quarantine_until[key] = time.monotonic() + self._quarantine_cooldown_s
-                logger.warning(
-                    "NexiBrainPipeline isolated faulty stage '%s' after %d errors (%s).",
-                    spec.name, spec.consecutive_errors, spec.last_error,
-                )
+                logger.warning("NexiBrainPipeline isolated faulty stage '%s' after %d errors (%s).", spec.name, spec.consecutive_errors, spec.last_error)
+                self._notify_stage_isolated_once(spec.name, spec.last_error)
             return None
 
     def _normalize_turn_text(self, turn: BrainTurnInput) -> None:
@@ -106,8 +113,7 @@ class NexiBrainPipeline:
 
     def run_pre_reply(self, turn: BrainTurnInput) -> BrainTurnOutput:
         self._normalize_turn_text(turn)
-        out = BrainTurnOutput()
-        disabled = _read_disabled_stages()
+        out, disabled = BrainTurnOutput(), _read_disabled_stages()
         for key in self._order:
             spec = self._stages[key]
             if spec.phase != "pre_reply":
@@ -145,14 +151,10 @@ class NexiBrainPipeline:
     def get_snapshot(self) -> Dict[str, Any]:
         disabled = _read_disabled_stages()
         stages = [self._stages[k].to_status() for k in self._order]
-        quarantined = [s["name"] for s in stages if s["quarantined"]]
-        runnable = [s["name"] for s in stages if s["enabled"] and not s["quarantined"] and s["name"].lower() not in disabled]
         return {
-            "version": self.VERSION,
-            "architecture": "fault_isolated_microkernel_pipeline",
+            "version": self.VERSION, "architecture": "fault_isolated_microkernel_pipeline",
             "total_stages": len(stages),
-            "runnable_stages": len(runnable),
-            "quarantined_stages": quarantined,
-            "env_disabled_stages": sorted(disabled),
-            "stages": stages,
+            "runnable_stages": sum(1 for s in stages if s["enabled"] and not s["quarantined"] and s["name"].lower() not in disabled),
+            "quarantined_stages": [s["name"] for s in stages if s["quarantined"]],
+            "env_disabled_stages": sorted(disabled), "stages": stages,
         }

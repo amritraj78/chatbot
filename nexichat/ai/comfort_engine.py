@@ -78,17 +78,18 @@ def evaluate_topic_comfort(
 
     existing_map = get_user_comfort_boundaries_db(user_id, bot_id=bot_id) if user_id else {}
     prev = existing_map.get(cur_topic, {})
+    _non_lockable_topic = cur_topic in ("daily_routine", "greeting", "general")
     prev_state = str(prev.get("comfort_state") or "neutral")
-    prev_opt_out = bool(prev.get("opt_out"))
+    prev_opt_out = False if _non_lockable_topic else bool(prev.get("opt_out"))
     strikes = int(prev.get("strikes") or 0)
     reason = str(prev.get("reason") or "")
 
-    state = prev_state
+    state = "neutral" if (_non_lockable_topic and prev_state == "uncomfortable") else prev_state
     opt_out = prev_opt_out
 
     if _STOP_REQ_RE.search(t):
         state = "conversation_ending_requested" if "talk" in t.lower() or "baat" in t.lower() else "uncomfortable"
-        opt_out = True
+        opt_out = not _non_lockable_topic
         reason = "user_requested_stop_or_topic_boundary"
     elif _INSULT_OR_PRESSURE_RE.search(t):
         state = "uncomfortable"

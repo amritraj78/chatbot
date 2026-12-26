@@ -65,7 +65,7 @@ TIMING_CONFIG: Dict[str, float] = {
     "group_silent_react_cooldown_s": 45.0,
     "dm_react_cooldown_s": 25.0,
     "dead_ack_react_prob": 0.45,
-    "typo_edit_prob": 0.05,
+    "typo_edit_prob": 0.0,
     "typo_edit_delay_s": 1.2,
     "spontaneous_sticker_prob": 0.12,
     "sticker_only_media_prob": 0.15,
@@ -424,8 +424,9 @@ async def claim_crisis_delivery(
         claim_id = f"crisis:{bscope}:{cid}:{uid}:b{bucket}"
     try:
         import nexichat as _nx
+        from nexichat.storage_engine.shard_router import mongo_shard_router as _msr
 
-        mongo_db = getattr(_nx, "db", None)
+        mongo_db = _msr.get_coordination_async_db() or getattr(_nx, "db", None)
         if mongo_db is not None and "inmemory" not in type(mongo_db).__name__.lower():
             coll = mongo_db["crisis_delivery_claims"]
             now_ts = time.time()
@@ -443,6 +444,38 @@ async def claim_crisis_delivery(
         if "duplicate" in err_low or "e11000" in err_low:
             return False
     return True
+
+
+async def release_crisis_delivery_claim(
+    bot_id: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    message_id: Optional[int] = None,
+    window_s: float = 120.0,
+) -> None:
+    """Release crisis delivery claim immediately if send failed so standby/peer can deliver 14416 within seconds."""
+    bscope = bot_id or 0
+    cid = int(chat_id or 0)
+    uid = int(user_id or 0)
+    if message_id is not None and int(message_id or 0) > 0:
+        claim_id = f"crisis:{bscope}:{cid}:{uid}:m{int(message_id)}"
+    else:
+        bucket = int(time.time() // max(10.0, float(window_s or 120.0)))
+        claim_id = f"crisis:{bscope}:{cid}:{uid}:b{bucket}"
+    try:
+        import nexichat as _nx
+        from nexichat.storage_engine.shard_router import mongo_shard_router as _msr
+
+        mongo_db = _msr.get_coordination_async_db() or getattr(_nx, "db", None)
+        if mongo_db is not None and "inmemory" not in type(mongo_db).__name__.lower():
+            coll = mongo_db["crisis_delivery_claims"]
+            if hasattr(coll, "delete_one"):
+                res = coll.delete_one({"_id": claim_id})
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=2.0)
+    except Exception:
+        pass
 
 
 async def send_immediate_crisis_reply(
@@ -488,6 +521,8 @@ async def send_immediate_crisis_reply(
         sent_ok = False
     if sent_ok:
         record_crisis_reply_delivered(bot_id, chat_id, user_id, message_id=_msg_id)
+    elif dedup_window_s > 0:
+        await release_crisis_delivery_claim(bot_id, chat_id, user_id, message_id=_msg_id, window_s=dedup_window_s)
     return sent_ok
 
 
@@ -1577,6 +1612,14 @@ async def _deliver_mood_sticker(
         return False
 
 
+_REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE = re.compile(
+    r"(?i)(?:\bpossible\s+n[ahi]+\b|\b(?:milna|photo|pic|selfie|call|vc|number)\b.*\b(?:n[ahi]+|mat|possible)\b|"
+    r"\bshare\s+n[ahi]+\s+karti\b|\bblock\s+kar\s+dungi\b|\bdur\s+raho\b|\btameez\b|\bsharam\b|"
+    r"\bniklo\s+yahan\s+se\b|\bbaat\s+n[ahi]+\s+karni\b|\bmood\s+(?:off|kharab)\b|\bmaafi\b|"
+    r"\bsorry[,\s]+(?:milna|n[ahi]+|possible|photo|pic|call)\b)"
+)
+
+
 async def maybe_send_spontaneous_sticker(
     client: Any,
     message: Any,
@@ -1586,9 +1629,12 @@ async def maybe_send_spontaneous_sticker(
 ) -> bool:
     """
     Occasionally (~12%) follow a mood-rich reply with a learned mood-matched sticker
-    (never sends generic random stickers unless mood explicitly matches laugh/sad/love/bye).
+    (never sends generic random stickers unless mood explicitly matches laugh/sad/love/bye,
+    and NEVER attaches stickers to refusals, boundaries, or anger/cooldown replies).
     """
     if not client or not message or not reply_text or get_business_connection_id(message):
+        return False
+    if _REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE.search(str(reply_text)):
         return False
     prob = float(TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12))
     if prob <= 0.0 or random.random() > prob:
@@ -2771,10 +2817,37 @@ class ChatTurnCoordinator:
                             _last_chat_activity[key] = time.monotonic()
                             return None
                     # ~80% DM message tagging/quoting so replies clearly reference the user's message
+                    # Prefer a substantive question/text item over an emoji-only trailing message in a burst.
                     if selective_qid is None and isinstance(latest_id, int) and latest_id > 0:
                         dm_q_rate = float(TIMING_CONFIG.get("dm_quote_rate", 0.80))
-                        if dm_q_rate > 0.0 and random.random() < dm_q_rate:
-                            selective_qid = latest_id
+                        _single_trivial_ack = (
+                            len(items) == 1
+                            and bool(
+                                re.match(
+                                    r"^(?:o+|oo+|ooo+|h+n+|h+m+|ok+|okk+|thik|theek|ha+|haa+|haan+|bye+|byy+|hi+|hy+|hey+|k+|kk)[\s!.,👋👌👍🙏😅😂]*$",
+                                    str(items[0][1] or "").strip(),
+                                    re.IGNORECASE,
+                                )
+                            )
+                        )
+                        if (not _single_trivial_ack) and dm_q_rate > 0.0 and random.random() < dm_q_rate:
+                            _picked_qid = latest_id
+                            if len(items) >= 2:
+                                _substantive = [
+                                    (mid, txt)
+                                    for mid, txt, _ in items
+                                    if isinstance(mid, int) and mid > 0 and re.search(r"[A-Za-z0-9\u0900-\u097F]{2,}", str(txt or ""))
+                                ]
+                                _q_subst = [
+                                    (mid, txt)
+                                    for mid, txt in _substantive
+                                    if "?" in str(txt) or re.search(r"\b(kya|kab|kaha|kahan|kaise|kyu|kyun|kaun|batao|bot|nickname)\b", str(txt).lower())
+                                ]
+                                if _q_subst:
+                                    _picked_qid = _q_subst[-1][0]
+                                elif _substantive:
+                                    _picked_qid = _substantive[-1][0]
+                            selective_qid = _picked_qid
                             allow_single_q = True
                 gap_s = 0.0 if (is_fast_test or _is_crisis_reply) else float(TIMING_CONFIG.get("global_cross_chat_gap_s", 4.5))
                 if gap_s > 0.0:
@@ -3007,8 +3080,8 @@ async def save_afk_reason_to_memory(
     try:
         from nexichat.database.chatbot import (
             update_vivid_user_memory,
-            user_vivid_memory_db,
-            _scoped_filter,
+            _persist_vivid_memory,
+            _scoped_key,
         )
         mem = await update_vivid_user_memory(
             user_id,
@@ -3025,11 +3098,7 @@ async def save_afk_reason_to_memory(
             facts.append(afk_fact)
             mem["facts"] = facts[-8:]
             try:
-                await asyncio.wait_for(user_vivid_memory_db.update_one(
-                    _scoped_filter("user_id", user_id, bot_id),
-                    {"$set": {"facts": mem["facts"]}},
-                    upsert=True,
-                ), timeout=6.0)
+                await _persist_vivid_memory(_scoped_key(user_id, bot_id), user_id, bot_id, mem, time.time())
             except Exception:
                 pass
     except Exception:

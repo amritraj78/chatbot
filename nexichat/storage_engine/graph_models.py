@@ -95,6 +95,7 @@ class UserGraphRecord:
     def to_doc(self) -> Dict[str, Any]:
         doc = {
             "user_id": int(self.user_id),
+            "bot_id": 0,
             "name": str(self.name or "")[:64],
             "trust_score": max(0, min(100, int(self.trust_score))),
             "rel_stage": str(self.rel_stage or "new")[:24],

@@ -68,6 +68,11 @@ def import_user_docs(
                 _f_ts = max(_f_ts, float(get_dm_forget_ts_cold(uid) or 0.0))
             except Exception:
                 pass
+            try:
+                from nexichat.storage_engine.mongo_concurrency import get_forget_tombstone_ts_sync
+                _f_ts = max(_f_ts, float(get_forget_tombstone_ts_sync(uid) or 0.0))
+            except Exception:
+                pass
             if forget_ts_map:
                 for _fk in ((uid, "main"), (uid, "*"), uid):
                     if _fk in forget_ts_map:
