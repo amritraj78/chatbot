@@ -1613,10 +1613,12 @@ async def _deliver_mood_sticker(
 
 
 _REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE = re.compile(
-    r"(?i)(?:\bpossible\s+n[ahi]+\b|\b(?:milna|photo|pic|selfie|call|vc|number)\b.*\b(?:n[ahi]+|mat|possible)\b|"
+    r"(?i)(?:\bpossible\s+n[ahi]+\b|\b(?:milna|photo|pic|selfie|call|vc|number|trip|hotel)\b.*\b(?:n[ahi]+|mat|possible)\b|"
     r"\bshare\s+n[ahi]+\s+karti\b|\bblock\s+kar\s+dungi\b|\bdur\s+raho\b|\btameez\b|\bsharam\b|"
     r"\bniklo\s+yahan\s+se\b|\bbaat\s+n[ahi]+\s+karni\b|\bmood\s+(?:off|kharab)\b|\bmaafi\b|"
-    r"\bsorry[,\s]+(?:milna|n[ahi]+|possible|photo|pic|call)\b)"
+    r"\bmadad\s+n[ahin]+\b|\bcan(?:'|’)?t\s+help\b|\bcannot\s+help\b|\blimit\s+me\b|\bgandi\s+baat|"
+    r"\binterested\s+n[ahi]+\b|\bbaat\s+band\b|\bchup\s+ho\s+jaungi\b|\bsudhar\s+ja\b|"
+    r"\bsorry[,\s]+(?:milna|n[ahi]+|possible|photo|pic|call|is\s+mein|but)\b)"
 )
 
 
@@ -1636,6 +1638,16 @@ async def maybe_send_spontaneous_sticker(
         return False
     if _REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE.search(str(reply_text)):
         return False
+    try:
+        from nexichat.ai.realism_guard import get_abuse_state
+        _u = getattr(message, "from_user", None)
+        _uid = int(getattr(_u, "id", 0) or 0)
+        if _uid:
+            _st = get_abuse_state(bot_id, _uid)
+            if float(_st.get("boundary_until") or 0.0) > time.time():
+                return False
+    except Exception:
+        pass
     prob = float(TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12))
     if prob <= 0.0 or random.random() > prob:
         return False

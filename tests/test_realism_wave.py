@@ -376,5 +376,80 @@ class TestRealismWaveT1ToT29(unittest.TestCase):
         self.assertFalse(ec["handled"])
 
 
+
+    def test_T30_llm_refusal_leak_rewritten_naturally(self):
+        out1 = rg.apply_realism_post_guards(
+            1, 8301, "kuch ajeeb baat", "Sorry, can't help with that"
+        )
+        out2 = rg.apply_realism_post_guards(
+            1, 8302, "kuch ajeeb baat", "Sorry, is mein main madad nahin kar sakti"
+        )
+        self.assertNotIn("can't help", out1.lower())
+        self.assertNotIn("madad nahin kar sakti", out2.lower())
+        self.assertIn("baat nahi karti", out1.lower())
+        self.assertIn("baat nahi karti", out2.lower())
+
+    def test_T31_no_crying_sticker_on_refusal_or_active_abuse(self):
+        from nexichat.ai.chat_flow import maybe_send_spontaneous_sticker, TIMING_CONFIG
+        from types import SimpleNamespace
+
+        async def _run():
+            msg = SimpleNamespace(
+                chat=SimpleNamespace(id=8311),
+                from_user=SimpleNamespace(id=8311),
+                business_connection_id=None,
+            )
+            client = object()
+            orig_prob = TIMING_CONFIG.get("spontaneous_sticker_prob", 0.12)
+            TIMING_CONFIG["spontaneous_sticker_prob"] = 1.0
+            try:
+                r1 = await maybe_send_spontaneous_sticker(
+                    client, msg, "Sorry, is mein main madad nahin kar sakti", bot_id=1
+                )
+                r2 = await maybe_send_spontaneous_sticker(
+                    client, msg, "apni limit me raho aur respect se baat karo", bot_id=1
+                )
+                rg.record_abuse_boundary(1, 8311, kind="explicit")
+                r3 = await maybe_send_spontaneous_sticker(
+                    client, msg, "hmm theek hai", bot_id=1
+                )
+            finally:
+                TIMING_CONFIG["spontaneous_sticker_prob"] = orig_prob
+            self.assertFalse(r1)
+            self.assertFalse(r2)
+            self.assertFalse(r3)
+
+        asyncio.run(_run())
+
+    def test_T32_hotel_trip_soft_yes_and_boards_backstory_blocked(self):
+        out1 = rg.apply_realism_post_guards(
+            1, 8321, "Trip ka plan hua hai, hotel book karenge",
+            "Nahi yaar, sirf trip ka maza hi lete hain, room alag hi rakhte hain"
+        )
+        self.assertNotIn("room alag", out1.lower())
+        self.assertIn("nahi jaati", out1.lower())
+
+        out2 = rg.apply_realism_post_guards(
+            1, 8322, "padhai kaisi chal rahi hai",
+            "Haan, Boards ki padhai toh chal rahi hai, bohot stress hai"
+        )
+        self.assertNotIn("boards ki padhai", out2.lower())
+
+    def test_T33_hinglish_devanagari_leak_and_goodnight_heart_how_are_you(self):
+        out1 = rg.apply_realism_post_guards(
+            1, 8331, "Aap kya kar rahe ho?",
+            "bas gaane sun rahi hu, तुम्हें kya kar rahe ho?"
+        )
+        self.assertNotIn("तुम्हें", out1)
+        self.assertIn("tumhe", out1.lower())
+
+        out2 = rg.apply_realism_post_guards(
+            1, 8332, "Good night sweet dreams bye",
+            "Good night, sweet dreams Take care ❤️ How are you today?"
+        )
+        self.assertNotIn("❤️", out2)
+        self.assertNotIn("how are you today", out2.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

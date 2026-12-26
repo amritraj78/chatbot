@@ -137,7 +137,7 @@
 | 2 | Natural memory recall (<=1 real memory, zero `"tumne mujhe bataya tha ki..."` report style) | **FIXED** | `nexichat/ai/realism_guard.py:452-488`, `nexichat/ai/engine.py:2585`, `nexichat/ai/persona_prompts.py:158` | Strips robotic report-style intros and avoids dumping multiple stored facts in one turn. |
 | 3 | Compact, clear `ANSHIKA_CHARACTER_PROMPT` (zero invented family/school/college) | **FIXED** | `nexichat/ai/persona_prompts.py:146-161` | Reduced from `6,893` -> `2,548` chars (`-63.0%`), retaining all locked persona/safety rules. |
 | 4 | Reply length natural & opening-word anti-repeat | **FIXED** | `nexichat/ai/realism_guard.py:678-735`, `nexichat/ai/engine.py:2585` | Tracks recent opening words per `(bot_id, user_id)` and strips repeated openers; enforces 1-line group cap. |
-| 5 | Variable human typing delay (disjoint short/med/long bands; 0s on crisis & forget/stop) | **FIXED** | `nexichat/ai/realism_guard.py:218-235`, `nexichat/ai/chat_flow.py:276-305` | Disjoint randomized length bands (`1.0-2.4s`, `2.6-5.0s`, `5.4-8.6s`) respecting `userbot_shield` `safety_mult`; strictly `0.0s` on crisis and forget/stop. |
+| 5 | Variable human typing delay (disjoint short/med/long bands; 0s on crisis & forget/stop) | **FIXED** | `nexichat/ai/realism_guard.py:218-235`, `nexichat/ai/chat_flow.py:276-305` | Disjoint randomized length bands (`1.4-2.0s`, `2.8-3.9s`, `5.2-7.2s`) respecting `userbot_shield` `safety_mult`; strictly `0.0s` on crisis and forget/stop. |
 | 6 | Group chat crisp 1-line cap | **FIXED** | `nexichat/ai/realism_guard.py:706-714`, `nexichat/ai/engine.py:2585` | Collapses multi-line group replies to a single concise line. |
 | 7 | Global single-state activity across all chats (shared time-slot activity) | **FIXED** | `nexichat/ai/realism_guard.py:260-287`, `nexichat/ai/persona_prompts.py:101-106` | `get_global_activity_state` backs `get_daily_life_state` via Mongo `bot_global_state` so all users see one consistent activity per IST slot. |
 | 8 | Pronoun consistency (`aap` / `tum` stability per user) | **FIXED** | `nexichat/ai/realism_guard.py:716-736`, `nexichat/ai/engine.py:2585` | Locks user pronoun style (`aap` vs `tum`) and prevents mid-conversation flip-flops. |
@@ -164,9 +164,15 @@
 | 29 | Strictly platonic lock (zero flirt/romantic/heart reactions) | **FIXED** | `nexichat/ai/persona_prompts.py:149`, `nexichat/ai/realism_guard.py:922-945`, `nexichat/ai/engine.py:2585` | Strips romantic/heart drift while preserving natural warm dosti. |
 | 30 | Explicit media guard (1 firm boundary, then silence; zero comment/reaction/store; crisis exempt) | **FIXED** | `nexichat/ai/realism_guard.py:555-595`, `nexichat/ai/chat_flow.py:1572-1589` | Wired in `_handle_photo` with `detect_self_harm_crisis` exemption; first explicit media gets 1 concise boundary, subsequent explicit media stays silent with zero storage/reaction. |
 
-### Verification Summary (Realism Wave)
-- **Realism Acceptance Suite (`tests/test_realism_wave.py`)**: **Ran 29 tests (T1–T29) — OK**.
-- **Full Regression Suite**: `TESTING=1 python3 -m unittest discover -s tests -q` -> **Ran 1,385 tests — OK** (0 failures, 0 errors, 0 skipped; +29 new tests over 1,356 base).
+### Post-Wave Live Screenshot Follow-Up Patches (T30–T33)
+- **T30 — Raw LLM refusal interceptor** (`nexichat/ai/realism_guard.py`): Intercepts raw robotic refusals (`"Sorry, can't help with that"`, `"Sorry, is mein main madad nahin kar sakti"`, `"I cannot assist/help with that"`) in `apply_realism_post_guards` and rewrites them to natural Hinglish boundary text.
+- **T31 — Boundary / Refusal / Active-Abuse Sticker Suppression** (`nexichat/ai/chat_flow.py`): Expanded `_REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE` and added live `get_abuse_state` check in `maybe_send_spontaneous_sticker` so zero crying/cute stickers fire during refusal or active abuse cooldown.
+- **T32 — Stranger Hotel/Trip Soft-Yes Blocker + Boards Backstory Guard** (`nexichat/ai/realism_guard.py`): Blocks soft-yes replies (`"room alag hi rakhte"`, `"trip ka maza hi lete"`, `"hotel book kar"`) on hotel/trip/meetup prompts and blocks invented `"boards ki padhai"` / `"board exams"` backstory claims.
+- **T33 — Hinglish Devanagari Slip + Goodnight `❤️` + `"How are you today?"` Guard** (`nexichat/ai/realism_guard.py`): Transliterates stray Devanagari words in Latin Hinglish replies, strips heart/romantic emojis, and strips `"How are you today?"` on goodnight/bye turns.
+
+### Verification Summary (Realism Wave + T30–T33)
+- **Realism Acceptance Suite (`tests/test_realism_wave.py`)**: **Ran 33 tests (T1–T33) — OK**.
+- **Full Regression Suite**: `TESTING=1 python3 -m unittest discover -s tests -q` -> **Ran 1,389 tests — OK** (0 failures, 0 errors, 0 skipped; +33 new tests over 1,356 base).
 - **Static Lint**: `ruff check nexichat tests/test_realism_wave.py` -> **All checks passed (0 errors)**.
 - **Secret Scan**: `python3 scripts/secret_scan.py` -> **Secret scan OK (0 findings)**.
-- **Honest Limit (Post-Deploy Live Verification)**: All 30 points and T1–T29 are verified programmatically against the live wired callers and guards in sandbox; real-world LLM phrasing variance and live Koyeb/Mongo Atlas latency should be verified on Koyeb after deploying this ZIP.
+- **Honest Limit (Post-Deploy Live Verification)**: All 30 points and T1–T33 are verified programmatically against the live wired callers and guards in sandbox; real-world LLM phrasing variance and live Koyeb/Mongo Atlas latency should be verified on Koyeb after deploying this ZIP.

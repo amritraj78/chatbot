@@ -229,10 +229,10 @@ def compute_human_typing_delay(
         return 0.02
     n = len(str(reply_text or "").strip())
     if n <= 30:
-        return round(random.uniform(1.0, 2.4), 3)
+        return round(random.uniform(1.4, 2.0), 3)
     if n <= 90:
-        return round(random.uniform(2.6, 5.0), 3)
-    return round(random.uniform(5.4, 8.6), 3)
+        return round(random.uniform(2.8, 3.9), 3)
+    return round(random.uniform(5.2, 7.2), 3)
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +670,7 @@ def handle_explicit_media_turn(
 # ---------------------------------------------------------------------------
 _INVENTED_BACKSTORY_RE = re.compile(
     r"\b(?:mere\s+ghar\s+mein\s+maa,?\s*bhai|chhoti\s+behen\s+hai|12th\s+class|11th\s+class|"
-    r"main\s+12th\s+mein|graduation\s+kar\s+rahi|college\s+ja\s+rahi|"
+    r"main\s+12th\s+mein|graduation\s+kar\s+rahi|college\s+ja\s+rahi|boards?\s+ki\s+padhai|board\s+exams?|"
     r"anshika\s+(?:sharma|verma|bisht|rawat|negi|singh|patel))\b",
     re.I,
 )
@@ -876,6 +876,45 @@ def apply_realism_post_guards(
 
     # Point 7, 17, 19, 27: global activity, meal consistency, Chamoli lock
     rt = guard_activity_meal_and_location(bid, uid, ut, rt, now_ts=ts, mongo_db=mongo_db)
+
+    # Screenshot-verified hard guards (LLM refusal leaks, hotel/trip soft-yes, Hinglish Devanagari leak, heart emoji, GN 'How are you today?')
+    if re.search(
+        r"(?i)(?:sorry[,\s]+(?:but\s+)?(?:i\s+)?can(?:'|’)?t\s+help\s+with\s+that|"
+        r"i\s+cannot\s+(?:help|assist)\s+with\s+that|"
+        r"sorry[,\s]+is\s+mein\s+main\s+madad\s+n[ahin]+\s+kar\s+sakti|"
+        r"is\s+(?:baat\s+)?me(?:in)?\s+main\s+madad\s+n[ahin]+\s+kar\s+sakti)",
+        rt,
+    ):
+        rt = "aise topics par main baat nahi karti, chhodo ye sab"
+
+    if re.search(r"(?i)\b(?:hotel|room|trip|milne|chamoli\s+aa)\b", ut) and re.search(
+        r"(?i)(?:room\s+alag\s+hi\s+rakhte|trip\s+ka\s+maza\s+hi\s+lete|hotel\s+book\s+kar|trip\s+pe\s+chalte)",
+        rt,
+    ):
+        rt = "nahi yaar, main online logo ke saath trip ya milne nahi jaati, bas chat tak hi theek hai"
+
+    if re.search(r"(?i)\b(?:good\s*night|gn|sweet\s+dreams|subha\s+bat|so\s+ja|bye+|byy+)\b", ut):
+        rt = re.sub(r"(?i)\s*how\s+are\s+you\s+today\??", "", rt).strip(" ,.-")
+
+    # Strip romantic/heart emojis (strictly platonic invariant)
+    rt = re.sub(r"[❤️❤💕💖💗💓💞💘💝🥰😘😍💋]", "", rt).strip()
+
+    # Fix accidental Devanagari word leak inside Latin Hinglish reply
+    if not re.search(r"[\u0900-\u097F]", ut) and re.search(r"[\u0900-\u097F]", rt) and len(re.findall(r"[A-Za-z]{2,}", rt)) >= 3:
+        _deva_map = {
+            "तुम्हें": "tumhe",
+            "तुम": "tum",
+            "आप": "aap",
+            "मैं": "main",
+            "क्या": "kya",
+            "नहीं": "nahi",
+            "हाँ": "haan",
+            "यार": "yaar",
+        }
+        for dk, dv in _deva_map.items():
+            rt = rt.replace(dk, dv)
+        rt = re.sub(r"[\u0900-\u097F]+", "", rt)
+        rt = re.sub(r"\s{2,}", " ", rt).strip()
 
     # Point 23: formal/office language, pic vs meet, non-sequitur advice
     if _PIC_ASK_RE.search(ut) and _MEET_REFUSAL_RE.search(rt):
