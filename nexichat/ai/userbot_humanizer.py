@@ -25,8 +25,9 @@ _HISTORY_PER_CHAT = 12
 
 # (bot_id, chat_id) -> deque of (ts, normalized_text, raw_text, is_angry)
 _RECENT_REPLIES: "OrderedDict[Tuple[Any, Any], Deque[Tuple[float, str, str, bool]]]" = OrderedDict()
-# Track last used index per cliché group so rotations always stay fresh
-_CLICHE_CURSOR: Dict[str, int] = {}
+# Track last used index per (bot_id, chat_id, cliché_group) so chats never interfere (R3-9)
+_CLICHE_CURSOR: "OrderedDict[Tuple[Any, Any, str], int]" = OrderedDict()
+_MAX_CLICHE_KEYS = 2000
 
 _STATS: Dict[str, int] = {
     "slang_normalized": 0,
@@ -78,7 +79,7 @@ _CLICHE_RULES: Tuple[Tuple[re.Pattern[str], str, Tuple[str, ...]], ...] = (
     (
         re.compile(r"(?i)\brajma\s+chawal\b"),
         "food",
-        ("aloo paratha aur dahi", "dal chawal aur achar", "paneer roti", "maggi aur chai", "chole chawal"),
+        ("aloo paratha aur dahi", "dal chawal aur achar", "paneer roti", "poha aur namkeen", "chole chawal"),
     ),
     (
         re.compile(r"(?i)\bzyada\s+maska\s+mat\s+lagao\b"),
@@ -151,7 +152,7 @@ def _jaccard_similarity(a: str, b: str) -> float:
     return inter / union if union else 0.0
 
 
-def normalize_hinglish_chat_input(text: str) -> str:
+def normalize_hinglish_chat_input(text: str, *, addressee_gender: str = "") -> str:
     """Fix common Indian Telegram DM typos/slang so AI never misinterprets intent."""
     if not text or not isinstance(text, str):
         return text or ""
@@ -164,20 +165,20 @@ def normalize_hinglish_chat_input(text: str) -> str:
             r"(?i)\bsanp(?=\s+(?:chalati|chalaati|id|i['’]?d|hai|h\b|pe|par|de|do|dedo|username|user))",
             "snapchat",
         ),
-        (r"(?i)\b(?:kkrh|kkh)\b", "kya kar rahi ho"),
+        (r"(?i)\b(?:kkrh|kkh)\b", "kya kar rahe ho" if addressee_gender == "male" else "kya kar rahi ho"),
         (r"(?i)\b(?:so+ry+|sry+)\b", "sorry"),
         (r"(?i)\b(?:wbu|hbu)\b", "what about you"),
         (r"(?i)\bclg\b", "college"),
         (r"(?i)\bschl\b", "school"),
         (r"(?i)\bfrnd\b", "friend"),
         (r"(?i)\bidk\b", "mujhe nahi pata"),
-        (r"(?i)\bwyd\b", "kya kar rahe ho"),
-        (r"(?i)\bhyd\b", "kaise ho"),
-        (r"(?i)\bbta(?:o)?\b", "batao"),
+        (r"(?i)\bwyd\b", "kya kar rahi ho" if addressee_gender == "female" else "kya kar rahe ho"),
+        (r"(?i)^\s*hyd\??\s*$", "kaise ho"),
+        (r"(?i)(?<![@._-])\bbta(?:o)?\b(?![._-])", "batao"),
         (r"(?i)\bthk\b", "theek"),
         (r"(?i)\bhm+\b", "hmm"),
         (r"(?i)\bnh\b", "nhi"),
-        (r"(?i)\bt\.?c\.?\b", "take care"),
+        (r"(?i)\bt\.?c\.?(?!\s+(?:ka|ki|ke|matlab|meaning|full\s+form|means))\b", "take care"),
     )
     for pat, repl in replacements:
         new_out = re.sub(pat, repl, out)
@@ -202,16 +203,29 @@ def maybe_get_playful_hook_reply(text: str) -> Optional[str]:
     return None
 
 
+_STEP_OR_HOWTO_RE = re.compile(
+    r"\b(?:kaise\s+karu|kaise\s+kare|steps?|tarika|process|guide|tutorial|install|setup|command|code)\b",
+    re.I,
+)
+
+
 def flatten_ai_lists_in_dm(reply_text: str, *, user_text: str = "") -> str:
-    """Convert ChatGPT-style numbered/bullet lists in casual DM into natural human text."""
+    """Convert only short casual bullet enumerations in DM; preserve ordered steps, code, and mixed caveats (T3-16)."""
     if not reply_text or not isinstance(reply_text, str):
         return reply_text or ""
-    if _EXPLAIN_REQ_RE.search(user_text or ""):
+    if "```" in reply_text or _EXPLAIN_REQ_RE.search(user_text or "") or _STEP_OR_HOWTO_RE.search(user_text or ""):
         return reply_text
 
     lines = [ln.strip() for ln in reply_text.splitlines() if ln.strip()]
+    # T3-16: Never flatten numbered instructional steps or mixed intro+list+caveat walls
+    numbered_steps = [ln for ln in lines if re.match(r"^\s*\d+[.)]\s+", ln)]
+    if len(numbered_steps) >= 2 and any(
+        re.search(r"\b(?:settings?|click|open|install|save|kholo|dabao|select|run|command|step|note|warning)\b", ln, re.I)
+        for ln in numbered_steps
+    ):
+        return reply_text
     list_lines = [ln for ln in lines if _NUMBERED_LIST_LINE_RE.match(ln)]
-    if len(list_lines) >= 2:
+    if len(list_lines) >= 2 and len(list_lines) == len(lines):
         cleaned = [_NUMBERED_LIST_LINE_RE.sub("", ln).strip().rstrip(".") for ln in lines]
         cleaned = [c for c in cleaned if c]
         if len(cleaned) >= 2:
@@ -223,10 +237,10 @@ def flatten_ai_lists_in_dm(reply_text: str, *, user_text: str = "") -> str:
 
 
 def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: int = 240) -> str:
-    """Trim 5-6 line AI essay walls in casual DM to crisp 1-2 natural sentences."""
+    """Trim long AI essay walls in casual DM while preserving answer-bearing sentences (T3-16)."""
     if not reply_text or not isinstance(reply_text, str):
         return reply_text or ""
-    if "||" in reply_text or _EXPLAIN_REQ_RE.search(user_text or ""):
+    if "||" in reply_text or "```" in reply_text or _EXPLAIN_REQ_RE.search(user_text or "") or _STEP_OR_HOWTO_RE.search(user_text or ""):
         return reply_text
     if len(reply_text) <= max_chars:
         return reply_text
@@ -234,9 +248,17 @@ def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: in
     # Split cleanly into sentences while keeping punctuation
     sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", reply_text.strip()) if s.strip()]
     if len(sentences) >= 2:
-        condensed = sentences[0]
-        if len(condensed) + 1 + len(sentences[1]) <= max_chars + 40:
-            condensed = f"{condensed} {sentences[1]}"
+        # T3-16: If sentence 1 is a short greeting/lead-in and the real answer is later, keep the answer sentence too
+        picked = [sentences[0]]
+        for s in sentences[1:]:
+            if len(" ".join(picked)) + 1 + len(s) <= max_chars + 40:
+                picked.append(s)
+        if len(sentences) >= 3 and sentences[-1] not in picked:
+            # Prefer preserving the concluding/answer-bearing sentence over filler opener
+            lead_low = sentences[0].lower()
+            if len(sentences[0]) <= 30 and any(k in lead_low for k in ("haan", "suno", "arey", "dekho", "hey", "hi")):
+                picked = [sentences[0], sentences[-1]]
+        condensed = " ".join(picked)
         if len(condensed) < len(reply_text):
             with _LOCK:
                 _STATS["walls_condensed"] += 1
@@ -251,19 +273,34 @@ def condense_long_dm_wall(reply_text: str, *, user_text: str = "", max_chars: in
     return reply_text
 
 
-def diversify_overused_cliches(reply_text: str, *, recent_texts: Iterable[str] = ()) -> str:
-    """Rotate overused canned clichés when already seen recently so chats stay varied."""
+def diversify_overused_cliches(
+    reply_text: str,
+    *,
+    recent_texts: Iterable[str] = (),
+    bot_id: Any = 0,
+    chat_id: Any = 0,
+    daily_life_meals: Iterable[str] = (),
+) -> str:
+    """Rotate overused canned clichés per-(bot, chat) while preserving daily-life meal state (R3-9)."""
     if not reply_text or not isinstance(reply_text, str):
         return reply_text or ""
 
     out = reply_text
     recent_joined = " ".join(recent_texts).lower()
+    protected_meals = {str(m or "").strip().lower() for m in (daily_life_meals or ()) if str(m or "").strip()}
     for pat, group_key, alts in _CLICHE_RULES:
-        if pat.search(out):
+        m = pat.search(out)
+        if m:
+            if group_key == "food" and protected_meals and any(pm in m.group(0).lower() or m.group(0).lower() in pm for pm in protected_meals):
+                continue
+            ckey = (bot_id or 0, chat_id or 0, group_key)
             with _LOCK:
-                seen_count = _CLICHE_CURSOR.get(group_key, 0)
+                seen_count = _CLICHE_CURSOR.get(ckey, 0)
                 should_rotate = (seen_count > 0) or bool(pat.search(recent_joined))
-                _CLICHE_CURSOR[group_key] = seen_count + 1
+                _CLICHE_CURSOR[ckey] = seen_count + 1
+                _CLICHE_CURSOR.move_to_end(ckey)
+                while len(_CLICHE_CURSOR) > _MAX_CLICHE_KEYS:
+                    _CLICHE_CURSOR.popitem(last=False)
             if should_rotate and alts:
                 replacement = alts[seen_count % len(alts)]
                 out = pat.sub(replacement, out, count=1)
@@ -284,6 +321,35 @@ def should_drop_stale_angry_for_pending_apology(reply_text: str, pending_texts: 
     return False
 
 
+_DEDUP_TTL_S: float = 1800.0
+
+
+def record_dm_reply_delivered(
+    reply_text: str,
+    *,
+    bot_id: Any = 0,
+    chat_id: Any = 0,
+    is_angry: bool = False,
+    now_ts: Optional[float] = None,
+) -> None:
+    """Record a DM reply in anti-repetition history only after confirmed delivery (T3-6)."""
+    if not reply_text or not isinstance(reply_text, str):
+        return
+    key = (bot_id or 0, chat_id or 0)
+    norm_now = " ".join(reply_text.lower().split())
+    ts = float(now_ts if now_ts is not None else time.time())
+    with _LOCK:
+        hist_now = _RECENT_REPLIES.get(key)
+        if hist_now is None:
+            hist_now = deque(maxlen=_HISTORY_PER_CHAT)
+            _RECENT_REPLIES[key] = hist_now
+        else:
+            _RECENT_REPLIES.move_to_end(key)
+        while len(_RECENT_REPLIES) > _MAX_TRACKED_CHATS:
+            _RECENT_REPLIES.popitem(last=False)
+        hist_now.append((ts, norm_now, reply_text[:180], bool(is_angry)))
+
+
 def humanize_dm_reply(
     reply_text: str,
     *,
@@ -292,6 +358,8 @@ def humanize_dm_reply(
     user_text: str = "",
     is_private: bool = True,
     is_angry: bool = False,
+    commit_history: bool = True,
+    now_ts: Optional[float] = None,
 ) -> str:
     """Post-process private DM reply: strip AI lists, condense essay walls, rotate clichés, block duplicate & angry loops."""
     if not reply_text or not isinstance(reply_text, str) or not is_private:
@@ -319,7 +387,15 @@ def humanize_dm_reply(
         recent_list = list(hist)
 
     if not is_angry_now:
-        text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
+        try:
+            text = diversify_overused_cliches(
+                text,
+                recent_texts=[p[1] for p in recent_list],
+                bot_id=bot_id,
+                chat_id=chat_id,
+            )
+        except TypeError:
+            text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
 
     # 1. Cool infinite angry loop only when user apologized and bot already scolded >= 3 times recently
     recent_angry_cnt = sum(1 for _, _, _, ang in recent_list[-5:] if ang)
@@ -329,13 +405,18 @@ def humanize_dm_reply(
         with _LOCK:
             _STATS["angry_loops_cooled"] += 1
 
-    # 2. Anti-repetition check against last 12 replies in this chat
+    # 2. Anti-repetition check against recent (TTL-bounded) replies in this chat (T3-6)
+    _now = float(now_ts if now_ts is not None else time.time())
+    _is_factual_reask = bool("?" in (user_text or "") and re.search(r"\b(?:kya|kab|kahan|kaun|kitna|what|when|where|who|capital|formula|full\s+form|naam|name|age|umar)\b", user_text or "", re.I))
     norm_now = " ".join(text.lower().split())
     is_dup = False
-    for _, prev_norm, _, _ in recent_list:
-        if norm_now == prev_norm or (len(norm_now) >= 18 and _jaccard_similarity(norm_now, prev_norm) >= 0.72):
-            is_dup = True
-            break
+    if not _is_factual_reask:
+        for prev_ts, prev_norm, _, _ in recent_list:
+            if (_now - float(prev_ts or 0.0)) > _DEDUP_TTL_S:
+                continue
+            if norm_now == prev_norm or (len(norm_now) >= 18 and _jaccard_similarity(norm_now, prev_norm) >= 0.72):
+                is_dup = True
+                break
 
     if is_dup:
         pool = _FRESH_ANGRY_COOLDOWN_VARIATIONS if is_angry_now else _FRESH_SOFT_VARIATIONS
@@ -349,18 +430,9 @@ def humanize_dm_reply(
         text = _sanitize_gender_and_script_slips(text)
     except Exception:
         pass
-    norm_now = " ".join(text.lower().split())
 
-    with _LOCK:
-        hist_now = _RECENT_REPLIES.get(key)
-        if hist_now is None:
-            hist_now = deque(maxlen=_HISTORY_PER_CHAT)
-            _RECENT_REPLIES[key] = hist_now
-        else:
-            _RECENT_REPLIES.move_to_end(key)
-        while len(_RECENT_REPLIES) > _MAX_TRACKED_CHATS:
-            _RECENT_REPLIES.popitem(last=False)
-        hist_now.append((time.time(), norm_now, text[:180], is_angry_now))
+    if commit_history:
+        record_dm_reply_delivered(text, bot_id=bot_id, chat_id=chat_id, is_angry=is_angry_now, now_ts=_now)
 
     return text
 
@@ -380,3 +452,7 @@ def clear_chat_humanizer_history(bot_id: Any = 0, chat_id: Any = 0) -> None:
         _RECENT_REPLIES.pop((bot_id or 0, chat_id or 0), None)
         if not bot_id and not chat_id:
             _CLICHE_CURSOR.clear()
+        else:
+            b_k, c_k = (bot_id or 0), (chat_id or 0)
+            for k in [ck for ck in list(_CLICHE_CURSOR.keys()) if ck[0] == b_k and ck[1] == c_k]:
+                _CLICHE_CURSOR.pop(k, None)

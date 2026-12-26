@@ -18,21 +18,59 @@ Kaise kaam karta hai?
 ================================================================================
 """
 
-from nexichat.utils.cache_utils import stable_method_id
+from nexichat.utils.cache_utils import BoundedDict as _BoundedDict, stable_method_id
 import asyncio
+import logging
+from typing import Optional
 from nexichat import db as mongodb
+
+logger = logging.getLogger(__name__)
 from nexichat.utils.tg_compat import is_userbot_me
 
 cloneownerdb = mongodb.clone_owners
 clonebotdb = mongodb.clonebotdb
-_SEEN_SERVED_CUSERS: set = set()
-_SEEN_DM_CUSERS: set = set()
-_SEEN_SERVED_CCHATS: set = set()
+_SEEN_SERVED_CUSERS: _BoundedDict = _BoundedDict(max_size=5000)
+_SEEN_DM_CUSERS: _BoundedDict = _BoundedDict(max_size=5000)
+_SEEN_SERVED_CCHATS: _BoundedDict = _BoundedDict(max_size=5000)
+_INDEXED_CLONE_COLS: set = set()
 
 
-def _cap_cseen(s: set, cap: int = 5000) -> None:
-    if len(s) > cap:
-        s.clear()
+async def _ensure_clone_col_index(coll, field: str) -> None:
+    key = (getattr(coll, "name", id(coll)), field)
+    if key in _INDEXED_CLONE_COLS:
+        return
+    if hasattr(coll, "create_index"):
+        try:
+            await asyncio.wait_for(coll.create_index([(field, 1)], unique=True, background=True), timeout=4.0)
+        except Exception:
+            try:
+                await asyncio.wait_for(coll.create_index([(field, 1)], background=True), timeout=4.0)
+            except Exception:
+                pass
+    _INDEXED_CLONE_COLS.add(key)
+
+
+async def drop_clone_stats_collections(bot_id) -> bool:
+    """Drop per-clone users/chats collections when a clone is deleted (U4-9)."""
+    if bot_id is None:
+        return False
+    dropped = False
+    for getter in (get_bot_users_collection, get_bot_chats_collection):
+        try:
+            coll = getter(bot_id)
+            if hasattr(coll, "drop"):
+                res = coll.drop()
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    await asyncio.wait_for(res, timeout=6.0)
+                dropped = True
+            elif hasattr(coll, "delete_many"):
+                await asyncio.wait_for(coll.delete_many({}), timeout=6.0)
+                dropped = True
+            _INDEXED_CLONE_COLS.discard((getattr(coll, "name", id(coll)), "user_id"))
+            _INDEXED_CLONE_COLS.discard((getattr(coll, "name", id(coll)), "chat_id"))
+        except Exception:
+            pass
+    return dropped
 
 
 def get_bot_users_collection(bot_id):
@@ -54,16 +92,14 @@ async def is_served_cuser(bot_id, user_id: int) -> bool:
         return False
     try:
         usersdb = get_bot_users_collection(bot_id)
-        ckey = (id(usersdb), stable_method_id(usersdb, "find_one"), bot_id, user_id)
+        ckey = (getattr(usersdb, 'name', ''), stable_method_id(usersdb, "find_one"), bot_id, user_id)
         if ckey in _SEEN_SERVED_CUSERS:
             return True
         user = await asyncio.wait_for(usersdb.find_one({"user_id": user_id}), timeout=6.0)
         if user:
-            _cap_cseen(_SEEN_SERVED_CUSERS)
-            _SEEN_SERVED_CUSERS.add(ckey)
+            _SEEN_SERVED_CUSERS[ckey] = True
             if user.get("dm_started") is not False:
-                _cap_cseen(_SEEN_DM_CUSERS)
-                _SEEN_DM_CUSERS.add(ckey)
+                _SEEN_DM_CUSERS[ckey] = True
         return bool(user)
     except Exception:
         return False
@@ -74,7 +110,7 @@ async def add_served_cuser(bot_id, user_id: int, client=None, user=None, *, is_d
         return None
     try:
         usersdb = get_bot_users_collection(bot_id)
-        ckey = (id(usersdb), stable_method_id(usersdb, "find_one"), bot_id, user_id)
+        ckey = (getattr(usersdb, 'name', ''), stable_method_id(usersdb, "find_one"), bot_id, user_id)
         if (not is_dm and ckey in _SEEN_SERVED_CUSERS) or (is_dm and ckey in _SEEN_DM_CUSERS):
             return None
         is_served = await is_served_cuser(bot_id, user_id)
@@ -84,6 +120,7 @@ async def add_served_cuser(bot_id, user_id: int, client=None, user=None, *, is_d
             "$set": {"user_id": user_id},
             "$setOnInsert": {"dm_started": False},
         }
+        await _ensure_clone_col_index(usersdb, "user_id")
         res = await asyncio.wait_for(
             usersdb.update_one(
                 {"user_id": user_id},
@@ -92,11 +129,9 @@ async def add_served_cuser(bot_id, user_id: int, client=None, user=None, *, is_d
             ),
             timeout=6.0,
         )
-        _cap_cseen(_SEEN_SERVED_CUSERS)
-        _SEEN_SERVED_CUSERS.add(ckey)
+        _SEEN_SERVED_CUSERS[ckey] = True
         if is_dm:
-            _cap_cseen(_SEEN_DM_CUSERS)
-            _SEEN_DM_CUSERS.add(ckey)
+            _SEEN_DM_CUSERS[ckey] = True
         if not is_served and client and user and not is_userbot_me(getattr(client, "me", None)):
             try:
                 from nexichat.database.telegram_db import log_user_to_telegram
@@ -108,13 +143,20 @@ async def add_served_cuser(bot_id, user_id: int, client=None, user=None, *, is_d
         return None
 
 
-async def get_served_cusers(bot_id, *, dm_only: bool = False) -> list:
+async def get_served_cusers(bot_id, *, dm_only: bool = False, max_items: Optional[int] = 10000) -> list:
+    if max_items is not None and int(max_items) <= 0:
+        raise ValueError("max_items must be a positive integer or None")
     if bot_id is None:
         return []
     try:
         usersdb = get_bot_users_collection(bot_id)
         filt = {"user_id": {"$gt": 0}, "dm_started": {"$ne": False}} if dm_only else {"user_id": {"$gt": 0}}
-        return await asyncio.wait_for(usersdb.find(filt).to_list(length=10000), timeout=10.0)
+        fetch_len = None if max_items is None else int(max_items) + 1
+        rows = list(await asyncio.wait_for(usersdb.find(filt).to_list(length=fetch_len), timeout=10.0))
+        if max_items is not None and len(rows) > max_items:
+            logger.warning("get_served_cusers(%s) truncated at max_items=%s; pass max_items=None for full scan", bot_id, max_items)
+            return rows[:max_items]
+        return rows
     except Exception:
         return []
 
@@ -138,13 +180,12 @@ async def is_served_cchat(bot_id, chat_id: int) -> bool:
         return False
     try:
         chatsdb = get_bot_chats_collection(bot_id)
-        ckey = (id(chatsdb), stable_method_id(chatsdb, "find_one"), bot_id, chat_id)
+        ckey = (getattr(chatsdb, 'name', ''), stable_method_id(chatsdb, "find_one"), bot_id, chat_id)
         if ckey in _SEEN_SERVED_CCHATS:
             return True
         chat = await asyncio.wait_for(chatsdb.find_one({"chat_id": chat_id}), timeout=6.0)
         if chat:
-            _cap_cseen(_SEEN_SERVED_CCHATS)
-            _SEEN_SERVED_CCHATS.add(ckey)
+            _SEEN_SERVED_CCHATS[ckey] = True
         return bool(chat)
     except Exception:
         return False
@@ -155,12 +196,13 @@ async def add_served_cchat(bot_id, chat_id: int, client=None, chat=None):
         return None
     try:
         chatsdb = get_bot_chats_collection(bot_id)
-        ckey = (id(chatsdb), stable_method_id(chatsdb, "find_one"), bot_id, chat_id)
+        ckey = (getattr(chatsdb, 'name', ''), stable_method_id(chatsdb, "find_one"), bot_id, chat_id)
         if ckey in _SEEN_SERVED_CCHATS:
             return None
         is_served = await is_served_cchat(bot_id, chat_id)
         if is_served:
             return None
+        await _ensure_clone_col_index(chatsdb, "chat_id")
         res = await asyncio.wait_for(
             chatsdb.update_one(
                 {"chat_id": chat_id},
@@ -169,8 +211,7 @@ async def add_served_cchat(bot_id, chat_id: int, client=None, chat=None):
             ),
             timeout=6.0,
         )
-        _cap_cseen(_SEEN_SERVED_CCHATS)
-        _SEEN_SERVED_CCHATS.add(ckey)
+        _SEEN_SERVED_CCHATS[ckey] = True
         if client and chat and not is_userbot_me(getattr(client, "me", None)):
             try:
                 from nexichat.database.telegram_db import log_chat_to_telegram
@@ -182,12 +223,19 @@ async def add_served_cchat(bot_id, chat_id: int, client=None, chat=None):
         return None
 
 
-async def get_served_cchats(bot_id) -> list:
+async def get_served_cchats(bot_id, *, max_items: Optional[int] = 10000) -> list:
+    if max_items is not None and int(max_items) <= 0:
+        raise ValueError("max_items must be a positive integer or None")
     if bot_id is None:
         return []
     try:
         chatsdb = get_bot_chats_collection(bot_id)
-        return await asyncio.wait_for(chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=10000), timeout=10.0)
+        fetch_len = None if max_items is None else int(max_items) + 1
+        rows = list(await asyncio.wait_for(chatsdb.find({"chat_id": {"$lt": 0}}).to_list(length=fetch_len), timeout=10.0))
+        if max_items is not None and len(rows) > max_items:
+            logger.warning("get_served_cchats(%s) truncated at max_items=%s; pass max_items=None for full scan", bot_id, max_items)
+            return rows[:max_items]
+        return rows
     except Exception:
         return []
 
@@ -213,8 +261,11 @@ async def remove_served_cuser(bot_id, user_id: int) -> None:
         usersdb = get_bot_users_collection(bot_id)
         for s in (_SEEN_SERVED_CUSERS, _SEEN_DM_CUSERS):
             for k in [k for k in s if k[2] == bot_id and k[3] == user_id]:
-                s.discard(k)
-        await asyncio.wait_for(usersdb.delete_one({"user_id": user_id}), timeout=6.0)
+                s.pop(k, None)
+        if hasattr(usersdb, "delete_many"):
+            await asyncio.wait_for(usersdb.delete_many({"user_id": user_id}), timeout=6.0)
+        elif hasattr(usersdb, "delete_one"):
+            await asyncio.wait_for(usersdb.delete_one({"user_id": user_id}), timeout=6.0)
     except Exception:
         pass
 
@@ -226,7 +277,10 @@ async def remove_served_cchat(bot_id, chat_id: int) -> None:
     try:
         chatsdb = get_bot_chats_collection(bot_id)
         for k in [k for k in _SEEN_SERVED_CCHATS if k[2] == bot_id and k[3] == chat_id]:
-            _SEEN_SERVED_CCHATS.discard(k)
-        await asyncio.wait_for(chatsdb.delete_many({"chat_id": chat_id}), timeout=6.0)
+            _SEEN_SERVED_CCHATS.pop(k, None)
+        if hasattr(chatsdb, "delete_many"):
+            await asyncio.wait_for(chatsdb.delete_many({"chat_id": chat_id}), timeout=6.0)
+        elif hasattr(chatsdb, "delete_one"):
+            await asyncio.wait_for(chatsdb.delete_one({"chat_id": chat_id}), timeout=6.0)
     except Exception:
         pass

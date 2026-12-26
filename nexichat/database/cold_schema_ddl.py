@@ -47,7 +47,8 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         text TEXT NOT NULL,
         norm_text TEXT NOT NULL DEFAULT '',
         ts REAL NOT NULL,
-        day_key TEXT NOT NULL
+        day_key TEXT NOT NULL,
+        source_msg_id INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -74,6 +75,20 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         last_issue TEXT NOT NULL DEFAULT '',
         issue_until REAL NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cold_self_learning_scoped (
+        user_id INTEGER NOT NULL,
+        bot_id TEXT NOT NULL DEFAULT 'main',
+        pos_count INTEGER NOT NULL DEFAULT 0,
+        neg_count INTEGER NOT NULL DEFAULT 0,
+        prefer_length TEXT NOT NULL DEFAULT 'auto',
+        preferred_tone TEXT NOT NULL DEFAULT 'auto',
+        last_issue TEXT NOT NULL DEFAULT '',
+        issue_until REAL NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, bot_id)
     )
     """,
     """
@@ -121,6 +136,7 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         user_id INTEGER NOT NULL,
         scope TEXT NOT NULL DEFAULT 'dm',
         chat_id INTEGER NOT NULL DEFAULT 0,
+        bot_id TEXT NOT NULL DEFAULT 'main',
         text TEXT NOT NULL,
         concepts TEXT NOT NULL DEFAULT '',
         vec_json TEXT NOT NULL,
@@ -128,17 +144,13 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         ts REAL NOT NULL
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS cold_relationship_state (
-        user_id INTEGER PRIMARY KEY,
-        score INTEGER NOT NULL DEFAULT 0,
-        dm_turns INTEGER NOT NULL DEFAULT 0,
-        group_turns INTEGER NOT NULL DEFAULT 0,
-        last_mood TEXT NOT NULL DEFAULT 'chill',
-        top_concepts TEXT NOT NULL DEFAULT '',
-        updated_at REAL NOT NULL DEFAULT 0
-    )
-    """,
+    """CREATE TABLE IF NOT EXISTS cold_relationship_state (
+        bot_id TEXT NOT NULL DEFAULT '0', user_id INTEGER NOT NULL,
+        score INTEGER NOT NULL DEFAULT 0, dm_turns INTEGER NOT NULL DEFAULT 0,
+        group_turns INTEGER NOT NULL DEFAULT 0, last_mood TEXT NOT NULL DEFAULT 'chill',
+        top_concepts TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (bot_id, user_id)
+    )""",
     """
     CREATE TABLE IF NOT EXISTS cold_proactive_checkins (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,26 +182,24 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         PRIMARY KEY (scope, entity_id, bot_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS cold_rolling_archive (
-        scope TEXT NOT NULL,
-        entity_id INTEGER NOT NULL,
-        bot_id TEXT NOT NULL DEFAULT 'main',
-        day_key TEXT NOT NULL,
-        summary_text TEXT NOT NULL DEFAULT '',
-        msg_count INTEGER NOT NULL DEFAULT 0,
-        archived_ts REAL NOT NULL DEFAULT 0,
+    """CREATE TABLE IF NOT EXISTS cold_rolling_archive (
+        scope TEXT NOT NULL, entity_id INTEGER NOT NULL, bot_id TEXT NOT NULL DEFAULT 'main',
+        day_key TEXT NOT NULL, summary_text TEXT NOT NULL DEFAULT '',
+        msg_count INTEGER NOT NULL DEFAULT 0, archived_ts REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (scope, entity_id, bot_id, day_key)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS cold_checkin_prefs (
-        user_id INTEGER PRIMARY KEY,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        last_sent_ts REAL NOT NULL DEFAULT 0,
-        updated_at REAL NOT NULL DEFAULT 0
-    )
-    """,
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_expired_archive (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, source_table TEXT NOT NULL,
+        orig_id INTEGER NOT NULL DEFAULT 0, scope TEXT NOT NULL DEFAULT 'dm',
+        entity_id INTEGER NOT NULL DEFAULT 0, bot_id TEXT NOT NULL DEFAULT 'main',
+        day_key TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL,
+        archived_ts REAL NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_checkin_prefs (
+        bot_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, last_sent_ts REAL NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (bot_id, user_id)
+    )""",
     """CREATE TABLE IF NOT EXISTS cold_relationship_profiles (
         user_id INTEGER NOT NULL, bot_id TEXT NOT NULL DEFAULT 'main',
         level TEXT NOT NULL DEFAULT 'unknown', interaction_count INTEGER NOT NULL DEFAULT 0,
@@ -221,6 +231,10 @@ COLD_TABLE_DDL: tuple[str, ...] = (
         idempotency_key TEXT UNIQUE, synced INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL DEFAULT 0,
         synced_ts REAL NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS cold_dm_forgets (
+        scope_key TEXT PRIMARY KEY, bot_id TEXT NOT NULL DEFAULT 'main',
+        user_id INTEGER NOT NULL DEFAULT 0, forgotten_at REAL NOT NULL DEFAULT 0
     )""",
 )
 

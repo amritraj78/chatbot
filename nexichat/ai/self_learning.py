@@ -59,14 +59,21 @@ _RE_PRIVATE_OR_PERSONAL = re.compile(
 )
 
 
-def _get_user_profile(user_id: Any) -> Dict[str, Any]:
-    prof = _USER_LEARN_PROFILE.get(user_id)
+def _sl_key(user_id: Any, bot_id: Optional[Any] = None) -> Any:
+    if bot_id in (None, "", 0, "0", "main"):
+        return user_id
+    return (str(bot_id), user_id)
+
+
+def _get_user_profile(user_id: Any, *, bot_id: Optional[Any] = None) -> Dict[str, Any]:
+    k = _sl_key(user_id, bot_id)
+    prof = _USER_LEARN_PROFILE.get(k)
     if prof is None:
         loaded = None
         if isinstance(user_id, int) and user_id > 0:
             try:
                 from nexichat.database.cold_store import load_user_learning_profile
-                loaded = load_user_learning_profile(user_id)
+                loaded = load_user_learning_profile(user_id, bot_id=bot_id)
             except Exception:
                 loaded = None
         prof = loaded or {
@@ -78,17 +85,34 @@ def _get_user_profile(user_id: Any) -> Dict[str, Any]:
             "issue_until": 0.0,
             "updated_at": time.time(),
         }
-        _USER_LEARN_PROFILE[user_id] = prof
+        _USER_LEARN_PROFILE[k] = prof
     return prof
 
 
-def _persist_user_profile(user_id: Any, prof: Dict[str, Any]) -> None:
+def _persist_user_profile(user_id: Any, prof: Dict[str, Any], *, bot_id: Optional[Any] = None) -> None:
     if isinstance(user_id, int) and user_id > 0:
         try:
             from nexichat.database.cold_store import save_user_learning_profile
-            save_user_learning_profile(user_id, prof)
+            save_user_learning_profile(user_id, prof, bot_id=bot_id)
         except Exception:
             pass
+
+
+def clear_user_self_learning(user_id: Any, *, bot_id: Optional[Any] = None) -> int:
+    """Clear RAM self-learning profile & served exchange for a user (bot-scoped when bot_id given) (9r2(f))."""
+    removed = 0
+    if bot_id is None:
+        for d in (_USER_LEARN_PROFILE, _LAST_SERVED_EXCHANGE):
+            for k in list(d.keys()):
+                if k == user_id or (isinstance(k, tuple) and len(k) == 2 and k[1] == user_id):
+                    d.pop(k, None)
+                    removed += 1
+    else:
+        k = _sl_key(user_id, bot_id)
+        for d in (_USER_LEARN_PROFILE, _LAST_SERVED_EXCHANGE):
+            if d.pop(k, None) is not None:
+                removed += 1
+    return removed
 
 
 def _bump_metric(key: str, delta: int = 1) -> None:
@@ -101,11 +125,11 @@ def _bump_metric(key: str, delta: int = 1) -> None:
         pass
 
 
-def record_served_exchange(user_id: Any, user_trigger: str, bot_reply: str) -> None:
-    """Remember the last (trigger -> reply) sent to a user so the next turn can score it."""
+def record_served_exchange(user_id: Any, user_trigger: str, bot_reply: str, *, bot_id: Optional[Any] = None) -> None:
+    """Remember the last (trigger -> reply) sent to a user so the next turn can score it (bot-scoped)."""
     if not user_id or not user_trigger or not bot_reply:
         return
-    _LAST_SERVED_EXCHANGE[user_id] = {
+    _LAST_SERVED_EXCHANGE[_sl_key(user_id, bot_id)] = {
         "trigger": str(user_trigger).strip()[:160],
         "reply": str(bot_reply).strip()[:240],
         "ts": time.time(),
@@ -117,15 +141,17 @@ def evaluate_user_reaction_feedback(
     current_user_text: str,
     *,
     now_ts: Optional[float] = None,
+    bot_id: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Infer positive/negative/style feedback from the user's follow-up message and update DB scores."""
+    """Infer positive/negative/style feedback from the user's follow-up message and update DB scores (bot-scoped)."""
     now = time.time() if now_ts is None else float(now_ts)
     if not user_id or not isinstance(current_user_text, str) or not current_user_text.strip():
         return {"signal": "neutral", "delta": 0}
 
     text = current_user_text.strip()
-    prof = _get_user_profile(user_id)
-    prev = _LAST_SERVED_EXCHANGE.get(user_id)
+    skey = _sl_key(user_id, bot_id)
+    prof = _get_user_profile(user_id, bot_id=bot_id)
+    prev = _LAST_SERVED_EXCHANGE.get(skey)
     signal = "neutral"
     delta = 0
 
@@ -157,24 +183,26 @@ def evaluate_user_reaction_feedback(
 
     prof["updated_at"] = now
     if signal != "neutral":
-        _persist_user_profile(user_id, prof)
+        _persist_user_profile(user_id, prof, bot_id=bot_id)
 
     if delta != 0 and prev and (now - float(prev.get("ts") or 0.0)) <= 900.0:
+        # N3-27: Pop served exchange after scoring so repeated follow-ups don't re-score the same reply
+        _LAST_SERVED_EXCHANGE.pop(skey, None)
         try:
             from nexichat.database.cold_store import update_cold_reply_score
             update_cold_reply_score(prev["trigger"], prev["reply"], delta)
         except Exception:
             pass
 
-    cmem = update_contact_relationship_and_topics(user_id, text)
+    cmem = update_contact_relationship_and_topics(user_id, text, bot_id=bot_id)
     return {"signal": signal, "delta": delta, "profile": dict(prof), "contact_memory": cmem}
 
 
-def get_self_improvement_hints(user_id: Any, *, now_ts: Optional[float] = None) -> str:
-    """Build a compact self-improvement calibration directive tailored to this user's feedback history."""
+def get_self_improvement_hints(user_id: Any, *, now_ts: Optional[float] = None, bot_id: Optional[Any] = None) -> str:
+    """Build a compact self-improvement calibration directive tailored to this user's feedback history (bot-scoped)."""
     if not user_id:
         return ""
-    prof = _get_user_profile(user_id)
+    prof = _get_user_profile(user_id, bot_id=bot_id)
     if not prof:
         return ""
     now = time.time() if now_ts is None else float(now_ts)
@@ -190,7 +218,7 @@ def get_self_improvement_hints(user_id: Any, *, now_ts: Optional[float] = None) 
     try:
         uid_i = int(user_id)
         from nexichat.database.cold_store import load_contact_memory
-        cm = load_contact_memory(uid_i)
+        cm = load_contact_memory(uid_i, bot_id=(bot_id or 0))
         if cm.get("stage") and cm["stage"] != "new":
             hints.append(f"Bond stage={cm['stage']}")
         if cm.get("topics"):
@@ -217,8 +245,11 @@ def learn_from_verified_exchange(
     *,
     user_name: str = "",
     recent_bot_replies: Optional[List[str]] = None,
+    bot_id: Optional[Any] = None,
 ) -> bool:
-    """Auto-learn clean, non-personal, high-quality live AI replies into SQLite cold_replies."""
+    """Auto-learn clean, non-personal, high-quality live AI replies into SQLite cold_replies (main-scoped; 9r4(f))."""
+    if bot_id not in (None, "", 0, "0", "main"):
+        return False
     if not isinstance(user_trigger, str) or not isinstance(bot_reply, str):
         return False
     trig = " ".join(user_trigger.strip().split())
@@ -426,7 +457,7 @@ def detect_script_and_emoji_pref(text: str) -> Tuple[str, str]:
     return (script, emoji_pref)
 
 
-def update_contact_relationship_and_topics(user_id: Any, user_text: str) -> Dict[str, Any]:
+def update_contact_relationship_and_topics(user_id: Any, user_text: str, *, bot_id: Optional[Any] = None) -> Dict[str, Any]:
     """Evolve per-contact bond stage, recurring topics, script/emoji preference & life-event follow-up."""
     if not user_id or not isinstance(user_text, str) or not user_text.strip():
         return {"stage": "new", "topics": [], "msg_count": 0, "script_pref": "hinglish", "emoji_pref": "light", "last_event": ""}
@@ -436,7 +467,7 @@ def update_contact_relationship_and_topics(user_id: Any, user_text: str) -> Dict
         return {"stage": "new", "topics": [], "msg_count": 0, "script_pref": "hinglish", "emoji_pref": "light", "last_event": ""}
     try:
         from nexichat.database.cold_store import load_contact_memory, save_contact_memory
-        mem = load_contact_memory(uid)
+        mem = load_contact_memory(uid, bot_id=(bot_id or 0))
         cnt = int(mem.get("msg_count", 0)) + 1
         topics = list(mem.get("topics") or [])
         for tname, pat in _TOPIC_PATTERNS.items():
@@ -453,7 +484,7 @@ def update_contact_relationship_and_topics(user_id: Any, user_text: str) -> Dict
                 last_event_ts = time.time()
                 break
 
-        prof = _get_user_profile(uid) or {}
+        prof = _get_user_profile(uid, bot_id=bot_id) or {}
         pos = int(prof.get("pos_count", 0))
         neg = int(prof.get("neg_count", 0))
         if cnt >= 40 and pos >= neg:
@@ -468,6 +499,7 @@ def update_contact_relationship_and_topics(user_id: Any, user_text: str) -> Dict
             uid, cnt, stage, topics,
             script_pref=script_pref, emoji_pref=emoji_pref,
             last_event=last_event, last_event_ts=last_event_ts,
+            bot_id=(bot_id or 0),
         )
         return {
             "stage": stage, "topics": topics, "msg_count": cnt,
@@ -482,6 +514,7 @@ def self_critique_and_improve_reply(
     *,
     user_id: Any = None,
     recent_bot_replies: Optional[List[str]] = None,
+    bot_id: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Pre-send Self-Improvement Critique & Auto-Correction Gate for Userbots:
@@ -498,7 +531,7 @@ def self_critique_and_improve_reply(
         return {"ok": False, "reply": clean, "corrected": False, "needs_regen": True, "reason": q.get("reason", "quality_fail")}
 
     corrected = False
-    prof = _get_user_profile(user_id) if user_id else None
+    prof = _get_user_profile(user_id, bot_id=bot_id) if user_id else None
     if prof and prof.get("prefer_length") == "short" and len(clean.split()) > 24:
         # Cleanly shorten to the first 1-2 natural sentences without cutting mid-word
         parts = re.split(r"(?<=[.!?।])\s+", clean)

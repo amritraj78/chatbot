@@ -239,6 +239,17 @@ def record_question_asked(
     return dict(entry)
 
 
+_INTERROGATIVE_CHECKIN_RE = re.compile(
+    r"(?:\?|\b(?:kya|kab|kaise|kiya\s+kya|khaya\s+kya|khayi\s+kya|liya\s+kya|hua\s+kya|"
+    r"kar\s+liya\s+kya|did\s+you|have\s+you|had\s+your|tumne|apne|aapne)\b)",
+    re.I,
+)
+_FIRST_PERSON_STATEMENT_RE = re.compile(
+    r"\b(?:maine|main\s+ne|mai\s+ne|meri|mera|i\s+had|i\s+have|i\s+already|bheji\s+thi|bheja\s+tha)\b",
+    re.I,
+)
+
+
 def detect_and_record_asked_questions(
     user_id: int,
     bot_reply_text: str,
@@ -246,11 +257,16 @@ def detect_and_record_asked_questions(
     bot_id: Any = "main",
     now_ts: Optional[float] = None,
 ) -> List[str]:
-    """Scan an outgoing bot reply for routine checklist questions and log timestamps."""
+    """Scan a delivered bot reply for interrogative routine checklist questions only (T3-7)."""
     if not user_id or not bot_reply_text:
         return []
     text = str(bot_reply_text).strip()
     if not text:
+        return []
+    # T3-7: Statements about meals/activities (e.g. 'maine nashta kar liya', 'dinner ki photo bheji thi') must not consume slots.
+    if not _INTERROGATIVE_CHECKIN_RE.search(text):
+        return []
+    if "?" not in text and _FIRST_PERSON_STATEMENT_RE.search(text):
         return []
     matched: List[str] = []
     for qkey, spec in ROUTINE_CHECKLIST_SPECS.items():
@@ -270,7 +286,10 @@ def extract_important_memory_facts(user_text: str) -> List[str]:
     if len(clean) < 6:
         return []
     facts: List[str] = []
+    _neg_pref = bool(re.search(r"\b(?:bilkul\s+pasand\s+nahi|pasand\s+nahi|pasand\s+nhi|don'?t\s+like|hate|nafrat|nahi\s+khata|nahi\s+khati)\b", clean, re.I))
     for tag, pattern in _IMPORTANT_PREF_PATTERNS:
+        if tag == "food_pref" and _neg_pref:
+            continue
         m = pattern.search(clean)
         if m:
             fact = f"{tag}: {clean[:110]}"
@@ -312,6 +331,7 @@ def transfer_important_facts_to_long_term_memory(
                 concepts="checklist_pref",
                 importance=1.2,
                 ts=now,
+                bot_id=bot_id,
             )
             saved_count += 1
         except Exception:
@@ -354,7 +374,8 @@ def record_question_answer(
             return []
         # Sort newest asked first
         candidates.sort(key=lambda item: float(item[1].get("asked_at") or 0.0), reverse=True)
-        has_answer_signal = bool(_ANSWER_CUES_RE.search(clean)) or len(clean.split()) >= 2
+        _pure_counter_question = ("?" in clean) and not bool(_ANSWER_CUES_RE.search(clean))
+        has_answer_signal = (bool(_ANSWER_CUES_RE.search(clean)) or len(clean.split()) >= 2) and not _pure_counter_question
         if not has_answer_signal:
             return []
         # Mark the most recently asked question (and paired 'khana' if meal-specific) as answered

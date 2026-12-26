@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, Optional, Set
+from typing import Iterable, Any, Dict, FrozenSet, Optional, Set
 
-SUPPORTED_TELEGRAM_REACTIONS: FrozenSet[str] = frozenset({"😂", "🎉", "🙌", "😮", "🤔", "👍", "❤️", "🔥"})
+SUPPORTED_TELEGRAM_REACTIONS: FrozenSet[str] = frozenset({"😂", "🎉", "🙌", "😮", "🤔", "👍", "🔥"})
 
 SENSITIVE_SITUATIONS: FrozenSet[str] = frozenset({
     "serious_discussion", "problem_discussion", "emotional_support", "urgent_request",
@@ -97,13 +97,54 @@ def load_reaction_policy(overrides: Optional[Dict[str, Any]] = None) -> Dict[str
     return base
 
 
+BLOCKED_ROMANTIC_REACTIONS: FrozenSet[str] = frozenset({
+    "❤️", "❤", "♥️", "♥", "❤️‍🔥", "💘", "💝", "💖", "💗", "💓",
+    "💞", "💕", "💟", "❣️", "❣", "😍", "🥰", "😘", "💋", "💑", "💏", "🫶",
+})
+
+
+def _strip_blocked_romantic(emojis: Iterable[str]) -> FrozenSet[str]:
+    cleaned = frozenset(
+        str(e).strip()
+        for e in emojis
+        if str(e).strip() and str(e).strip() not in BLOCKED_ROMANTIC_REACTIONS
+    )
+    return cleaned
+
+
 def get_allowed_reactions(allowlist: Optional[Set[str]] = None) -> FrozenSet[str]:
-    """Return the active allowlist of permitted Telegram reaction emojis."""
+    """Return the active allowlist of permitted Telegram reaction emojis (strictly platonic lock)."""
     if allowlist is not None:
-        return frozenset(str(e).strip() for e in allowlist if str(e).strip())
+        return _strip_blocked_romantic(allowlist)
     env_raw = os.getenv("REACTIONS_ALLOWLIST", "").strip()
     if env_raw:
-        parsed = frozenset(p.strip() for p in env_raw.split(",") if p.strip())
+        parsed = _strip_blocked_romantic(env_raw.split(","))
         if parsed:
             return parsed
-    return SUPPORTED_TELEGRAM_REACTIONS
+    return _strip_blocked_romantic(SUPPORTED_TELEGRAM_REACTIONS)
+
+
+def validate_reaction_env() -> list:
+    """Validate reaction environment variables at startup (A37). Returns list of warning strings."""
+    warnings: list = []
+    raw_prob = (os.getenv("REACTION_BASE_PROBABILITY") or "").strip()
+    if raw_prob:
+        try:
+            v = float(raw_prob)
+            if not (0.0 <= v <= 1.0):
+                warnings.append(f"REACTION_BASE_PROBABILITY={raw_prob} out of [0.0, 1.0]; clamped at runtime")
+        except ValueError:
+            warnings.append(f"REACTION_BASE_PROBABILITY={raw_prob!r} is not a valid float")
+    for env_name, lo, hi in (
+        ("REACTION_MAX_PER_WINDOW", 1, 100),
+        ("REACTION_WINDOW_SECONDS", 10, 86400),
+    ):
+        raw_v = (os.getenv(env_name) or "").strip()
+        if raw_v:
+            try:
+                iv = int(raw_v)
+                if not (lo <= iv <= hi):
+                    warnings.append(f"{env_name}={raw_v} out of [{lo}, {hi}]; clamped at runtime")
+            except ValueError:
+                warnings.append(f"{env_name}={raw_v!r} is not a valid integer")
+    return warnings

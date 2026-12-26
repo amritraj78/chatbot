@@ -50,6 +50,14 @@ def select_reaction_candidate(
     if conf < float(min_confidence):
         return {"eligible": False, "emoji": "", "target_message_id": target_mid, "confidence": conf, "reason": "low_confidence"}
 
+    # R3-5: Stranger compliments must never receive a romantic heart reaction
+    rel_stage = str((turn_analysis or {}).get("rel_stage") or turn_tag.get("rel_stage") or "").strip().lower()
+    is_stranger = bool((turn_analysis or {}).get("is_stranger")) or rel_stage in ("new", "stranger")
+    if is_stranger and emoji == "❤️":
+        emoji = "👍" if "👍" in allowed else ("😊" if "😊" in allowed else "")
+        if not emoji:
+            return {"eligible": False, "emoji": "", "target_message_id": target_mid, "confidence": conf, "reason": "stranger_heart_blocked"}
+
     return {
         "eligible": True,
         "emoji": emoji,

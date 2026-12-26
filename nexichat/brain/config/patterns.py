@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 from typing import Dict, Tuple
 
+from nexichat.ai.persona_prompts import PERSONA_AGE, PERSONA_CITY, PERSONA_STATE
 from nexichat.brain.config.env_tuning import _env_float
 
 _PRIVATE_STRANGER_LEAK_RE = re.compile(
-    r"\b(chamoli|uttarakhand|class\s*12|12th\s+class|18\s*saal|17\s*saal|"
+    rf"\b({re.escape(PERSONA_CITY.lower())}|{re.escape(PERSONA_STATE.lower())}|class\s*12|12th\s+class|{PERSONA_AGE}\s*(?:saal|years?|yrs?|yo)|"
     r"9\d{9}|8\d{9}|7\d{9}|6\d{9})\b",
     re.IGNORECASE,
 )
@@ -90,11 +91,6 @@ _FAMILY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 
 
 
-from nexichat.brain.routine import (
-    ROUTINE_CHECKIN_TEMPLATES as _ROUTINE_CHECKIN_TEMPLATES,
-    extract_daily_routine_signals,
-    get_ist_time_bucket,
-)
 
 _TINY_NOISE_RE = re.compile(
     r"^(?:h+m+|o+k+|okay+|ha+n+|ac+ha+|ach+a+|ya+r+|lo+l+|ha+ha+|he+he+|ye+s+|no+|np|nice|cool|good|bye+|gn|gm|👍|❤️|😂|🙂|😊)[!.,?\s]*$",

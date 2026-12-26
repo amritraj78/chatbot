@@ -71,12 +71,22 @@ class CloneFleetSupervisor:
         except Exception as ex:
             logger.debug("Fleet self-heal userbot notice: %s", ex)
 
+        clone_brain_heal: Dict[str, Any] = {"skipped": True}
+        try:
+            from nexichat.healing.clone_brain import clone_brain
+
+            if clone_brain.is_auto_evolve_enabled():
+                clone_brain_heal = clone_brain.run_fleet_autonomous_self_heal() or {}
+        except Exception as ex:
+            logger.debug("Fleet self-heal clone_brain notice: %s", ex)
+
         self._heals_run += 1
         self._last_heal_ts = time.time()
         return {
             "heals_run": self._heals_run,
             "fleet_sync": fleet_sync,
             "userbot_heal": userbot_heal,
+            "clone_brain_heal": clone_brain_heal,
             "timestamp": self._last_heal_ts,
         }
 

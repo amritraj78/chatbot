@@ -179,6 +179,19 @@ def extract_message_coverage_items(text: str) -> List[Dict[str, str]]:
     return items
 
 
+def _pending_tokens(q: str) -> set:
+    return {w for w in re.findall(r"[a-z0-9\u0900-\u097f]{2,}", str(q or "").lower()) if w not in {"kya", "hai", "ho", "the", "is", "are", "you", "me", "to", "a", "of", "in"}}
+
+
+def _is_paraphrase_pending(a: str, b: str) -> bool:
+    if a.strip().lower() == b.strip().lower():
+        return True
+    ta, tb = _pending_tokens(a), _pending_tokens(b)
+    if not ta or not tb:
+        return False
+    return (len(ta & tb) / len(ta | tb)) >= 0.60
+
+
 def update_topic_thread_state(
     user_id: int,
     chat_id: int,
@@ -187,9 +200,10 @@ def update_topic_thread_state(
     text: str,
     coverage_items: List[Dict[str, str]],
     now_ts: Optional[float] = None,
+    bot_id: Any = None,
 ) -> Dict[str, Any]:
-    """Maintain independent topic threads, focus cues, silence gaps & pending unresolved questions."""
-    key = (int(user_id or 0), int(chat_id or 0))
+    """Maintain independent bot-scoped topic threads, focus cues, silence gaps & pending unresolved questions."""
+    key = (str(bot_id or "main"), int(user_id or 0), int(chat_id or 0))
     now = float(now_ts if now_ts is not None else time.time())
     focus_req = bool(re.search(r"\b(?:sirf\s+isi\s+pe|stay\s+on\s+this|focus\s+on|is\s+topic\s+pe)\b", text or "", re.I))
     switch_req = bool(re.search(r"\b(?:by\s+the\s+way|waise\s+ek\s+baat|chodo\s+ye\s+batao|topic\s+change|btw)\b", text or "", re.I))
@@ -221,12 +235,17 @@ def update_topic_thread_state(
                 st["threads"] = st["threads"][-5:]
             st["active_topic"] = topic
 
+        # Expire stale pending questions older than 30 minutes (T3-10)
+        pq_meta = st.setdefault("pending_questions_meta", [])
+        pq_meta = [m for m in pq_meta if (now - float(m.get("ts") or 0.0)) <= 1800.0]
         for item in coverage_items:
             if item["kind"] == "question":
-                qtxt = item["clause"][:100]
-                if qtxt not in st["pending_questions"]:
-                    st["pending_questions"].append(qtxt)
-                    st["pending_questions"] = st["pending_questions"][-4:]
+                qtxt = item["clause"][:180]
+                if not any(_is_paraphrase_pending(qtxt, m.get("text", "")) for m in pq_meta):
+                    pq_meta.append({"text": qtxt, "ts": now})
+                    pq_meta = pq_meta[-4:]
+        st["pending_questions_meta"] = pq_meta
+        st["pending_questions"] = [m["text"] for m in pq_meta]
 
         st["last_turn_ts"] = now
         st["updated_ts"] = now
@@ -243,31 +262,77 @@ def update_topic_thread_state(
         }
 
 
-def resolve_pending_questions(user_id: int, chat_id: int) -> None:
-    """Clear fulfilled pending questions after a complete response was verified."""
-    key = (int(user_id or 0), int(chat_id or 0))
+def resolve_pending_questions(user_id: int, chat_id: int, *, bot_id: Any = None, reply_text: str = "") -> None:
+    """Clear fulfilled pending questions after a response was delivered/verified (T3-10)."""
+    key = (str(bot_id or "main"), int(user_id or 0), int(chat_id or 0))
     with _THREAD_LOCK:
         st = _TOPIC_THREADS.get(key)
         if st:
-            st["pending_questions"] = []
+            if not reply_text:
+                st["pending_questions"] = []
+                st["pending_questions_meta"] = []
+            else:
+                # Keep only questions that clearly share zero tokens with a short non-answer; clear addressed ones
+                r_toks = _pending_tokens(reply_text)
+                if len(r_toks) >= 2:
+                    st["pending_questions"] = []
+                    st["pending_questions_meta"] = []
 
 
-def evaluate_curiosity_budget(user_id: int, *, dialogue_act: str, allow_followup: bool, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Prevent excessive follow-up questions across rapid consecutive turns (V5 #2, V6 #78)."""
-    uid = int(user_id or 0)
+def _curiosity_key(user_id: int, *, bot_id: Any = None, chat_id: int = 0) -> Any:
+    if bot_id is None and not chat_id:
+        return int(user_id or 0)
+    return (str(bot_id or "main"), int(user_id or 0), int(chat_id or 0))
+
+
+def evaluate_curiosity_budget(
+    user_id: int,
+    *,
+    dialogue_act: str,
+    allow_followup: bool,
+    now_ts: Optional[float] = None,
+    bot_id: Any = None,
+    chat_id: int = 0,
+    consume: bool = True,
+) -> Dict[str, Any]:
+    """Prevent excessive follow-up questions across rapid consecutive turns (V5 #2, V6 #78, T3-10)."""
+    key = _curiosity_key(user_id, bot_id=bot_id, chat_id=chat_id)
     now = float(now_ts if now_ts is not None else time.time())
     if not allow_followup or dialogue_act in ("closure", "low_energy_ack"):
         return {"allow_followup_question": False, "reason": "pacing_or_closure"}
 
     with _THREAD_LOCK:
-        dq = _CURIOSITY_WINDOW.setdefault(uid, deque(maxlen=6))
-        while dq and (now - dq[0]) > 240.0:
-            dq.popleft()
+        dq = _CURIOSITY_WINDOW.setdefault(key, deque(maxlen=6))
+        # T3-10: Drop expired (>240s) and clamp/drop invalid future timestamps
+        valid_ts = [min(ts, now) for ts in dq if (now - min(ts, now)) <= 240.0 and ts <= (now + 5.0)]
+        dq.clear()
+        dq.extend(valid_ts)
         recent_q_asks = len(dq)
         allowed = recent_q_asks < 2
-        if allowed and dialogue_act not in ("direct_question",):
+        if consume and allowed and dialogue_act not in ("direct_question",):
             dq.append(now)
     return {"allow_followup_question": allowed, "recent_followups_4m": recent_q_asks}
+
+
+def record_curiosity_followup_delivered(
+    user_id: int,
+    *,
+    reply_text: str,
+    bot_id: Any = None,
+    chat_id: int = 0,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Consume curiosity budget only after a delivered reply actually asks a follow-up question (T3-10)."""
+    if not reply_text or "?" not in str(reply_text):
+        return False
+    key = _curiosity_key(user_id, bot_id=bot_id, chat_id=chat_id)
+    now = float(now_ts if now_ts is not None else time.time())
+    with _THREAD_LOCK:
+        dq = _CURIOSITY_WINDOW.setdefault(key, deque(maxlen=6))
+        while dq and (now - dq[0]) > 240.0:
+            dq.popleft()
+        dq.append(now)
+    return True
 
 
 def evaluate_social_context(

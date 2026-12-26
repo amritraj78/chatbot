@@ -29,6 +29,7 @@ def _stage_signal_and_pyramid(turn: BrainTurnInput, _out: BrainTurnOutput) -> No
         group_title=turn.group_title,
         is_group=turn.is_group,
         now_ts=turn.now_ts,
+        bot_id=int(getattr(turn, "bot_id", 0) or 0),
     )
 
 
@@ -36,22 +37,28 @@ def _stage_context_hint_builder(turn: BrainTurnInput, out: BrainTurnOutput) -> N
     if not turn.user_id:
         return
     from nexichat.database.nextgen_storage import user_graph_store
+    _bid = int(getattr(turn, "bot_id", 0) or 0)
     out.context_hint = user_graph_store.build_compact_context_hint(
         turn.user_id,
         is_group=turn.is_group,
         now_ts=turn.now_ts,
+        bot_id=_bid,
     )
-    out.locked_topics = user_graph_store.get_locked_topics(turn.user_id, now_ts=turn.now_ts)
+    out.locked_topics = user_graph_store.get_locked_topics(turn.user_id, now_ts=turn.now_ts, bot_id=_bid)
 
 
 def _stage_vector_offline_recall(turn: BrainTurnInput) -> Optional[str]:
+    if not turn.user_id:
+        return None
     from nexichat.database.nextgen_storage import semantic_vector_index, user_graph_store
     cand = semantic_vector_index.retrieve_best_offline_reply(
-        turn.user_id or 0,
+        turn.user_id,
         turn.user_text,
         rel_stage=turn.rel_stage,
         lang=turn.lang,
         exclude_replies=turn.recent_bot_replies,
+        bot_id=int(getattr(turn, "bot_id", 0) or 0),
+        scope="group" if turn.is_group else "dm",
     )
     if cand and not user_graph_store.is_reply_repeating_locked_topic(turn.user_id or 0, cand, now_ts=turn.now_ts):
         return cand
@@ -59,13 +66,16 @@ def _stage_vector_offline_recall(turn: BrainTurnInput) -> Optional[str]:
 
 
 def _stage_pyramid_offline_recall(turn: BrainTurnInput) -> Optional[str]:
+    if not turn.user_id:
+        return None
     from nexichat.database.nextgen_storage import user_graph_store
     return user_graph_store.recall_pyramid_offline_reply(
-        turn.user_id or 0,
+        turn.user_id,
         turn.user_text,
         rel_stage=turn.rel_stage,
         exclude_replies=turn.recent_bot_replies,
         now_ts=turn.now_ts,
+        bot_id=int(getattr(turn, "bot_id", 0) or 0),
     )
 
 
@@ -73,19 +83,21 @@ def _stage_cooldown_topic_locker(turn: BrainTurnInput, final_reply: str, _is_onl
     if not turn.user_id or not final_reply:
         return
     from nexichat.database.nextgen_storage import user_graph_store
-    user_graph_store.record_bot_reply_topics(turn.user_id, final_reply, now_ts=turn.now_ts)
+    user_graph_store.record_bot_reply_topics(turn.user_id, final_reply, now_ts=turn.now_ts, bot_id=int(getattr(turn, "bot_id", 0) or 0))
 
 
 def _stage_online_to_offline_learner(turn: BrainTurnInput, final_reply: str, is_online_ai: bool) -> None:
-    if not is_online_ai or not turn.user_text or not final_reply:
+    if not is_online_ai or not turn.user_id or not turn.user_text or not final_reply:
         return
     from nexichat.database.nextgen_storage import semantic_vector_index
     semantic_vector_index.learn_qa_pair(
-        turn.user_id or 0,
+        turn.user_id,
         turn.user_text,
         final_reply,
         rel_stage=turn.rel_stage,
         lang=turn.lang,
+        bot_id=int(getattr(turn, "bot_id", 0) or 0),
+        scope="group" if turn.is_group else "dm",
     )
 
 

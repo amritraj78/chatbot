@@ -1,15 +1,9 @@
-"""NexiCore v4.0 — Fault-Isolated Micro-Kernel Brain Pipeline.
-
-Architectural Guarantee:
-1. Loose Coupling: Each intelligence feature registers as an independent BrainStageSpec.
-2. Automatic Fault Quarantine: If a manual edit breaks 1 stage, that stage is isolated
-   after consecutive errors while the rest of the bot continues running with 0 crashes.
-3. No-Code Kill Switch: Any stage can be disabled instantly via `NEXI_DISABLE_STAGES`
-   in Koyeb Environment Variables without editing a single line of code.
-"""
+"""NexiCore v4.0 — Fault-Isolated Micro-Kernel Brain Pipeline."""
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
 import logging
 import os
 import time
@@ -18,6 +12,9 @@ from typing import Any, Dict, List, Optional
 from nexichat.brain.contracts import BrainStageSpec, BrainTurnInput, BrainTurnOutput
 
 logger = logging.getLogger(__name__)
+MAX_PIPELINE_TEXT_CHARS = 4000
+_CLAIMED_SPEC_IDS: set[int] = set()
+VALID_BRAIN_PHASES = frozenset({"pre_reply", "offline_recall", "post_reply"})
 
 
 def _read_disabled_stages() -> set[str]:
@@ -25,11 +22,8 @@ def _read_disabled_stages() -> set[str]:
     return {s.strip().lower() for s in str(raw).split(",") if s.strip()}
 
 
-MAX_PIPELINE_TEXT_CHARS = 4000
-
-
 class NexiBrainPipeline:
-    """Modular, fault-isolated orchestrator for pre-reply analysis, offline recall, and post-reply learning."""
+    """Modular, fault-isolated orchestrator for pre-reply, offline recall, and post-reply stages."""
 
     VERSION = "4.0.0"
 
@@ -40,19 +34,29 @@ class NexiBrainPipeline:
         self._quarantine_until: Dict[str, float] = {}
 
     def register_stage(self, spec: BrainStageSpec) -> None:
+        phase = str(getattr(spec, "phase", "") or "").strip()
+        if phase not in VALID_BRAIN_PHASES:
+            raise ValueError(
+                f"Invalid brain stage phase '{phase}' for stage '{getattr(spec, 'name', '')}'; "
+                f"expected one of {sorted(VALID_BRAIN_PHASES)}"
+            )
         key = spec.name.strip().lower()
+        if dataclasses.is_dataclass(spec) and id(spec) in _CLAIMED_SPEC_IDS:
+            spec = dataclasses.replace(spec)
+        _CLAIMED_SPEC_IDS.add(id(spec))
         self._stages[key] = spec
         if key not in self._order:
             self._order.append(key)
 
     def unquarantine_stage(self, name: str) -> bool:
-        spec = self._stages.get(name.strip().lower())
+        key = name.strip().lower()
+        spec = self._stages.get(key)
         if spec is None:
             return False
         spec.quarantined = False
         spec.consecutive_errors = 0
         spec.last_error = ""
-        self._quarantine_until.pop(name.strip().lower(), None)
+        self._quarantine_until.pop(key, None)
         return True
 
     def _can_run(self, spec: BrainStageSpec, disabled_env: set[str]) -> bool:
@@ -69,6 +73,15 @@ class NexiBrainPipeline:
         key = spec.name.strip().lower()
         try:
             res = spec.handler(*args, **kwargs)
+            if inspect.isawaitable(res):
+                if inspect.iscoroutine(res):
+                    res.close()
+                elif hasattr(res, "cancel"):
+                    try:
+                        res.cancel()
+                    except Exception:
+                        pass
+                raise RuntimeError(f"Sync brain stage '{spec.name}' returned awaitable ({type(res).__name__})")
             spec.consecutive_errors = 0
             if spec.quarantined:
                 spec.quarantined = False
@@ -82,15 +95,17 @@ class NexiBrainPipeline:
                 spec.quarantined = True
                 self._quarantine_until[key] = time.monotonic() + self._quarantine_cooldown_s
                 logger.warning(
-                    "NexiBrainPipeline isolated faulty stage '%s' after %d errors (%s) — bot stays healthy.",
-                    spec.name,
-                    spec.consecutive_errors,
-                    spec.last_error,
+                    "NexiBrainPipeline isolated faulty stage '%s' after %d errors (%s).",
+                    spec.name, spec.consecutive_errors, spec.last_error,
                 )
             return None
 
+    def _normalize_turn_text(self, turn: BrainTurnInput) -> None:
+        if isinstance(getattr(turn, "user_text", None), str) and len(turn.user_text) > MAX_PIPELINE_TEXT_CHARS:
+            turn.user_text = turn.user_text[:MAX_PIPELINE_TEXT_CHARS]
+
     def run_pre_reply(self, turn: BrainTurnInput) -> BrainTurnOutput:
-        """Execute all enabled pre-reply analysis stages safely (zero crash guarantee)."""
+        self._normalize_turn_text(turn)
         out = BrainTurnOutput()
         disabled = _read_disabled_stages()
         for key in self._order:
@@ -101,20 +116,15 @@ class NexiBrainPipeline:
                 out.stages_skipped.append(spec.name)
                 continue
             self._invoke_safe(spec, turn, out)
-            if not spec.quarantined:
-                out.stages_executed.append(spec.name)
-            else:
-                out.stages_skipped.append(spec.name)
+            (out.stages_skipped if spec.quarantined else out.stages_executed).append(spec.name)
         return out
 
     def run_offline_recall(self, turn: BrainTurnInput) -> Optional[str]:
-        """Run isolated offline recall stages in priority order until a safe accurate reply is found."""
+        self._normalize_turn_text(turn)
         disabled = _read_disabled_stages()
         for key in self._order:
             spec = self._stages[key]
-            if spec.phase != "offline_recall":
-                continue
-            if not self._can_run(spec, disabled):
+            if spec.phase != "offline_recall" or not self._can_run(spec, disabled):
                 continue
             cand = self._invoke_safe(spec, turn)
             if isinstance(cand, str) and cand.strip():
@@ -122,15 +132,13 @@ class NexiBrainPipeline:
         return None
 
     def run_post_reply(self, turn: BrainTurnInput, final_reply: str, *, is_online_ai: bool = False) -> None:
-        """Run isolated post-reply learning & cooldown-lock stages safely."""
+        self._normalize_turn_text(turn)
         if not final_reply:
             return
         disabled = _read_disabled_stages()
         for key in self._order:
             spec = self._stages[key]
-            if spec.phase != "post_reply":
-                continue
-            if not self._can_run(spec, disabled):
+            if spec.phase != "post_reply" or not self._can_run(spec, disabled):
                 continue
             self._invoke_safe(spec, turn, final_reply, is_online_ai)
 
@@ -138,10 +146,12 @@ class NexiBrainPipeline:
         disabled = _read_disabled_stages()
         stages = [self._stages[k].to_status() for k in self._order]
         quarantined = [s["name"] for s in stages if s["quarantined"]]
+        runnable = [s["name"] for s in stages if s["enabled"] and not s["quarantined"] and s["name"].lower() not in disabled]
         return {
             "version": self.VERSION,
             "architecture": "fault_isolated_microkernel_pipeline",
             "total_stages": len(stages),
+            "runnable_stages": len(runnable),
             "quarantined_stages": quarantined,
             "env_disabled_stages": sorted(disabled),
             "stages": stages,

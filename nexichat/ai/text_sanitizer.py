@@ -129,6 +129,8 @@ def moderate_emojis(text: str) -> str:
 
 def _truncate_preserving_paragraphs(text: str, max_words: int) -> str:
     """Truncate multi-line answers up to max_words while keeping paragraph breaks intact."""
+    if max_words <= 0:
+        return ""
     count = 0
     end_idx = len(text)
     for m in _WORD_SCAN_RE.finditer(text):

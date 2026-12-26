@@ -14,9 +14,19 @@ _VOICE_REQ_RE = re.compile(
 AI_VOICE_REPLY_ENABLED: bool = False
 
 
+_VOICE_NEG_RE = re.compile(
+    r"\b(?:mat\s+bhej\w*|nahi\s+chahiye|nhi\s+chahiye|don'?t\s+send\s+voice|no\s+voice|voice\s+mat)\b",
+    re.IGNORECASE,
+)
+
+
 def wants_explicit_voice_reply(user_text: str) -> bool:
-    """Return True when the user explicitly asks Anshika to send a voice note."""
-    return bool(user_text and _VOICE_REQ_RE.search(user_text))
+    """Return True when the user explicitly asks Anshika to send a voice note (respecting negation, T3-36)."""
+    if not user_text:
+        return False
+    if _VOICE_NEG_RE.search(user_text):
+        return False
+    return bool(_VOICE_REQ_RE.search(user_text))
 
 
 async def maybe_send_explicit_voice_reply(

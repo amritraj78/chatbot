@@ -12,7 +12,10 @@ import asyncio
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_IST_CHECKIN_TZ = timezone(timedelta(hours=5, minutes=30))
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +71,21 @@ _FUTURE_INTENT_RE = re.compile(
     r"\b(?:mera|meri|mere|my|hai|hoga|hogi|going\s+to|gonna|have\s+a|got\s+a|dene\s+ja|ja\s+raha|ja\s+rahi|aane\s+wala)\b",
     re.IGNORECASE,
 )
+_PAST_OR_CANCEL_RE = re.compile(
+    r"(?:\b(?:tha|thi|gaya|gayi|gaye|ho\s+chuka|ho\s+chuki|ho\s+gaya|ho\s+gayi|khatam|"
+    r"cancel(?:led|ed)?|postponed|was|were|did|finished|already\s+(?:over|done)|"
+    r"(?:is|was|got)\s+(?:over|done)|completed|yesterday)\b|"
+    r"\b(?:gaye|aaye|rahe|kar\s+rahe|bol\s+rahe|ja\s+rahe)\s+the\b)",
+    re.IGNORECASE,
+)
 
 
 def extract_followup_event(text: str, *, now_ts: float | None = None) -> dict[str, Any] | None:
     """Detect if a DM message mentions an upcoming personal milestone worth checking in on."""
     clean = " ".join((text or "").split()).strip()
     if len(clean) < 10:
+        return None
+    if _PAST_OR_CANCEL_RE.search(clean):
         return None
     if not _FUTURE_INTENT_RE.search(clean):
         return None
@@ -131,7 +143,7 @@ def schedule_proactive_checkin_from_dm(
         schedule_proactive_checkin_row,
     )
 
-    pref = get_checkin_pref(int(user_id))
+    pref = get_checkin_pref(int(user_id), bot_id=int(bot_id or 0))
     if not pref.get("enabled", True):
         return None
 
@@ -149,12 +161,21 @@ def schedule_proactive_checkin_from_dm(
     return ev
 
 
+def is_ist_checkin_quiet_hours(now_ts: float | None = None) -> bool:
+    """Return True during late-night IST quiet hours (23:30-07:00 IST) so proactive check-ins wait for morning (R3-4)."""
+    ts = float(now_ts if now_ts is not None else time.time())
+    dt = datetime.fromtimestamp(ts, tz=_IST_CHECKIN_TZ)
+    mins = dt.hour * 60 + dt.minute
+    return mins >= (23 * 60 + 30) or mins < (7 * 60)
+
+
 async def run_due_proactive_checkins(
     client: Any,
     *,
     bot_id: int = 0,
     now_ts: float | None = None,
     max_per_tick: int = 5,
+    respect_quiet_hours: bool = False,
 ) -> int:
     """Deliver due DM check-ins with strict 24-hour anti-spam cooldown per user."""
     if not client:
@@ -179,6 +200,8 @@ async def run_due_proactive_checkins(
             pass
 
     now = float(now_ts if now_ts is not None else time.time())
+    if respect_quiet_hours and is_ist_checkin_quiet_hours(now):
+        return 0
     due_rows = await asyncio.wait_for(
         asyncio.to_thread(fetch_due_proactive_checkins, now_ts=now, bot_id=int(bot_id or 0), limit=max_per_tick),
         timeout=8.0,
@@ -188,7 +211,7 @@ async def run_due_proactive_checkins(
     for row in due_rows:
         row_id = int(row["id"])
         uid = int(row["user_id"])
-        pref = await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid), timeout=6.0)
+        pref = await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid, bot_id=int(bot_id or 0)), timeout=6.0)
         if not pref.get("enabled", True):
             await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
             continue
@@ -203,7 +226,7 @@ async def run_due_proactive_checkins(
                 timeout=10.0,
             )
             if sent_msg is not None:
-                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=now), timeout=6.0)
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=now, bot_id=int(bot_id or 0)), timeout=6.0)
                 sent_count += 1
             else:
                 # Avoid retrying unreachable/blocked DM forever
@@ -222,7 +245,7 @@ async def proactive_checkin_loop(client: Any, *, interval_seconds: int = 900) ->
             await asyncio.sleep(max(60, int(interval_seconds)))
             me = getattr(client, "me", None)
             bot_id = int(getattr(me, "id", 0) or 0)
-            await run_due_proactive_checkins(client, bot_id=bot_id)
+            await run_due_proactive_checkins(client, bot_id=bot_id, respect_quiet_hours=True)
         except asyncio.CancelledError:
             break
         except Exception as e:

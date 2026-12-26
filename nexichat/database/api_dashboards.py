@@ -46,7 +46,8 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     now_ist = datetime.now(IST).strftime("%I:%M:%S %p")
 
     stats = await _cb.get_api_usage_stats()
-    mode = await _cb.get_chatbot_mode()
+    raw_mode = await _cb.get_chatbot_mode()
+    mode = str(raw_mode or "auto").strip().lower()
     mode_labels = {
         "auto": "🤖 ᴀᴜᴛᴏ (sᴍᴀʀᴛ ʙᴀʟᴀɴᴄɪɴɢ + ᴅʙ ғᴀʟʟʙᴀᴄᴋ)",
         "database": "🗄️ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴʟʏ (ᴛᴇʟᴇɢʀᴀᴍ + ᴍᴏɴɢᴏ)",
@@ -111,8 +112,8 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     cf_tokens_str = f"`{cf_tokens_val}` {_sc('tokens')}" if (stats.get("cloudflare_has_token_data") and cf_tokens_val > 0) else f"`{_sc('n/a')}`"
     cf_neurons_str = f"`{cf_neurons_val:.1f}/{stats.get('cloudflare_neurons_quota', 0)}`" if cf_neurons_val > 0 else f"`0/{stats.get('cloudflare_neurons_quota', 0)}`"
 
-    groq_left = stats["groq_left_pct"]
-    gemini_left = stats["gemini_left_pct"]
+    groq_left = stats.get("groq_left_pct", 0)
+    gemini_left = stats.get("gemini_left_pct", 0)
     pool_candidates = []
     if gemini_key_count > 0:
         pool_candidates.append((gemini_left, f"{_sc('google gemini ai')} ({gemini_left}% {_sc('left')})"))
@@ -186,7 +187,7 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
     text_out = (
         f"📊 **{_sc('live ai api usage & health')}**\n\n"
         f"👑 **{_sc('creator')}:** {_sc('amrit raj')} (@Villanns)\n"
-        f"📅 **{_sc('date (utc)')}:** `{stats['date']}`\n"
+        f"📅 **{_sc('date (utc)')}:** `{stats.get('date', 0)}`\n"
         f"⚙️ **{_sc('active mode')}:** {mode_display}\n"
         f"🔄 **{_sc('smart priority')}:** 🟢 {active_priority}\n"
         f"{tot_pool_line}"
@@ -194,13 +195,13 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"✦ **{_sc('google gemini ai')}:** ({_sc('multi-key balanced')})\n"
         f"  • {_sc('live status')}: {gemini_status}\n"
         f"  • {_sc('active pool')}: {gemini_pool}{gem_slots_line}\n"
-        f"  • {_sc('used today')}: `{stats['gemini_calls']}` / `{stats['gemini_quota']}` {_sc('requests')} (`{max(0, stats['gemini_quota'] - stats['gemini_calls'])}` {_sc('left')})\n"
-        f"  • {_sc('quota')}: `{stats['gemini_used_pct']}%` {_sc('used')}  |  `{stats['gemini_left_pct']}%` {_sc('left')}\n\n"
+        f"  • {_sc('used today')}: `{stats.get('gemini_calls', 0)}` / `{stats.get('gemini_quota', 0)}` {_sc('requests')} (`{max(0, stats.get('gemini_quota', 0) - stats.get('gemini_calls', 0))}` {_sc('left')})\n"
+        f"  • {_sc('quota')}: `{stats.get('gemini_used_pct', 0)}%` {_sc('used')}  |  `{stats.get('gemini_left_pct', 0)}%` {_sc('left')}\n\n"
         f"✦ **{_sc('groq ai engine')}:** ({_sc('llama / qwen lpu')} ⚡)\n"
         f"  • {_sc('live status')}: {groq_status}\n"
         f"  • {_sc('active pool')}: {groq_pool}{groq_slots_line}\n"
-        f"  • {_sc('used today')}: `{stats['groq_calls']}` / `{stats['groq_quota']}` {_sc('requests')} (`{max(0, stats['groq_quota'] - stats['groq_calls'])}` {_sc('left')})\n"
-        f"  • {_sc('quota')}: `{stats['groq_used_pct']}%` {_sc('used')}  |  `{stats['groq_left_pct']}%` {_sc('left')}\n\n"
+        f"  • {_sc('used today')}: `{stats.get('groq_calls', 0)}` / `{stats.get('groq_quota', 0)}` {_sc('requests')} (`{max(0, stats.get('groq_quota', 0) - stats.get('groq_calls', 0))}` {_sc('left')})\n"
+        f"  • {_sc('quota')}: `{stats.get('groq_used_pct', 0)}%` {_sc('used')}  |  `{stats.get('groq_left_pct', 0)}%` {_sc('left')}\n\n"
         f"✦ **{_sc('nvidia nim ai')}:**\n"
         f"  • {_sc('live status')}: {nv_status} | {_sc('pool')}: {nv_pool}\n"
         f"  • {_sc('used today')}: `{nv_calls}` / `{nv_quota}` {_sc('requests')} (`{max(0, nv_quota - nv_calls)}` {_sc('left')})\n"
@@ -213,8 +214,8 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"  • {_sc('quota')}: `{cf_used_pct}%` {_sc('used')}  |  `{cf_left_pct}%` {_sc('left')} | {_sc('neurons')}: {cf_neurons_str}\n"
         f"  • {_sc('last success')}: {cf_last_ok_str} | {_sc('last error')}: {cf_last_err_str}\n"
         f"  • {_sc('token usage')}: {cf_tokens_str}\n\n"
-        f"✦ **{_sc('free waterfall ai')}:** {_wf_status} (`{stats['waterfall_calls']}` {_sc('requests')})\n"
-        f"✦ **{_sc('total ai queries')}:** `{stats['total_calls']}` {_sc('requests')}\n\n"
+        f"✦ **{_sc('free waterfall ai')}:** {_wf_status} (`{stats.get('waterfall_calls', 0)}` {_sc('requests')})\n"
+        f"✦ **{_sc('total ai queries')}:** `{stats.get('total_calls', 0)}` {_sc('requests')}\n\n"
         f"✦ **{_sc('extra provider pools')}:**\n"
         f"  • {_sc('cerebras keys')}: `{len([k for k in getattr(config, 'CEREBRAS_API_KEYS', []) if k])}` (`{stats.get('cerebras_calls', 0)}` {_sc('req')}) | "
         f"{_sc('mistral keys')}: `{len([k for k in getattr(config, 'MISTRAL_API_KEYS', []) if k])}` (`{stats.get('mistral_calls', 0)}` {_sc('req')}) | "
@@ -222,8 +223,8 @@ async def format_api_usage_dashboard(live_check: bool = True) -> str:
         f"✦ **{_sc('database fallback status')}:**\n"
         f"  • {_sc('mongodb atlas')}: {mongo_status}\n"
         f"  • {_sc('telegram cloud')}: {tg_status}\n"
-        f"  • {_sc('db fallback triggers')}: `{stats['db_fallback_calls']}`"
-        f"{_build_live_shield_and_surplus_block(max(stats['gemini_left_pct'], stats['groq_left_pct']))}"
+        f"  • {_sc('db fallback triggers')}: `{stats.get('db_fallback_calls', 0)}`"
+        f"{_build_live_shield_and_surplus_block(max(stats.get('gemini_left_pct', 0), stats.get('groq_left_pct', 0)))}"
         f"{per_key_block}"
     )
     if len(text_out) > 3950:
@@ -236,7 +237,8 @@ async def format_mode_dashboard():
     import nexichat.database.chatbot as _cb
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-    mode = await _cb.get_chatbot_mode()
+    raw_mode = await _cb.get_chatbot_mode()
+    mode = str(raw_mode or "auto").strip().lower()
     auto_check, db_check, api_check = (" ✅" if mode == "auto" else ""), (" ✅" if mode == "database" else ""), (" ✅" if mode == "api" else "")
 
     btn = InlineKeyboardMarkup([

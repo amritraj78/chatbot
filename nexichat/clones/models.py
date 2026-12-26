@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from nexichat.utils.tg_compat import safe_env_int
 import time
 from dataclasses import dataclass, field

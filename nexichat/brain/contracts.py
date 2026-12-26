@@ -21,6 +21,8 @@ class BrainTurnInput:
     rel_stage: str = "new"
     lang: str = "hinglish"
     is_group: bool = False
+    bot_id: int = 0
+    chat_id: int = 0
     group_title: Optional[str] = None
     recent_bot_replies: List[str] = field(default_factory=list)
     now_ts: Optional[float] = None

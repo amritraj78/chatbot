@@ -59,6 +59,9 @@ class SemanticVectorIndex:
         rel_stage: str = "new",
         lang: str = "hinglish",
         mongo_db: Any = None,
+        bot_id: int = 0,
+        scope: str = "dm",
+        shared_deidentified: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Teach the offline brain from a verified online AI reply with strict stranger-privacy gating."""
         p_clean = str(prompt_text or "").strip()[:200]
@@ -76,6 +79,9 @@ class SemanticVectorIndex:
         vec = compute_lightweight_embedding(p_clean)
         entry = {
             "user_id": int(user_id or 0),
+            "bot_id": int(bot_id or 0),
+            "scope": str(scope or "dm").lower(),
+            "shared": bool(shared_deidentified and not has_private_info),
             "prompt": p_clean,
             "reply": r_clean,
             "min_stage": min_required_stage,
@@ -83,9 +89,18 @@ class SemanticVectorIndex:
             "embedding": vec,
             "ts": time.time(),
         }
-        # Deduplicate exact same prompt+reply pair
+        # T3-28: Generic non-private replies stay recallable at "new" stage unless content is stage-sensitive
+        if not _PRIVATE_STRANGER_LEAK_RE.search(r_clean):
+            entry["min_stage"] = "new"
+        # Deduplicate exact same (prompt, reply, bot_id, user_id, scope)
         for existing in self._qa_pairs[-40:]:
-            if existing["prompt"].lower() == p_clean.lower() and existing["reply"].lower() == r_clean.lower():
+            if (
+                existing["prompt"].lower() == p_clean.lower()
+                and existing["reply"].lower() == r_clean.lower()
+                and int(existing.get("bot_id") or 0) == entry["bot_id"]
+                and int(existing.get("user_id") or 0) == entry["user_id"]
+                and str(existing.get("scope") or "dm") == entry["scope"]
+            ):
                 existing["ts"] = entry["ts"]
                 return existing
 
@@ -96,7 +111,7 @@ class SemanticVectorIndex:
         if mongo_db is not None:
             try:
                 res = mongo_db["semantic_qa_memory"].update_one(
-                    {"prompt": p_clean, "lang": entry["lang"]},
+                    {"prompt": p_clean, "lang": entry["lang"], "bot_id": entry["bot_id"], "user_id": entry["user_id"]},
                     {"$set": entry},
                     upsert=True,
                 )
@@ -121,6 +136,8 @@ class SemanticVectorIndex:
         lang: str = "hinglish",
         exclude_replies: Optional[Iterable[str]] = None,
         min_score: float = 0.45,
+        bot_id: int = 0,
+        scope: str = "dm",
     ) -> Optional[str]:
         """Find the highest-confidence learned reply for offline fallback without leaking private facts or repeating."""
         q_clean = str(query or "").strip()
@@ -135,9 +152,19 @@ class SemanticVectorIndex:
 
         best_score = 0.0
         best_reply: Optional[str] = None
+        bid = int(bot_id or 0)
+        sc = str(scope or "dm").lower()
         for item in self._qa_pairs:
             if item.get("lang") != target_lang:
                 continue
+            # N3-1: Strict per-(bot_id, user_id, scope) privacy isolation by default
+            item_uid = int(item.get("user_id") or 0)
+            item_bid = int(item.get("bot_id") or 0)
+            item_scope = str(item.get("scope") or "dm").lower()
+            is_shared = bool(item.get("shared", False))
+            if not is_shared:
+                if uid != item_uid or (bid != item_bid) or (sc == "group" and item_scope == "dm"):
+                    continue
             item_min_rank = _STAGE_RANK.get(str(item.get("min_stage") or "new"), 0)
             if caller_rank < item_min_rank:
                 continue
@@ -160,35 +187,57 @@ class SemanticVectorIndex:
         return best_reply
 
 
-    def export_qa_snapshot(self, *, max_pairs: int = 200) -> List[Dict[str, Any]]:
-        """Export compact learned Q&A pairs (vectors recomputed on restore -> 10x smaller Telegram snapshot)."""
-        out: List[Dict[str, Any]] = []
-        for item in self._qa_pairs[-max(1, int(max_pairs)):]:
-            out.append({
-                "u": int(item.get("user_id", 0)),
-                "p": str(item.get("prompt", ""))[:160],
-                "r": str(item.get("reply", ""))[:200],
-                "s": str(item.get("min_stage", "new")),
-                "l": str(item.get("lang", "hinglish")),
-            })
-        return out
+    def forget_user(self, user_id: int, *, bot_id: Optional[int] = None) -> int:
+        """Remove all learned vector QA pairs belonging to a user (scoped by bot_id if given) (T3-28)."""
+        uid = int(user_id or 0)
+        if not uid:
+            return 0
+        removed_store = 0
+        before = len(self._qa_pairs)
+        if bot_id is None or bot_id == "all":
+            removed_store = len(self._store.pop(uid, None) or [])
+            self._qa_pairs = [it for it in self._qa_pairs if int(it.get("user_id") or 0) != uid]
+        else:
+            bid = 0 if bot_id in ("", 0, "0", "main") else int(bot_id)
+            if bid == 0:
+                removed_store = len(self._store.pop(uid, None) or [])
+            self._qa_pairs = [
+                it for it in self._qa_pairs
+                if not (int(it.get("user_id") or 0) == uid and int(it.get("bot_id") or 0) == bid)
+            ]
+        return removed_store + (before - len(self._qa_pairs))
 
-    def import_qa_snapshot(self, items: List[Dict[str, Any]]) -> int:
-        """Restore learned Q&A pairs from Telegram DB snapshot and rebuild lightweight embeddings."""
+    def export_qa_snapshot(self, *, max_pairs: int = 200) -> List[Dict[str, Any]]:
+        """Export compact learned Q&A pairs with bot_id & scope (9r(2))."""
+        return [{
+            "u": int(it.get("user_id", 0)), "b": int(it.get("bot_id", 0) or 0),
+            "sc": str(it.get("scope") or "dm")[:12], "p": str(it.get("prompt", ""))[:160],
+            "r": str(it.get("reply", ""))[:200], "s": str(it.get("min_stage", "new")),
+            "l": str(it.get("lang", "hinglish")),
+        } for it in self._qa_pairs[-max(1, int(max_pairs)):]]
+
+    def import_qa_snapshot(self, items: List[Dict[str, Any]], *, forget_ts_map: Optional[Dict[Any, float]] = None) -> int:
+        """Restore learned Q&A pairs from Telegram DB snapshot, skipping forgotten users (9r3(g))."""
+        from nexichat.database.cold_store import get_dm_forget_ts_sync
         added = 0
         for it in items or []:
             if not isinstance(it, dict):
                 continue
             try:
-                uid = int(it.get("u", 0) or 0)
+                uid, bid = int(it.get("u", 0) or 0), int(it.get("b", 0) or 0)
             except (TypeError, ValueError):
                 continue
+            if uid > 0:
+                _bkey = "main" if not bid else str(bid)
+                _fgt = get_dm_forget_ts_sync(uid, bot_id=(bid if bid else None))
+                if forget_ts_map:
+                    _fgt = max(_fgt, float(forget_ts_map.get((uid, _bkey)) or 0.0), float(forget_ts_map.get((uid, "*")) or 0.0))
+                if _fgt > 0.0:
+                    continue
             res = self.learn_qa_pair(
-                uid,
-                str(it.get("p") or ""),
-                str(it.get("r") or ""),
-                rel_stage=str(it.get("s") or "new"),
-                lang=str(it.get("l") or "hinglish"),
+                uid, str(it.get("p") or ""), str(it.get("r") or ""),
+                rel_stage=str(it.get("s") or "new"), lang=str(it.get("l") or "hinglish"),
+                bot_id=bid, scope=str(it.get("sc") or "dm"),
             )
             if res is not None:
                 added += 1
@@ -210,7 +259,6 @@ class SemanticVectorIndex:
             "max_vecs_per_user": self._max_per_user,
             "cf_embedding_model": "@cf/google/embeddinggemma-2",
         }
-
 
 
 semantic_vector_index = SemanticVectorIndex()

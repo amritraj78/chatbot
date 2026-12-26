@@ -24,14 +24,14 @@ class ContextualReactionEngine:
         self.policy: Dict[str, Any] = load_reaction_policy(policy)
         self.manager = ReactionManager()
 
-    def set_user_reactions_enabled(self, user_id: int, enabled: bool) -> None:
-        self.manager.set_user_enabled(user_id, enabled)
+    def set_user_reactions_enabled(self, user_id: int, enabled: bool, *, bot_id: int = 0) -> None:
+        self.manager.set_user_enabled(user_id, enabled, bot_id=int(bot_id or 0))
 
-    def is_user_reactions_enabled(self, user_id: int) -> bool:
-        return self.manager.is_user_enabled(user_id)
+    def is_user_reactions_enabled(self, user_id: int, *, bot_id: int = 0) -> bool:
+        return self.manager.is_user_enabled(user_id, bot_id=int(bot_id or 0))
 
-    def clear_user_state(self, user_id: int) -> None:
-        self.manager.clear_user_state(user_id)
+    def clear_user_state(self, user_id: int, *, bot_id: Optional[int] = None) -> None:
+        self.manager.clear_user_state(user_id, bot_id=bot_id)
 
     def evaluate_turn_reaction(
         self,
@@ -39,6 +39,7 @@ class ContextualReactionEngine:
         *,
         user_id: int,
         chat_id: int,
+        bot_id: int = 0,
         now_ts: Optional[float] = None,
         allowlist: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
@@ -49,7 +50,8 @@ class ContextualReactionEngine:
 
         uid = int(user_id or 0)
         cid = int(chat_id or 0)
-        if uid and not self.manager.is_user_enabled(uid):
+        bid = int(bot_id or 0)
+        if uid and not self.manager.is_user_enabled(uid, bot_id=bid):
             return {"should_react": False, "emoji": "", "target_message_id": 0, "reason": "user_opted_out"}
 
         candidate = select_reaction_candidate(
@@ -58,7 +60,7 @@ class ContextualReactionEngine:
             allowlist=allowlist,
         )
         target_mid = int(candidate.get("target_message_id") or 0)
-        if target_mid > 0 and self.manager.has_reacted(cid, target_mid):
+        if target_mid > 0 and self.manager.has_reacted(cid, target_mid, bot_id=bid):
             return {"should_react": False, "emoji": "", "target_message_id": target_mid, "reason": "duplicate_reaction"}
 
         if not candidate.get("eligible"):
@@ -69,7 +71,7 @@ class ContextualReactionEngine:
                 "reason": str(candidate.get("reason") or "ineligible"),
             }
 
-        rate_block = self.manager.check_rate_limit(uid, now, self.policy)
+        rate_block = self.manager.check_rate_limit(uid, now, self.policy, bot_id=bid)
         if rate_block:
             return {"should_react": False, "emoji": "", "target_message_id": target_mid, "reason": rate_block}
 
@@ -88,10 +90,15 @@ class ContextualReactionEngine:
         decision: Dict[str, Any],
         *,
         user_id: int = 0,
+        bot_id: int = 0,
         now_ts: Optional[float] = None,
     ) -> bool:
         """Execute Telegram reaction safely; API errors never raise or block the textual reply."""
         if not decision or not decision.get("should_react"):
+            return False
+        uid = int(user_id or 0)
+        bid = int(bot_id or 0)
+        if uid and not self.manager.is_user_enabled(uid, bot_id=bid):
             return False
         emoji = str(decision.get("emoji") or "").strip()
         target_mid = int(decision.get("target_message_id") or 0)
@@ -110,6 +117,7 @@ class ContextualReactionEngine:
                 emoji=emoji,
                 now=now,
                 window_seconds=float(self.policy.get("window_seconds", 300.0)),
+                bot_id=bid,
             )
             return True
         except Exception as exc:

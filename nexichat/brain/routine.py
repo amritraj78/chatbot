@@ -57,6 +57,12 @@ def get_ist_time_bucket(ts: Optional[float] = None) -> str:
     return "night"
 
 
+_NEG_ROUTINE_RE = re.compile(
+    r"\b(nahi|nhi|naa|mat|not|never|don'?t|didn'?t|won'?t|band|chhod|skip|skipped|miss|missed)\b",
+    re.IGNORECASE,
+)
+
+
 def extract_daily_routine_signals(text: str, *, now_ts: Optional[float] = None) -> Dict[str, str]:
     """Detect what activity the user does at which IST time bucket from natural Hinglish/English chat."""
     txt = str(text or "").strip()
@@ -67,7 +73,7 @@ def extract_daily_routine_signals(text: str, *, now_ts: Optional[float] = None) 
     clauses = re.split(r"\b(?:aur|and|phir|fir|lekin)\b|[,;.]", txt, flags=re.IGNORECASE)
     for clause in clauses:
         cl = clause.strip()
-        if not cl:
+        if not cl or _NEG_ROUTINE_RE.search(cl):
             continue
         bucket = default_bucket
         for bname, bpat in _TIME_BUCKET_EXPLICIT_PATTERNS:

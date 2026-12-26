@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 import re
-import sys
 from typing import List, Optional, Set, Tuple
 
 from nexichat.ai.knowledge_bank import GIRL_FALLBACK_REPLIES
@@ -15,6 +14,7 @@ from nexichat.ai.safety_guards import (
     _PHONE_LEAK_RE,
     _ROMANTIC_LOVE_LEAK_RE,
     _STRANGER_PERSONAL_LEAK_RE,
+    is_canonical_crisis_reply,
 )
 from nexichat.ai.text_sanitizer import (
     EMOJI_PATTERN,
@@ -33,22 +33,9 @@ _FAKE_PROMISE_RE = re.compile(r"(?:\b(?:pic|photo|selfie)\s+(?:baad\s+me(?:in)?|
 _AI_CLAIM_RE = re.compile(r"\b(ai assistant|created by amrit|safone|as a language model|as an ai|i am an ai|i'm an ai|i am a bot)\b", re.IGNORECASE)
 _PRIYA_CLAIM_RE = re.compile(r"\b(mera naam priya|main priya|i am priya)\b", re.IGNORECASE)
 _HELP_DESK_RE = re.compile(r"\b(madad kar sakti hoon|madad kar sakti hu|kya madad|kaise madad|how can i help|kya sahayata|kya seva|help you today|sahayata|madad kar|aapki sahayata)\b", re.IGNORECASE)
-_EXPLICIT_DISCLAIMER_RE = re.compile(r"\b(comfortable sharing personal|personal stuff|not really the right|not appropriate to discuss|explicit content|sexual topic|seek professional|respect your boundaries)\b", re.IGNORECASE)
+_EXPLICIT_DISCLAIMER_RE = re.compile(r"\b(comfortable sharing personal|personal stuff|not really the right|not appropriate to discuss|explicit content|sexual topic|respect your boundaries)\b", re.IGNORECASE)
 
-_PROMPT_LEAK_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
-    r"\bwe\s+(?:need|must)\s+to\s+obey\b",
-    r"\b(?:strict\s+)?length\s+rule\b",
-    r"\bconstraints?:",
-    r"\bmax(?:imum)?\s*4\s*(?:-|to)\s*12\s+words\b",
-    r"\bwords?\s+per\s+reply\b",
-    r"\b75%?\s*to\s*80%?\b",
-    r"\bplain\s+text\s+(?:with\s+zero\s+emojis|75|80)\b",
-    r"\bemoji\s+rule\b",
-    r"\bcharacter\s+prompt\b",
-    r"\bthinking\s+process\b",
-    r"\binternal\s+thought\b",
-    r"\banshika_character_prompt\b",
-))
+_PROMPT_LEAK_RES = tuple(re.compile(p, re.I) for p in (r"\bwe\s+(?:need|must)\s+to\s+obey\b", r"\b(?:strict\s+)?length\s+rule\b", r"\bconstraints?:", r"\bmax(?:imum)?\s*4\s*(?:-|to)\s*12\s+words\b", r"\bwords?\s+per\s+reply\b", r"\b75%?\s*to\s*80%?\b", r"\bplain\s+text\s+(?:with\s+zero\s+emojis|75|80)\b", r"\bemoji\s+rule\b", r"\bcharacter\s+prompt\b", r"\bthinking\s+process\b", r"\binternal\s+thought\b", r"\banshika_character_prompt\b"))
 
 _TUM_TO_AP_RULES = tuple((re.compile(rf"\b{src}\b", re.IGNORECASE), dst) for src, dst in (
     ("tum", "ap"), ("tumne", "apne"), ("tumko", "apko"), ("tumse", "apse"),
@@ -56,6 +43,9 @@ _TUM_TO_AP_RULES = tuple((re.compile(rf"\b{src}\b", re.IGNORECASE), dst) for src
 ))
 _TU_BATA_RE = re.compile(r"\btu bata na\b", re.IGNORECASE)
 _TU_SUNAO_RE = re.compile(r"\btu sunao\b", re.IGNORECASE)
+_CASUAL_TUM_REQ_RE = re.compile(r"(?i)(?:\btum\s+(?:bol|bolo|bola|keh|kaho|bol\s+sakte|bol\s+sakti)\b|\b(?:aap|ap)\s+mat\s+bol\w*\b|\bcall\s+me\s+tum\b)")
+_TUM_VERB_AGREEMENT_RULES = tuple((re.compile(p, re.I), r) for p, r in ((r"\btum\s+bataiye\b", "tum batao"), (r"\btum\s+kijiye\b", "tum karo"), (r"\btum\s+aaiye\b", "tum aao"), (r"\btum\s+jaaiye\b", "tum jao"), (r"\btum\s+kar\s+sakte\s+hain\b", "tum kar sakte ho"), (r"\btum\s+kaise\s+hain\b", "tum kaise ho"), (r"\btum\s+kaisi\s+hain\b", "tum kaisi ho")))
+def detect_casual_tum_request(user_text: str) -> bool: return bool(user_text and _CASUAL_TUM_REQ_RE.search(str(user_text)))
 _GREETING_COMMA_RE = re.compile(r"^(hey|hii|hello|acha ji|acha|haanji|hnn|arre waah),\s*", re.IGNORECASE)
 _KAHIYE_RE = re.compile(r"\bkahiye\b\s*", re.IGNORECASE)
 
@@ -66,15 +56,12 @@ _SINGLE_LINE_PHRASE_RULES = tuple((re.compile(pat, re.IGNORECASE), rep) for pat,
     (r"\ba?apka din kaisa\b", "din kaisa gaya"),
     (r"\barey\s+chill[, ]+bindaas\??\b", "theek hai normal baat karo"),
     (r"\bbindaas\b", "aaram se"),
-    (r"\bsochne\s+do\s+thoda\b", "maaf karna main aise girlfriend nhi banti"),
-    (r"\bthoda\s+time\s+toh\s+do(?:\s+yaar|\s+yrr)?\b", "aise offers mat bhejo main interested nhi hu"),
     (r"\barey\s+beta\b", "arey"),
     (r"\bsaktai\b", "sakte"),
     (r"\bdekh\s+nhi\s+hi\s+nahi\s+tha\b", "dekh hi nhi payi thi"),
     (r"\bbatayein\b", "batao"),
     (r"\bkariye\b", "karo"),
     (r"\baaiye\b", "aao"),
-    (r"\bshukriya\b", "thank you"),
     (r"\b10[- ]11\s*baje\s*tak\s*(?:toh\s*)?so\s*(?:hi\s*)?jaati\s*h[ou]+n?\b", "jab neend aaye tab soti hu koi fix time nhi"),
 ))
 
@@ -113,11 +100,15 @@ def clean_modern_girl_reply(
     prefer_roman_hinglish: bool = False,
     block_phone_leaks: bool = True,
     block_stranger_leaks: bool = False,
+    is_crisis_reply: bool = False,
 ) -> Optional[str]:
     """Sanitize AI output to guarantee sweet modern Indian girl tone, no Priya, no bot disclaimers."""
     if not text:
         return "" if allow_silence else (None if return_none_on_invalid else "Hii! Aur sunao kya chal raha hai apka?")
     t = _THOUGHT_RE.sub("", _THINK_RE.sub("", str(text))).strip()
+    # U3-3 / T3-1: Exempt ONLY exact canonical crisis replies or explicit caller flag (never untrusted model output)
+    if is_crisis_reply or is_canonical_crisis_reply(t):
+        return t
     if is_meta_silence_reply(t):
         return "" if allow_silence else (None if return_none_on_invalid else "")
     t = _sanitize_gender_and_script_slips(_fix_glued_and_duplicate_phrases(t), prefer_roman_hinglish=prefer_roman_hinglish)
@@ -139,7 +130,7 @@ def clean_modern_girl_reply(
         return None if return_none_on_invalid else "aur sunao aaj din kaisa gaya"
     if _MALE_GF_CLAIM_RE.search(t):
         return "main khud ek ladki hu aisi ajeeb baatein mat karo"
-    if (not allow_casual_tum or block_stranger_leaks) and _ROMANTIC_LOVE_LEAK_RE.search(t):
+    if _ROMANTIC_LOVE_LEAK_RE.search(t):
         return "oye mazak me bhi aisi filmy lines mat bolo || normal dost ki tarah baat karo"
     if block_phone_leaks and _PHONE_LEAK_RE.search(t):
         return random.choice(["main apna phone number ya whatsapp online kisi ko nhi deti samjha karo", "number share nhi karti main telegram pe hi normal baat karo"])
@@ -156,8 +147,10 @@ def clean_modern_girl_reply(
         t = _TU_SUNAO_RE.sub("ap sunao", _TU_BATA_RE.sub("ap batao na", t))
     else:
         t = _TU_SUNAO_RE.sub("tum sunao", _TU_BATA_RE.sub("tum batao na", t))
+        for pat, rep in _TUM_VERB_AGREEMENT_RULES:
+            t = pat.sub(lambda m, r=rep: r.capitalize() if m.group(0)[0].isupper() else r, t)
 
-    t = _KAHIYE_RE.sub("", _GREETING_COMMA_RE.sub(r"\1 ", t))
+    t = _KAHIYE_RE.sub("bolo ", _GREETING_COMMA_RE.sub(r"\1 ", t))
     if single_line:
         for pat, rep_str in _SINGLE_LINE_PHRASE_RULES:
             t = pat.sub(rep_str, t)
@@ -247,7 +240,7 @@ def clean_modern_girl_reply(
 
 def apply_human_texting_quirks(text: str, *, is_question_mode: bool = False, mood_hint: str = "", force_quirk: bool = False) -> str:
     """Add subtle believable Hinglish texting quirks & occasional mood-matched emoji."""
-    if not text or is_question_mode or (("unittest" in sys.modules) and not force_quirk) or _SKIP_QUIRK_RE.search(text):
+    if not text or is_question_mode or _SKIP_QUIRK_RE.search(text):
         return text
     words = text.split()
     if len(words) >= 2 and (force_quirk or random.random() < 0.11):
@@ -262,6 +255,6 @@ def apply_human_texting_quirks(text: str, *, is_question_mode: bool = False, moo
             words[pick_i] = new_tok
             text = " ".join(words)
     if not EMOJI_PATTERN.search(text) and mood_hint in ("sad", "happy", "angry", "shy") and (force_quirk or random.random() < 0.22):
-        mood_emojis = {"sad": ["🥺", "🫂"], "happy": ["🥳", "🥹", "✨"], "angry": ["😤", "🙄"], "shy": ["🙈", "🌸"]}
+        mood_emojis = {"sad": ["🥺", "🫂"], "happy": ["🥳", "🥹", "✨"], "angry": ["😤", "🙄"], "shy": ["😊", "🌸"]}
         text = f"{text} {random.choice(mood_emojis[mood_hint])}"
     return text

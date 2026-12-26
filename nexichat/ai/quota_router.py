@@ -29,16 +29,22 @@ def rank_ai_providers(
     ranked: List[Tuple[float, int, str]] = []
 
     if purpose == "background":
+        bg_surplus: List[Tuple[float, int, str]] = []
         if has_cf:
-            ranked.append((cf_used, 0, "cloudflare_ai"))
+            bg_surplus.append((cf_used, 0, "cloudflare_ai"))
         if has_nvidia:
-            ranked.append((nvidia_used, 1, "nvidia"))
+            bg_surplus.append((nvidia_used, 1, "nvidia"))
         for extra_idx, (pname, p_used) in enumerate(extra_providers or (), start=2):
-            ranked.append((p_used, extra_idx, pname))
-        if has_groq:
-            ranked.append(((groq_used + 35.0) if groq_avail else 999.0, 20, "groq"))
-        if has_gemini:
-            ranked.append(((gemini_used + 35.0) if gemini_avail else 999.0, 21, "gemini"))
+            bg_surplus.append((p_used, extra_idx, pname))
+        # S3-13: Exclude live-chat providers (groq/gemini) from background jobs when
+        # healthy non-live surplus providers exist so background work never starves live chats.
+        healthy_bg_surplus = any(used < 95.0 for used, _, _ in bg_surplus)
+        ranked.extend(bg_surplus)
+        if not healthy_bg_surplus:
+            if has_groq:
+                ranked.append(((groq_used + 35.0) if groq_avail else 999.0, 20, "groq"))
+            if has_gemini:
+                ranked.append(((gemini_used + 35.0) if gemini_avail else 999.0, 21, "gemini"))
         ranked.sort(key=lambda item: (item[0], item[1]))
         return ranked
 

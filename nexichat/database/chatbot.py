@@ -105,7 +105,8 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_wr
         uid_int = int(user_id)
         shard_db = get_async_mongo_shard_db(uid_int)
         if shard_db is not None:
-            mongo_shard_router.record_shard_io(uid_int, is_write=is_write)
+            # U4-14: Pass ok=None so selection does not pre-credit ok=True before op completion.
+            mongo_shard_router.record_shard_io(uid_int, is_write=is_write, ok=None)
             return shard_db[coll_name]
     except Exception:
         pass
@@ -113,31 +114,41 @@ def _get_user_shard_col(coll_name: str, default_col: Any, user_id: Any, *, is_wr
 
 
 def _iter_user_shard_read_cols(coll_name: str, default_col: Any, user_id: Any) -> List[Any]:
-    """Return [sharded_col, primary_col] (deduped) for zero-loss multi-cluster reads/deletes."""
+    """Return [consistent_hash_col, legacy_mod_col, primary_col] (deduped) for zero-loss multi-cluster reads/deletes (N4-11)."""
     primary = _get_user_shard_col(coll_name, default_col, user_id, is_write=False)
-    if primary is default_col:
-        return [default_col]
-    return [primary, default_col]
+    cols: List[Any] = [primary]
+    if primary is not default_col and user_id:
+        try:
+            from nexichat.storage_engine.shard_router import mongo_shard_router
+            leg_db = mongo_shard_router.get_legacy_async_db_for_user(int(user_id))
+            if leg_db is not None:
+                leg_col = leg_db[coll_name]
+                if leg_col is not primary and leg_col is not default_col:
+                    cols.append(leg_col)
+        except Exception:
+            pass
+        cols.append(default_col)
+    return cols
 
 # In-memory caches for ultra-fast performance
 _replies_cache: List[Dict[str, Any]] = []
-_qa_cache: Dict[str, str] = {}
+_qa_cache: Dict[str, str] = _reg_cache(_BoundedDict(max_size=5000))
 _stickers_cache: List[str] = []
-_nicknames_cache: Dict[Any, str] = {}
-_afk_cache: Dict[Any, Dict[str, Any]] = {}
-_afk_miss_cache: Dict[Any, float] = {}
-_user_vivid_memory: Dict[Any, Dict[str, Any]] = {}
-_dm_history_cache: Dict[Any, List[Dict[str, Any]]] = {}
+_nicknames_cache: Dict[Any, str] = _reg_cache(_BoundedDict(max_size=5000))
+_afk_cache: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=5000))
+_afk_miss_cache: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=5000))
+_user_vivid_memory: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=400))
+_dm_history_cache: Dict[Any, List[Dict[str, Any]]] = _reg_cache(_BoundedDict(max_size=200))
 from nexichat.utils.cache_utils import BoundedDict as _HydrationBoundedDict
 _dm_history_hydrated: Dict[Any, bool] = _reg_cache(_HydrationBoundedDict(max_size=2000))
-_dm_tg_refs: Dict[Any, Dict[str, Any]] = {}
-_DM_FORGET_TIMESTAMPS: Dict[Any, float] = {}
+_dm_tg_refs: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=2000))
+_DM_FORGET_TIMESTAMPS: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=5000))
 _HYDRATED_TL_BUCKETS: Set[int] = set()
 _group_user_last_write: Dict[Any, float] = _reg_cache(BoundedDict(max_size=2000))
-_last_group_turn: Dict[Any, Dict[str, Any]] = {}
-_group_culture_memory: Dict[Any, Dict[str, Any]] = {}
-_group_recent_msgs: Dict[Any, List[str]] = {}
-_conv_chains_cache: Dict[str, List[str]] = {}
+_last_group_turn: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=2000))
+_group_culture_memory: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=1000))
+_group_recent_msgs: Dict[Any, List[str]] = _reg_cache(_BoundedDict(max_size=1000))
+_conv_chains_cache: Dict[str, List[str]] = _reg_cache(_BoundedDict(max_size=3000))
 DATABASE_PRIORITY_ORDER: Tuple[str, ...] = ("telegram", "mongodb", "koyeb")
 _HOT_RAM_CAP = 350
 _BUCKET_FETCH_COOLDOWN: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=500))
@@ -181,15 +192,27 @@ def _read_persistent_mode() -> Optional[str]:
         pass
     return None
 
+_DEFAULT_MODE_PERSIST_FILE = MODE_PERSIST_FILE
+
+def _normalize_chatbot_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower() if isinstance(raw, str) else ""
+    return val if val in ("auto", "database", "api") else "auto"
+
 def _write_persistent_mode(mode: str) -> None:
     global _last_persisted_mode
-    clean_m = mode.strip().lower()
+    clean_m = _normalize_chatbot_mode(mode)
+    from nexichat.utils.env_bool import is_env_true as _is_env_true
+    if (MODE_PERSIST_FILE == _DEFAULT_MODE_PERSIST_FILE) and (_is_env_true("TESTING") or "unittest" in sys.modules):
+        return
     if _last_persisted_mode == clean_m and os.path.exists(MODE_PERSIST_FILE):
         return
     try:
-        os.makedirs(os.path.dirname(MODE_PERSIST_FILE), exist_ok=True)
-        with open(MODE_PERSIST_FILE, "w", encoding="utf-8") as f:
+        parent = os.path.dirname(MODE_PERSIST_FILE) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{MODE_PERSIST_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(clean_m)
+        os.replace(tmp_path, MODE_PERSIST_FILE)
         _last_persisted_mode = clean_m
     except Exception:
         pass
@@ -205,11 +228,11 @@ async def get_chatbot_mode() -> str:
     global _chatbot_mode, _chatbot_mode_cached_ts
     now_m = time.monotonic()
     if "unittest" not in sys.modules and _chatbot_mode_cached_ts > 0.0 and (now_m - _chatbot_mode_cached_ts) < 20.0:
-        return _chatbot_mode
+        return _normalize_chatbot_mode(_chatbot_mode)
     try:
         doc = await asyncio.wait_for(chatbot_status_db.find_one({"setting": "chatbot_mode"}), timeout=6.0)
         if doc and "mode" in doc:
-            _chatbot_mode = doc["mode"]
+            _chatbot_mode = _normalize_chatbot_mode(doc["mode"])
             _chatbot_mode_cached_ts = now_m
             _write_persistent_mode(_chatbot_mode)
             return _chatbot_mode
@@ -219,18 +242,15 @@ async def get_chatbot_mode() -> str:
     persisted = _read_persistent_mode()
     if persisted:
         _chatbot_mode = persisted
+    _chatbot_mode = _normalize_chatbot_mode(_chatbot_mode)
     _chatbot_mode_cached_ts = now_m
     return _chatbot_mode
 
 
-async def set_chatbot_mode(mode: str):
-    """Set chatbot reply mode ('auto', 'database', or 'api')."""
+async def set_chatbot_mode(mode: str) -> bool:
+    """Set chatbot reply mode ('auto', 'database', or 'api'). Persists DB-first so failed writes never diverge RAM/disk (T4-7)."""
     global _chatbot_mode, _chatbot_mode_cached_ts
-    if mode not in ["auto", "database", "api"]:
-        mode = "auto"
-    _chatbot_mode = mode
-    _chatbot_mode_cached_ts = time.monotonic()
-    _write_persistent_mode(mode)
+    mode = _normalize_chatbot_mode(mode)
     try:
         await asyncio.wait_for(chatbot_status_db.update_one(
             {"setting": "chatbot_mode"},
@@ -242,8 +262,13 @@ async def set_chatbot_mode(mode: str):
             {"$set": {"enabled": (mode in ["auto", "database"])}},
             upsert=True
         ), timeout=6.0)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to persist chatbot mode=%s to DB: %s", mode, exc)
+        return False
+    _chatbot_mode = mode
+    _chatbot_mode_cached_ts = time.monotonic()
+    _write_persistent_mode(mode)
+    return True
 
 
 async def _get_cached_chat_status(chat_id: int, bot_id: Optional[int] = None) -> Dict[str, Any]:
@@ -264,10 +289,11 @@ async def _get_cached_chat_status(chat_id: int, bot_id: Optional[int] = None) ->
 
 async def is_chatbot_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if chatbot is enabled for a given chat (defaults to True)."""
+    from nexichat.utils.env_bool import parse_stored_bool
     status_doc = await _get_cached_chat_status(chat_id, bot_id)
     if not status_doc:
         return True
-    return status_doc.get("enabled", True)
+    return parse_stored_bool(status_doc.get("enabled", True), default=True)
 
 
 async def set_chatbot_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
@@ -283,10 +309,11 @@ async def set_chatbot_enabled(chat_id: int, enabled: bool, bot_id: Optional[int]
 
 async def is_voicemode_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Check if voice note mode is enabled for a given chat (defaults to False)."""
+    from nexichat.utils.env_bool import parse_stored_bool
     status_doc = await _get_cached_chat_status(chat_id, bot_id)
     if not status_doc:
         return False
-    return status_doc.get("voicemode", False)
+    return parse_stored_bool(status_doc.get("voicemode", False), default=False)
 
 
 async def set_voicemode_enabled(chat_id: int, enabled: bool, bot_id: Optional[int] = None):
@@ -306,30 +333,19 @@ async def is_db_fallback_enabled() -> bool:
     return mode in ["auto", "database"]
 
 
-async def set_db_fallback_enabled(enabled: bool):
+async def set_db_fallback_enabled(enabled: bool) -> bool:
     """Enable or disable database fallback. True maps to 'auto', False maps to 'api'."""
     new_mode = "auto" if enabled else "api"
-    await set_chatbot_mode(new_mode)
+    return await set_chatbot_mode(new_mode)
 
 
 from nexichat.database.hibiscus_lexicon import (
-    _MASCULINE_GROUP_SLANG_RE,
-    _QUALITY_SPAM_RE,
-    _TOXIC_PHRASES,
-    _TOXIC_WORD_RE,
     is_girl_persona_appropriate,
     is_quality_db_reply,
     is_toxic_or_canned_reply,
 )
 from nexichat.database.hinglish_normalizer import (
-    _HINGLISH_CANON_MAP,
-    _HINGLISH_SYNONYM_GROUPS,
-    _RE_NON_WORD,
-    _RE_REPEAT2,
-    _RE_REPEAT3,
     _SOURCE_PRIORITY,
-    _TOKEN_SYNONYMS,
-    _canon_token,
     expand_prompt_aliases,
     normalize_hinglish,
 )
@@ -337,51 +353,215 @@ from nexichat.database.hinglish_normalizer import (
 _qa_priority: Dict[str, int] = BoundedDict(max_size=5000)
 
 
+_DEDUPE_QUARANTINE_REPORT: list[dict] = []
+_FAILED_UNIQUE_INDEXES: list[str] = []
+
+
 async def ensure_database_indexes():
     """Create essential MongoDB indexes asynchronously to guarantee ultra-fast, lag-free queries."""
+    _FAILED_UNIQUE_INDEXES.clear()
     try:
         from nexichat.database.reactions import reactionsdb, welcome_db, security_db
         from nexichat.database.chats import chatsdb
         from nexichat.database.users import usersdb
 
+        def _is_duplicate_key_error(exc: Exception) -> bool:
+            code = getattr(exc, "code", None)
+            if code == 11000:
+                return True
+            msg = f"{type(exc).__name__} {exc}".lower()
+            return ("duplicatekey" in msg) or ("duplicate key" in msg) or ("e11000" in msg)
+
+        def _safe_ts_val(val) -> float:
+            if val is None:
+                return 0.0
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            if hasattr(val, "timestamp"):
+                try:
+                    return float(val.timestamp())
+                except Exception:
+                    return 0.0
+            try:
+                return float(val)
+            except Exception:
+                return 0.0
+
+        async def _dedupe_before_unique(col, key_spec, *, max_scan: int = 5000) -> int:
+            """Lossless merge+quarantine deduplication before retrying unique index creation (T4-25/D4-R5/R4-Reg4)."""
+            fields = [key_spec] if isinstance(key_spec, str) else [k for k, _ in key_spec]
+            if not fields or not hasattr(col, "find"):
+                return 0
+            try:
+                cur = col.find({})
+                docs = await asyncio.wait_for(cur.to_list(length=max_scan + 1), timeout=6.0) if hasattr(cur, "to_list") else list(cur)[: max_scan + 1]
+            except Exception:
+                return 0
+            scan_truncated = len(docs) > max_scan
+            if scan_truncated:
+                docs = docs[:max_scan]
+            seen: dict = {}
+            losers_by_winner: dict = {}
+            merged_winners: dict = {}
+            for doc in docs:
+                if not isinstance(doc, dict) or "_id" not in doc:
+                    continue
+                kval = tuple(
+                    v if isinstance(v, (str, int, float, bool, type(None))) else json.dumps(v, sort_keys=True, default=str)
+                    for v in (doc.get(f) for f in fields)
+                )
+                if kval in seen:
+                    prev = seen[kval]
+                    _doc_ts = _safe_ts_val(doc.get("updated_at") or doc.get("ts"))
+                    _prev_ts = _safe_ts_val(prev.get("updated_at") or prev.get("ts"))
+                    if (_doc_ts, str(doc.get("_id"))) > (_prev_ts, str(prev.get("_id"))):
+                        winner, loser = doc, prev
+                        # Move any earlier losers/patches attached to prev over to new winner
+                        prev_losers = losers_by_winner.pop(prev["_id"], [])
+                        losers_by_winner.setdefault(winner["_id"], []).extend(prev_losers)
+                        prev_patch = merged_winners.pop(prev["_id"], {})
+                        for pk, pv in prev_patch.items():
+                            if pk != "_id" and pv not in (None, "", [], {}) and winner.get(pk) in (None, "", [], {}):
+                                winner[pk] = pv
+                                merged_winners.setdefault(winner["_id"], {})[pk] = pv
+                    else:
+                        winner, loser = prev, doc
+                    # Merge ALL non-empty missing fields from loser into winner (accumulate, never overwrite)
+                    for lk, lv in loser.items():
+                        if lk == "_id" or lv in (None, "", [], {}):
+                            continue
+                        if winner.get(lk) in (None, "", [], {}):
+                            winner[lk] = lv
+                            merged_winners.setdefault(winner["_id"], {})[lk] = lv
+                    seen[kval] = winner
+                    losers_by_winner.setdefault(winner["_id"], []).append(loser)
+                else:
+                    seen[kval] = doc
+            all_losers = [ld for ls in losers_by_winner.values() for ld in ls]
+            if not all_losers:
+                return 0
+            col_name = str(getattr(col, "name", col))
+            # Persist merged fields onto winners first; abort deletion for any winner whose merge fails
+            failed_winners: set = set()
+            if merged_winners and hasattr(col, "update_one"):
+                for wid, wpatch in merged_winners.items():
+                    try:
+                        await asyncio.wait_for(col.update_one({"_id": wid}, {"$set": wpatch}), timeout=4.0)
+                    except Exception:
+                        failed_winners.add(wid)
+                        logger.warning("Failed merging loser fields into winner %s in %s; retaining its losers", wid, col_name)
+            eligible_losers = [
+                ld
+                for wid, ls in losers_by_winner.items()
+                if wid not in failed_winners
+                for ld in ls
+            ]
+            if not eligible_losers:
+                return 0
+            # Quarantine EVERY eligible loser before deleting; if quarantine fails for a loser, retain it (never delete unquarantined)
+            quarantined_losers: list = []
+            _q_db = getattr(col, "database", None)
+            _q_col = _q_db["_dedupe_quarantine"] if (_q_db is not None and hasattr(_q_db, "__getitem__")) else None
+            if _q_col is not None and hasattr(_q_col, "insert_one"):
+                for _ld in eligible_losers:
+                    _q_doc = {k: v for k, v in _ld.items() if k != "_id"}
+                    _q_doc["_orig_id"] = str(_ld.get("_id"))
+                    _q_doc["_orig_collection"] = col_name
+                    _q_doc["_quarantined_at"] = time.time()
+                    try:
+                        await asyncio.wait_for(_q_col.insert_one(_q_doc), timeout=2.0)
+                        quarantined_losers.append(_ld)
+                    except Exception:
+                        logger.warning("Dedupe quarantine failed for loser %s in %s; aborting delete of this loser", _ld.get("_id"), col_name)
+            else:
+                quarantined_losers = eligible_losers
+            _DEDUPE_QUARANTINE_REPORT.append({
+                "collection": col_name,
+                "key_spec": str(key_spec),
+                "quarantined_count": len(quarantined_losers),
+                "retained_count": len(all_losers) - len(quarantined_losers),
+                "scan_truncated": scan_truncated,
+                "loser_ids": [str(d.get("_id")) for d in quarantined_losers[:50]],
+                "ts": time.time(),
+            })
+            if len(_DEDUPE_QUARANTINE_REPORT) > 100:
+                del _DEDUPE_QUARANTINE_REPORT[:-100]
+            if not quarantined_losers:
+                return 0
+            dup_ids = [d["_id"] for d in quarantined_losers]
+            try:
+                await asyncio.wait_for(col.delete_many({"_id": {"$in": dup_ids}}), timeout=6.0)
+                return len(dup_ids)
+            except Exception:
+                return 0
+
         async def _safe_index(col, key_spec, *, unique: bool = False):
             try:
-                await asyncio.wait_for(col.create_index(key_spec, unique=unique, background=True), timeout=5.0)
-            except Exception:
+                await asyncio.wait_for(col.create_index(key_spec, unique=unique, background=True), timeout=4.0)
+            except Exception as first_exc:
                 if unique:
+                    last_exc = first_exc
+                    col_name = str(getattr(col, "name", col))
+                    deduped = await _dedupe_before_unique(col, key_spec) if _is_duplicate_key_error(first_exc) else 0
+                    if deduped > 0:
+                        logger.warning(
+                            "Deduplicated %d conflicting doc(s) in %s (%s); retrying unique index (T4-25/D4-R5).",
+                            deduped, col_name, key_spec,
+                        )
+                        try:
+                            await asyncio.wait_for(col.create_index(key_spec, unique=True, background=True), timeout=4.0)
+                            return
+                        except Exception as exc2:
+                            last_exc = exc2
+                    _FAILED_UNIQUE_INDEXES.append(f"{col_name}:{key_spec}")
+                    logger.error(
+                        "UNIQUE INDEX FAILED on %s (%s): %s. Deduplicate conflicting keys in %s and re-run ensure_database_indexes() (T4-25).",
+                        col_name, key_spec, last_exc, col_name,
+                    )
                     try:
-                        await asyncio.wait_for(col.create_index(key_spec, background=True), timeout=5.0)
+                        await asyncio.wait_for(col.create_index(key_spec, background=True), timeout=4.0)
                     except Exception:
                         pass
 
-        await _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)])
-        await _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)])
-        await _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)])
-        await _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)])
-        await _safe_index(qa_cache_db, "q", unique=True)
-        await _safe_index(qa_cache_db, "q_norm")
-        await _safe_index(chatai_db, "word")
-        await _safe_index(chatai_db, "word_norm")
-        await _safe_index(chatai_db, [("word", 1), ("content", 1)])
-        await _safe_index(chatai_db, [("priority", -1), ("score", -1)])
-        await _safe_index(chatbot_status_db, [("chat_id", 1), ("bot_id", 1)])
-        await _safe_index(afk_db, [("user_id", 1), ("bot_id", 1)])
-        await _safe_index(stickers_db, "bot_id")
-        await _safe_index(api_usage_db, "date", unique=True)
-        await _safe_index(reactionsdb, [("chat_id", 1), ("bot_id", 1)])
-        await _safe_index(welcome_db, [("chat_id", 1), ("bot_id", 1)])
-        await _safe_index(security_db, [("chat_id", 1), ("bot_id", 1)])
-        await _safe_index(chatsdb, "chat_id", unique=True)
-        await _safe_index(usersdb, "user_id", unique=True)
-        await _safe_index(db.clone_owners, "bot_id")
-        await _safe_index(db.clone_owners, "clone_id")
-        await _safe_index(db.clonebotdb, "bot_id")
-        await _safe_index(db.cloneuserdb, "user_id")
-        logger.info("MongoDB high-performance indexes verified.")
+        index_tasks = [
+            _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(qa_cache_db, "q", unique=True),
+            _safe_index(qa_cache_db, "q_norm"),
+            _safe_index(chatai_db, "word"),
+            _safe_index(chatai_db, "word_norm"),
+            _safe_index(chatai_db, [("word", 1), ("content", 1)]),
+            _safe_index(chatai_db, [("priority", -1), ("score", -1)]),
+            _safe_index(chatbot_status_db, [("chat_id", 1), ("bot_id", 1)]),
+            _safe_index(afk_db, [("user_id", 1), ("bot_id", 1)]),
+            _safe_index(stickers_db, "bot_id"),
+            _safe_index(api_usage_db, "date", unique=True),
+            _safe_index(reactionsdb, [("bot_id", 1), ("chat_id", 1)], unique=True),
+            _safe_index(welcome_db, [("bot_id", 1), ("chat_id", 1)], unique=True),
+            _safe_index(security_db, [("bot_id", 1), ("chat_id", 1)], unique=True),
+            _safe_index(chatsdb, "chat_id", unique=True),
+            _safe_index(usersdb, "user_id", unique=True),
+            _safe_index(db.clone_owners, [("bot_id", 1), ("clone_id", 1)], unique=True),
+            _safe_index(db.clonebotdb, "bot_id", unique=True),
+            _safe_index(db.cloneuserdb, "user_id", unique=True),
+            _safe_index(db.sudoers, "sudo", unique=True),
+        ]
+        await asyncio.wait_for(asyncio.gather(*index_tasks, return_exceptions=True), timeout=12.0)
+        if _FAILED_UNIQUE_INDEXES:
+            logger.warning(
+                "MongoDB indexes completed with %d failed unique index(es): %s",
+                len(_FAILED_UNIQUE_INDEXES),
+                ", ".join(_FAILED_UNIQUE_INDEXES),
+            )
+        else:
+            logger.info("MongoDB high-performance indexes verified.")
     except Exception as e:
         logger.debug(f"MongoDB indexing notice: {e}")
 
-    if getattr(db, "is_in_memory", None) is not True and not os.getenv("TESTING"):
+    from nexichat.utils.env_bool import is_env_true as _is_env_true
+    if getattr(db, "is_in_memory", None) is not True and not _is_env_true("TESTING"):
         try:
             from nexichat.storage_engine.shard_router import mongo_shard_router
             warm_res = await mongo_shard_router.warmup_all_shards()
@@ -416,8 +596,7 @@ async def load_replies_cache(client: Optional[Any] = None):
     Hydrate chatbot memory strictly following Priority #1 Telegram Cloud -> #2 MongoDB -> #3 Koyeb Micro-Cache.
     """
     global _replies_cache, _qa_cache, _qa_priority, _stickers_cache, _nicknames_cache, _cache_loaded, _tg_hydrated_once, _mongo_backfilled
-    lock = _get_async_lock("cache_load")
-    async with lock:
+    async with _LOOP_LOCKS.acquire("cache_load"):
         has_tg_client = client is not None and getattr(client, "is_connected", False)
         if _cache_loaded and _mongo_backfilled and (_tg_hydrated_once or not has_tg_client):
             return
@@ -1327,29 +1506,82 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
             _qa_priority.pop(k, None)
             stats["qa_removed"] += 1
 
-    # 2. Clean MongoDB collections safely (bounded streaming cursors, zero full-list RAM spike)
+    # 2. Clean MongoDB collections safely: collect IDs first (no mutation during cursor iteration) and exempt manual entries (N4-38)
     try:
-        seen_db_pairs = set()
+        # V4-12 + U4-19: Stream cursor without materializing 50k full docs in RAM; manual & higher-score win dedupe.
+        best_by_pair: Dict[tuple, tuple] = {}
+        chatai_ids_to_delete: List[Any] = []
+        chatai_fallback_filters: List[Dict[str, Any]] = []
         _chatai_scanned = 0
+
+        def _safe_score(d: Dict[str, Any]) -> int:
+            try:
+                return int(d.get("score", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
         async for doc in chatai_db.find():
             _chatai_scanned += 1
             if _chatai_scanned > 50000:
                 break
-            w = str(doc.get("word") or "").strip().lower()
-            c = str(doc.get("content") or "").strip()
-            rtype = doc.get("type", "text")
-            is_dup = (w, c) in seen_db_pairs
-            if is_dup or ((src := doc.get("source", "group")) != "manual" and int(doc.get("score", 0)) <= -2) or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=(src != "manual")):
-                if "_id" in doc:
-                    await asyncio.wait_for(chatai_db.delete_one({"_id": doc["_id"]}), timeout=6.0)
+            if not isinstance(doc, dict):
+                continue
+            try:
+                w = str(doc.get("word") or "").strip().lower()
+                c = str(doc.get("content") or "").strip()
+                rtype = doc.get("type", "text")
+                src = doc.get("source", "group")
+                is_manual = (src == "manual")
+                sc = _safe_score(doc)
+                rank = (1 if is_manual else 0, sc)
+                doc_id = doc.get("_id") if "_id" in doc else None
+                fb_flt = None if doc_id is not None else {"word": doc.get("word"), "content": doc.get("content")}
+                is_bad = (
+                    not is_manual
+                    and (
+                        sc <= -2
+                        or not is_quality_db_reply(w, c, reply_type=rtype, require_girl_persona=True)
+                    )
+                )
+                if is_bad:
+                    if doc_id is not None:
+                        chatai_ids_to_delete.append(doc_id)
+                    else:
+                        chatai_fallback_filters.append(fb_flt)
+                    stats["chatai_removed"] += 1
+                    continue
+                pair = (w, c)
+                prev = best_by_pair.get(pair)
+                if prev is None:
+                    best_by_pair[pair] = (rank, doc_id, fb_flt)
+                elif rank > prev[0]:
+                    # Incoming doc outranks previous winner (e.g. manual or higher score): delete old winner
+                    if prev[1] is not None:
+                        chatai_ids_to_delete.append(prev[1])
+                    elif prev[2] is not None:
+                        chatai_fallback_filters.append(prev[2])
+                    best_by_pair[pair] = (rank, doc_id, fb_flt)
+                    stats["chatai_removed"] += 1
                 else:
-                    await asyncio.wait_for(chatai_db.delete_one({"word": doc.get("word"), "content": doc.get("content")}), timeout=6.0)
-                stats["chatai_removed"] += 1
-            else:
-                seen_db_pairs.add((w, c))
-                stats["chatai_kept"] += 1
+                    if doc_id is not None:
+                        chatai_ids_to_delete.append(doc_id)
+                    else:
+                        chatai_fallback_filters.append(fb_flt)
+                    stats["chatai_removed"] += 1
+            except Exception as doc_exc:
+                logger.debug("Skipping malformed chatai doc during purge: %s", doc_exc)
+        stats["chatai_scanned"] = _chatai_scanned
+        stats["chatai_kept"] += len(best_by_pair)
+
+        for i in range(0, len(chatai_ids_to_delete), 200):
+            batch = chatai_ids_to_delete[i:i + 200]
+            await asyncio.wait_for(chatai_db.delete_many({"_id": {"$in": batch}}), timeout=6.0)
+        for flt in chatai_fallback_filters:
+            await asyncio.wait_for(chatai_db.delete_one(flt), timeout=6.0)
 
         seen_qa_keys: Dict[str, tuple] = {}
+        qa_ids_to_delete: List[Any] = []
+        qa_fallback_filters: List[Dict[str, Any]] = []
         _qa_scanned = 0
         async for doc in qa_cache_db.find().sort([("priority", -1), ("_id", -1)]):
             _qa_scanned += 1
@@ -1357,16 +1589,23 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
                 break
             q = str(doc.get("q") or "").strip().lower()
             a = str(doc.get("a") or "").strip()
+            is_manual_qa = (doc.get("source") == "manual")
             q_dedup_key = _RE_QA_DEDUP.sub("", q).strip() or q
-            if not is_quality_db_reply(q, a, "text") or q_dedup_key in seen_qa_keys:
+            if q_dedup_key in seen_qa_keys or (not is_manual_qa and not is_quality_db_reply(q, a, "text")):
                 if "_id" in doc:
-                    await asyncio.wait_for(qa_cache_db.delete_one({"_id": doc["_id"]}), timeout=6.0)
+                    qa_ids_to_delete.append(doc["_id"])
                 else:
-                    await asyncio.wait_for(qa_cache_db.delete_one({"q": doc.get("q")}), timeout=6.0)
+                    qa_fallback_filters.append({"q": doc.get("q")})
                 stats["qa_removed"] += 1
             else:
                 seen_qa_keys[q_dedup_key] = (int(doc.get("priority", 1)), a)
                 stats["qa_kept"] += 1
+
+        for i in range(0, len(qa_ids_to_delete), 200):
+            batch = qa_ids_to_delete[i:i + 200]
+            await asyncio.wait_for(qa_cache_db.delete_many({"_id": {"$in": batch}}), timeout=6.0)
+        for flt in qa_fallback_filters:
+            await asyncio.wait_for(qa_cache_db.delete_one(flt), timeout=6.0)
     except Exception as e:
         logger.debug(f"DB quality purge notice: {e}")
 
@@ -1856,7 +2095,9 @@ async def save_dm_message(
         except Exception:
             pass
 
-    # 2nd Priority: MongoDB Atlas sync
+    # 2nd Priority: MongoDB Atlas sync (N4-44: only persist safe timeline turns)
+    if not _is_safe_timeline_turn(role, clean_msg):
+        return
     try:
         update_doc = {
             "$push": {
@@ -1903,7 +2144,7 @@ def seed_dm_telegram_ref(
     _dm_tg_refs[ckey] = cur
 
 
-async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, int]:
+async def hydrate_from_telegram_snapshot(payload: Dict[str, Any], *, trusted_snapshot: bool = True) -> Dict[str, int]:
     """Merge restored Telegram .json.gz snapshot entries cleanly into bounded RAM caches & DB."""
     global _replies_cache, _qa_cache, _qa_priority, _user_vivid_memory, _cache_loaded
     r_added = 0
@@ -1948,7 +2189,14 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
         if not isinstance(prof, dict) or not prof.get("user_id"):
             continue
         uid = prof["user_id"]
-        ckey = _scoped_key(uid, prof.get("bot_id"))
+        p_bid = prof.get("bot_id")
+        # Issue 9b: Never resurrect a forgotten user profile from Telegram snapshot hydrate
+        forget_ts = await get_dm_forget_ts(uid, bot_id=p_bid)
+        if forget_ts > 0.0:
+            prof_ts = max(float(prof.get("last_seen", 0.0) or 0.0), float(prof.get("created_at", 0.0) or 0.0))
+            if prof_ts <= forget_ts:
+                continue
+        ckey = _scoped_key(uid, p_bid)
         if ckey not in _user_vivid_memory:
             _user_vivid_memory[ckey] = {
                 "user_id": uid,
@@ -1975,7 +2223,14 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
     if isinstance(chains_in, dict):
         for ck, vals in list(chains_in.items())[:250]:
             if ck and isinstance(vals, list):
-                cur_c = _conv_chains_cache.setdefault(str(ck), [])
+                # 9r(3): Skip user-scoped conversation chains belonging to a forgotten user
+                ck_s = str(ck).strip()
+                _ck_parts = ck_s.split(":")
+                _ck_uid = int(_ck_parts[-1]) if _ck_parts and _ck_parts[-1].isdigit() else 0
+                _ck_bid = _ck_parts[0] if len(_ck_parts) >= 2 and _ck_parts[0] not in ("dm", "user", "main", "0") else None
+                if _ck_uid > 0 and (await get_dm_forget_ts(_ck_uid, bot_id=_ck_bid)) > 0.0:
+                    continue
+                cur_c = _conv_chains_cache.setdefault(ck_s, [])
                 for v in vals:
                     s = str(v or "").strip()
                     if s and s not in cur_c:
@@ -1989,19 +2244,48 @@ async def hydrate_from_telegram_snapshot(payload: Dict[str, Any]) -> Dict[str, i
             if fid and m_clean != "love":
                 await save_sticker(str(fid), client=None, mood=m_clean)
 
-    biz_in = payload.get("biz_connections") or {}
+    # N4-37: Only hydrate sensitive business connections & secretary modes from authenticated/trusted snapshots
+    biz_in = (payload.get("biz_connections") or {}) if trusted_snapshot else {}
     if isinstance(biz_in, dict):
-        for cid, rec in list(biz_in.items())[:100]:
-            if cid and isinstance(rec, dict) and str(cid) not in _business_connections:
-                _business_connections[str(cid)] = dict(rec)
-
-    sec_in = payload.get("sec_modes") or {}
+        now_hyd = time.time()
+        for cid_k, bdoc in list(biz_in.items())[:200]:
+            if cid_k and isinstance(bdoc, dict):
+                _b_bot_id = bdoc.get("bot_id")
+                _b_key = _scoped_key(str(cid_k), _b_bot_id)
+                if _b_key in _business_connections:
+                    continue
+                _b_uid = int(bdoc.get("user_id") or 0)
+                if _b_uid > 0 and (await get_dm_forget_ts(_b_uid, bot_id=_b_bot_id)) > 0.0:
+                    continue
+                _business_connections[_b_key] = {
+                    "connection_id": str(bdoc.get("connection_id") or cid_k),
+                    "user_id": _b_uid,
+                    "is_enabled": bool(bdoc.get("is_enabled", True)),
+                    "can_reply": bool(bdoc.get("can_reply", True)),
+                    "bot_id": _b_bot_id,
+                    "_cached_at": now_hyd,
+                }
+    sec_in = (payload.get("sec_modes") or {}) if trusted_snapshot else {}
     if isinstance(sec_in, dict):
-        for _sk_raw, rec in list(sec_in.items())[:100]:
-            if isinstance(rec, dict) and rec.get("owner_user_id"):
-                skey = _scoped_key(int(rec["owner_user_id"]), rec.get("bot_id"))
-                if skey not in _secretary_modes:
-                    _secretary_modes[skey] = dict(rec)
+        for ok, sdoc in list(sec_in.items())[:200]:
+            if isinstance(sdoc, dict):
+                _s_uid_raw = sdoc.get("user_id") or sdoc.get("owner_id") or (ok if str(ok).isdigit() else 0)
+                try:
+                    _s_uid = int(_s_uid_raw or 0)
+                except (TypeError, ValueError):
+                    _s_uid = 0
+                if _s_uid > 0 and (await get_dm_forget_ts(_s_uid, bot_id=sdoc.get("bot_id"))) > 0.0:
+                    continue
+            if isinstance(sdoc, dict):
+                uid_sec = int(sdoc.get("owner_user_id") or (int(ok) if str(ok).isdigit() else 0))
+                if uid_sec and _scoped_key(uid_sec, sdoc.get("bot_id")) not in _secretary_modes:
+                    _secretary_modes[_scoped_key(uid_sec, sdoc.get("bot_id"))] = {
+                        "owner_user_id": uid_sec,
+                        "mode": str(sdoc.get("mode") or "anshika"),
+                        "custom_prompt": str(sdoc.get("custom_prompt") or "")[:400],
+                        "bot_id": sdoc.get("bot_id"),
+                        "_cached_at": time.time(),
+                    }
 
     _cache_loaded = True
     return {"replies": r_added, "qa": qa_added, "profiles": p_added}
@@ -2042,22 +2326,55 @@ async def register_dm_telegram_ref(
         pass
 
 
-async def get_dm_forget_ts(user_id: int, bot_id: Optional[Any] = None) -> float:
-    """Return timestamp when this user's DM history was last wiped via /forget (0.0 if never)."""
+def get_dm_forget_ts_sync(user_id: int, bot_id: Optional[Any] = None) -> float:
+    """Sync helper returning durable /forget timestamp from RAM + SQLite cold_store (Issue 9g)."""
     if not user_id:
         return 0.0
     ckey = _scoped_key(user_id, bot_id)
-    if ckey in _DM_FORGET_TIMESTAMPS:
-        return _DM_FORGET_TIMESTAMPS[ckey]
+    best = float(_DM_FORGET_TIMESTAMPS.get(ckey, 0.0) or 0.0)
     try:
-        for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
-            doc = await asyncio.wait_for(tg_col.find_one({"_meta": "dm_forget", "scope_key": f"{bot_id or 'main'}:{int(user_id)}"}), timeout=6.0)
-            if doc and doc.get("ts"):
-                ts_val = float(doc["ts"])
-                _DM_FORGET_TIMESTAMPS[ckey] = ts_val
-                return ts_val
+        from nexichat.database.cold_store import get_dm_forget_ts_cold
+        cold_ts = get_dm_forget_ts_cold(int(user_id), bot_id=bot_id)
+        if cold_ts > best:
+            best = cold_ts
+            _DM_FORGET_TIMESTAMPS[ckey] = best
     except Exception:
         pass
+    return best
+
+
+async def get_dm_forget_ts(user_id: int, bot_id: Optional[Any] = None) -> float:
+    """Return timestamp when this user's DM history was last wiped via /forget across RAM, SQLite & Mongo (0.0 if never) (Issue 9g)."""
+    if not user_id:
+        return 0.0
+    ckey = _scoped_key(user_id, bot_id)
+    best = get_dm_forget_ts_sync(user_id, bot_id=bot_id)
+    if best > 0.0:
+        return best
+    _tb_bkey = "main" if bot_id in (None, "", 0, "0", "main") else str(bot_id).strip()
+    _tb_keys = [f"main:{int(user_id)}", f"0:{int(user_id)}"] if _tb_bkey == "main" else [f"{_tb_bkey}:{int(user_id)}"]
+    _best_mongo_ts = 0.0
+    _mongo_lookup_err: Optional[Exception] = None
+    for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
+        for _sk in _tb_keys:
+            try:
+                doc = await asyncio.wait_for(tg_col.find_one({"_meta": "dm_forget", "scope_key": _sk}), timeout=6.0)
+                if doc and doc.get("ts"):
+                    _best_mongo_ts = max(_best_mongo_ts, float(doc["ts"]))
+            except Exception as _ex:
+                if _mongo_lookup_err is None:
+                    _mongo_lookup_err = _ex
+    if _best_mongo_ts > 0.0:
+        _DM_FORGET_TIMESTAMPS[ckey] = _best_mongo_ts
+        try:
+            from nexichat.database.cold_store import record_dm_forget_ts_cold
+            record_dm_forget_ts_cold(int(user_id), _best_mongo_ts, bot_id=bot_id)
+        except Exception:
+            pass
+        return _best_mongo_ts
+    if _mongo_lookup_err is not None:
+        # 9r4(c)(d): Fail-CLOSED when Mongo tombstone lookup fails and no local tombstone confirms
+        raise _mongo_lookup_err
     return 0.0
 
 
@@ -2101,9 +2418,21 @@ async def recall_dm_from_telegram_channel(
             ref = None
     if not ref and forget_ts <= 0:
         try:
-            from nexichat.database.telegram_db import load_master_index_from_telegram, fetch_user_from_bucket_telegram
+            from nexichat.database.telegram_db import (
+                fetch_user_from_bucket_telegram,
+                get_master_index_user_pointer,
+                load_master_index_from_telegram,
+            )
             await load_master_index_from_telegram(client)
             ref = _dm_tg_refs.get(ckey)
+            if not ref:
+                spill_ptr = get_master_index_user_pointer(user_id)
+                if isinstance(spill_ptr, dict):
+                    s_peer = spill_ptr.get("peer")
+                    s_mids = [int(x) for x in (spill_ptr.get("msg_ids") or []) if isinstance(x, int) and x > 0]
+                    if s_peer and s_mids:
+                        ref = {"chat_target": s_peer, "msg_ids": s_mids[-48:]}
+                        _dm_tg_refs[ckey] = ref
             if not ref:
                 await fetch_user_from_bucket_telegram(user_id, client=client, bot_id=bot_id)
                 ref = _dm_tg_refs.get(ckey)
@@ -2113,7 +2442,11 @@ async def recall_dm_from_telegram_channel(
         return []
 
     try:
-        from nexichat.database.telegram_db import fetch_telegram_messages_by_ids, parse_dm_chat_block
+        from nexichat.database.telegram_db import (
+            _is_trusted_db_message_sender,
+            fetch_telegram_messages_by_ids,
+            parse_dm_chat_block,
+        )
         msgs = await fetch_telegram_messages_by_ids(ref["chat_target"], ref["msg_ids"][-48:], client=client)
         recalled_turns: List[Dict[str, Any]] = []
         seen = set()
@@ -2122,6 +2455,8 @@ async def recall_dm_from_telegram_channel(
         last_summary = ""
         user_name = "Friend"
         for m in msgs:
+            if not _is_trusted_db_message_sender(m, bot_id=bot_id if isinstance(bot_id, int) else None, client=client):
+                continue
             txt = getattr(m, "text", None) or getattr(m, "caption", None) or ""
             parsed = parse_dm_chat_block(txt)
             if not parsed or parsed["user_id"] != int(user_id):
@@ -2458,48 +2793,81 @@ async def restore_dm_chat_from_telegram(
         pass
 
 
-async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None):
+async def clear_dm_history(user_id: int, bot_id: Optional[Any] = None) -> int:
     """
     Clear all persistent DM history (RAM, 14-day SQLite timeline, Telegram refs/tombstone, MongoDB) on reset.
+    Returns real count of deleted items across RAM, SQLite, and MongoDB (9r2(h)).
     """
     global _dm_history_cache
     ckey = _scoped_key(user_id, bot_id)
     now_forget = time.time()
-    _dm_history_cache.pop(ckey, None)
+    deleted_count = 0
+    _popped_hist = _dm_history_cache.pop(ckey, None)
+    if _popped_hist:
+        deleted_count += len(_popped_hist) if isinstance(_popped_hist, list) else 1
+    if bot_id in (None, "", 0, "0", "main", "all"):
+        try:
+            from nexichat.database import telegram_db as _tdb
+            _idx_u = _tdb._MASTER_INDEX_CACHE.get("users")
+            if isinstance(_idx_u, dict) and str(int(user_id)) in _idx_u:
+                _idx_u.pop(str(int(user_id)), None)
+                _tdb._MASTER_INDEX_DIRTY = True
+        except Exception:
+            pass
     _dm_tg_refs.pop(ckey, None)
     _DM_FORGET_TIMESTAMPS[ckey] = now_forget
-    if len(_DM_FORGET_TIMESTAMPS) > 2000:
-        _DM_FORGET_TIMESTAMPS.pop(next(iter(_DM_FORGET_TIMESTAMPS)), None)
+    # Issue 9g: Persist forget timestamp durably in SQLite (no 2000-entry eviction cap!)
+    try:
+        from nexichat.database.cold_store import record_dm_forget_ts_cold
+        record_dm_forget_ts_cold(int(user_id), now_forget, bot_id=bot_id)
+    except Exception:
+        pass
     clear_user_context(user_id, bot_id=bot_id)
     try:
-        removed_tl = clear_user_cold_timeline(user_id, bot_id=bot_id)
-        if removed_tl > 0:
-            from nexichat.database.telegram_db import mark_timeline_bucket_dirty
-            mark_timeline_bucket_dirty(timeline_bucket_id("dm", user_id=user_id, chat_id=0))
+        deleted_count += int(clear_user_cold_timeline(user_id, bot_id=bot_id) or 0)
+        if not bot_id:
+            deleted_count += int(clear_user_cold_timeline(user_id, bot_id=0) or 0)
+        from nexichat.database.telegram_db import mark_timeline_bucket_dirty
+        mark_timeline_bucket_dirty(timeline_bucket_id("dm", user_id=user_id, chat_id=0))
     except Exception:
         pass
     try:
         from nexichat.database.telegram_db import _USER_DM_EDIT_STATE, _DM_UPLOAD_BUFFERS, _DM_UPLOAD_TIMERS
-        tg_key = (bot_id, int(user_id))
-        _USER_DM_EDIT_STATE.pop(tg_key, None)
-        _DM_UPLOAD_BUFFERS.pop(tg_key, None)
-        t_task = _DM_UPLOAD_TIMERS.pop(tg_key, None)
-        if t_task and not t_task.done():
-            t_task.cancel()
+        tg_keys = [(bot_id, int(user_id))]
+        if not bot_id:
+            tg_keys.extend([(None, int(user_id)), (0, int(user_id))])
+        for tg_key in set(tg_keys):
+            _USER_DM_EDIT_STATE.pop(tg_key, None)
+            _DM_UPLOAD_BUFFERS.pop(tg_key, None)
+            t_task = _DM_UPLOAD_TIMERS.pop(tg_key, None)
+            if t_task and not t_task.done():
+                t_task.cancel()
     except Exception:
         pass
     try:
+        uid_int = int(user_id)
+        if not bot_id:
+            del_filter = {
+                "user_id": uid_int,
+                "$or": [{"bot_id": {"$exists": False}}, {"bot_id": None}, {"bot_id": 0}],
+            }
+        else:
+            del_filter = _scoped_filter("user_id", uid_int, bot_id)
         for dm_col in _iter_user_shard_read_cols("dm_history", dm_history_db, user_id):
-            await asyncio.wait_for(dm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
+            _dres = await asyncio.wait_for(dm_col.delete_many(del_filter), timeout=6.0)
+            deleted_count += int(getattr(_dres, "deleted_count", 0) or 0)
         for tg_col in _iter_user_shard_read_cols("tg_archive", tg_archive_db, user_id):
-            await asyncio.wait_for(tg_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
-        await asyncio.wait_for(_get_user_shard_col("tg_archive", tg_archive_db, user_id).update_one(
-            {"_meta": "dm_forget", "scope_key": f"{bot_id or 'main'}:{int(user_id)}"},
-            {"$set": {"ts": now_forget}},
-            upsert=True,
-        ), timeout=6.0)
+            _tres = await asyncio.wait_for(tg_col.delete_many(del_filter), timeout=6.0)
+            deleted_count += int(getattr(_tres, "deleted_count", 0) or 0)
+            _tb_wkey = "main" if bot_id in (None, "", 0, "0", "main") else str(bot_id).strip()
+            await asyncio.wait_for(tg_col.update_one(
+                {"_meta": "dm_forget", "scope_key": f"{_tb_wkey}:{uid_int}"},
+                {"$set": {"ts": now_forget}},
+                upsert=True,
+            ), timeout=6.0)
     except Exception as e:
         logger.debug(f"Failed to clear DM history from MongoDB: {e}")
+    return deleted_count
 
 
 # ==============================================================================
@@ -2769,6 +3137,7 @@ def _apply_vivid_turn_mutation(
 async def _load_or_init_vivid_memory(user_id: int, user_name: str, username: str, bot_id: Optional[Any], now: float) -> Tuple[Any, Dict[str, Any]]:
     ckey = _scoped_key(user_id, bot_id)
     mem = _user_vivid_memory.get(ckey)
+    db_read_failed = False
     if not mem:
         try:
             for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
@@ -2776,14 +3145,20 @@ async def _load_or_init_vivid_memory(user_id: int, user_name: str, username: str
                 if doc:
                     mem = doc
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            db_read_failed = True
+            logger.warning(f"Vivid memory DB read failed for user {user_id}; skipping overwrite: {e}")
     if not mem:
         mem = _default_vivid_memory(user_id, user_name, username, now)
+        if db_read_failed:
+            mem["_db_read_error"] = True
     return ckey, mem
 
 
 async def _persist_vivid_memory(ckey: Any, user_id: int, bot_id: Optional[Any], mem: Dict[str, Any], now: float) -> None:
+    if mem.get("_db_read_error"):
+        # N4-10: Never overwrite persisted vivid memory with a blank default after a DB read error.
+        return
     _user_vivid_memory[ckey] = mem
     if len(_user_vivid_memory) > 400:
         try:
@@ -2997,13 +3372,29 @@ async def get_vivid_user_memory(
     global _user_vivid_memory
     if not user_id:
         return {}
-    ckey = _scoped_key(user_id, bot_id)
-    if ckey in _user_vivid_memory:
-        return _user_vivid_memory[ckey]
-
     now = time.time()
     uid_int = int(user_id)
+    ckey = _scoped_key(uid_int, bot_id)
     cd_key = _scoped_key(uid_int, bot_id)
+
+    forget_ts = await get_dm_forget_ts(uid_int, bot_id=bot_id)
+
+    def _is_suppressed_by_forget(rec: Dict[str, Any]) -> bool:
+        if forget_ts <= 0.0:
+            return False
+        rec_ts = max(
+            float(rec.get("last_seen", 0.0) or 0.0),
+            float(rec.get("updated_at", 0.0) or 0.0),
+            float(rec.get("created_at", 0.0) or 0.0),
+            float(rec.get("ts", 0.0) or 0.0),
+        )
+        return rec_ts <= forget_ts
+
+    if ckey in _user_vivid_memory:
+        cached_vivid = _user_vivid_memory[ckey]
+        if not _is_suppressed_by_forget(cached_vivid):
+            return cached_vivid
+        _user_vivid_memory.pop(ckey, None)
 
     # 1st Priority: Telegram Hash Bucket
     if client is not None and (now - _BUCKET_FETCH_COOLDOWN.get(cd_key, 0.0)) >= 60.0:
@@ -3013,7 +3404,7 @@ async def get_vivid_user_memory(
         try:
             from nexichat.database.telegram_db import fetch_user_from_bucket_telegram
             recalled_mem = await fetch_user_from_bucket_telegram(uid_int, client=client, bot_id=bot_id)
-            if recalled_mem:
+            if recalled_mem and not _is_suppressed_by_forget(recalled_mem):
                 _user_vivid_memory[ckey] = recalled_mem
                 return recalled_mem
         except Exception:
@@ -3023,7 +3414,7 @@ async def get_vivid_user_memory(
     try:
         for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
             doc = await asyncio.wait_for(vm_col.find_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
-            if doc:
+            if doc and not _is_suppressed_by_forget(doc):
                 _user_vivid_memory[ckey] = doc
                 return doc
     except Exception:
@@ -3039,40 +3430,76 @@ async def set_business_connection(
     can_reply: bool = True,
     bot_id: Optional[Any] = None,
 ) -> None:
-    """Persist Telegram Business ('Chat Automation / Secretary Mode') connection state."""
+    """Persist Telegram Business ('Chat Automation / Secretary Mode') connection state (N4-37: bot-scoped)."""
     if not connection_id:
         return
+    now = time.time()
+    cid = str(connection_id)
     rec = {
-        "connection_id": str(connection_id),
+        "connection_id": cid,
         "user_id": int(user_id or 0),
         "is_enabled": bool(is_enabled),
         "can_reply": bool(can_reply),
         "bot_id": bot_id,
-        "updated_at": time.time(),
+        "updated_at": now,
+        "_cached_at": now,
     }
-    _business_connections[str(connection_id)] = rec
+    bkey = _scoped_key(cid, bot_id)
+    _business_connections[bkey] = rec
+    # Invalidate any legacy unscoped entry for the same bot_id
+    legacy = _business_connections.get(cid)
+    if bot_id is not None and isinstance(legacy, dict) and legacy.get("bot_id") == bot_id:
+        _business_connections.pop(cid, None)
     try:
+        flt: Dict[str, Any] = {"setting": "business_connection", "connection_id": cid}
+        if bot_id is not None:
+            flt["bot_id"] = bot_id
+        else:
+            flt["bot_id"] = None
         await asyncio.wait_for(chatbot_status_db.update_one(
-            {"setting": "business_connection", "connection_id": str(connection_id)},
-            {"$set": rec},
+            flt,
+            {"$set": {k: v for k, v in rec.items() if k != "_cached_at"}},
             upsert=True,
         ), timeout=6.0)
     except Exception:
         pass
 
 
-async def get_business_connection(connection_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch stored Telegram Business connection permissions for incoming Secretary Mode messages."""
+_BIZ_CACHE_TTL_SEC = 300.0
+
+
+async def get_business_connection(connection_id: str, *, bot_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+    """Fetch stored Telegram Business connection permissions for incoming Secretary Mode messages (N4-37: bot-scoped TTL)."""
     if not connection_id:
         return None
-    cached = _business_connections.get(str(connection_id))
-    if cached is not None:
-        return cached
+    now = time.time()
+    cid = str(connection_id)
+    bkey = _scoped_key(cid, bot_id)
+    cached = _business_connections.get(bkey)
+    if cached is None and bot_id is not None:
+        # Backward compatibility for legacy unscoped cache entries ONLY when bot_id strictly matches (never None)
+        legacy = _business_connections.get(cid)
+        if isinstance(legacy, dict) and legacy.get("bot_id") == bot_id:
+            cached = legacy
+    if isinstance(cached, dict):
+        if "_cached_at" not in cached and "updated_at" not in cached:
+            cached["_cached_at"] = now
+        if (now - float(cached.get("_cached_at", cached.get("updated_at", 0.0)) or 0.0)) < _BIZ_CACHE_TTL_SEC:
+            if bot_id is not None and cached.get("bot_id") != bot_id:
+                return None
+            return cached
     try:
-        doc = await asyncio.wait_for(chatbot_status_db.find_one({"setting": "business_connection", "connection_id": str(connection_id)}), timeout=6.0)
+        flt: Dict[str, Any] = {"setting": "business_connection", "connection_id": cid}
+        if bot_id is not None:
+            flt["bot_id"] = bot_id
+        doc = await asyncio.wait_for(chatbot_status_db.find_one(flt), timeout=6.0)
         if isinstance(doc, dict):
-            _business_connections[str(connection_id)] = doc
-            return doc
+            if bot_id is not None and doc.get("bot_id") != bot_id:
+                return None
+            doc_copy = dict(doc)
+            doc_copy["_cached_at"] = now
+            _business_connections[bkey] = doc_copy
+            return doc_copy
     except Exception:
         pass
     return None
@@ -3117,17 +3544,23 @@ async def get_secretary_mode(owner_user_id: int, *, bot_id: Optional[Any] = None
     """Fetch Secretary Mode configuration (RAM -> MongoDB -> default 'anshika')."""
     if not owner_user_id:
         return {"mode": "anshika", "custom_prompt": ""}
+    now = time.time()
     skey = _scoped_key(int(owner_user_id), bot_id)
     cached = _secretary_modes.get(skey)
-    if cached is not None:
-        return cached
+    if isinstance(cached, dict):
+        if "_cached_at" not in cached and "updated_at" not in cached:
+            cached["_cached_at"] = now
+        if (now - float(cached.get("_cached_at", cached.get("updated_at", 0.0)) or 0.0)) < _BIZ_CACHE_TTL_SEC:
+            return cached
     try:
         doc = await asyncio.wait_for(chatbot_status_db.find_one(
             {"setting": "secretary_mode", **_scoped_filter("owner_user_id", int(owner_user_id), bot_id)}
         ), timeout=6.0)
         if isinstance(doc, dict):
-            _secretary_modes[skey] = doc
-            return doc
+            doc_copy = dict(doc)
+            doc_copy["_cached_at"] = now
+            _secretary_modes[skey] = doc_copy
+            return doc_copy
     except Exception:
         pass
     return {"mode": "anshika", "custom_prompt": ""}
@@ -3618,6 +4051,7 @@ async def format_vivid_user_context(
             user_id,
             current_query or "",
             current_scope="dm" if include_dm_secrets else "group",
+            bot_id=bot_id,
         )
 
         sm_block = await asyncio.wait_for(_run_sm_ctx(), timeout=15.0)
@@ -4256,11 +4690,10 @@ async def offload_ram_to_telegram(
                 for fid in _stickers_cache[-80:]
                 if _sticker_mood_map.get(fid, "general") != "love"
             },
-            "biz_connections": dict(list(_business_connections.items())[:100]),
-            "sec_modes": {str(k): v for k, v in list(_secretary_modes.items())[:100]},
+
         }
         ref = await upload_memory_snapshot_to_telegram(client, snap_payload, label="Auto Koyeb RAM Offload")
-        snapshot_uploaded = ref is not None
+        snapshot_uploaded = isinstance(ref, tuple) and len(ref) >= 2
 
     # Always back up in-memory caches to zero-RAM local disk SQLite before shrinking Koyeb RAM
     if shrink_caches and (_replies_cache or _qa_cache):
@@ -4302,22 +4735,28 @@ async def offload_ram_to_telegram(
     }
 
 
-async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None):
-    """Clear personalized memory for a user upon reset."""
+async def clear_vivid_user_memory(user_id: int, bot_id: Optional[Any] = None) -> int:
+    """Clear personalized memory for a user upon reset. Returns real deleted count (9r2(h))."""
     global _user_vivid_memory
-    _user_vivid_memory.pop(_scoped_key(user_id, bot_id), None)
+    deleted_count = 0
+    _keys_to_pop = [_scoped_key(user_id, bot_id)]
+    if bot_id in (None, "", 0, "0", "main"):
+        for _alt_b in (None, 0):
+            _ak = _scoped_key(user_id, _alt_b)
+            if _ak not in _keys_to_pop:
+                _keys_to_pop.append(_ak)
+    for _pk in _keys_to_pop:
+        if _user_vivid_memory.pop(_pk, None) is not None:
+            deleted_count += 1
     try:
         for vm_col in _iter_user_shard_read_cols("user_vivid_memory", user_vivid_memory_db, user_id):
-            await asyncio.wait_for(vm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
+            _vres = await asyncio.wait_for(vm_col.delete_one(_scoped_filter("user_id", user_id, bot_id)), timeout=6.0)
+            deleted_count += int(getattr(_vres, "deleted_count", 0) or 0)
     except Exception:
         pass
+    return deleted_count
 
 
-from nexichat.database.api_dashboards import (
-    _build_live_shield_and_surplus_block,
-    format_api_usage_dashboard,
-    format_mode_dashboard,
-)
 
 
 async def get_profile_vibe_data(
@@ -4506,11 +4945,11 @@ def _get_cloudflare_config_issue() -> str:
 
 
 def mask_api_key(key: str) -> str:
-    """Return non-secret masked key label like 'gsk_0IsD..M9B8' for dashboards & owner alerts."""
+    """Return non-secret masked key label showing at most last 4 chars (N4-33: no prefix leak)."""
     k = str(key or "").strip()
-    if len(k) <= 10:
-        return (k[:3] + ".." + k[-2:]) if len(k) >= 5 else "***"
-    return f"{k[:7]}..{k[-4:]}"
+    if len(k) < 6:
+        return "***"
+    return f"***{k[-4:]}"
 
 
 def get_key_usage_id(provider: str, key: str) -> str:
@@ -4561,11 +5000,10 @@ async def _ensure_daily_usage_loaded() -> str:
     """Load today's usage metrics from DB if RAM cache is empty or rolled over to a new UTC day."""
     global _daily_api_usage, _notified_milestones, _notified_key_alerts, _last_usage_load_fail
     today = _get_today_utc()
-    if _daily_api_usage.get("date") == today:
+    if _daily_api_usage.get("date") == today and _daily_api_usage.get("_hydrated", True):
         return today
 
-    lock = _get_async_lock("daily_usage")
-    async with lock:
+    async with _LOOP_LOCKS.acquire("daily_usage"):
         if _daily_api_usage.get("date") == today:
             return today
 
@@ -4593,18 +5031,21 @@ async def _ensure_daily_usage_loaded() -> str:
         try:
             doc = await asyncio.wait_for(api_usage_db.find_one({"date": today}), timeout=6.0)
             if doc:
+                prev_cf_fail = int(_daily_api_usage.get("cloudflare_failed_calls", 0) or 0) if not _daily_api_usage.get("_hydrated", True) else 0
+                prev_cf_err = str(_daily_api_usage.get("cloudflare_last_error", "") or "") if not _daily_api_usage.get("_hydrated", True) else ""
                 _daily_api_usage = {
                     "date": today,
+                    "_hydrated": True,
                     "groq_calls": doc.get("groq_calls", 0),
                     "gemini_calls": doc.get("gemini_calls", 0),
                     "nvidia_calls": doc.get("nvidia_calls", 0),
                     "cloudflare_calls": doc.get("cloudflare_calls", 0),
-                    "cloudflare_failed_calls": doc.get("cloudflare_failed_calls", 0),
+                    "cloudflare_failed_calls": max(int(doc.get("cloudflare_failed_calls", 0) or 0), prev_cf_fail),
                     "cloudflare_tokens": doc.get("cloudflare_tokens", 0),
                     "cloudflare_neurons": float(doc.get("cloudflare_neurons", 0.0) or 0.0),
                     "cloudflare_has_token_data": bool(doc.get("cloudflare_has_token_data", False)),
                     "cloudflare_last_success_ts": float(doc.get("cloudflare_last_success_ts", 0.0) or 0.0),
-                    "cloudflare_last_error": str(doc.get("cloudflare_last_error", "") or ""),
+                    "cloudflare_last_error": str(doc.get("cloudflare_last_error", "") or "") or prev_cf_err,
                     "cloudflare_last_model": str(doc.get("cloudflare_last_model", "") or ""),
                     "cerebras_calls": doc.get("cerebras_calls", 0),
                     "mistral_calls": doc.get("mistral_calls", 0),
@@ -4631,11 +5072,35 @@ async def _ensure_daily_usage_loaded() -> str:
 
 
 def record_cloudflare_failure(error: Any = "", model: str = "") -> None:
-    """Record a failed Cloudflare Workers AI attempt safely in RAM without blocking or leaking secrets."""
-    global _daily_api_usage
+    """Record a failed Cloudflare Workers AI attempt safely in RAM without poisoning DB hydration (T4-14)."""
+    global _daily_api_usage, _notified_milestones, _notified_key_alerts
     today = _get_today_utc()
     if _daily_api_usage.get("date") != today:
-        _daily_api_usage["date"] = today
+        _daily_api_usage.clear()
+        _daily_api_usage.update({
+            "date": today,
+            "_hydrated": False,
+            "groq_calls": 0,
+            "gemini_calls": 0,
+            "nvidia_calls": 0,
+            "cloudflare_calls": 0,
+            "cloudflare_failed_calls": 0,
+            "cloudflare_tokens": 0,
+            "cloudflare_neurons": 0.0,
+            "cloudflare_has_token_data": False,
+            "cloudflare_last_success_ts": 0.0,
+            "cloudflare_last_error": "",
+            "cloudflare_last_model": "",
+            "cerebras_calls": 0,
+            "mistral_calls": 0,
+            "openrouter_calls": 0,
+            "waterfall_calls": 0,
+            "db_fallback_calls": 0,
+            "total_calls": 0,
+            "key_calls": {},
+        })
+        _notified_milestones = set()
+        _notified_key_alerts = set()
     _daily_api_usage["cloudflare_failed_calls"] = int(_daily_api_usage.get("cloudflare_failed_calls", 0) or 0) + 1
     safe_err = _sanitize_error_note(error)
     if safe_err:
@@ -5111,17 +5576,17 @@ async def get_api_usage_stats() -> Dict[str, Any]:
     mistral_keys = [k for k in _get_provider_keys("mistral") if k]
     openrouter_keys = [k for k in _get_provider_keys("openrouter") if k]
 
-    groq_quota = max(len(groq_keys) * GROQ_DAILY_QUOTA, GROQ_DAILY_QUOTA)
-    gemini_quota = max(len(gemini_keys) * GEMINI_DAILY_QUOTA, GEMINI_DAILY_QUOTA)
+    groq_quota = len(groq_keys) * GROQ_DAILY_QUOTA
+    gemini_quota = len(gemini_keys) * GEMINI_DAILY_QUOTA
     nvidia_quota = len(nvidia_keys) * NVIDIA_DAILY_QUOTA
     cf_quota = len(cf_pairs) * CLOUDFLARE_DAILY_QUOTA
     cf_neurons_quota = len(cf_pairs) * CLOUDFLARE_DAILY_NEURONS
 
-    groq_used_pct = round(min((groq_calls / groq_quota) * 100, 100.0), 1)
-    groq_left_pct = round(max(100.0 - groq_used_pct, 0.0), 1)
+    groq_used_pct = round(min((groq_calls / groq_quota) * 100, 100.0), 1) if groq_quota > 0 else 0.0
+    groq_left_pct = round(max(100.0 - groq_used_pct, 0.0), 1) if groq_quota > 0 else 0.0
 
-    gemini_used_pct = round(min((gemini_calls / gemini_quota) * 100, 100.0), 1)
-    gemini_left_pct = round(max(100.0 - gemini_used_pct, 0.0), 1)
+    gemini_used_pct = round(min((gemini_calls / gemini_quota) * 100, 100.0), 1) if gemini_quota > 0 else 0.0
+    gemini_left_pct = round(max(100.0 - gemini_used_pct, 0.0), 1) if gemini_quota > 0 else 0.0
 
     nvidia_used_pct = round(min((nvidia_calls / nvidia_quota) * 100, 100.0), 1) if nvidia_quota > 0 else 0.0
     nvidia_left_pct = round(max(100.0 - nvidia_used_pct, 0.0), 1) if nvidia_quota > 0 else 0.0
@@ -5492,3 +5957,15 @@ async def check_live_ai_apis() -> Dict[str, Any]:
             "ping_ms": mongo_ms if mongo_ok is True else 0
         }
     }
+
+from nexichat.database.api_dashboards import (
+    _build_live_shield_and_surplus_block as _build_live_shield_and_surplus_block,
+    format_api_usage_dashboard as format_api_usage_dashboard,
+    format_mode_dashboard as format_mode_dashboard,
+)
+from nexichat.database.hinglish_normalizer import (
+    _RE_REPEAT2 as _RE_REPEAT2,
+    _RE_REPEAT3 as _RE_REPEAT3,
+    _RE_NON_WORD as _RE_NON_WORD,
+    _canon_token as _canon_token,
+)

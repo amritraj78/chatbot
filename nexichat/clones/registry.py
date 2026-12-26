@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from nexichat.clones.models import (
@@ -22,6 +24,7 @@ class CloneFleetRegistry:
         self._lock = threading.RLock()
         self._profiles: Dict[Tuple[str, str], CloneProfile] = {}
         self._synced_keys: set[Tuple[str, str]] = set()
+        self._isolated_at: Dict[Tuple[str, str], float] = {}
 
     @staticmethod
     def _key(kind: CloneKind, clone_id: Any) -> Tuple[str, str]:
@@ -38,7 +41,9 @@ class CloneFleetRegistry:
 
     def mark_isolated(self, kind: CloneKind, clone_id: Any, reason: str = "") -> bool:
         with self._lock:
-            prof = self._profiles.get(self._key(kind, clone_id))
+            key = self._key(kind, clone_id)
+            self._isolated_at[key] = time.time()
+            prof = self._profiles.get(key)
             if prof is None:
                 prof = CloneProfile(
                     clone_id=clone_id,
@@ -107,18 +112,23 @@ class CloneFleetRegistry:
                     if prof.status != CloneStatus.ISOLATED:
                         prof.status = CloneStatus.ONLINE if connected else CloneStatus.OFFLINE
 
+                now_ts = time.time()
                 stale_keys = [
-                    k for k in list(self._synced_keys)
+                    k for k in list(self._profiles.keys())
                     if k not in live_keys
-                    and self._profiles.get(k) is not None
-                    and self._profiles[k].status != CloneStatus.ISOLATED
+                    and (
+                        self._profiles[k].status != CloneStatus.ISOLATED
+                        or (now_ts - float(self._isolated_at.get(k, getattr(self._profiles[k], 'registered_at', now_ts)))) > 86400.0
+                    )
                 ]
                 for sk in stale_keys:
                     self._profiles.pop(sk, None)
                     self._synced_keys.discard(sk)
-        except Exception:
-            pass
-        return {"bot_live": bot_live, "userbot_live": user_live}
+                    self._isolated_at.pop(sk, None)
+        except Exception as _sync_err:
+            logging.getLogger(__name__).debug('CloneRegistry sync error: %s', _sync_err)
+            return {"bot_live": bot_live, "userbot_live": user_live, "partial": True}
+        return {"bot_live": bot_live, "userbot_live": user_live, "partial": False}
 
     def get_fleet_snapshot(self) -> Dict[str, Any]:
         live = self.sync_from_live_dicts()

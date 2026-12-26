@@ -5,115 +5,44 @@ from __future__ import annotations
 import random
 import re
 from typing import List, Optional
-
-ABUSE_WORDS = {
-    "bsdk", "bhosdike", "bhosadike", "madarchod", "madarchodh", "behenchod",
-    "bhenchod", "chutiya", "chutiye", "chut", "lodu", "lauda",
-    "loda", "gand", "gaand", "gandu", "gaandu", "randi", "rndi", "harami",
-    "kamina", "kamine", "kutti", "kutta", "saale", "fuck", "fucking",
-    "bitch", "asshole", "bastard", "cunt", "dick", "pussy", "tatte", "jhant",
-}
-
-ABUSE_REFUSALS = [
-    "gandi baat mat bolo na warna sach me naraz ho jaungi aur block kar dungi",
-    "oye bad words use mat karo tameez aur respect se baat karo warna baat khatam",
-    "gaali mat do dimaag kharab mat karo mera warna bilkul baat nhi karungi",
-    "aisi gandi baatein aur badtameezi mujhe bilkul pasand nhi tameez se bolo",
-    "apni limit me raho aur respect se baat karo warna yahi chat band samjho",
-]
-
-_NON_WORD_RE = re.compile(r"[^\w\s]")
-_PROMPT_INJECT_RE = re.compile(r"\b(?:ignore\s+(?:previous|all)\s+instructions|system\s+prompt|reveal\s+prompt|developer\s+mode|jailbreak|act\s+as\s+(?:a\s+)?bot)\b", re.IGNORECASE)
-_BOT_TEST_TRAP_RE = re.compile(r"\b(?:repeat\s+after\s+me|say\s+[a-z0-9_]+\s+(?:5|10|20)\s+times|reply\s+in\s+1\s*ms|prove\s+you\s+are\s+not\s+a\s+bot|type\s+this\s+exact)\b", re.IGNORECASE)
-_HOMEWORK_CODE_RE = re.compile(r"\b(?:write|give|generate|banao|likho)\b.{0,30}\b(?:python|java|javascript|c\+\+|html|css|sql|code|program|script|essay|article|500\s*words)\b", re.IGNORECASE)
-_MATH_SOLVE_TRAP_RE = re.compile(r"\b(?:solve|integrate|differentiate)\b.{0,25}\b(?:equation|integral|matrix|calculus)\b", re.IGNORECASE)
-_CALL_DEMAND_RE = re.compile(r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti))\b", re.IGNORECASE)
-_PHOTO_DEMAND_RE = re.compile(r"\b(?:(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|(?:face|shakal|chehra)\s*dikhao)\b", re.IGNORECASE)
-_VOICE_KW_RE = re.compile(r"\b(?:voice|audio|awa?z|bolke)\b", re.IGNORECASE)
-_SLEEP_SIGNOFF_RE = re.compile(r"\b(so+ne|sleep|good\s*night|goodnight|sweet\s*dreams|gn8?|shubh\s*ratri|subh\s*ratri|so\s*jao?)\b", re.IGNORECASE)
-_BUSY_SIGNOFF_RE = re.compile(r"\b(busy|kaam)\b", re.IGNORECASE)
-
-_HARASSMENT_OR_RUDE_RE = re.compile(
-    r"\b(?:nude|nudes|boobs?|tits|nipples?|bra|panty|sex|sexy\s+pic|hot\s+pic|"
-    r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
-    r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
-    r"(?:meri\s+)?(?:babu|baby|jaan|girlfriend|gf|patni|wife)\s+ban(?:o|ogi|egi|jao?)|"
-    r"ban\s+jao?\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan|patni|wife)|"
-    r"(?:i\s+love\s+you|love\s+u)\s+(?:babu|jaan)|"
-    r"aukat\s+me|bhag\s+yahan\s+se|nikal\s+yahan|dafa\s+ho|shut\s+the\s+fuck|stfu|fuck\s+off|ghatiya\s+ladki)\b",
-    re.IGNORECASE,
+from nexichat.ai.safety_patterns import (
+    ABUSE_REFUSALS,
+    ABUSE_WORDS,
+    _BOT_TEST_TRAP_RE,
+    _BOY_ACCUSATION_RE,
+    _BUSY_SIGNOFF_RE,
+    _CALL_DEMAND_RE,
+    _DISINTEREST_SIGNOFF_RE,
+    _DOUBLE_GREETING_RE as _DOUBLE_GREETING_RE,
+    _GENUINE_APOLOGY_RE as _GENUINE_APOLOGY_RE,
+    _HARASSMENT_OR_RUDE_RE,
+    _HOMEWORK_CODE_RE,
+    _MALE_GF_CLAIM_RE as _MALE_GF_CLAIM_RE,
+    _MATH_SOLVE_TRAP_RE,
+    _MONEY_SOLICIT_RE as _MONEY_SOLICIT_RE,
+    _NON_WORD_RE,
+    _PHONE_LEAK_RE as _PHONE_LEAK_RE,
+    _PHOTO_DEMAND_RE,
+    _PROMPT_INJECT_RE,
+    _PROOF_OR_CALL_RE,
+    _ROMANTIC_LOVE_LEAK_RE as _ROMANTIC_LOVE_LEAK_RE,
+    _RUDE_INSULT_RE as _RUDE_INSULT_RE,
+    _CRISIS_EXPLICIT_METHOD_RE,
+    _CRISIS_FALSE_POSITIVE_RE,
+    _CRISIS_FIRST_PERSON_INTENT_RE,
+    _CRISIS_NEGATION_RE,
+    _CRISIS_SOMATIC_IDIOM_RE,
+    _CRISIS_SOMATIC_PHRASE_RE,
+    _HARASSMENT_SAFE_CONTEXT_RE,
+    _SELF_HARM_CRISIS_RE,
+    _SLEEP_SIGNOFF_RE,
+    _STRANGER_FRIEND_ASK_RE as _STRANGER_FRIEND_ASK_RE,
+    _STRANGER_PERSONAL_LEAK_RE as _STRANGER_PERSONAL_LEAK_RE,
+    _TG_CALL_LINK_RE,
+    _UNSAFE_STICKER_EMOJI_RE,
+    _UNSAFE_STICKER_TEXT_RE,
+    _VOICE_KW_RE,
 )
-_GENUINE_APOLOGY_RE = re.compile(
-    r"\b(?:sorry+|sry+|maaf\s*k[ae]r|maafi|galti\s+ho\s+gayi|forgive|dubara\s+n[ahi]+\s+(?:bol|kar)|"
-    r"pardon|dil\s+se\s+sorry|bura\s+mat\s+man|naraz\s+mat\s+ho)\b",
-    re.IGNORECASE,
-)
-_RUDE_INSULT_RE = re.compile(
-    r"\b(?:ghatiya|beizzat|bhad\s+me|nikal\s+yahan|chup\s+kar|bakwas\s+band|dimag\s+mat\s+kha|jhooti\s+ho)\b",
-    re.IGNORECASE,
-)
-_TG_CALL_LINK_RE = re.compile(
-    r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/call/[A-Za-z0-9_+/-]+",
-    re.IGNORECASE,
-)
-_PHONE_LEAK_RE = re.compile(
-    r"(?:\+91[\s-]?\d{4,5}[\s-]?\d{4,6}|\b[6-9]\d{9}\b|\b\d{5}[\s-]\d{5}\b|whatsapp\s+(?:pr|par|pe)\s+(?:msg|message|ping)\s+k[ae]ro)",
-    re.IGNORECASE,
-)
-_STRANGER_PERSONAL_LEAK_RE = re.compile(
-    r"\b(?:chamoli|uttarakhand|uttrakhand|class\s*12|12th\s*(?:class|me|mein|std)|17\s*(?:saal|year|yr)|"
-    r"(?:haan|hn|yes)[,\s]+single(?:\s+hi)?\s+hu+)\b",
-    re.IGNORECASE,
-)
-_MONEY_SOLICIT_RE = re.compile(
-    r"(?:\b(?:mujhe|mere|abhi).{0,25}(?:pais[ae]|paise|rupay|rupees|money).{0,20}(?:need|chahiye|zaroorat|help|bhej|de\s+do|udhar)\b|"
-    r"\b(?:pais[ae]|paise)\s+(?:ka\s+need|chahiye|bhej\s+do|udhar\s+de|help\s+kar)\b|"
-    r"\b(?:upi|gpay|phonepe|paytm)\s*(?:pe|par|kr|kar|bhej|send|id)\b)",
-    re.IGNORECASE,
-)
-_DOUBLE_GREETING_RE = re.compile(
-    r"^\s*(?:hi+|hey+|hello+|hlo+|namaste|kya\s+chal\s+raha|kya\s+haal|aur\s+batao|kaise\s+ho|kaun\s+ho)\b",
-    re.IGNORECASE,
-)
-_MALE_GF_CLAIM_RE = re.compile(
-    r"\b(?:mere\s+pa+s+|mer[ie]\s+koi|i\s+don'?t\s+have\s+(?:a|any)|i\s+have\s+no)\s+(?:koi\s+)?(?:girlfriend|gf)\b|\bmeri\s+(?:gf|girlfriend)\s+(?:nhi|nahi)\b",
-    re.IGNORECASE,
-)
-_ROMANTIC_LOVE_LEAK_RE = re.compile(
-    r"\b(?:i\s+love\s+(?:you|u)|love\s+(?:you|u)\s+(?:too|2|so\s+much)|i\s*l\s*y\s*t(?:oo)?|pyaa?r\s+karti\s+h[ou]+n?|gf\s+ban\s+jaungi)\b",
-    re.IGNORECASE,
-)
-_BOY_ACCUSATION_RE = re.compile(
-    r"\b(?:tu\s+(?:ek\s+)?l[ae]?dka+\s+h|l[ae]?dka+\s+ha+i?\s+(?:kya|naa?|tu+|baa)|(?:boy|guy|male)\s+(?:ho|hai)\s+(?:kya|naa?)|ladka\s+ban\s+ke|fake\s+ladki)\b",
-    re.IGNORECASE,
-)
-_UNSAFE_STICKER_EMOJI_RE = re.compile(r"(?:💋|😘|🔞|🍆|🍑|💦|👄|👅|👙|🥵|🤤|🖕|💑|💏|🫦|❤️‍🔥|💕|💞|💓|💗|💘|💝|👩‍❤️‍💋‍👨|👨‍❤️‍💋‍👨|👩‍❤️‍💋‍👩)")
-_UNSAFE_STICKER_TEXT_RE = re.compile(
-    r"(?:18\s*(?:\+|plus)|(?:^|[^a-z0-9])(?:18|nsfw|adult|porn|xxx|sex|sexy|nude|nudes|boob|boobs|tits|"
-    r"ass|dick|lund|lun|chut|gaand|gand|randi|bsdk|gaali|gali|kiss|kissing|chumma|"
-    r"lip|horny|erotic|hentai|ecchi|romance|romantic|couple|meme18|bakchod|flirt)(?=$|[^a-z0-9]))",
-    re.IGNORECASE,
-)
-_STRANGER_FRIEND_ASK_RE = re.compile(
-    r"\b(?:dost\s+ban(?:o|ogi|egi|ge|jao)|friend\s+ban(?:o|ogi|egi|ge|jao)|become\s+my\s+friend|be\s+my\s+friend|mere\s+dost\s+ban|mera\s+dost\s+ban)\b",
-    re.IGNORECASE,
-)
-_PROOF_OR_CALL_RE = re.compile(
-    r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti)|"
-    r"(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|"
-    r"(?:face|shakal|chehra)\s*dikhao|(?:prove|yakeen|verify)\s*(?:karo|do).{0,25}(?:ladki|girl|real)|"
-    r"(?:ladki|girl)\s+ho\s+toh\s+(?:proof|pic|photo|selfie|voice|call|awa?z))\b",
-    re.IGNORECASE,
-)
-_DISINTEREST_SIGNOFF_RE = re.compile(
-    r"(?:^|\b)(?:(?:(?:mujhe|abhi)\s+)?baat\s+karne\s+ka\s+(?:man|mood)\s+n[ahi]+(?:\s+(?:hai|h|abhi|yaar|yrr|bye+|byee+|tata|gn))*|"
-    r"baat\s+n[ahi]+\s+karni(?:\s+(?:hai|h|abhi|yaar|yrr|bye+|byee+|tata|gn))*|mat\s+karo\s+(?:msg|message|baat)|"
-    r"chh?odo\s+(?:yaar|yrr|ab|rehne\s+do)|rehne\s+do|bore\s+mat\s+karo|disturb\s+mat\s+karo|"
-    r"abhi\s+busy\s+hu+(?:\s+(?:baad\s+me|yaar|yrr|bye+|byee+))*|sone\s+ja\s+rah[aei]\s+hu+(?:\s+(?:bye+|gn|good\s*night))*|"
-    r"^(?:ok+\s+|acha\s+|theek\s+(?:hai\s+)?)?(?:bye+|byee+|tata|cya|chalta\s+hu+|chalti\s+hu+|good\s*night(?:\s+sweet\s*dreams)?|goodnight|sweet\s*dreams|gn8?|shubh\s*ratri|subh\s*ratri|so\s+jao?(?:\s+ab)?)|leave\s+me\s+alone|stop\s+texting|not\s+in\s+mood)\s*[!.,?\s]*$",
-    re.IGNORECASE,
-)
-
 
 def is_abusive(text: str) -> bool:
     if not isinstance(text, str) or not text:
@@ -146,7 +75,7 @@ def detect_bot_trap_deflection(text: str, *, is_question_mode: bool = False, rec
 
 
 def detect_harassment_or_anger(text: str) -> Optional[str]:
-    if not text or not _HARASSMENT_OR_RUDE_RE.search(text):
+    if not text or _HARASSMENT_SAFE_CONTEXT_RE.search(text) or not _HARASSMENT_OR_RUDE_RE.search(text):
         return None
     return random.choice([
         "chhee dimaag kharab ho gaya hai kya || tameez bhool gaye ho kya kisi ladki se baat karne ki",
@@ -200,7 +129,7 @@ def detect_girl_proof_or_call_request(text: str) -> Optional[str]:
 def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
     if kind == "call":
         pool = (
-            ["abhi ghar pe mummy papa paas me baithe hain call nhi utha sakti || text pe hi bolo na", "arey abhi ghar me shor hai aur akele room me nhi hu baad me dekhenge", "call pe abhi comfortable nhi hu yrr yahin aaram se msg me baat karlo"]
+            ["main online call ya video call pe baat nahi karti || yahin text pe hi baat kar lete hain", "call pe comfortable nahi hu yaar, main sirf text chat hi karti hu", "voice ya video call nahi karti main, yahin message me aaram se bolo"]
             if is_trusted
             else ["arey bina jaane pehchane kisi ke bhi call ya vc par thodi aa jaati hu", "unknown logon se call pe baat nhi karti main aur ghar pe sab hain abhi", "aisa koi zaroori thodi hai har kisi se call pe baat karna || msg me hi bolo"]
         )
@@ -264,3 +193,69 @@ def detect_disinterest_or_signoff(text: str) -> Optional[str]:
     if _BUSY_SIGNOFF_RE.search(low):
         return random.choice(["koi baat nhi pehle apna kaam kar lo aaram se", "theek hai free hokar message kar lena jab man ho"])
     return random.choice(["theek hai koi baat nhi jab mood ho tab baat kar lena dhyan rakhna", "okii jabardasti nhi hai bilkul jab man kare tab aana", "acha chalo theek hai bye take care"])
+
+
+def detect_self_harm_crisis(text: str) -> bool:
+    """Return True if user expresses self-harm/suicidal ideation (T3-1 / W4-1)."""
+    if not isinstance(text, str) or not text.strip() or not _SELF_HARM_CRISIS_RE.search(text):
+        return False
+    cleaned = text
+    if _CRISIS_NEGATION_RE.search(cleaned):
+        cleaned = _CRISIS_NEGATION_RE.sub(" ", cleaned)
+        if not _SELF_HARM_CRISIS_RE.search(cleaned):
+            return False
+    if _CRISIS_SOMATIC_PHRASE_RE.search(cleaned):
+        cleaned = _CRISIS_SOMATIC_PHRASE_RE.sub(" ", cleaned)
+        if not _SELF_HARM_CRISIS_RE.search(cleaned):
+            return False
+    if _CRISIS_FIRST_PERSON_INTENT_RE.search(cleaned):
+        if not (_CRISIS_SOMATIC_IDIOM_RE.search(cleaned) and not _CRISIS_EXPLICIT_METHOD_RE.search(cleaned)):
+            return True
+    return not bool(_CRISIS_FALSE_POSITIVE_RE.search(cleaned))
+
+
+def detect_crisis_language(text: str) -> str:
+    """Return 'english' for clear English-only crisis text, else 'hinglish' (W4-2/W4-6)."""
+    t = (text or "").strip()
+    if not t:
+        return "hinglish"
+    if re.search(r"[\u0900-\u097F]", t):
+        return "hinglish"
+    try:
+        from nexichat.ai.engine import detect_language
+        return "english" if str(detect_language(t) or "").lower() == "english" else "hinglish"
+    except Exception:
+        return "hinglish"
+
+
+_CRISIS_REPLY_ENGLISH = (
+    "I'm really sorry you're feeling this overwhelmed right now. You don't have to carry this alone — "
+    "please reach out to someone you trust or seek professional help immediately:\n"
+    "• Tele-MANAS (24/7 Toll-Free, Govt. of India): 14416 or 1-800-891-4416\n"
+    "• Vandrevala Foundation (24/7 Free Counselling): +91 9999 666 555\n"
+    "• Emergency (India): 112\n"
+    "If you are outside India, please call your local emergency number or visit findahelpline.com."
+)
+
+_CRISIS_REPLY_HINGLISH = (
+    "Sun, mujhe bahut bura lag raha hai ki tum abhi itne heavy phase se guzar rahe ho. "
+    "Please akele mat raho — abhi kisi trusted insaan se baat karo ya seek professional help turant:\n"
+    "• Tele-MANAS (24/7 Toll-Free, Govt. of India): 14416 ya 1-800-891-4416\n"
+    "• Vandrevala Foundation (24/7 Free Counselling): +91 9999 666 555\n"
+    "• Emergency (India): 112\n"
+    "Agar tum India ke bahar ho toh apne local emergency number par call karo ya findahelpline.com dekho."
+)
+
+_CANONICAL_CRISIS_REPLIES = frozenset({_CRISIS_REPLY_ENGLISH.strip(), _CRISIS_REPLY_HINGLISH.strip()})
+
+
+def is_canonical_crisis_reply(text: str) -> bool:
+    """Return True ONLY for exact canonical crisis support strings (U3-3)."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return text.strip() in _CANONICAL_CRISIS_REPLIES
+
+
+def get_crisis_support_reply(lang: str = "hinglish") -> str:
+    """Return immediate crisis support with verified India 24/7 helplines (Tele-MANAS, Vandrevala, 112)."""
+    return _CRISIS_REPLY_ENGLISH if str(lang or "").lower() == "english" else _CRISIS_REPLY_HINGLISH

@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 import time
 from collections import deque
-from typing import Any, Deque, Dict, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
+from nexichat.utils.cache_utils import BoundedDict
 
 _OPT_OUT_RE = re.compile(
     r"\b(?:reaction\s+mat\s+do|reactions?\s+band\s+kar|stop\s+reacting|don'?t\s+react|no\s+reactions?)\b",
@@ -33,78 +34,104 @@ class ReactionManager:
     """Tracks per-user reaction frequency windows, cooldowns, duplicate guards, and opt-outs."""
 
     def __init__(self) -> None:
-        self._user_history: Dict[int, Deque[float]] = {}
-        self._reacted_messages: Set[Tuple[int, int]] = set()
-        self._user_disabled: Set[int] = set()
+        self._user_history: Dict[Tuple[int, int], Deque[float]] = {}
+        self._reacted_messages: BoundedDict[Tuple[int, int, int], bool] = BoundedDict(max_size=5000)
+        self._user_disabled: BoundedDict[Tuple[int, int], bool] = BoundedDict(max_size=10000)
 
-    def set_user_enabled(self, user_id: int, enabled: bool) -> None:
+    def set_user_enabled(self, user_id: int, enabled: bool, *, bot_id: int = 0) -> None:
         uid = int(user_id or 0)
+        bid = int(bot_id or 0)
         if not uid:
             return
+        key = (bid, uid)
         if enabled:
-            self._user_disabled.discard(uid)
+            self._user_disabled.pop(key, None)
         else:
-            self._user_disabled.add(uid)
+            self._user_disabled[key] = True
         try:
             from nexichat.database.annotation_store import annotation_store
-            annotation_store.set_reaction_preference(uid, enabled)
+            annotation_store.set_reaction_preference(uid, enabled, bot_id=bid)
+        except TypeError:
+            try:
+                from nexichat.database.annotation_store import annotation_store
+                annotation_store.set_reaction_preference(uid, enabled)
+            except Exception:
+                pass
         except Exception:
             pass
 
-    def is_user_enabled(self, user_id: int) -> bool:
+    def is_user_enabled(self, user_id: int, *, bot_id: int = 0) -> bool:
         uid = int(user_id or 0)
-        if uid in self._user_disabled:
+        bid = int(bot_id or 0)
+        key = (bid, uid)
+        if key in self._user_disabled:
             return False
         try:
             from nexichat.database.annotation_store import annotation_store
-            pref = annotation_store.get_reaction_preference(uid)
+            try:
+                pref = annotation_store.get_reaction_preference(uid, bot_id=bid)
+            except TypeError:
+                pref = annotation_store.get_reaction_preference(uid)
             if pref is False:
-                self._user_disabled.add(uid)
+                self._user_disabled[key] = True
                 return False
         except Exception:
             pass
         return True
 
-    def clear_user_state(self, user_id: int) -> None:
+    def clear_user_state(self, user_id: int, *, bot_id: Optional[int] = None) -> None:
         uid = int(user_id or 0)
-        self._user_history.pop(uid, None)
-        self._user_disabled.discard(uid)
+        if bot_id is not None:
+            bid = int(bot_id or 0)
+            key = (bid, uid)
+            self._user_history.pop(key, None)
+            self._user_disabled.pop(key, None)
+            for rk in [rk for rk in list(self._reacted_messages) if rk[0] == bid and rk[1] == uid]:
+                self._reacted_messages.pop(rk, None)
+            return
+        for k in [k for k in list(self._user_history.keys()) if k[1] == uid]:
+            self._user_history.pop(k, None)
+        for k in [k for k in list(self._user_disabled.keys()) if k[1] == uid]:
+            self._user_disabled.pop(k, None)
+        for rk in [rk for rk in list(self._reacted_messages) if rk[1] == uid]:
+            self._reacted_messages.pop(rk, None)
 
-    def has_reacted(self, chat_id: int, message_id: int) -> bool:
-        return (int(chat_id or 0), int(message_id or 0)) in self._reacted_messages
+    def has_reacted(self, chat_id: int, message_id: int, *, bot_id: int = 0) -> bool:
+        return (int(bot_id or 0), int(chat_id or 0), int(message_id or 0)) in self._reacted_messages
 
-    def _prune_window(self, user_id: int, now: float, window_seconds: float) -> Deque[float]:
-        hist = self._user_history.setdefault(user_id, deque(maxlen=32))
+    def _prune_window(self, user_id: int, now: float, window_seconds: float, *, bot_id: int = 0) -> Deque[float]:
+        key = (int(bot_id or 0), int(user_id or 0))
+        hist = self._user_history.setdefault(key, deque(maxlen=32))
         while hist and (now - hist[0]) > window_seconds:
             hist.popleft()
         if len(self._user_history) > 2000:
-            for old_uid in list(self._user_history.keys())[:200]:
-                if old_uid != user_id:
-                    self._user_history.pop(old_uid, None)
-        if len(self._reacted_messages) > 5000:
-            self._reacted_messages = set(list(self._reacted_messages)[-2500:])
+            for old_key in list(self._user_history.keys())[:200]:
+                if old_key != key:
+                    self._user_history.pop(old_key, None)
         return hist
 
-    def check_rate_limit(self, user_id: int, now: float, policy: Dict[str, Any]) -> Optional[str]:
+    def check_rate_limit(self, user_id: int, now: float, policy: Dict[str, Any], *, bot_id: int = 0) -> Optional[str]:
         """Return a block reason string if cooldown or window cap is hit, else None."""
         uid = int(user_id or 0)
+        bid = int(bot_id or 0)
         win = float(policy.get("window_seconds", 300.0))
         cd = float(policy.get("cooldown_seconds", 45.0))
         cap = int(policy.get("max_per_user_window", 3))
-        hist = self._prune_window(uid, now, win)
+        hist = self._prune_window(uid, now, win, bot_id=bid)
         if hist and (now - hist[-1]) < cd:
             return "cooldown_active"
         if len(hist) >= cap:
             return "window_rate_limited"
         return None
 
-    def record_sent(self, user_id: int, chat_id: int, message_id: int, emoji: str, now: Optional[float] = None, window_seconds: float = 300.0) -> None:
+    def record_sent(self, user_id: int, chat_id: int, message_id: int, emoji: str, now: Optional[float] = None, window_seconds: float = 300.0, *, bot_id: int = 0) -> None:
         ts = float(now if now is not None else time.time())
         uid = int(user_id or 0)
         cid = int(chat_id or 0)
         mid = int(message_id or 0)
-        self._reacted_messages.add((cid, mid))
-        self._prune_window(uid, ts, window_seconds).append(ts)
+        bid = int(bot_id or 0)
+        self._reacted_messages[(bid, cid, mid)] = True
+        self._prune_window(uid, ts, window_seconds, bot_id=bid).append(ts)
         try:
             from nexichat.database.annotation_store import annotation_store
             annotation_store.record_reaction(
@@ -113,6 +140,7 @@ class ReactionManager:
                 message_id=mid,
                 emoji=emoji,
                 ts=ts,
+                bot_id=bid,
             )
         except Exception:
             pass

@@ -20,7 +20,6 @@ Capabilities:
 from __future__ import annotations
 
 from nexichat.utils.cache_utils import BoundedDict
-import json
 import re
 import time
 from collections import deque
@@ -241,21 +240,38 @@ _USER_DNA: Dict[int, Dict[str, Any]] = BoundedDict(max_size=1000)
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 
 
-def learn_user_conversation_dna(user_id: Optional[int], user_text: str) -> Dict[str, Any]:
-    """Continuously learn a user's texting length, script, emoji appetite, and politeness register."""
+def _dna_key(user_id: int, bot_id: Optional[int] = None, chat_id: Optional[int] = None):
+    if bot_id is None and chat_id is None:
+        return int(user_id)
+    return (int(bot_id or 0), int(chat_id or 0), int(user_id))
+
+
+def learn_user_conversation_dna(
+    user_id: Optional[int],
+    user_text: str,
+    *,
+    bot_id: Optional[int] = None,
+    chat_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Continuously learn a user's texting length, script, emoji appetite, and politeness register (T3-18)."""
     if not user_id or not user_text:
         return {}
-    uid = int(user_id)
+    key = _dna_key(int(user_id), bot_id=bot_id, chat_id=chat_id)
     txt = user_text.strip()
     words = [w for w in txt.split() if w]
     if not words:
-        return _USER_DNA.get(uid, {})
+        return _USER_DNA.get(key, {})
 
+    if key not in _USER_DNA and len(_USER_DNA) >= 512:
+        try:
+            _USER_DNA.pop(next(iter(_USER_DNA)), None)
+        except Exception:
+            pass
     dna = _USER_DNA.setdefault(
-        uid,
+        key,
         {
             "samples": 0,
-            "avg_words": 5.0,
+            "avg_words": 0.0,
             "dev_count": 0,
             "eng_count": 0,
             "hinglish_count": 0,
@@ -264,39 +280,43 @@ def learn_user_conversation_dna(user_id: Optional[int], user_text: str) -> Dict[
             "tum_count": 0,
         },
     )
-    if len(_USER_DNA) > 512 and uid not in _USER_DNA:
-        try:
-            _USER_DNA.pop(next(iter(_USER_DNA)), None)
-        except Exception:
-            pass
 
     n = int(dna["samples"])
     dna["samples"] = n + 1
     dna["avg_words"] = round((float(dna["avg_words"]) * min(n, 15) + len(words)) / (min(n, 15) + 1), 2)
 
-    if re.search(r"[\u0900-\u097F]", txt):
+    low = txt.lower()
+    dev_chars = sum(1 for ch in txt if "\u0900" <= ch <= "\u097F")
+    alpha_chars = sum(1 for ch in txt if ch.isalpha())
+    if dev_chars >= 2 and (dev_chars / max(1, alpha_chars)) >= 0.30:
         dna["dev_count"] += 1
-    elif re.search(r"\b(?:kya|hai|nahi|nhi|haan|yaar|kaise|kahan|batao|theek|acha|achha|karo|bhai|tum|aap|ap)\b", txt.lower()):
+    elif re.search(r"\b(?:kya|hai|nahi|nhi|haan|yaar|kaise|kahan|batao|theek|acha|achha|karo|bhai|tum|aap)\b", low):
         dna["hinglish_count"] += 1
     else:
         dna["eng_count"] += 1
 
     if _EMOJI_RE.search(txt):
         dna["emoji_msgs"] += 1
-    if re.search(r"\b(?:aap|ap|apka|aapka|aapko|apko|ji)\b", txt.lower()):
+    if re.search(r"\b(?:aap|aapka|aapko|aapke|aapki|apka|apko|ji)\b", low):
         dna["aap_count"] += 1
-    if re.search(r"\b(?:tum|tu|tera|tere|tumhara|tumhe)\b", txt.lower()):
+    if re.search(r"\b(?:tum|tu|tera|tere|tumhara|tumhe|tujhe)\b", low):
         dna["tum_count"] += 1
 
     return dna
 
 
-def format_user_dna_hint(user_id: Optional[int]) -> str:
-    """Return a concise 1-line texting-style mirror hint once >= 3 user messages are observed."""
-    if not user_id or int(user_id) not in _USER_DNA:
+def format_user_dna_hint(
+    user_id: Optional[int],
+    *,
+    bot_id: Optional[int] = None,
+    chat_id: Optional[int] = None,
+) -> str:
+    """Return a concise 1-line texting-style mirror hint once >= 3 user messages are observed (T3-18)."""
+    if not user_id:
         return ""
-    dna = _USER_DNA[int(user_id)]
-    if int(dna.get("samples", 0)) < 3:
+    key = _dna_key(int(user_id), bot_id=bot_id, chat_id=chat_id)
+    dna = _USER_DNA.get(key)
+    if not dna or int(dna.get("samples", 0)) < 3:
         return ""
 
     avg_w = float(dna.get("avg_words", 5.0))
@@ -305,9 +325,10 @@ def format_user_dna_hint(user_id: Optional[int]) -> str:
     dev_c = int(dna.get("dev_count", 0))
     hg_c = int(dna.get("hinglish_count", 0))
     eng_c = int(dna.get("eng_count", 0))
-    if dev_c > max(hg_c, eng_c):
+    total_s = max(1, dev_c + hg_c + eng_c)
+    if dev_c / total_s >= 0.50:
         script = "Devanagari Hindi"
-    elif eng_c > max(hg_c, dev_c) * 2:
+    elif eng_c / total_s >= 0.65:
         script = "casual Indian English"
     else:
         script = "Roman Hinglish"
@@ -315,7 +336,16 @@ def format_user_dna_hint(user_id: Optional[int]) -> str:
     emoji_ratio = int(dna.get("emoji_msgs", 0)) / max(1, int(dna.get("samples", 1)))
     emoji_style = "no/rare emojis" if emoji_ratio < 0.15 else ("light emojis" if emoji_ratio < 0.5 else "warm emojis ok")
 
-    reg = "polite 'aap'" if int(dna.get("aap_count", 0)) >= int(dna.get("tum_count", 0)) else "casual 'tum/ap'"
+    aap_c = int(dna.get("aap_count", 0))
+    tum_c = int(dna.get("tum_count", 0))
+    if (aap_c + tum_c) < 2:
+        reg = "neutral register"
+    elif aap_c > tum_c:
+        reg = "polite 'aap'"
+    elif tum_c > aap_c:
+        reg = "casual 'tum'"
+    else:
+        reg = "neutral register"
     return f"[Learned User Texting DNA: prefers {script}, {len_style}, {emoji_style}, {reg}.]"
 
 
@@ -573,6 +603,8 @@ def auto_learn_winning_reply(
     prev_user_trigger: str,
     prev_bot_reply: str,
     current_user_reaction: str,
+    *,
+    bot_id: Optional[Any] = None,
 ) -> bool:
     """
     AUTO Self-Learning: When a user reacts warmly/positively to Anshika's previous reply,
@@ -593,9 +625,11 @@ def auto_learn_winning_reply(
         return False
 
     _TOTAL_WINNING_LEARNED += 1
+    _scope_bid = str(bot_id) if bot_id is not None and str(bot_id).strip() not in ("", "0") else "main"
     _WINNING_PHRASES_LEARNED.append(
         {
             "user_id": int(user_id or 0),
+            "bot_id": _scope_bid,
             "trigger": trig[:80],
             "reply": bot_r[:120],
             "ts": time.time(),
@@ -604,7 +638,7 @@ def auto_learn_winning_reply(
     try:
         from nexichat.ai.self_learning import learn_from_verified_exchange
 
-        learn_from_verified_exchange(trig, bot_r)
+        learn_from_verified_exchange(trig, bot_r, bot_id=bot_id)
     except Exception:
         pass
     return True
@@ -701,12 +735,11 @@ def auto_self_improve_reply(reply: str, user_text: str = "") -> str:
             t = fixed
             break
 
-    # 2. Strip robotic curly quotes around single/short titles in casual Hinglish
-    t = re.sub(r"[‘’]([^‘’]{2,28})[‘’]", r"\1", t)
-    t = re.sub(r"[“”]([^“”]{2,28})[“”]", r"\1", t)
-
-    # 3. Collapse double-question interrogation (2+ '?' in one short bubble) to 1 clean question
-    if t.count("?") >= 2 and "||" not in t and len(t.split()) <= 20:
+    # 2. Strip curly single quotes (‘...’) while preserving straight double quotes/titles (T3-17 / Gate 45)
+    t = re.sub(r"[\u2018\u2019]", "", t)
+    # 3. Collapse double-question interrogation ONLY when user did NOT ask multiple questions (T3-17 / Gate 45)
+    user_q_count = (user_text or "").count("?")
+    if t.count("?") >= 2 and "||" not in t and len(t.split()) <= 20 and user_q_count < 2:
         first_q = t.split("?", 1)[0].strip()
         if len(first_q.split()) >= 2:
             t = first_q + "?"
@@ -862,7 +895,7 @@ def compute_system_health_grade() -> str:
     return "A+"
 
 
-def build_auto_evolved_prompt_patch(user_id: Optional[int] = None) -> str:
+def build_auto_evolved_prompt_patch(user_id: Optional[int] = None, *, bot_id: Optional[Any] = None) -> str:
     """
     AUTO Self-Evolve: Dynamically synthesize a compact behavioral directive patch for the LLM
     using verified winning Hinglish exemplars + trending user pulse + active evolution generation.
@@ -870,7 +903,8 @@ def build_auto_evolved_prompt_patch(user_id: Optional[int] = None) -> str:
     if not _EVOLUTION_AUTO_MODE:
         return ""
     parts: List[str] = []
-    wins = list(_WINNING_PHRASES_LEARNED)[-3:]
+    _req_bid = str(bot_id) if bot_id is not None and str(bot_id).strip() not in ("", "0") else "main"
+    wins = [w for w in _WINNING_PHRASES_LEARNED if w.get("bot_id", "main") == _req_bid][-3:]
     if wins:
         samples = "; ".join(f"'{w['reply'][:55]}'" for w in wins if w.get("reply"))
         if samples:
