@@ -178,7 +178,6 @@ class TestV3ToV7IntelligenceSuite(unittest.TestCase):
     def test_05_candidate_ranking_delivery_confirmation_and_concurrency_benchmark(self):
         from nexichat.ai.chat_flow import deliver_chat_reply, was_delivery_confirmed
         from nexichat.ai.engine import generate_conversational_response
-        from nexichat.ai.feature_flags import feature_flag_override
         from nexichat.ai.provider_manager import AIProvider, ProviderManager
         from nexichat.ai.quality_evaluator import (
             check_conversation_state_integrity,

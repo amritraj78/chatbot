@@ -1,6 +1,7 @@
 """Master Prompt V6 (#71-#100) Verification Suite: Micro-Conversation, Social Awareness & Memory Reasoning."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import time
 import unittest

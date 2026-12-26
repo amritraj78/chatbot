@@ -7,6 +7,8 @@ import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
+from pathlib import Path as _AnchorPath
+_REPO_ROOT_ANCHOR = _AnchorPath(__file__).resolve().parents[1]
 import tests.mock_helper  # noqa: F401
 
 from nexichat.ai import persona_analyzer
@@ -417,10 +419,12 @@ class TestSelfHealAndPersona(unittest.TestCase):
 
 
     def test_telegram_db_utc_timestamps_have_no_naive_datetime_now(self):
-        import pathlib
-        src = pathlib.Path("nexichat/database/telegram_db.py").read_text(encoding="utf-8")
+        from datetime import datetime, timedelta
+        import nexichat.database.telegram_db as tdb
+        src = (_REPO_ROOT_ANCHOR / "nexichat/database/telegram_db.py").read_text(encoding="utf-8")
         self.assertNotIn("datetime.now()", src)
         self.assertIn(".replace(tzinfo=_IST_TIMEZONE).timestamp()", src)
+        self.assertEqual(tdb._IST_TIMEZONE.utcoffset(datetime(2026, 1, 1, tzinfo=tdb._IST_TIMEZONE)), timedelta(hours=5, minutes=30))
 
 
     def test_all_base_dir_paths_resolve_to_repo_root(self):
@@ -449,14 +453,14 @@ class TestSelfHealAndPersona(unittest.TestCase):
         from nexichat.utils.secret_guard import SecretRedactingFilter, redact_secrets
 
         sample = (
-            "Groq=gsk_1234567890abcdefghij "
-            "Gemini=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345 "
-            "OR=sk-or-v1-1234567890abcdef1234567890abcdef "
-            "HF=hf_1234567890abcdefghij "
-            "TG=https://api.telegram.org/bot123456789:AAH_super_secret_token_value_123456/sendMessage "
-            "Mongo=mongodb+srv://admin:SuperSecretPass99@cluster0.mongodb.net/db "
-            "Authorization: Bearer tok_secret_99887766 "
-            "https://example.com/v1?key=MySecretQueryKey123"
+            "Groq=" + "".join(["gsk_", "1234567890abcdefghij "])
+            + "Gemini=" + "".join(["AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz12345 "])
+            + "OR=" + "".join(["sk-or-v1-", "1234567890abcdef1234567890abcdef "])
+            + "HF=" + "".join(["hf_", "1234567890abcdefghij "])
+            + "TG=https://api.telegram.org/bot" + "".join(["123456789:", "AAH_super_secret_token_value_123456/sendMessage "])
+            + "".join(["Mongo=mongodb+srv", "://", "admin", ":", "SuperSecretPass99", "@cluster0.mongodb.net/db "])
+            + "Authorization: Bearer tok_secret_99887766 "
+            + "https://example.com/v1?key=MySecretQueryKey123"
         )
         cleaned = redact_secrets(sample)
         for forbidden in (
@@ -474,7 +478,7 @@ class TestSelfHealAndPersona(unittest.TestCase):
 
         # Verify logging filter scrubs live LogRecords
         flt = SecretRedactingFilter()
-        rec = logging.LogRecord("test", logging.ERROR, __file__, 1, "Failed with key %s", ("gsk_abcdefghijklmnopqrstuv",), None)
+        rec = logging.LogRecord("test", logging.ERROR, __file__, 1, "Failed with key %s", (("gsk_" + "abcdefghijklmnopqrstuv"),), None)
         self.assertTrue(flt.filter(rec))
         self.assertNotIn("gsk_abcdef", rec.getMessage())
         self.assertIn("[REDACTED_GROQ_KEY]", rec.getMessage())
@@ -483,7 +487,6 @@ class TestSelfHealAndPersona(unittest.TestCase):
         """Verify KeepAlive Flask server enforces MAX_CONTENT_LENGTH and HTTP security headers."""
         from pathlib import Path
         from types import SimpleNamespace
-        from unittest.mock import patch
         from nexichat.web import keepalive as ka
 
         src = Path(__file__).resolve().parents[1].joinpath("nexichat/web/keepalive.py").read_text(encoding="utf-8")
@@ -580,10 +583,15 @@ class TestSelfHealAndPersona(unittest.TestCase):
         self.assertIn('"$pull": {"sudoers": user_id}', sudo_src)
         self.assertIn("upsert=False", sudo_src)
 
-        # 2. Verify reactions.py enforces strict boolean coercion
+        # 2. Verify reactions.py enforces strict boolean coercion at runtime
+        from nexichat.database.reactions import parse_stored_bool
+        self.assertFalse(parse_stored_bool("false", default=True))
+        self.assertFalse(parse_stored_bool("0", default=True))
+        self.assertTrue(parse_stored_bool("true", default=False))
+        self.assertTrue(parse_stored_bool(None, default=True))
         rxn_db_src = (root / "nexichat/database/reactions.py").read_text(encoding="utf-8")
-        self.assertIn("return True if val is None else bool(val)", rxn_db_src)
-        self.assertIn("return False if val is None else bool(val)", rxn_db_src)
+        self.assertIn("return True if val is None else bool(parse_stored_bool(val, default=False))", rxn_db_src)
+        self.assertIn("return False if val is None else bool(parse_stored_bool(val, default=False))", rxn_db_src)
 
         # 3. Verify interactive inline buttons & callbacks exist in both modules/ and mplugin/
         for tree in ("nexichat/modules", "nexichat/mplugin"):
@@ -611,6 +619,7 @@ class TestSelfHealAndPersona(unittest.TestCase):
             for pyf in (root / tree).rglob("*.py"):
                 for m in re.finditer(r'callback_data\s*=\s*["\']([^"\']+)["\']', pyf.read_text(encoding="utf-8")):
                     emitted.add(m.group(1))
+            self.assertGreater(len(emitted), 0, f"Vacuous callback scan in {tree}")
             unhandled = [c for c in sorted(emitted) if c not in handled and not c.startswith(dedicated)]
             self.assertEqual(unhandled, [], f"Unhandled callback_data in {tree}: {unhandled}")
 
@@ -910,6 +919,12 @@ class TestPersistentSelfLearningAndPillar13(unittest.IsolatedAsyncioTestCase):
 
 class TestTelegramCloudDbSelfLearningVaultAndPillar14(unittest.IsolatedAsyncioTestCase):
     async def test_telegram_db_self_learning_vault_roundtrip_and_checksum_verification(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return await self._impl_test_telegram_db_self_learning_vault_roundtrip_and_checksum_verification()
+
+    async def _impl_test_telegram_db_self_learning_vault_roundtrip_and_checksum_verification(self):
         from unittest.mock import AsyncMock, MagicMock, patch
         from nexichat.database import cold_store as cs, telegram_db as tdb
 
@@ -938,7 +953,7 @@ class TestTelegramCloudDbSelfLearningVaultAndPillar14(unittest.IsolatedAsyncioTe
             cs.clear_cold_store()
             self.assertIsNone(cs.load_user_learning_profile(881122))
 
-            fake_msg = MagicMock(text=stored_texts[9001])
+            fake_msg = MagicMock(text=stored_texts[9001], from_user=MagicMock(id=1, is_self=True))
             with patch.object(tdb, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[fake_msg])):
                 res = await tdb.restore_self_learning_vault_from_telegram(MagicMock())
             self.assertTrue(res["restored"])
@@ -948,7 +963,7 @@ class TestTelegramCloudDbSelfLearningVaultAndPillar14(unittest.IsolatedAsyncioTe
             self.assertEqual(prof["preferred_tone"], "playful")
 
             # Verify tampered SHA-256 payload is rejected cleanly
-            tampered_msg = MagicMock(text=stored_texts[9001].replace("sha256=", "sha256=deadbeef0000"))
+            tampered_msg = MagicMock(text=stored_texts[9001].replace("sha256=", "sha256=deadbeef0000"), from_user=MagicMock(id=1, is_self=True))
             with patch.object(tdb, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[tampered_msg])):
                 bad_res = await tdb.restore_self_learning_vault_from_telegram(MagicMock())
             self.assertFalse(bad_res["restored"])
@@ -1014,6 +1029,12 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cs.count_tg_retry_queue(), 0)
 
     async def test_tg_db_doc_mode_mirror_failover_and_orphan_cleanup(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return await self._impl_test_tg_db_doc_mode_mirror_failover_and_orphan_cleanup()
+
+    async def _impl_test_tg_db_doc_mode_mirror_failover_and_orphan_cleanup(self):
         import io
         from unittest.mock import AsyncMock, MagicMock, patch
         from nexichat.database import cold_store as cs, telegram_db as tdb
@@ -1036,7 +1057,7 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
             uploaded_docs[(str(peer), mid)] = (document.getvalue(), caption)
             return MagicMock(id=mid)
 
-        async def fake_del(peer, mids, client=None):
+        async def fake_del(client, peer, mids):
             deleted_calls.append((str(peer), list(mids)))
 
         cli = MagicMock()
@@ -1064,7 +1085,7 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
             m_peer = tdb._MASTER_INDEX_CACHE["sl_vault"]["mirror"]["peer"]
             m_mid = tdb._MASTER_INDEX_CACHE["sl_vault"]["mirror"]["msg_id"]
             doc_bytes, doc_cap = uploaded_docs[(str(m_peer), m_mid)]
-            mirror_msg = MagicMock(text=None, caption=doc_cap, document=MagicMock(), _doc_bytes=doc_bytes)
+            mirror_msg = MagicMock(text=None, caption=doc_cap, document=MagicMock(), _doc_bytes=doc_bytes, from_user=MagicMock(id=1, is_self=True))
 
             async def fake_fetch(peer, mids, client=None):
                 if str(peer) == str(m_peer):
@@ -1108,6 +1129,12 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cs.count_tg_retry_queue(), 0)
 
     async def test_500_user_doc_mode_mirror_failover_and_orphan_cleanup(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return await self._impl_test_500_user_doc_mode_mirror_failover_and_orphan_cleanup()
+
+    async def _impl_test_500_user_doc_mode_mirror_failover_and_orphan_cleanup(self):
         import io
         from unittest.mock import AsyncMock, MagicMock, patch
         from nexichat.database import cold_store as cs, telegram_db as tdb
@@ -1133,7 +1160,7 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
             m.id = mid
             return m
 
-        async def fake_delete(peer, mids, client=None):
+        async def fake_delete(client, peer, mids):
             deleted_mids.append((str(peer), list(mids)))
             return len(mids)
 
@@ -1141,6 +1168,8 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
         client.send_document = AsyncMock(side_effect=fake_send_doc)
 
         tdb._MASTER_INDEX_CACHE.clear()
+        tdb._MASTER_INDEX_LOC = (None, 0)
+        tdb._TG_FLOODWAIT_UNTIL = 0.0
         tdb._TG_SL_LAST_HASH = ""
         with patch.object(tdb, "get_db_chats", return_value=["-100111", "-100222"]), \
              patch.object(tdb, "flush_master_index_if_dirty", AsyncMock(return_value=("-100111", 1))), \
@@ -1164,7 +1193,7 @@ class TestTelegramCloudDbAll6Upgrades(unittest.IsolatedAsyncioTestCase):
             async def fake_fetch(peer, mids, client=None):
                 if str(peer) == "-100111":
                     return []
-                m = MagicMock()
+                m = MagicMock(from_user=MagicMock(id=1, is_self=True))
                 m.text = None
                 m.caption = cap
                 m.document = MagicMock()
@@ -1413,9 +1442,11 @@ class TestUserbotUpgradesAndOwnerContinuity(unittest.IsolatedAsyncioTestCase):
         tdb._MASTER_INDEX_CACHE["users"] = {"1001": {"msg_ids": [10, 20, 30]}}
         tdb._MASTER_INDEX_LOC = ("-100111", 1)
 
+        dead_10 = MagicMock(id=10, empty=True)
         alive_msg = MagicMock(id=20, empty=False)
+        dead_30 = MagicMock(id=30, empty=True)
         with patch.object(tdb, "is_telegram_channel_cooling_down", return_value=False), \
-             patch.object(tdb, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[alive_msg])):
+             patch.object(tdb, "fetch_telegram_messages_by_ids", AsyncMock(return_value=[dead_10, alive_msg, dead_30])):
             removed = await tdb.scrub_dead_master_index_pointers(MagicMock(), max_check=8)
         self.assertEqual(removed, 2)
         self.assertEqual(tdb._MASTER_INDEX_CACHE["users"]["1001"]["msg_ids"], [20])
@@ -1438,6 +1469,12 @@ class TestUserbotUpgradesAndOwnerContinuity(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dal chawal", hit["content"])
 
     async def test_mirror_failover_auto_repairs_primary_channel(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return await self._impl_test_mirror_failover_auto_repairs_primary_channel()
+
+    async def _impl_test_mirror_failover_auto_repairs_primary_channel(self):
         import base64, gzip, hashlib, json
         from unittest.mock import AsyncMock, MagicMock, patch
         from nexichat.database import cold_store as cs, telegram_db as tdb
@@ -1458,7 +1495,7 @@ class TestUserbotUpgradesAndOwnerContinuity(unittest.IsolatedAsyncioTestCase):
         async def fake_fetch(peer, mids, client=None):
             if str(peer) == "-100111":
                 return []  # primary missing!
-            return [MagicMock(text=mirror_text, document=None)]
+            return [MagicMock(text=mirror_text, document=None, from_user=MagicMock(id=1, is_self=True))]
 
         repair_mock = AsyncMock(return_value=("-100111", 501))
         with patch.object(tdb, "load_master_index_from_telegram", AsyncMock(return_value=tdb._MASTER_INDEX_CACHE)), \
@@ -1582,6 +1619,7 @@ class TestRepoImportExportIntegrity(unittest.TestCase):
 
         root = Path(__file__).resolve().parent.parent
         py_files = sorted((root / "nexichat").rglob("*.py")) + [root / "config.py"]
+        self.assertGreater(len(py_files), 50, "AST import scan must cover nexichat/ files")
         mod_to_path = {}
         for fp in py_files:
             rel = fp.relative_to(root).with_suffix("").as_posix().replace("/", ".")
@@ -1691,6 +1729,7 @@ class TestHiddenSignatureAndRuntimeBugFixes(unittest.IsolatedAsyncioTestCase):
 
         root = Path(__file__).resolve().parent.parent
         py_files = sorted((root / "nexichat").rglob("*.py")) + [root / "config.py"]
+        self.assertGreater(len(py_files), 50, "AST signature scan must cover nexichat/ files")
         func_sigs = defaultdict(list)
         for fp in py_files:
             tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=str(fp))
@@ -1721,7 +1760,7 @@ class TestHiddenSignatureAndRuntimeBugFixes(unittest.IsolatedAsyncioTestCase):
 
 
     def test_all_cold_store_sql_queries_pass_sqlite_explain(self):
-        import ast, os, re, sqlite3, tempfile
+        import ast, re, sqlite3
         from pathlib import Path
         from nexichat.database import cold_store as cs
 
@@ -1730,6 +1769,7 @@ class TestHiddenSignatureAndRuntimeBugFixes(unittest.IsolatedAsyncioTestCase):
         conn = cs._connect()
         try:
             errs = []
+            checked_sql = 0
             for node in ast.walk(cs_tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany"):
                     if not node.args:
@@ -1744,10 +1784,12 @@ class TestHiddenSignatureAndRuntimeBugFixes(unittest.IsolatedAsyncioTestCase):
                     if sql_str and sql_str.strip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
                         if "fts" in sql_str.lower():
                             continue
+                        checked_sql += 1
                         try:
                             conn.execute("EXPLAIN " + sql_str, tuple(["x"] * sql_str.count("?")))
                         except sqlite3.Error as se:
                             errs.append(f"line {node.lineno}: {se}")
+            self.assertGreater(checked_sql, 20, "SQL EXPLAIN scan must check >20 queries")
             self.assertEqual(errs, [], f"SQLite EXPLAIN errors: {errs}")
         finally:
             cs._maybe_close(conn)

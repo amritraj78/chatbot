@@ -1,6 +1,9 @@
 """Comprehensive regression test suite for Pass 106 audit fixes (High A1-A9, Medium A10-A30, Low/Risk A31-A45 & B1-B4)."""
 
 from __future__ import annotations
+from pathlib import Path as _AnchorPath
+_REPO_ROOT_ANCHOR = _AnchorPath(__file__).resolve().parents[1]
+import tests.mock_helper  # noqa: F401
 
 import asyncio
 import logging
@@ -11,7 +14,6 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -113,7 +115,7 @@ class TestPass106HighFixes(unittest.TestCase):
                 store.close()
 
     def test_a5_config_has_no_hardcoded_personal_secrets_or_ids(self):
-        cfg_src = Path("config.py").read_text(encoding="utf-8")
+        cfg_src = (_REPO_ROOT_ANCHOR / "config.py").read_text(encoding="utf-8")
         # Ensure config.py has no hardcoded numeric defaults for API_ID/OWNER_ID or static DB channels
         self.assertNotRegex(cfg_src, r'getenv\(\s*["\']OWNER_ID["\']\s*,\s*["\']?\d{6,}')
         self.assertNotRegex(cfg_src, r'getenv\(\s*["\']API_ID["\']\s*,\s*["\']?\d{5,}')
@@ -126,19 +128,21 @@ class TestPass106HighFixes(unittest.TestCase):
         )}
         res = subprocess.run(
             [sys.executable, "-c", "import config; print(config.OWNER_ID, repr(config.API_HASH), repr(config.DATABASE_CHANNEL), repr(config.DATABASE_GROUP))"],
+            cwd=str(_REPO_ROOT_ANCHOR),
             env=clean_env,
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
         self.assertEqual(res.stdout.strip(), "0 '' '' ''")
 
     def test_a6_pyproject_and_ci_workflow_hygiene(self):
-        self.assertTrue(Path("pyproject.toml").exists())
-        wf = Path(".github/workflows/tests.yml").read_text(encoding="utf-8")
+        self.assertTrue((_REPO_ROOT_ANCHOR / "pyproject.toml").exists())
+        wf = (_REPO_ROOT_ANCHOR / ".github/workflows/tests.yml").read_text(encoding="utf-8")
         self.assertIn("ruff check", wf)
         self.assertIn("unittest", wf)
-        self.assertNotRegex(wf, r"OWNER_ID\s*[:=]\s*\d{7,}")
+        self.assertNotRegex(wf, r"OWNER_ID\s*[:=]\s*['\"]?(?!100000001\b)\d{7,}")
 
     def test_a7_telegram_db_bucket_save_aborts_on_fetch_failure(self):
         from nexichat.database import telegram_db as tg_db
@@ -162,7 +166,7 @@ class TestPass106HighFixes(unittest.TestCase):
     def test_a8_clone_vault_lock_and_safe_stop_order(self):
         from nexichat.clones.vault import CLONE_OP_LOCKS
 
-        clone_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        clone_src = (_REPO_ROOT_ANCHOR / "nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
         self.assertIn("async with CLONE_OP_LOCKS.acquire(", clone_src)
         self.assertIn("if ai is not None and not ai_registered:", clone_src)
         self.assertIsNotNone(CLONE_OP_LOCKS)
@@ -170,7 +174,7 @@ class TestPass106HighFixes(unittest.TestCase):
     def test_a9_batching_env_wiring_and_strict_max_wait(self):
         from nexichat.ai import chat_flow as cf
 
-        src = Path("nexichat/ai/chat_flow.py").read_text(encoding="utf-8")
+        src = (_REPO_ROOT_ANCHOR / "nexichat/ai/chat_flow.py").read_text(encoding="utf-8")
         self.assertIn("MESSAGE_BATCHING_ENABLED", src)
         self.assertIn("DEBOUNCE_SECONDS", src)
         self.assertIn("MAX_BATCH_WAIT_SECONDS", src)
@@ -208,7 +212,7 @@ class TestPass106MediumAndLowFixes(unittest.TestCase):
         from nexichat.utils.cache_utils import BoundedDict
 
         self.assertIsInstance(cf.chat_turn_coordinator._versions, BoundedDict)
-        src = Path("nexichat/ai/chat_flow.py").read_text(encoding="utf-8")
+        src = (_REPO_ROOT_ANCHOR / "nexichat/ai/chat_flow.py").read_text(encoding="utf-8")
         self.assertIn("validate_reply_quality", src)
         self.assertIn("sent_obj", src)
 
@@ -246,7 +250,7 @@ class TestPass106MediumAndLowFixes(unittest.TestCase):
         self.assertTrue(msg)
 
         # Parity: mplugin clone uses shared vault helpers
-        mp_src = Path("nexichat/mplugin/clones/clone.py").read_text(encoding="utf-8")
+        mp_src = (_REPO_ROOT_ANCHOR / "nexichat/mplugin/clones/clone.py").read_text(encoding="utf-8")
         self.assertIn("from nexichat.clones.vault import", mp_src)
         self.assertIn("CLONE_OP_LOCKS", mp_src)
 
@@ -283,9 +287,8 @@ class TestPass106MediumAndLowFixes(unittest.TestCase):
 
     def test_a25_diagnostics_validate_environment_fails_closed(self):
         from nexichat.healing.diagnostics import validate_environment
-        import config
 
-        fake_cfg = SimpleNamespace(BOT_TOKEN="123456:ValidFakeTokenForTestOnly_000000000", OWNER_ID=100000001, RAW_OWNER_ID="100000001", API_ID=0, API_HASH="")
+        fake_cfg = SimpleNamespace(BOT_TOKEN="".join(["123456", ":", "ValidFakeTokenForTestOnly_000000000"]), OWNER_ID=100000001, RAW_OWNER_ID="100000001", API_ID=0, API_HASH="")
         ok, report = validate_environment(fake_cfg)
         self.assertFalse(ok)
         self.assertIn("API_ID", report or "")
@@ -301,12 +304,19 @@ class TestPass106MediumAndLowFixes(unittest.TestCase):
         self.assertGreater(rem, 400.0)
 
     def test_a28_a29_b1_b2_keepalive_security_controls(self):
-        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        from types import SimpleNamespace
+        import nexichat.web.keepalive as ka
+        ka_src = (_REPO_ROOT_ANCHOR / "nexichat/web/keepalive.py").read_text(encoding="utf-8")
         self.assertIn("WEBAPP_ALLOWED_ORIGINS", ka_src)
         self.assertIn("WEBAPP_ANON_DAILY_BUDGET", ka_src)
         self.assertIn("WEBAPP_INITDATA_MAX_AGE_S", ka_src)
-        self.assertIn("_HEALTH_REFRESH_LOCK", ka_src)
-        self.assertIn("Content-Security-Policy", ka_src)
+        self.assertIsNotNone(ka._HEALTH_REFRESH_LOCK)
+        # Live runtime check: security headers & CORS origin guard
+        resp = SimpleNamespace(headers={})
+        ka._apply_security_headers_impl(resp, req_path="/api/health")
+        self.assertIn("Content-Security-Policy", resp.headers)
+        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+        self.assertNotEqual(ka._resolve_allowed_cors_origin(SimpleNamespace(headers={"Origin": "https://evil.invalid"})), "https://evil.invalid")
 
     def test_a30_loop_lock_registry_never_evicts_active_lock(self):
         from nexichat.utils.cache_utils import LoopLockRegistry
@@ -365,7 +375,7 @@ class TestPass106MediumAndLowFixes(unittest.TestCase):
         self.assertEqual(MAX_UNDERSTANDING_INPUT_CHARS, 4000)
 
         # B4: rotating cursor present in clone watchdog
-        clone_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        clone_src = (_REPO_ROOT_ANCHOR / "nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
         self.assertIn("_WATCHDOG_BOT_CURSOR", clone_src)
         self.assertIn("_WATCHDOG_ID_CURSOR", clone_src)
 

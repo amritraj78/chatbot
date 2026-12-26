@@ -1,6 +1,7 @@
 """Master Prompt V5 — 20 Acceptance Tests for Conversational Naturalness & Character Consistency."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import time
 import unittest

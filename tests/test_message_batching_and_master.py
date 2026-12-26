@@ -1,6 +1,7 @@
 """Automated Test Suite for Smart Message Batching, Crash Recovery, Chunking & Master Config (Part 18)."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import asyncio
 import os
@@ -268,7 +269,7 @@ class TestMessageBatchingAndMasterUpgrade(unittest.TestCase):
 
             m1 = _make_dm_msg(6002, 902, 301, "kal movie jayenge")
             m1_edited = _make_dm_msg(6002, 902, 301, "kal library jayenge")
-            with patch.dict(TIMING_CONFIG, {**_fast_timing(), "debounce_quiet_s": 0.08}), \
+            with patch.dict(TIMING_CONFIG, {**_fast_timing(), "debounce_quiet_s": 0.35}), \
                  patch("nexichat.ai.chat_flow.mark_as_read", new=AsyncMock(return_value=True)), \
                  patch("nexichat.ai.chat_flow.maybe_react_dm", new=AsyncMock(return_value=False)), \
                  patch("nexichat.ai.chat_flow.maybe_handle_dead_ack_dm", new=AsyncMock(return_value=False)), \

@@ -1,4 +1,3 @@
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
@@ -14,7 +13,6 @@ except ImportError:
 from nexichat import nexichat
 nexichat.on_message = MagicMock(return_value=lambda f: f)
 nexichat.on_callback_query = MagicMock(return_value=lambda f: f)
-from nexichat.modules import helpers
 
 
 class TestNewFeatures(unittest.TestCase):
@@ -63,13 +61,10 @@ class TestNewFeatures(unittest.TestCase):
         if os.path.exists(filepath):
             os.remove(filepath)
 
-    @patch("nexichat.utils.media_gen._media_session.get")
-    def test_generate_ai_image(self, mock_get):
+    @patch("nexichat.utils.media_gen._safe_download_bytes")
+    def test_generate_ai_image(self, mock_dl):
         from nexichat.utils.media_gen import generate_ai_image
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.content = b"a" * 3000
-        mock_get.return_value = mock_resp
+        mock_dl.return_value = b"\xff\xd8\xff\xe0" + (b"a" * 3000)
 
         filepath = generate_ai_image("cute baby anime robot")
         self.assertIsNotNone(filepath)
@@ -144,7 +139,7 @@ class TestNewFeatures(unittest.TestCase):
         self.assertTrue(any(k in gif_sad.lower() for k in ("sad", "theek", "🥺")))
 
         self.assertIsNone(distill_online_reply_for_offline("support group link", "support group ka link /help me mil jayega"))
-        eid = distill_online_reply_for_offline("kal movie dekhi kya", "haan samajh gaya bahut mast thi")
+        eid = distill_online_reply_for_offline("kal movie dekhi kya", "haan samajh gaya bahut mast thi", user_id=55101)
         self.assertIsNotNone(eid)
         self.assertIn("samajh gayi", _OFFLINE_VAULT[eid]["reply"].lower())
 

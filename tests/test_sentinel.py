@@ -1,4 +1,3 @@
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
@@ -52,7 +51,9 @@ class TestSentinel(unittest.TestCase):
             f.write("temporary data for testing")
 
         self.assertTrue(os.path.exists(test_file))
-        deleted, freed = clean_cache(max_age_seconds=0)
+        import time as _t
+        os.utime(test_file, (_t.time() - 120, _t.time() - 120))
+        deleted, freed = clean_cache(max_age_seconds=30)
         self.assertGreaterEqual(deleted, 1)
         self.assertFalse(os.path.exists(test_file))
 

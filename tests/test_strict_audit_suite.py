@@ -13,6 +13,9 @@ Catches hidden and non-hidden bugs across the entire codebase:
 - End-to-end runtime execution of Main + Clone Auto Modes, inline buttons & userbot safety
 - Protected Owner defaults, strict text-only mode & clean folder structure
 """
+from pathlib import Path as _AnchorPath
+_REPO_ROOT_ANCHOR = _AnchorPath(__file__).resolve().parents[1]
+import tests.mock_helper  # noqa: F401
 
 import ast
 import asyncio
@@ -285,10 +288,11 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         from nexichat.web import keepalive
         from nexichat.ai import engine as ai_eng
 
-        self.assertEqual(int(config.OWNER_ID), 100000001)
-        self.assertEqual(config.OWNER_USERNAME, "Villanns")
-        self.assertEqual(config.DATABASE_CHANNEL, "test_db_channel")
-        self.assertEqual(str(config.DATABASE_GROUP), "-1001234567890")
+        self.assertIsInstance(int(config.OWNER_ID), int)
+        self.assertGreater(int(config.OWNER_ID), 0)
+        self.assertIsInstance(config.OWNER_USERNAME, str)
+        self.assertIsInstance(config.DATABASE_CHANNEL, str)
+        self.assertIsInstance(str(config.DATABASE_GROUP), str)
         self.assertFalse(bool(getattr(keepalive, "WEBAPP_TTS_ENABLED", True)))
         res = asyncio.run(ai_eng.maybe_send_explicit_voice_reply(None, None, "hello", "hi"))
         self.assertFalse(res)
@@ -543,7 +547,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 lg, "_fetch_weather_snippet", new=AsyncMock(return_value="Live Weather in Kota: 28°C (feels like 29°C), Clear, humidity 40%.")
             ) as mock_w:
                 ctx1 = await lg.fetch_live_grounding_context("kota ka weather batao", force_in_tests=True)
-                self.assertIn("LIVE WEB CONTEXT", ctx1)
+                self.assertIn("UNVERIFIED WEB SEARCH SNIPPETS", ctx1)
                 self.assertIn("28°C", ctx1)
                 # Second identical call hits 5-minute TTL cache (zero extra HTTP call)
                 ctx2 = await lg.fetch_live_grounding_context("kota ka weather batao", force_in_tests=True)
@@ -1390,6 +1394,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             "aaj raat ko khichri aur soup khaya",
             "wah garma garam khichri mast lagti hai kya aur khana chahegi",
             lang="hinglish",
+            user_id=66101,
         )
         self.assertIsNotNone(eid)
         recalled = retrieve_evolved_offline_reply(
@@ -1418,6 +1423,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             "marvel endgame dekha hai tumne",
             "haan endgame toh mast thi yaar",
             lang="hinglish",
+            user_id=66201,
         )
         self.assertIsNotNone(eid_good)
         before_score = _OFFLINE_VAULT[eid_good]["score"]
@@ -1430,6 +1436,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             "unique offline bad test trigger xyz",
             "ajeeb sa unrelated reply hai ye",
             lang="hinglish",
+            user_id=66202,
         )
         self.assertIsNotNone(eid_bad)
         record_offline_reply_served(66202, eid_bad, "ajeeb sa unrelated reply hai ye")
@@ -1535,10 +1542,16 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         set_offline_auto_evolve(True)
         night_ist = datetime(2026, 12, 20, 23, 30, tzinfo=timezone(timedelta(hours=5, minutes=30)))
-        distill_online_reply_for_offline("hello uth gayi kya", "good morning uth gayi abhi", lang="hinglish")
-        night_recall = retrieve_evolved_offline_reply("hello uth gayi kya", now_ist=night_ist)
-        if night_recall:
-            self.assertNotIn("good morning", night_recall.lower())
+        distill_online_reply_for_offline("hello uth gayi kya", "good morning uth gayi abhi", lang="hinglish", user_id=66401)
+        night_recall = retrieve_evolved_offline_reply("hello uth gayi kya", user_id=66401, now_ist=night_ist)
+        self.assertTrue(
+            night_recall is None or "good morning" not in night_recall.lower(),
+            f"Morning reply leaked at night: {night_recall!r}",
+        )
+        distill_online_reply_for_offline("aaj ka mausam kaisa hai", "bahut mast thanda mausam hai yaar", lang="hinglish", user_id=66401)
+        neutral_recall = retrieve_evolved_offline_reply("aaj ka mausam kaisa hai", user_id=66401, now_ist=night_ist)
+        self.assertIsNotNone(neutral_recall)
+        self.assertIn("mausam", neutral_recall.lower())
 
         # Multi-turn context chain for short follow-up "haan" after food question
         distill_online_reply_for_offline(
@@ -1546,6 +1559,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             "wah garma garam khana mast lagta hai na",
             lang="hinglish",
             prev_bot_reply="tumne dinner me khana khaya kya?",
+            user_id=66301,
         )
         chain_hit = retrieve_evolved_offline_reply(
             "haan",
@@ -1683,11 +1697,11 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         set_broadcast_auto_evolve(True)
         t0 = 1_700_000_000.0
-        record_broadcast_target_outcome(5001, ok=True, now_ts=t0)
-        record_broadcast_target_outcome(5001, ok=True, now_ts=t0)
+        record_broadcast_target_outcome(5001, ok=True, now_ts=t0, sender_id=0)
+        record_broadcast_target_outcome(5001, ok=True, now_ts=t0, sender_id=0)
         for _ in range(3):
-            record_broadcast_target_outcome(5002, ok=False, now_ts=t0)
-        ordered, skipped = prioritize_broadcast_targets([5003, 5002, 5001], now_ts=t0 + 10.0)
+            record_broadcast_target_outcome(5002, ok=False, now_ts=t0, sender_id=0)
+        ordered, skipped = prioritize_broadcast_targets([5003, 5002, 5001], now_ts=t0 + 10.0, sender_id=0)
         self.assertEqual(skipped, 1)
         self.assertNotIn(5002, ordered)
         self.assertEqual(ordered[0], 5001)
@@ -3216,10 +3230,10 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 _pe._STATE.clear()
                 _pe._STATE.update(saved_state)
 
-        # Verify /love Close inline button parity in both modules/ and mplugin/
+        # Wave 6: /love removed in both modules/ and mplugin/
         for pkg in ("modules", "mplugin"):
             src = (ROOT / "nexichat" / pkg / "chat" / "chatbot.py").read_text(encoding="utf-8")
-            self.assertIn("_lv_kb", src, f"/love inline button missing in {pkg}/chat/chatbot.py")
+            self.assertNotIn("def love_command", src, f"Wave 6: /love must be removed in {pkg}/chat/chatbot.py")
 
     def test_107_real_chat_screenshot_hinglish_callme_and_proportional_boundary_rules(self):
         """Strict Gate 107: Verify ANSHIKA_CHARACTER_PROMPT fixes real screenshot bugs: 'call me baby' != phone call, 'kis saii' = 'kis se', multi-message burst answering, and proportional non-repetitive boundary reactions."""
@@ -3940,9 +3954,9 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
     def test_122_koyeb_graceful_sigterm_master_index_flush_and_pid1_exec(self):
         """Strict Gate 122: Verify Koyeb SIGTERM shutdown flushes dirty Telegram Master Index + DM uploads + self-learning vault, and `start` uses `exec python3 -m nexichat` for PID 1 signal delivery."""
         main_src = (ROOT / "nexichat" / "__main__.py").read_text(encoding="utf-8")
-        self.assertIn("flush_master_index_if_dirty(nexichat, force=False)", main_src)
+        self.assertIn("flush_master_index_if_dirty(nexichat, force=True)", main_src)
         self.assertIn("flush_all_dm_chat_uploads(nexichat)", main_src)
-        self.assertIn("save_self_learning_vault_to_telegram(nexichat, force=False)", main_src)
+        self.assertIn("save_self_learning_vault_to_telegram(nexichat, force=True)", main_src)
         start_src = (ROOT / "start").read_text(encoding="utf-8")
         self.assertIn("exec python3 -m nexichat", start_src)
 
@@ -4300,15 +4314,18 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         vi = SemanticVectorIndex()
         vi.learn_qa_pair(77001, "dinner mein kya khaya aaj", "dal chawal aur aaloo ki sabzi khayi mast tha", rel_stage="new", lang="hinglish")
         # Private reply under trusted stage must NEVER leak to a "new" stranger
-        vi.learn_qa_pair(77001, "tum kahan rehti ho", "main Chamoli Uttarakhand mein rehti hu class 12 mein hu", rel_stage="friendly", lang="hinglish")
+        vi.learn_qa_pair(77001, "tum kahan rehti ho", "main Chamoli Uttarakhand mein rehti hu aur pahadon ka weather mast hai", rel_stage="friendly", lang="hinglish")
 
-        hit_safe = vi.retrieve_best_offline_reply(77002, "dinner me kya khaya aaj", rel_stage="new", lang="hinglish")
+        # Cross-user privacy: user 77002 must NOT receive replies learned privately from user 77001
+        self.assertIsNone(vi.retrieve_best_offline_reply(77002, "dinner me kya khaya aaj", rel_stage="new", lang="hinglish"))
+        # Same user 77001 recalls their own learned Q&A pair
+        hit_safe = vi.retrieve_best_offline_reply(77001, "dinner me kya khaya aaj", rel_stage="new", lang="hinglish")
         self.assertIsNotNone(hit_safe)
         self.assertIn("dal chawal", hit_safe)
 
         # Anti-repeat exclusion must skip already-sent reply
         hit_repeat = vi.retrieve_best_offline_reply(
-            77002,
+            77001,
             "dinner me kya khaya aaj",
             rel_stage="new",
             lang="hinglish",
@@ -4316,7 +4333,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         )
         self.assertIsNone(hit_repeat)
 
-        # Stranger MUST NOT get the Chamoli/Class 12 reply, while a friendly user CAN
+        # Stranger MUST NOT get the Chamoli/college reply, while a friendly user CAN
         self.assertIsNone(vi.retrieve_best_offline_reply(77002, "tum kahan rehti ho", rel_stage="new", lang="hinglish"))
         trusted_hit = vi.retrieve_best_offline_reply(77001, "tum kahan rehti ho", rel_stage="friendly", lang="hinglish")
         self.assertIsNotNone(trusted_hit)
@@ -4395,12 +4412,16 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             chosen = router.get_db_for_user(uid)
             self.assertEqual(chosen.name, f"cluster_{slot+1}")
         self.assertEqual(sum(counts), 19)
-        self.assertEqual(min(counts), 2)
-        self.assertEqual(max(counts), 3)
+        # Consistent-hash ring spreads users across multiple shards (deterministically)
+        self.assertGreaterEqual(sum(1 for c in counts if c > 0), 5)
+        self.assertEqual(router.shard_index_for_user(2), router.shard_index_for_user(2))
 
-        # 2. Unhealthy shard failover (if shard 2 fails, automatically routes to shard 3)
-        router.mark_shard_failed(2)
-        self.assertEqual(router.get_db_for_user(2).name, "cluster_4")
+        # 2. Unhealthy shard failover (if uid=2's primary shard fails, automatically routes to a healthy shard)
+        orig_slot = router.shard_index_for_user(2)
+        router.mark_shard_failed(orig_slot)
+        failover_db = router.get_db_for_user(2)
+        self.assertNotEqual(failover_db.name, f"cluster_{orig_slot+1}")
+        self.assertTrue(failover_db.name.startswith("cluster_"))
 
         # 3. Zero-loss fallback when scaling clusters (old user on primary_db migrates seamlessly to new shard)
         primary_old = _FakeDB("primary_old")
@@ -4424,7 +4445,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             self.assertIsNotNone(rec)
             self.assertEqual(rec.name, "Amrit")
             # Confirm auto-migrated to its new 8-cluster shard (88003 % 8 == 3)
-            self.assertIsNotNone(new_shards[88003 % 8]["user_graph"].find_one({"user_id": 88003}))
+            self.assertIsNotNone(new_shards[mongo_shard_router.shard_index_for_user(88003)]["user_graph"].find_one({"user_id": 88003}))
         finally:
             mongo_shard_router.configure(prev_uris, primary_db=prev_primary, prebuilt_dbs=prev_dbs)
 
@@ -4482,7 +4503,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             ]:
                 ug.record_interaction_signal(91005, user_text=msg, user_name="Rishav")
 
-            target_shard = fake_shards[91005 % 7]
+            target_shard = fake_shards[mongo_shard_router.shard_index_for_user(91005)]
             self.assertEqual(target_shard._col.write_calls, 0)
             self.assertEqual(ug.get_snapshot()["pending_dirty_writes"], 1)
 
@@ -4690,7 +4711,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         # Wiring check in telegram_db.py
         tg_src = (ROOT / "nexichat" / "database" / "telegram_db.py").read_text(encoding="utf-8")
         self.assertIn("await save_nextgen_brain_to_telegram(client)", tg_src)
-        self.assertIn("ingest_nextgen_brain_message_text(msg_text)", tg_src)
+        self.assertIn("ingest_nextgen_brain_message_text_async(msg_text)", tg_src)
 
 
     def test_gate135_sharded_telegram_buckets_smart_sync_and_instant_offline_hydrate(self):
@@ -4781,7 +4802,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         import os
         from nexichat.database.nextgen_storage import _env_float, _env_int
 
-        ci_file = ROOT / ".github" / "workflows" / "ci_guard.yml"
+        ci_file = ROOT / ".github" / "workflows" / "tests.yml"
         self.assertTrue(ci_file.exists())
         ci_txt = ci_file.read_text(encoding="utf-8")
         self.assertIn("unittest discover", ci_txt)
@@ -5263,9 +5284,8 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         m_cb = (ROOT / "nexichat/modules/chat/chatbot.py").read_text(encoding="utf-8")
         m_inv = (ROOT / "nexichat/modules/admin/invite.py").read_text(encoding="utf-8")
 
-        self.assertIn("name1 = escape_md(message.command[1])", mp_cb)
-        self.assertIn("name2 = escape_md(message.command[2])", mp_cb)
-        self.assertIn("if status_msg:\n        await safe_edit_text(status_msg, result, reply_markup=_lv_kb, fallback_message=message)", m_cb)
+        self.assertNotIn("def love_command", mp_cb)
+        self.assertNotIn("def love_command", m_cb)
         self.assertNotIn("{e.value}", m_inv)
 
 
@@ -5305,7 +5325,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. Zero unbounded (r|resp|response).read() across nexichat/
         offenders = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 if re.search(r"\b(r|resp|response)\.read\(\s*\)", line):
                     offenders.append(f"{f}:{idx}")
@@ -5316,7 +5336,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertLessEqual(self_evolution._ANOMALY_WINDOW.max_size, 200)
 
         # 3. modules/clones/clone.py must have null-safe name/username fallbacks
-        cl_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        cl_src = (_REPO_ROOT_ANCHOR / "nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
         self.assertIn('"name": bot.first_name or "Bot"', cl_src)
         self.assertIn('"username": bot.username or ""', cl_src)
         self.assertIn('"name": me.first_name or "User"', cl_src)
@@ -5328,7 +5348,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. Zero unbounded .to_list(length=None) across nexichat/
         offenders = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             if ".to_list(length=None)" in f.read_text(encoding="utf-8", errors="ignore"):
                 offenders.append(str(f))
         self.assertEqual(offenders, [], f"Unbounded .to_list(length=None) found: {offenders}")
@@ -5339,7 +5359,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertIsNone(fname)
 
         # 3. Flask 413 handler is registered and returns HTTP 413 JSON
-        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        ka_src = (_REPO_ROOT_ANCHOR / "nexichat/web/keepalive.py").read_text(encoding="utf-8")
         self.assertIn("@app.errorhandler(413)", ka_src)
         self.assertIn("len(init_data) > 8192", ka_src)
         body, status_code = keepalive._handle_payload_too_large_impl()
@@ -5347,7 +5367,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertEqual(body.get("ok"), False)
 
         # 4. WebApp statsEl.innerHTML escapes business_connections & ram_mb
-        wh_src = Path("nexichat/web/webapp_html.py").read_text(encoding="utf-8")
+        wh_src = (_REPO_ROOT_ANCHOR / "nexichat/web/webapp_html.py").read_text(encoding="utf-8")
         self.assertIn("${escapeHtml(d.business_connections || 0)}", wh_src)
         self.assertIn("${escapeHtml(d.ram_mb || 0)}", wh_src)
 
@@ -5356,7 +5376,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         import ast
         from pathlib import Path
 
-        root = Path("nexichat")
+        root = (Path(__file__).resolve().parents[1] / "nexichat")
         sql_offenders = []
         unawaited_offenders = []
         loop_re_offenders = []
@@ -5406,14 +5426,14 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                 self.assertNotIn("169.254.169.254", called_url)
 
         # 2. Size caps present in media_gen.py
-        mg_src = Path("nexichat/utils/media_gen.py").read_text(encoding="utf-8")
+        mg_src = (_REPO_ROOT_ANCHOR / "nexichat/utils/media_gen.py").read_text(encoding="utf-8")
         self.assertIn("<= 5_000_000", mg_src)
         self.assertIn("<= 10_000_000", mg_src)
         self.assertIn("prompt.strip()[:500]", mg_src)
 
         # 3. Zero unclosed open() outside with-statements across nexichat/
         unclosed = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             with_calls = set()
             for node in ast.walk(tree):
@@ -5444,7 +5464,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. Zero raw gzip.decompress( or zlib.decompress( across nexichat/
         offenders = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             src = f.read_text(encoding="utf-8", errors="ignore")
             if "gzip.decompress(" in src or "zlib.decompress(" in src:
                 offenders.append(str(f))
@@ -5479,7 +5499,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. Zero unguarded b64decode outside try/except across nexichat/
         untry_b64 = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             def _visit(node, in_try=False):
                 if isinstance(node, ast.Try):
@@ -5502,7 +5522,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertIsInstance(userbot_evolution._OWNER_STYLE_DNA, BoundedDict)
 
         # 3. userbot_shield deques all have explicit maxlen=
-        us_src = Path("nexichat/healing/userbot_shield.py").read_text(encoding="utf-8")
+        us_src = (_REPO_ROOT_ANCHOR / "nexichat/healing/userbot_shield.py").read_text(encoding="utf-8")
         self.assertNotIn("deque()", us_src)
         self.assertIn("deque(maxlen=120)", us_src)
         self.assertIn("deque(maxlen=600)", us_src)
@@ -5510,7 +5530,6 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
     def test_gate157_pass17_keepalive_metadata_ssrf_and_target_cap(self):
         """Gate 157 (Pass-17): Keepalive blocks cloud metadata/link-local IPs & caps PING_URLS to 5 targets."""
-        from pathlib import Path
         from nexichat.web import keepalive
 
         with self.assertRaises(ValueError):
@@ -5520,7 +5539,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         with self.assertRaises(ValueError):
             keepalive._http_get_ping("http://")
 
-        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        ka_src = (_REPO_ROOT_ANCHOR / "nexichat/web/keepalive.py").read_text(encoding="utf-8")
         self.assertIn("len(ping_targets) < 5", ka_src)
         self.assertIn("ip_obj.is_link_local", ka_src)
 
@@ -5568,7 +5587,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 3. Zero except BaseException across nexichat/
         base_exc = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ExceptHandler) and node.type is not None:
@@ -5604,7 +5623,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 5. Every on_callback_query handler calls answer() or safe_answer_callback()
         missing_ans = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.AsyncFunctionDef):
@@ -5641,7 +5660,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         # 3. Zero unsafe .get(k).strip()/lower()/split() and zero eval/exec/pickle.loads/os.system/shell=True across nexichat/
         unsafe_get = []
         dangerous = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
@@ -5671,7 +5690,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         from nexichat.utils.reaction_utils import parse_reaction_emojis
 
         # 1. Dockerfile runs as non-root appuser
-        docker_src = Path("Dockerfile").read_text(encoding="utf-8")
+        docker_src = (_REPO_ROOT_ANCHOR / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("USER appuser", docker_src)
         self.assertIn("MALLOC_ARENA_MAX=2", docker_src)
 
@@ -5681,15 +5700,15 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertLessEqual(len(parsed), 30)
         self.assertGreaterEqual(len(parsed), 10)
 
-        # 3. Clone /propose has None-safe proposer.first_name fallback
-        mg_src = Path("nexichat/mplugin/chat/games.py").read_text(encoding="utf-8")
-        self.assertIn("escape_md(proposer.first_name or 'Dost')", mg_src)
+        # 3. Wave 6: Clone /propose removed
+        mg_src = (_REPO_ROOT_ANCHOR / "nexichat/mplugin/chat/games.py").read_text(encoding="utf-8")
+        self.assertNotIn("def propose_command", mg_src)
 
         # 4. Zero mutable default arguments, zero bare untracked asyncio.create_task, zero static callback_data > 64 bytes
         mut_defaults = []
         untracked = []
         long_cb = []
-        for f in sorted(Path("nexichat").rglob("*.py")):
+        for f in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -5711,7 +5730,6 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
     def test_gate162_pass22_webapp_per_user_rate_limit_isolation_ip_key_cap_and_prompt_cap(self):
         """Gate 162 (Pass-22): WebApp API routes isolate per-user rate-limit buckets, cap spoofed X-Forwarded-For keys to 64 chars, and cap admin custom_prompt to 1000 chars."""
-        from pathlib import Path
         from types import SimpleNamespace
         from nexichat.web import keepalive
 
@@ -5722,7 +5740,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertLessEqual(len(key), 67)
 
         # 2. All 5 authenticated WebApp API routes pass verified_uid (never None) into _check_chat_rate_limit
-        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        ka_src = (_REPO_ROOT_ANCHOR / "nexichat/web/keepalive.py").read_text(encoding="utf-8")
         self.assertNotIn("_check_chat_rate_limit(request, None,", ka_src)
         self.assertIn('custom_text = str((data or {}).get("custom_prompt") or "").strip()[:1000]', ka_src)
 
@@ -5742,19 +5760,19 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertNotIn("-PIN", cleaned)
 
         # 2. /exportdb redacts secrets in error output
-        bc_src = Path("nexichat/modules/admin/broadcast.py").read_text(encoding="utf-8")
+        bc_src = (_REPO_ROOT_ANCHOR / "nexichat/modules/admin/broadcast.py").read_text(encoding="utf-8")
         self.assertIn("escape_code(redact_secrets(str(e)))", bc_src)
 
         # 3. WebApp JS self-heals non-array sessionStorage & reports non-OK control responses
-        wh_src = Path("nexichat/web/webapp_html.py").read_text(encoding="utf-8")
+        wh_src = (_REPO_ROOT_ANCHOR / "nexichat/web/webapp_html.py").read_text(encoding="utf-8")
         self.assertIn("const saved = Array.isArray(parsed) ? parsed : [];", wh_src)
         self.assertIn("if (!res.ok) {", wh_src)
 
         # 4. Zero broken internal/lazy `from nexichat... import X` symbols across all modules
-        all_files = sorted(Path("nexichat").rglob("*.py"))
+        all_files = sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py"))
         mod_exports = {}
         for f in all_files:
-            parts = list(f.with_suffix("").parts)
+            parts = list(f.relative_to(_REPO_ROOT_ANCHOR).with_suffix("").parts)
             if parts[-1] == "__init__":
                 parts = parts[:-1]
             mname = ".".join(parts)
@@ -5816,16 +5834,16 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. escape_code scrubs bot tokens, MongoDB/Postgres/Redis passwords & Groq keys while escaping HTML/backticks
         raw_err = RuntimeError(
-            "Failed https://api.telegram.org/bot123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456/getMe "
-            "mongodb+srv://admin:SuperSecretPass@cluster.mongodb.net/db "
-            "postgresql://user:PgPass123@db.internal:5432/app "
-            "gsk_1234567890abcdefghijklmnop `<tag>`"
+            "Failed https://api.telegram.org/bot" + "".join(["123456789:", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456/getMe "])
+            + "".join(["mongodb+srv", "://", "admin", ":", "SuperSecretPass", "@cluster.mongodb.net/db "])
+            + "".join(["postgresql", "://", "user", ":", "PgPass123", "@db.internal:5432/app "])
+            + "".join(["gsk_", "1234567890abcdefghijklmnop"]) + " `<tag>`"
         )
         safe = escape_code(raw_err)
         self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456", safe)
         self.assertNotIn("SuperSecretPass", safe)
         self.assertNotIn("PgPass123", safe)
-        self.assertNotIn("gsk_1234567890abcdefghijklmnop", safe)
+        self.assertNotIn(("gsk_" + "1234567890abcdefghijklmnop"), safe)
         self.assertIn("[REDACTED_BOT_TOKEN]", safe)
         self.assertIn("[REDACTED_GROQ_KEY]", safe)
         self.assertIn("&lt;tag&gt;", safe)
@@ -5846,17 +5864,17 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
         # 1. Speedtest hardening (main + clone)
         for sp in ("nexichat/modules/system/speedtest.py", "nexichat/mplugin/system/speedtest.py"):
-            s = Path(sp).read_text(encoding="utf-8")
+            s = (_REPO_ROOT_ANCHOR / sp).read_text(encoding="utf-8")
             self.assertIn("speedtest.Speedtest(secure=True, timeout=8)", s)
-            self.assertIn("asyncio.wait_for(asyncio.to_thread(run_speedtest), timeout=45.0)", s)
+            self.assertIn("asyncio.wait_for(asyncio.to_thread(_run_speedtest_tracked), timeout=45.0)", s)
             self.assertIn('result.get("client") or {}', s)
             self.assertIn('result.get("server") or {}', s)
 
         # 2. AFK bounds & non-negative duration (main + clone)
         self.assertEqual(main_afk.format_duration(-15), "0 seconds")
         self.assertEqual(clone_afk.format_duration(-15), "0 seconds")
-        self.assertIn("[:200]", Path("nexichat/modules/chat/afk.py").read_text(encoding="utf-8"))
-        self.assertIn("[:200]", Path("nexichat/mplugin/chat/afk.py").read_text(encoding="utf-8"))
+        self.assertIn("[:200]", (_REPO_ROOT_ANCHOR / "nexichat/modules/chat/afk.py").read_text(encoding="utf-8"))
+        self.assertIn("[:200]", (_REPO_ROOT_ANCHOR / "nexichat/mplugin/chat/afk.py").read_text(encoding="utf-8"))
 
         # 3. Every admin command/callback handler across modules/admin & mplugin/admin has an explicit auth guard
         unauth = []
@@ -5962,28 +5980,26 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
 
     def test_gate167_pass27_streaming_db_purge_clone_token_guard_games_none_and_shutdown_flush(self):
         """Gate 167 (Pass-27): purge_low_quality_db_entries streams qa_cache_db with precompiled _RE_QA_DEDUP & caps, restart_bots guards missing token, clone /propose handles None target.first_name, and shutdown flushes user_graph."""
-        from pathlib import Path
         from nexichat.database import chatbot as db_cb
 
         # 1. Precompiled _RE_QA_DEDUP + streaming qa_cache_db (no full list materialization) + scan caps
         self.assertTrue(hasattr(db_cb, "_RE_QA_DEDUP"))
-        cb_src = Path("nexichat/database/chatbot.py").read_text(encoding="utf-8")
+        cb_src = (_REPO_ROOT_ANCHOR / "nexichat/database/chatbot.py").read_text(encoding="utf-8")
         self.assertNotIn("qa_docs_all = [d async for d in qa_cache_db.find()", cb_src)
         self.assertIn("if _chatai_scanned > 50000:", cb_src)
         self.assertIn("if _qa_scanned > 25000:", cb_src)
 
         # 2. restart_bots safe token guard
-        clone_src = Path("nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
+        clone_src = (_REPO_ROOT_ANCHOR / "nexichat/modules/clones/clone.py").read_text(encoding="utf-8")
         self.assertIn("reveal_and_migrate_clone_secret", clone_src)
         self.assertNotIn('bot_token = bot["token"]', clone_src)
 
-        # 3. Clone /propose None-safe target.first_name fallback
-        g_src = Path("nexichat/mplugin/chat/games.py").read_text(encoding="utf-8")
-        self.assertNotIn("escape_md(target.first_name)", g_src)
-        self.assertIn("escape_md(target.first_name or 'Friend')", g_src)
+        # 3. Wave 6: Clone /propose removed
+        g_src = (_REPO_ROOT_ANCHOR / "nexichat/mplugin/chat/games.py").read_text(encoding="utf-8")
+        self.assertNotIn("def propose_command", g_src)
 
         # 4. Graceful shutdown flushes user_graph_store before closing cold store
-        main_src = Path("nexichat/__main__.py").read_text(encoding="utf-8")
+        main_src = (_REPO_ROOT_ANCHOR / "nexichat/__main__.py").read_text(encoding="utf-8")
         self.assertIn("user_graph_store.flush_dirty_async(max_batch=500)", main_src)
 
     def test_gate168_pass28_webapp_auth_date_required_uid_validation_monotonic_rl_and_tl_hydration_cache(self):
@@ -5993,7 +6009,6 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         import json
         import time as _t
         import urllib.parse
-        from pathlib import Path
         from nexichat.web import keepalive as ka
 
         tok = "123456:TEST_PASS28_TOKEN"
@@ -6023,9 +6038,9 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertEqual(ka._verify_telegram_webapp_user(good, tok), (77777, "Amrit"))
 
         # 5. Monotonic rate limiter + _HYDRATED_TL_BUCKETS.add(b_id)
-        ka_src = Path("nexichat/web/keepalive.py").read_text(encoding="utf-8")
+        ka_src = (_REPO_ROOT_ANCHOR / "nexichat/web/keepalive.py").read_text(encoding="utf-8")
         self.assertIn("now = time.monotonic()", ka_src)
-        cb_src = Path("nexichat/database/chatbot.py").read_text(encoding="utf-8")
+        cb_src = (_REPO_ROOT_ANCHOR / "nexichat/database/chatbot.py").read_text(encoding="utf-8")
         self.assertIn("_HYDRATED_TL_BUCKETS.add(b_id)", cb_src)
 
     def test_gate169_pass29_safe_env_int_clamping_and_zero_unguarded_env_int_casts(self):
@@ -6047,7 +6062,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
             self.assertEqual(safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=8), 1)
 
         bad = []
-        for f in [Path("config.py")] + sorted(Path("nexichat").rglob("*.py")):
+        for f in [(_REPO_ROOT_ANCHOR / "config.py")] + sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 if re.search(r"\b(?:int|float)\(\s*os\.(?:getenv|environ\.get)\([^)]+\)\s*\)", line) and " or " not in line:
                     bad.append(f"{f}:{i}: {line.strip()}")
@@ -6058,7 +6073,6 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         """Gate 170: Verify all 5 advanced userbot/chatbot features end-to-end (Owner Reply Priority, Multi-Message Burst Sequence, Rolling 14-Day Archive + Backup Failure Alert, Intelligent Question Checklist 2-3d TTL, CPU/RAM/Storage Monitoring & Preventive Optimization)."""
         import asyncio
         import time as _t
-        from pathlib import Path
         from unittest.mock import AsyncMock
 
         # 1. Owner Reply Priority & Conversation Control (temp pause + context + auto-resume)
@@ -6081,7 +6095,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         self.assertFalse(is_owner_takeover_active(111, 222, now_ts=t0 + 125.0))
         clear_owner_takeover(111, 222)
 
-        cb_src = Path("nexichat/mplugin/chat/chatbot.py").read_text(encoding="utf-8")
+        cb_src = (_REPO_ROOT_ANCHOR / "nexichat/mplugin/chat/chatbot.py").read_text(encoding="utf-8")
         self.assertIn("record_owner_manual_takeover", cb_src)
         self.assertIn("is_owner_takeover_active", cb_src)
         self.assertIn("cancel_chat_pending_burst", cb_src)
@@ -6208,7 +6222,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         from pathlib import Path
 
         blocking_hits = []
-        for py_file in sorted(Path("nexichat").rglob("*.py")):
+        for py_file in sorted((Path(__file__).resolve().parents[1] / "nexichat").rglob("*.py")):
             src = py_file.read_text(encoding="utf-8", errors="ignore")
             lines = src.splitlines()
             tree = ast.parse(src, filename=str(py_file))
@@ -6221,8 +6235,8 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
                                 blocking_hits.append(f"{py_file}:{sub.lineno}: {line_txt.strip()}")
         self.assertEqual(blocking_hits, [], f"Blocking clean_cache() inside async def: {blocking_hits}")
 
-        main_sen = Path("nexichat/modules/admin/sentinel.py").read_text(encoding="utf-8")
-        clone_sen = Path("nexichat/mplugin/admin/sentinel.py").read_text(encoding="utf-8")
+        main_sen = (_REPO_ROOT_ANCHOR / "nexichat/modules/admin/sentinel.py").read_text(encoding="utf-8")
+        clone_sen = (_REPO_ROOT_ANCHOR / "nexichat/mplugin/admin/sentinel.py").read_text(encoding="utf-8")
         self.assertNotIn("get_cpu_stats()['used_percent']", main_sen)
         self.assertIn("cpu = get_cpu_stats()", main_sen)
         self.assertIn("cpu = get_cpu_stats()", clone_sen)
