@@ -1,7 +1,7 @@
 kurigram[fast]>=2.2.0,<3.0
 pymongo[srv]>=4.6,<5
 motor>=3.4,<4
-requests>=2.31,<3
+requests>=2.34.2,<3
 urllib3>=2.0,<3
 dnspython>=2.4,<3
 python-dotenv>=1.0,<2
