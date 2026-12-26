@@ -2224,7 +2224,7 @@ USER_KEYED_COLD_TABLES = (
     ("cold_digests", "DELETE FROM cold_digests WHERE scope='dm' AND entity_id=? AND bot_id=?", "bot_str"),
     ("cold_lifetime_summaries", "DELETE FROM cold_lifetime_summaries WHERE scope='dm' AND entity_id=? AND bot_id=?", "bot_str"),
     ("cold_rolling_archive", "DELETE FROM cold_rolling_archive WHERE scope='dm' AND entity_id=? AND bot_id=?", "bot_str"),
-    ("cold_expired_archive", "DELETE FROM cold_expired_archive WHERE scope='dm' AND entity_id=? AND bot_id=?", "bot_str"),
+    ("cold_expired_archive", "DELETE FROM cold_expired_archive WHERE bot_id=? AND ((scope='dm' AND entity_id=?) OR (scope='group' AND (payload_json LIKE '%\"user_id\":' || ? || ',%' OR payload_json LIKE '%\"user_id\":' || ? || '}%')))", "exp_arc"),
     ("cold_comfort_boundaries", "DELETE FROM cold_comfort_boundaries WHERE user_id=? AND bot_id=?", "bot_str"),
     ("cold_relationship_profiles", "DELETE FROM cold_relationship_profiles WHERE user_id=? AND bot_id=?", "bot_str"),
     ("cold_emotional_context", "DELETE FROM cold_emotional_context WHERE user_id=? AND bot_id=?", "bot_str"),
@@ -2234,7 +2234,7 @@ USER_KEYED_COLD_TABLES = (
     ("cold_personality_prefs", "DELETE FROM cold_personality_prefs WHERE scope_key IN (?, ?, ?)", "scope_key"),
     ("cold_sync_outbox", "DELETE FROM cold_sync_outbox WHERE entity_key=? OR entity_key LIKE ? OR entity_key LIKE ?", "entity_key"),
     ("cold_semantic_memories", "DELETE FROM cold_semantic_memories WHERE user_id=? AND scope='dm' AND bot_id=?", "bot_str"),
-    ("cold_relationship_state", "DELETE FROM cold_relationship_state WHERE user_id=?", "global_uid"),
+    ("cold_relationship_state", "DELETE FROM cold_relationship_state WHERE user_id=? AND bot_id=?", "bot_str_zero"),
     ("cold_self_learning", "DELETE FROM cold_self_learning WHERE user_id=?", "global_uid"),
     ("cold_self_learning_scoped", "DELETE FROM cold_self_learning_scoped WHERE user_id=? AND bot_id=?", "bot_str"),
     ("cold_checkin_prefs", "DELETE FROM cold_checkin_prefs WHERE user_id=? AND bot_id=?", "bot_int"),
@@ -2281,18 +2281,27 @@ def clear_user_cold_timeline(user_id: int, bot_id: Optional[Any] = None) -> int:
         try:
             conn = _connect()
             _ensure_semantic_bot_id_column(conn)
+            try:
+                _ensure_rel_state_bot_scope(conn)
+            except Exception:
+                pass
             total_deleted = 0
+            _rel_bkey = "0" if is_main_forget else str(bid_int if bid_int else bkey)
             for _tbl, sql, mode in USER_KEYED_COLD_TABLES:
                 if mode == "global_uid" and not is_main_forget:
                     # Issue 9f: Clone forget must NOT wipe main/global rows in tables without a bot_id column
                     continue
                 try:
-                    if mode == "bot_str":
+                    if mode == "exp_arc":
+                        params = (bkey, uid, str(uid), str(uid))
+                    elif mode == "bot_str":
                         params = (uid, bkey)
+                    elif mode == "bot_str_zero":
+                        params = (uid, _rel_bkey)
                     elif mode == "bot_int":
                         params = (uid, bid_int)
                     elif mode == "scope_key":
-                        params = (f"user:{uid}", f"dm:{uid}", f"{bkey}:{uid}")
+                        params = (f"user:{uid}", f"dm:{uid}", f"{bkey}:{uid}") if is_main_forget else (f"{bkey}:{uid}", f"{bkey}:{uid}", f"{bkey}:{uid}")
                     elif mode == "entity_key":
                         params = (str(uid), f"%:{uid}", f"{uid}:%")
                     else:
@@ -2316,7 +2325,7 @@ def clear_user_cold_timeline(user_id: int, bot_id: Optional[Any] = None) -> int:
 
 
 def _ensure_full_fidelity_archive_table(conn: sqlite3.Connection) -> None:
-    """Ensure full-fidelity archive table exists so expired rows are never lossy-truncated (R4-Reg3/U4-3/D4-R3)."""
+    """Ensure full-fidelity archive table exists so expired rows are never lossy-truncated (R4-Reg3/R5-Reg4/U4-3/D4-R3)."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS cold_expired_archive (
@@ -2333,6 +2342,20 @@ def _ensure_full_fidelity_archive_table(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_exp_arc_entity ON cold_expired_archive(entity_id, bot_id, source_table)")
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_cold_exp_arc_uniq "
+            "ON cold_expired_archive(source_table, orig_id, scope, entity_id, bot_id)"
+        )
+    except sqlite3.IntegrityError:
+        conn.execute(
+            "DELETE FROM cold_expired_archive WHERE id NOT IN ("
+            "SELECT MIN(id) FROM cold_expired_archive GROUP BY source_table, orig_id, scope, entity_id, bot_id)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_cold_exp_arc_uniq "
+            "ON cold_expired_archive(source_table, orig_id, scope, entity_id, bot_id)"
+        )
 
 
 def archive_expired_timeline_rows(rows: List[Dict[str, Any]]) -> bool:
@@ -2361,10 +2384,14 @@ def archive_expired_timeline_rows(rows: List[Dict[str, Any]]) -> bool:
                     ).strip()[:240]
                     cnt = max(1, int(r.get("msg_count") or 1))
                 else:
-                    entity_id = int(r.get("user_id") or r.get("chat_id") or 0)
+                    entity_id = (
+                        int(r.get("chat_id") or r.get("user_id") or 0)
+                        if scope == "group"
+                        else int(r.get("user_id") or r.get("chat_id") or 0)
+                    )
                     bot_id = str(r.get("bot_id") or "main")
                     ts = float(r.get("ts") or now)
-                    day_key = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                    day_key = str(r.get("day_key") or time.strftime("%Y-%m-%d", time.gmtime(ts)))
                     snippet = str(r.get("text") or "").strip()[:240]
                     cnt = 1
                 p_json = _json.dumps(r, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -2379,7 +2406,7 @@ def archive_expired_timeline_rows(rows: List[Dict[str, Any]]) -> bool:
                     grouped[key] = (parts, prev_cnt + cnt)
             if full_rows:
                 conn.executemany(
-                    "INSERT INTO cold_expired_archive "
+                    "INSERT OR IGNORE INTO cold_expired_archive "
                     "(source_table, orig_id, scope, entity_id, bot_id, day_key, payload_json, archived_ts) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     full_rows,
@@ -2426,7 +2453,8 @@ def prune_expired_timeline(
                 # Loop in bounded batches so >5000 expired rows are ALL archived before deletion (never deleting unarchived overflow)
                 while True:
                     rows = conn.execute(
-                        "SELECT id, scope, user_id, chat_id, bot_id, role, text, ts FROM cold_timeline WHERE ts < ? ORDER BY ts ASC LIMIT 5000",
+                        "SELECT id, scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, norm_text, day_key, ts, source_msg_id "
+                        "FROM cold_timeline WHERE ts < ? ORDER BY ts ASC LIMIT 5000",
                         (cutoff,),
                     ).fetchall()
                     if not rows:
@@ -2439,8 +2467,13 @@ def prune_expired_timeline(
                             "chat_id": r[3],
                             "bot_id": r[4],
                             "role": r[5],
-                            "text": r[6],
-                            "ts": r[7],
+                            "sender_name": r[6],
+                            "chat_title": r[7],
+                            "text": r[8],
+                            "norm_text": r[9],
+                            "day_key": r[10],
+                            "ts": r[11],
+                            "source_msg_id": r[12],
                         }
                         for r in rows
                     ]
@@ -2583,14 +2616,29 @@ def curate_cold_store(
             cur_q = conn.execute("DELETE FROM quarantine_replies WHERE updated_at > 0 AND updated_at < ?", (q_cutoff,))
             stats["quarantine_removed"] = int(cur_q.rowcount or 0)
 
-            # U4-3: Archive-then-delete ONLY rows proven archived (never delete unarchived expired rows)
+            # U4-3 / R5-Reg4: Archive-then-delete with FULL FIDELITY into cold_expired_archive BEFORE deleting any row
+            _ensure_full_fidelity_archive_table(conn)
+            import json as _cjson
             archived_digest_rowids: List[Tuple[int]] = []
             try:
                 expiring = conn.execute(
-                    "SELECT rowid, scope, entity_id, bot_id, day_key, highlights, keywords FROM cold_digests WHERE updated_ts < ? ORDER BY day_key ASC LIMIT 5000",
+                    "SELECT rowid, scope, entity_id, bot_id, day_key, title, highlights, keywords, msg_count, updated_ts "
+                    "FROM cold_digests WHERE updated_ts < ? ORDER BY day_key ASC LIMIT 5000",
                     (tl_cutoff,),
                 ).fetchall()
-                for rid, sc, eid, bid, dkey, hl, kw in expiring:
+                for rid, sc, eid, bid, dkey, title, hl, kw, mcnt, uts in expiring:
+                    d_obj = {
+                        "table": "cold_digests", "rowid": int(rid), "scope": str(sc or "dm"),
+                        "entity_id": int(eid or 0), "bot_id": str(bid or "main"), "day_key": str(dkey or ""),
+                        "title": title, "highlights": hl, "keywords": kw, "msg_count": int(mcnt or 0), "updated_ts": uts,
+                    }
+                    conn.execute(
+                        "INSERT OR IGNORE INTO cold_expired_archive "
+                        "(source_table, orig_id, scope, entity_id, bot_id, day_key, payload_json, archived_ts) "
+                        "VALUES ('cold_digests', ?, ?, ?, ?, ?, ?, ?)",
+                        (int(rid), str(sc or "dm"), int(eid or 0), str(bid or "main"), str(dkey or ""),
+                         _cjson.dumps(d_obj, ensure_ascii=False, separators=(",", ":"), default=str), ref_now),
+                    )
                     piece = (str(hl or "").strip() or str(kw or "").strip())[:160]
                     if piece:
                         chunk = f"[{dkey}] {piece}"
@@ -2622,7 +2670,7 @@ def curate_cold_store(
             try:
                 exp_tl = conn.execute(
                     """
-                    SELECT rowid, scope, user_id, chat_id, bot_id, role, sender_name, text, ts
+                    SELECT rowid, id, scope, user_id, chat_id, bot_id, role, sender_name, chat_title, text, norm_text, day_key, ts, source_msg_id
                     FROM cold_timeline
                     WHERE ts < ?
                     ORDER BY ts ASC
@@ -2632,14 +2680,32 @@ def curate_cold_store(
                 ).fetchall()
                 day_buckets: Dict[Tuple[str, int, str, str], List[str]] = {}
                 batch_rowids: List[Tuple[int]] = []
-                for rid, sc, uid, cid, bid, role, sname, txt, ts_val in exp_tl:
-                    entity_id = int(uid) if str(sc) == "dm" else int(cid)
-                    dkey = datetime.fromtimestamp(float(ts_val or 0.0), tz=_IST_TZ).strftime("%Y-%m-%d")
-                    bkey = (str(sc or "dm"), entity_id, str(bid or "main"), dkey)
+                full_tl_rows = []
+                for rid, tid, sc, uid, cid, bid, role, sname, ctitle, txt, ntxt, dk, ts_val, smid in exp_tl:
+                    scope_s = str(sc or "dm")
+                    entity_id = int(cid or uid or 0) if scope_s == "group" else int(uid or cid or 0)
+                    dkey = str(dk or datetime.fromtimestamp(float(ts_val or 0.0), tz=_IST_TZ).strftime("%Y-%m-%d"))
+                    bkey = (scope_s, entity_id, str(bid or "main"), dkey)
+                    t_obj = {
+                        "id": int(tid or rid), "scope": scope_s, "user_id": uid, "chat_id": cid,
+                        "bot_id": str(bid or "main"), "role": role, "sender_name": sname, "chat_title": ctitle,
+                        "text": txt, "norm_text": ntxt, "day_key": dkey, "ts": ts_val, "source_msg_id": smid,
+                    }
+                    full_tl_rows.append((
+                        "cold_timeline", int(tid or rid), scope_s, entity_id, str(bid or "main"), dkey,
+                        _cjson.dumps(t_obj, ensure_ascii=False, separators=(",", ":"), default=str), ref_now,
+                    ))
                     clean_line = f"{str(sname or role or 'user')[:20]}: {str(txt or '').strip()[:120]}"
                     if clean_line.strip():
                         day_buckets.setdefault(bkey, []).append(clean_line)
                     batch_rowids.append((int(rid),))
+                if full_tl_rows:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO cold_expired_archive "
+                        "(source_table, orig_id, scope, entity_id, bot_id, day_key, payload_json, archived_ts) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        full_tl_rows,
+                    )
                 for (sc, eid, bid, dkey), lines in day_buckets.items():
                     snippet = " | ".join(lines[:18])[:1600]
                     conn.execute(
@@ -3443,6 +3509,88 @@ def enqueue_tg_retry(
                 _existing_b = conn.execute(
                     "SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM tg_retry_queue"
                 ).fetchone()[0]
+            # R5-Reg6: Enforce row cap BEFORE any DELETE, and rollback on any rejection so nothing is ever left uncommitted
+            _total_rows = int(conn.execute("SELECT COUNT(*) FROM tg_retry_queue").fetchone()[0] or 0)
+            if op_clean in ("sl_vault_sync", "master_index_flush"):
+                _replace_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM tg_retry_queue WHERE op_type = ?", (op_clean,)).fetchone()[0] or 0
+                )
+            elif _idem_needle:
+                _replace_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM tg_retry_queue WHERE op_type = ? AND instr(payload_json, ?) > 0",
+                        (op_clean, _idem_needle),
+                    ).fetchone()[0] or 0
+                )
+            else:
+                _replace_cnt = 0
+            if (_total_rows - _replace_cnt) >= max(10, int(max_queue)):
+                logger.warning("enqueue_tg_retry rejected op %s: row cap %d reached; existing queue preserved.", op_clean, max_queue)
+                return False
+
+            # R5-Reg6: For idempotent DM ops, preserve distinct prior payload instead of silently discarding it
+            if _idem_needle and op_clean not in ("sl_vault_sync", "master_index_flush"):
+                _prior_rows = conn.execute(
+                    "SELECT payload_json FROM tg_retry_queue WHERE op_type = ? AND instr(payload_json, ?) > 0 LIMIT 50",
+                    (op_clean, _idem_needle),
+                ).fetchall()
+                _merged_texts: List[str] = []
+                _merged_turns: List[Any] = []
+                _merged_topics: List[Any] = []
+                _merged_facts: List[Any] = []
+                for (_pj,) in _prior_rows:
+                    try:
+                        _po = _json.loads(_pj)
+                        if isinstance(_po, dict):
+                            _pt = str(_po.get("text") or "").strip()
+                            if _pt and _pt not in _merged_texts:
+                                _merged_texts.append(_pt)
+                            for _t_item in (_po.get("turns") or []):
+                                if _t_item not in _merged_turns:
+                                    _merged_turns.append(_t_item)
+                            for _tp_item in (_po.get("topics") or []):
+                                if _tp_item not in _merged_topics:
+                                    _merged_topics.append(_tp_item)
+                            for _fc_item in (_po.get("facts") or []):
+                                if _fc_item not in _merged_facts:
+                                    _merged_facts.append(_fc_item)
+                    except Exception:
+                        pass
+                _changed_merge = False
+                _cur_t = str(payload_obj.get("text") or "").strip()
+                if _merged_texts:
+                    if _cur_t and _cur_t not in _merged_texts:
+                        _merged_texts.append(_cur_t)
+                    payload_obj["text"] = "\n".join(_merged_texts)
+                    _changed_merge = True
+                if _merged_turns or isinstance(payload_obj.get("turns"), list):
+                    for _t_item in (payload_obj.get("turns") or []):
+                        if _t_item not in _merged_turns:
+                            _merged_turns.append(_t_item)
+                    if _merged_turns:
+                        payload_obj["turns"] = _merged_turns[-80:]
+                        _changed_merge = True
+                if _merged_topics or isinstance(payload_obj.get("topics"), list):
+                    for _tp_item in (payload_obj.get("topics") or []):
+                        if _tp_item not in _merged_topics:
+                            _merged_topics.append(_tp_item)
+                    if _merged_topics:
+                        payload_obj["topics"] = _merged_topics[-40:]
+                        _changed_merge = True
+                if _merged_facts or isinstance(payload_obj.get("facts"), list):
+                    for _fc_item in (payload_obj.get("facts") or []):
+                        if _fc_item not in _merged_facts:
+                            _merged_facts.append(_fc_item)
+                    if _merged_facts:
+                        payload_obj["facts"] = _merged_facts[-40:]
+                        _changed_merge = True
+                if _changed_merge:
+                    p_json = _json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"), default=str)
+                    incoming_bytes = len(p_json.encode("utf-8"))
+                    if incoming_bytes > MAX_TG_RETRY_PAYLOAD_BYTES:
+                        logger.warning("enqueue_tg_retry rejected merged payload > %d bytes", MAX_TG_RETRY_PAYLOAD_BYTES)
+                        return False
+
             if int(_existing_b or 0) + incoming_bytes > _budget:
                 logger.warning(
                     "enqueue_tg_retry rejected op %s: total queue byte budget exceeded (%d + %d > %d); existing queue preserved (U4-12).",
@@ -3452,21 +3600,24 @@ def enqueue_tg_retry(
                     _budget,
                 )
                 return False
-            if op_clean in ("sl_vault_sync", "master_index_flush"):
-                conn.execute("DELETE FROM tg_retry_queue WHERE op_type = ?", (op_clean,))
-            elif _idem_needle:
-                conn.execute("DELETE FROM tg_retry_queue WHERE op_type = ? AND instr(payload_json, ?) > 0", (op_clean, _idem_needle))
-            # Enforce row cap without silent eviction if full
-            _cur_rows = conn.execute("SELECT COUNT(*) FROM tg_retry_queue").fetchone()[0]
-            if int(_cur_rows or 0) >= max(10, int(max_queue)):
-                logger.warning("enqueue_tg_retry rejected op %s: row cap %d reached; existing queue preserved.", op_clean, max_queue)
-                return False
-            conn.execute(
-                "INSERT INTO tg_retry_queue (op_type, payload_json, attempts, created_ts, next_retry_ts) VALUES (?, ?, 0, ?, 0)",
-                (op_clean, p_json, now),
-            )
-            conn.commit()
-            return True
+
+            try:
+                if op_clean in ("sl_vault_sync", "master_index_flush"):
+                    conn.execute("DELETE FROM tg_retry_queue WHERE op_type = ?", (op_clean,))
+                elif _idem_needle:
+                    conn.execute("DELETE FROM tg_retry_queue WHERE op_type = ? AND instr(payload_json, ?) > 0", (op_clean, _idem_needle))
+                conn.execute(
+                    "INSERT INTO tg_retry_queue (op_type, payload_json, attempts, created_ts, next_retry_ts) VALUES (?, ?, 0, ?, 0)",
+                    (op_clean, p_json, now),
+                )
+                conn.commit()
+                return True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
         except sqlite3.Error:
             _invalidate_conn(conn)
             return False
@@ -3935,35 +4086,65 @@ def fetch_semantic_memory_rows(user_id: int, limit: int = 120, *, bot_id: Option
 
 
 def _ensure_rel_state_bot_scope(conn: sqlite3.Connection) -> None:
-    """Ensure cold_relationship_state has (bot_id, user_id) composite PK for clone isolation (W3-5)."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(cold_relationship_state)").fetchall()}
-    if "bot_id" in cols:
-        return
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS cold_relationship_state_v2 (
-            bot_id TEXT NOT NULL DEFAULT '0',
-            user_id INTEGER NOT NULL,
-            score INTEGER NOT NULL DEFAULT 0,
-            dm_turns INTEGER NOT NULL DEFAULT 0,
-            group_turns INTEGER NOT NULL DEFAULT 0,
-            last_mood TEXT NOT NULL DEFAULT 'chill',
-            top_concepts TEXT NOT NULL DEFAULT '',
-            updated_at REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY (bot_id, user_id)
-        )
-        """
+    """Ensure cold_relationship_state has (bot_id, user_id) composite PK and recover crash-stranded _v2 atomically (W3-5/R5-Reg8)."""
+    has_v2 = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_relationship_state_v2'").fetchone()
     )
-    _mig_sql = " ".join((
-        "INSERT OR IGNORE INTO cold_relationship_state_v2",
-        "(bot_id, user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at)",
-        "SELECT '0', user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at",
-        "FROM cold_relationship_state",
-    ))
-    conn.execute(_mig_sql)
-    conn.execute("DROP TABLE cold_relationship_state")
-    conn.execute("ALTER TABLE cold_relationship_state_v2 RENAME TO cold_relationship_state")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_rel_updated ON cold_relationship_state(updated_at DESC)")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cold_relationship_state)").fetchall()}
+    if "bot_id" in cols and not has_v2:
+        return
+    conn.execute("SAVEPOINT sp_rel_state_mig")
+    try:
+        if has_v2 and "bot_id" in cols:
+            _rec_sql = " ".join((
+                "INSERT INTO cold_relationship_state",
+                "(bot_id, user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at)",
+                "SELECT bot_id, user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at",
+                "FROM cold_relationship_state_v2 WHERE 1=1",
+                "ON CONFLICT(bot_id, user_id) DO UPDATE SET",
+                "score=CASE WHEN excluded.updated_at >= cold_relationship_state.updated_at OR cold_relationship_state.score=0 THEN excluded.score ELSE cold_relationship_state.score END,",
+                "dm_turns=MAX(cold_relationship_state.dm_turns, excluded.dm_turns),",
+                "group_turns=MAX(cold_relationship_state.group_turns, excluded.group_turns),",
+                "last_mood=CASE WHEN excluded.updated_at >= cold_relationship_state.updated_at THEN excluded.last_mood ELSE cold_relationship_state.last_mood END,",
+                "top_concepts=CASE WHEN excluded.updated_at >= cold_relationship_state.updated_at THEN excluded.top_concepts ELSE cold_relationship_state.top_concepts END,",
+                "updated_at=MAX(cold_relationship_state.updated_at, excluded.updated_at)",
+            ))
+            conn.execute(_rec_sql)
+            conn.execute("DROP TABLE cold_relationship_state_v2")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_rel_updated ON cold_relationship_state(updated_at DESC)")
+            conn.execute("RELEASE SAVEPOINT sp_rel_state_mig")
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cold_relationship_state_v2 (
+                bot_id TEXT NOT NULL DEFAULT '0',
+                user_id INTEGER NOT NULL,
+                score INTEGER NOT NULL DEFAULT 0,
+                dm_turns INTEGER NOT NULL DEFAULT 0,
+                group_turns INTEGER NOT NULL DEFAULT 0,
+                last_mood TEXT NOT NULL DEFAULT 'chill',
+                top_concepts TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (bot_id, user_id)
+            )
+            """
+        )
+        if cols:
+            _mig_sql = " ".join((
+                "INSERT OR IGNORE INTO cold_relationship_state_v2",
+                "(bot_id, user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at)",
+                "SELECT '0', user_id, score, dm_turns, group_turns, last_mood, top_concepts, updated_at",
+                "FROM cold_relationship_state",
+            ))
+            conn.execute(_mig_sql)
+            conn.execute("DROP TABLE cold_relationship_state")
+        conn.execute("ALTER TABLE cold_relationship_state_v2 RENAME TO cold_relationship_state")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_cold_rel_updated ON cold_relationship_state(updated_at DESC)")
+        conn.execute("RELEASE SAVEPOINT sp_rel_state_mig")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT sp_rel_state_mig")
+        conn.execute("RELEASE SAVEPOINT sp_rel_state_mig")
+        raise
 
 
 def load_relationship_evolution(user_id: int, *, bot_id: Any = 0) -> Dict[str, Any]:

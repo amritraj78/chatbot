@@ -100,3 +100,46 @@ def prepare_flush_doc(rec: UserGraphRecord) -> Dict[str, Any]:
     if getattr(rec, "_compact_import", False) and not doc.get("archived_blob"):
         doc.pop("archived_blob", None)
     return doc
+
+
+async def _run_user_graph_flush_loop(store, *, interval_seconds: int = 12) -> None:
+    """Idle-aware background write-behind flusher: skips empty ticks, adapts interval, yields to live traffic (PERF-3c/LOAD-1c)."""
+    import asyncio
+    import os
+    import random as _rnd
+    import time
+    from nexichat.brain.config.env_tuning import _env_int
+
+    base_sleep_s = float(_env_int("NEXI_FLUSH_INTERVAL_SECONDS", max(5, int(interval_seconds)), low=5, high=120))
+    cur_sleep_s = base_sleep_s
+    max_idle_sleep_s = max(base_sleep_s, 60.0)
+    while True:
+        try:
+            jitter_s = _rnd.uniform(0.0, 2.5) if not os.getenv("TESTING") else 0.0
+            await asyncio.sleep(cur_sleep_s + jitter_s)
+            dirty_n = len(getattr(store, "_dirty_ids", ())) + len(getattr(store, "_pending_degraded_deletes", ()))
+            if dirty_n == 0:
+                cur_sleep_s = min(max_idle_sleep_s, cur_sleep_s * 1.5)
+                continue
+            try:
+                from nexichat.ai.load_controller import load_controller as _lc
+                if _lc.is_live_traffic_busy() and dirty_n < 50:
+                    await asyncio.sleep(1.5)
+            except Exception:
+                pass
+            cur_sleep_s = base_sleep_s
+            _t0 = time.monotonic()
+            await store.flush_dirty_async(max_batch=150)
+            try:
+                from nexichat.healing.watchdog import record_bg_job_run
+                record_bg_job_run("user_graph_flush", (time.monotonic() - _t0) * 1000.0)
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(store.flush_dirty_sync, max_batch=500), timeout=4.0)
+            except Exception:
+                pass
+            raise
+        except Exception:
+            pass

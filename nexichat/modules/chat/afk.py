@@ -280,15 +280,19 @@ async def afk_listener(client: Client, message: Message):
                 target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
-                # T1-22: Only announce AFK for actual group members (do not leak non-member AFK status/reason)
-                if getattr(message, "chat", None) and not str(getattr(message.chat, "type", "")).lower().endswith("private") and callable(getattr(client, "get_chat_member", None)):
+                # T1-22 / R5-Reg9: Only announce AFK for verified group members; fail closed if get_chat_member missing/non-async
+                if getattr(message, "chat", None) and not str(getattr(message.chat, "type", "")).lower().endswith("private"):
+                    _gcm_fn = getattr(client, "get_chat_member", None)
+                    if not callable(_gcm_fn):
+                        continue
                     try:
-                        _cm_call = client.get_chat_member(chat_id, target_user.id)
-                        if asyncio.iscoroutine(_cm_call):
-                            _cm = await asyncio.wait_for(_cm_call, timeout=4.0)
-                            _cm_st = str(getattr(getattr(_cm, "status", None), "name", getattr(_cm, "status", "")) or "").upper()
-                            if _cm is None or _cm_st in ("LEFT", "BANNED", "KICKED"):
-                                continue
+                        _cm_call = _gcm_fn(chat_id, target_user.id)
+                        if not (asyncio.iscoroutine(_cm_call) or hasattr(_cm_call, "__await__")):
+                            continue
+                        _cm = await asyncio.wait_for(_cm_call, timeout=4.0)
+                        _cm_st = str(getattr(getattr(_cm, "status", None), "name", getattr(_cm, "status", "")) or "").upper()
+                        if _cm is None or _cm_st in ("LEFT", "BANNED", "KICKED"):
+                            continue
                     except Exception:
                         # T1-22: Fail closed — never leak AFK status/reason if membership cannot be verified
                         continue

@@ -44,6 +44,9 @@ def scan_docs(root: Path = ROOT) -> List[Tuple[str, str]]:
 def main(argv: List[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     root = Path(args[0]).resolve() if args else ROOT
+    if not root.exists() or not root.is_dir():
+        print(f"Usage: python3 scripts/docs_check.py [root_dir] (invalid directory: {root})", file=sys.stderr)
+        return 2
     missing = scan_docs(root)
     if missing:
         for doc, ref in missing:

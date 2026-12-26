@@ -34,6 +34,7 @@ import random
 import requests
 import asyncio
 import weakref
+from nexichat.utils.tg_compat import safe_env_int
 import logging
 import urllib.parse
 import urllib.request
@@ -116,11 +117,14 @@ _ai_session.mount("http://", _ai_adapter)
 
 import threading
 import time
-_key_cooldowns: Dict[str, float] = {}
-_key_model_cooldowns: Dict[Tuple[str, str], float] = {}
-_key_model_quota: Dict[Tuple[str, str], Dict[str, float]] = {}
-_key_strike_counts: Dict[str, Tuple[int, float]] = {}
-_dead_models: Dict[Tuple[str, str], float] = {}
+from nexichat.utils.cache_utils import BoundedDict as _EngineBoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_engine_cache
+
+_key_cooldowns: Dict[str, float] = _reg_engine_cache(_EngineBoundedDict(max_size=512), "engine_key_cooldowns")
+_key_model_cooldowns: Dict[Tuple[str, str], float] = _reg_engine_cache(_EngineBoundedDict(max_size=1024), "engine_key_model_cooldowns")
+_key_model_quota: Dict[Tuple[str, str], Dict[str, float]] = _reg_engine_cache(_EngineBoundedDict(max_size=1024), "engine_key_model_quota")
+_key_strike_counts: Dict[str, Tuple[int, float]] = _reg_engine_cache(_EngineBoundedDict(max_size=512), "engine_key_strikes")
+_dead_models: Dict[Tuple[str, str], float] = _reg_engine_cache(_EngineBoundedDict(max_size=512), "engine_dead_models")
 _rr_lock = threading.Lock()
 _rr_counters: Dict[str, int] = {"groq": 0, "gemini": 0}
 _api_burst_sem = threading.BoundedSemaphore(8)
@@ -176,7 +180,7 @@ def _get_async_http_client_and_sem():
     client = _ASYNC_HTTP_CLIENTS.get(loop)
     if client is None or getattr(client, "is_closed", False):
         client = _httpx.AsyncClient(
-            limits=_httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            limits=_httpx.Limits(max_connections=safe_env_int("HTTPX_MAX_CONNECTIONS", 8, low=2, high=64), max_keepalive_connections=safe_env_int("HTTPX_MAX_KEEPALIVE", 4, low=1, high=32)),
             follow_redirects=True,
         )
         _ASYNC_HTTP_CLIENTS[loop] = client
@@ -243,10 +247,13 @@ def set_key_cooldown(key: str, seconds: float = 90.0):
 
 
 def set_key_model_cooldown(key: str, model: str, seconds: float = 45.0) -> None:
-    """Cooldown only the specific (key, model) slot so sibling models on the same key stay active."""
+    """Cooldown only the specific (key, model) slot with jittered backoff so concurrent 429s avoid thundering herds."""
     if not key or not model:
         return
-    _key_model_cooldowns[(key, model)] = time.time() + max(5.0, float(seconds))
+    base_s = max(5.0, float(seconds))
+    from nexichat.ai.load_controller import compute_backoff_with_jitter
+    jitter_s = compute_backoff_with_jitter(0, base_s=1.0, cap_s=min(10.0, max(1.0, base_s * 0.15)))
+    _key_model_cooldowns[(key, model)] = time.time() + base_s + jitter_s
     _schedule_runtime_persist(urgent=True)
 
 
@@ -395,7 +402,7 @@ def mark_model_dead(provider: str, model: str, seconds: float = 21600.0) -> None
     _schedule_runtime_persist(urgent=True)
 
 
-_model_perf: Dict[Tuple[str, str], float] = {}
+_model_perf: Dict[Tuple[str, str], float] = _reg_engine_cache(_EngineBoundedDict(max_size=1024), "engine_model_perf")
 _runtime_persist_mode: Optional[str] = None
 _runtime_persist_urgent_event: Optional[asyncio.Event] = None
 
@@ -565,7 +572,7 @@ async def load_runtime_state_from_db(keys_override: Optional[List[str]] = None) 
     state = await load_ai_runtime_state()
     restored = apply_runtime_state_snapshot(state, keys_override=keys_override)
     if restored:
-        logger.info(f"⚡ Restored {restored} persisted AI cooldown/latency entries across restart.")
+        logger.info("⚡ Restored %s persisted AI cooldown/latency entries across restart.", restored)
     return restored
 
 
@@ -608,7 +615,7 @@ def _schedule_runtime_persist(urgent: bool = False) -> None:
     track_task(_flush_later(), name="ai_runtime_state_persist")
 
 
-_model_failures: Dict[Tuple[str, str], float] = {}
+_model_failures: Dict[Tuple[str, str], float] = _reg_engine_cache(_EngineBoundedDict(max_size=1024), "engine_model_failures")
 
 
 def record_model_latency(provider: str, model: str, elapsed_s: float, *, accepted: bool = True) -> None:
@@ -706,6 +713,7 @@ from nexichat.ai.reply_cleaner import (
 from datetime import datetime, timezone, timedelta
 
 from nexichat.ai.persona_prompts import (
+    _DYNAMIC_IST_CONTEXT_MARKER,
     PERSONA_AGE,
     PERSONA_CITY,
     PERSONA_STATE,
@@ -715,6 +723,7 @@ from nexichat.ai.persona_prompts import (
     _get_evolved_temperature,
     get_base_system_prompt as _build_base_system_prompt,
     get_compact_system_prompt as _build_compact_system_prompt,
+    get_current_indian_context,
     get_daily_life_state,
 )
 
@@ -722,32 +731,36 @@ from nexichat.ai.persona_prompts import (
 _UNTRUSTED_MEM_TAG_RE = re.compile(r"</?\s*untrusted_user_memory\s*>", re.IGNORECASE)
 
 
-_FIRST_PARTY_DIRECTIVE_RE = re.compile(
-    r"^(?:\[DECISION|DECISION:|BOUNDARY:|COMFORT_MODE:|REGISTER:|STYLE:|\[DIRECTIVE|\[SYSTEM_DIRECTIVE|\[BOUNDARY|\[SAFETY_DIRECTIVE)",
-    re.IGNORECASE,
-)
-
-
-def _attach_delimited_vivid_context(prompt: str, vivid_context: Optional[str], *, max_chars: int = 3200) -> str:
-    """Inject user memory/vivid context as a bounded untrusted data block while keeping first-party directives trusted (N3-3, S3-1, R3-2)."""
+def _attach_delimited_vivid_context(
+    prompt: str,
+    vivid_context: Optional[str],
+    *,
+    max_chars: int = 3200,
+    first_party_directives: Optional[Any] = None,
+    max_directive_chars: int = 800,
+) -> str:
+    """Inject user memory/vivid context strictly inside a bounded untrusted block; ONLY explicit code-generated directives enter first-party block (N3-3, S3-1, R3-2, R5-Reg1)."""
     raw_ctx = str(vivid_context or "").strip()
-    if not raw_ctx:
+    # Normalize explicit code-generated first-party directives ONLY (never promote lines from untrusted vivid_context)
+    dir_items: List[str] = []
+    if isinstance(first_party_directives, str):
+        dir_items = [ln.strip() for ln in first_party_directives.splitlines() if ln.strip()]
+    elif isinstance(first_party_directives, (list, tuple)):
+        dir_items = [str(ln).strip() for ln in first_party_directives if str(ln).strip()]
+    dir_text = "\n".join(dir_items).strip()
+    if dir_text:
+        d_cap = max(64, int(max_directive_chars))
+        if len(dir_text) > d_cap:
+            dir_text = dir_text[: d_cap - 3].rstrip() + "..."
+    if not raw_ctx and not dir_text:
         return prompt
-    directive_lines = []
-    memory_lines = []
-    for ln in raw_ctx.splitlines():
-        if _FIRST_PARTY_DIRECTIVE_RE.match(ln.strip()):
-            directive_lines.append(ln.strip())
-        else:
-            memory_lines.append(ln)
-    mem_text = "\n".join(memory_lines).strip()
     cap = max(256, int(max_chars))
-    if len(mem_text) > cap:
+    if len(raw_ctx) > cap:
         head_cap = max(128, int(cap * 0.55))
         tail_cap = max(128, cap - head_cap - 10)
-        ctx = mem_text[:head_cap].rstrip() + "\n[...]\n" + mem_text[-tail_cap:].lstrip()
+        ctx = raw_ctx[:head_cap].rstrip() + "\n[...]\n" + raw_ctx[-tail_cap:].lstrip()
     else:
-        ctx = mem_text
+        ctx = raw_ctx
     parts = []
     if ctx:
         safe_ctx = _UNTRUSTED_MEM_TAG_RE.sub(
@@ -761,14 +774,42 @@ def _attach_delimited_vivid_context(prompt: str, vivid_context: Optional[str], *
             "</untrusted_user_memory>"
         )
     parts.append(prompt)
-    if directive_lines:
-        parts.append("[FIRST-PARTY TURN DIRECTIVES]\n" + "\n".join(directive_lines))
+    if dir_text:
+        parts.append("[FIRST-PARTY TURN DIRECTIVES]\n" + dir_text)
     return "\n\n".join(parts)
 
 
-def get_compact_system_prompt(vivid_context: Optional[str] = None, *, lang: str = "hinglish", rel_stage: str = "new") -> str:
+_STATIC_PROMPT_CACHE: Dict[Tuple[str, str, str], str] = _reg_engine_cache(
+    _EngineBoundedDict(max_size=64), "engine_static_prompts"
+)
+_STATIC_PROMPT_CACHE_STATS: Dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def _get_cached_static_prompt(kind: str, lang: str, rel_stage: str) -> str:
+    ckey = (kind, str(lang or "hinglish"), str(rel_stage or "new"))
+    cached = _STATIC_PROMPT_CACHE.get(ckey)
+    if cached is not None:
+        _STATIC_PROMPT_CACHE_STATS["hits"] += 1
+        return cached
+    _STATIC_PROMPT_CACHE_STATS["misses"] += 1
+    built = (
+        _build_compact_system_prompt(None, lang=lang, rel_stage=rel_stage)
+        if kind == "compact"
+        else _build_base_system_prompt(None, lang=lang, rel_stage=rel_stage, _static_template=True)
+    )
+    _STATIC_PROMPT_CACHE[ckey] = built
+    return built
+
+
+def get_compact_system_prompt(
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+    first_party_directives: Optional[Any] = None,
+) -> str:
     """Compact live system prompt preserving locked Anshika invariants without 6KB bloat (R3-2)."""
-    prompt = _build_compact_system_prompt(None, lang=lang, rel_stage=rel_stage)
+    prompt = _get_cached_static_prompt("compact", lang, rel_stage)
     try:
         from nexichat.healing.persona_evolution import get_adaptive_persona_nudge
 
@@ -777,14 +818,49 @@ def get_compact_system_prompt(vivid_context: Optional[str] = None, *, lang: str 
             prompt += f"\nADAPTIVE STYLE NUDGE (AUTO): {nudge}"
     except Exception:
         pass
-    if vivid_context:
-        return _attach_delimited_vivid_context(prompt, vivid_context, max_chars=2400)
+    if vivid_context or first_party_directives:
+        return _attach_delimited_vivid_context(
+            prompt, vivid_context, max_chars=2400, first_party_directives=first_party_directives
+        )
     return prompt
 
 
-def get_base_system_prompt(vivid_context: Optional[str] = None, *, lang: str = "hinglish", rel_stage: str = "new") -> str:
-    """Build complete character prompt & inject Pillar 12 adaptive style nudge."""
-    prompt = _build_base_system_prompt(vivid_context, lang=lang, rel_stage=rel_stage)
+def _build_turn_first_party_directives(
+    *,
+    is_question_mode: bool = False,
+    max_words: Optional[int] = None,
+    single_line: Optional[bool] = None,
+    extra_directives: Optional[Any] = None,
+) -> List[str]:
+    """Build explicit code-generated first-party directives kept strictly separate from untrusted user memory (R3-2/S3-1)."""
+    out: List[str] = []
+    if is_question_mode:
+        out.append("Direct /ask question: give a clear, accurate, helpful answer in 2-5 short sentences.")
+    elif max_words is not None and int(max_words) > 0:
+        out.append(f"Keep reply natural and concise (around <= {int(max_words)} words).")
+    if single_line:
+        out.append("Reply as one short message without multi-paragraph formatting.")
+    if isinstance(extra_directives, str):
+        out.extend([ln.strip() for ln in extra_directives.splitlines() if ln.strip()])
+    elif isinstance(extra_directives, (list, tuple)):
+        out.extend([str(ln).strip() for ln in extra_directives if str(ln).strip()])
+    return out
+
+
+def get_base_system_prompt(
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+    first_party_directives: Optional[Any] = None,
+) -> str:
+    """Build complete character prompt & inject fresh IST context + Pillar 12 adaptive style nudge."""
+    template = _get_cached_static_prompt("base", lang, rel_stage)
+    prompt = (
+        template.replace(_DYNAMIC_IST_CONTEXT_MARKER, get_current_indian_context(), 1)
+        if _DYNAMIC_IST_CONTEXT_MARKER in template
+        else template
+    )
     try:
         from nexichat.healing.persona_evolution import get_adaptive_persona_nudge
 
@@ -793,6 +869,10 @@ def get_base_system_prompt(vivid_context: Optional[str] = None, *, lang: str = "
             prompt += f"\nADAPTIVE STYLE NUDGE (AUTO): {nudge}"
     except Exception:
         pass
+    if vivid_context or first_party_directives:
+        return _attach_delimited_vivid_context(
+            prompt, vivid_context, max_chars=3200, first_party_directives=first_party_directives
+        )
     return prompt
 from nexichat.ai.safety_guards import (
     _GENUINE_APOLOGY_RE,
@@ -1937,7 +2017,7 @@ async def query_pollinations_free_ai(
                 return cleaned
     except Exception as e:
         set_pollinations_cooldown(90.0)
-        logger.debug(f"Pollinations AI request notice: {e}")
+        logger.debug("Pollinations AI request notice: %s", e)
 
     return None
 
@@ -2089,7 +2169,8 @@ async def query_groq_api(
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English (up to 3-5 sentences if needed)."
 
-    _groq_prompt = _attach_delimited_vivid_context(prompt, vivid_context)
+    _turn_dirs = _build_turn_first_party_directives(is_question_mode=is_question_mode, max_words=max_words, single_line=single_line)
+    _groq_prompt = _attach_delimited_vivid_context(prompt, vivid_context, first_party_directives=_turn_dirs)
     messages = _build_llm_history_messages(system_prompt, _groq_prompt, context_history, max_turns=28, max_chars=280)
 
     loop = asyncio.get_running_loop()
@@ -2157,7 +2238,7 @@ async def query_groq_api(
                     applied_cd, is_daily = _parse_rate_limit_cooldown(resp, default_s=40.0)
                     set_key_model_cooldown(api_key, model, applied_cd)
                     kind_lbl = "daily quota" if is_daily else "TPM/RPM limit"
-                    logger.warning(f"Groq key #{idx + 1} [{model}] hit 429 ({kind_lbl}), cooling slot {int(applied_cd)}s and switching model...")
+                    logger.warning("Groq key #%d [%s] hit 429 (%s), cooling slot %ds and switching model...", idx + 1, model, kind_lbl, int(applied_cd))
                     if all(is_key_model_cooling_down(api_key, m) for m in models):
                         next_target = "Next Groq Key" if len(keys) > 1 else "Google Gemini AI"
                         track_task(notify_owner_api_switch(
@@ -2170,7 +2251,7 @@ async def query_groq_api(
                     continue
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
-                    logger.warning(f"Groq API key #{idx + 1} unauthorized (HTTP {resp.status_code}), cooling down for 24h...")
+                    logger.warning("Groq API key #%s unauthorized (HTTP %s), cooling down for 24h...", idx + 1, resp.status_code)
                     break
                 elif resp.status_code == 404:
                     mark_model_dead("groq", model)
@@ -2178,9 +2259,9 @@ async def query_groq_api(
                 elif resp.status_code == 400:
                     continue
                 else:
-                    logger.debug(f"Groq API ({model}) returned {resp.status_code}")
+                    logger.debug("Groq API (%s) returned %s", model, resp.status_code)
             except Exception as e:
-                logger.debug(f"Groq API ({model}) exception: {redact_secrets(e)}")
+                logger.debug("Groq API (%s) exception: %s", model, redact_secrets(e))
 
     return None
 
@@ -2232,7 +2313,8 @@ async def query_gemini_api(
     while contents and contents[0]["role"] != "user":
         contents.pop(0)
 
-    _gem_prompt = _attach_delimited_vivid_context(prompt.strip(), vivid_context)
+    _gem_dirs = _build_turn_first_party_directives(is_question_mode=is_question_mode, max_words=max_words, single_line=single_line)
+    _gem_prompt = _attach_delimited_vivid_context(prompt.strip(), vivid_context, first_party_directives=_gem_dirs)
     # U3-14: Never glue current prompt onto an unanswered prior user turn; insert neutral model separator
     if contents and contents[-1]["role"] == "user":
         contents.append({"role": "model", "parts": [{"text": "..."}]})
@@ -2276,7 +2358,7 @@ async def query_gemini_api(
                     if any(tok in err_low for tok in ("api_key", "api key", "expired", "permission", "invalid_argument" if not use_think_zero else "api_key_invalid")):
                         if "api" in err_low or "expired" in err_low or "permission" in err_low:
                             set_key_cooldown(api_key, 86400.0)
-                            logger.warning(f"Gemini API key #{idx + 1} invalid/expired (HTTP 400), skipping for 24h...")
+                            logger.warning("Gemini API key #%s invalid/expired (HTTP 400), skipping for 24h...", idx + 1)
                             break
                     if "thinkingConfig" in gen_cfg:
                         no_think_payload = dict(payload, generationConfig=dict(base_gen_cfg))
@@ -2319,7 +2401,7 @@ async def query_gemini_api(
                         rate_limit_tracker["hit"] = True
                     applied_cd, _ = _parse_rate_limit_cooldown(resp, default_s=45.0)
                     set_key_model_cooldown(api_key, model, applied_cd)
-                    logger.warning(f"Gemini key #{idx + 1} [{model}] hit 429, cooling slot {int(applied_cd)}s and switching model...")
+                    logger.warning("Gemini key #%d [%s] hit 429, cooling slot %ds and switching model...", idx + 1, model, int(applied_cd))
                     if all(is_key_model_cooling_down(api_key, m) for m, _ in gemini_models):
                         next_target = "Next Gemini Key" if len(keys) > 1 else "Offline Learned Database"
                         track_task(notify_owner_api_switch(
@@ -2332,7 +2414,7 @@ async def query_gemini_api(
                     continue
                 elif resp.status_code in [401, 403]:
                     set_key_cooldown(api_key, 86400.0)
-                    logger.warning(f"Gemini API key #{idx + 1} unauthorized (HTTP {resp.status_code}), skipping for 24h...")
+                    logger.warning("Gemini API key #%s unauthorized (HTTP %s), skipping for 24h...", idx + 1, resp.status_code)
                     break
                 elif resp.status_code == 404:
                     mark_model_dead("gemini", model)
@@ -2340,9 +2422,9 @@ async def query_gemini_api(
                 elif resp.status_code == 503:
                     continue
                 else:
-                    logger.debug(f"Gemini API ({model}) returned {resp.status_code}")
+                    logger.debug("Gemini API (%s) returned %s", model, resp.status_code)
             except Exception as e:
-                logger.debug(f"Gemini API ({model}) exception: {redact_secrets(e)}")
+                logger.debug("Gemini API (%s) exception: %s", model, redact_secrets(e))
 
     return None
 
@@ -2379,7 +2461,8 @@ async def _query_openai_compat_provider(
     system_prompt = get_compact_system_prompt(None, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
-    _scoped_prompt = _attach_delimited_vivid_context(prompt, vivid_context)
+    _scoped_dirs = _build_turn_first_party_directives(is_question_mode=is_question_mode, max_words=max_words, single_line=single_line)
+    _scoped_prompt = _attach_delimited_vivid_context(prompt, vivid_context, first_party_directives=_scoped_dirs)
     messages = _build_llm_history_messages(system_prompt, _scoped_prompt, context_history, max_turns=28, max_chars=280)
     loop = asyncio.get_running_loop()
 
@@ -2431,7 +2514,7 @@ async def _query_openai_compat_provider(
                 elif resp.status_code in (404, 410):
                     mark_model_dead(provider_name, model)
             except Exception as e:
-                logger.debug(f"{provider_name} ({model}) notice: {e}")
+                logger.debug("%s (%s) notice: %s", provider_name, model, e)
     return None
 
 
@@ -2533,7 +2616,8 @@ async def query_cloudflare_api(
     system_prompt = get_compact_system_prompt(None, lang=lang, rel_stage=rel_stage)
     if is_question_mode:
         system_prompt += "\nNote: The user is asking a direct question via /ask. Give a clear, helpful, accurate answer in friendly Hinglish/English."
-    _scoped_prompt = _attach_delimited_vivid_context(prompt, vivid_context)
+    _scoped_dirs = _build_turn_first_party_directives(is_question_mode=is_question_mode, max_words=max_words, single_line=single_line)
+    _scoped_prompt = _attach_delimited_vivid_context(prompt, vivid_context, first_party_directives=_scoped_dirs)
     messages = _build_llm_history_messages(system_prompt, _scoped_prompt, context_history, max_turns=28, max_chars=280)
     cfg_model = str(getattr(config, "CLOUDFLARE_AI_MODEL", "") or "").strip()
     verified_defaults = [
@@ -2661,7 +2745,7 @@ async def query_cloudflare_api(
             except Exception as e:
                 safe_e = redact_secrets(e)
                 last_err = safe_e[:120] if safe_e else type(e).__name__
-                logger.debug(f"cloudflare_ai ({model}) notice: {safe_e}")
+                logger.debug("cloudflare_ai (%s) notice: %s", model, safe_e)
     if last_err:
         _record_cf_fail(last_err, models[0] if models else cfg_model)
     return None
@@ -2879,7 +2963,7 @@ async def search_duckduckgo_lite(query: str) -> Optional[str]:
     try:
         return await asyncio.wait_for(loop.run_in_executor(None, _fetch), timeout=8.0)
     except Exception as e:
-        logger.debug(f"DuckDuckGo search error: {e}")
+        logger.debug("DuckDuckGo search error: %s", e)
         return None
 
 
@@ -3168,7 +3252,7 @@ async def notify_owner_api_exhausted(client: Optional[Any] = None) -> None:
         if sent_alert is not None:
             _last_owner_quota_alert_time = now
     except Exception as e:
-        logger.debug(f"Failed to alert owner about API quota: {e}")
+        logger.debug("Failed to alert owner about API quota: %s", e)
 
 
 def _is_cacheable_qa(query_clean: str) -> bool:
@@ -3481,6 +3565,47 @@ async def generate_conversational_response(
     *,
     call_purpose: str = "live",
 ) -> str:
+    """Bounded concurrency wrapper around AI response generation (LOAD-1)."""
+    from nexichat.ai.load_controller import load_controller
+    from nexichat.ai.safety_guards import detect_self_harm_crisis
+
+    bounded_text = load_controller.bound_payload(user_text) if user_text is not None else user_text
+    is_crisis = bool(bounded_text and detect_self_harm_crisis(bounded_text))
+    return await load_controller.run_with_load_control(
+        lambda: _generate_conversational_response_core(
+            bounded_text,
+            user_name=user_name,
+            is_question_mode=is_question_mode,
+            client=client,
+            user_id=user_id,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            quoted_context=quoted_context,
+            chat_title=chat_title,
+            secretary_prompt=secretary_prompt,
+            call_purpose=call_purpose,
+        ),
+        bot_id=bot_id or 0,
+        chat_id=chat_id or 0,
+        user_id=user_id or 0,
+        is_crisis=is_crisis,
+    )
+
+
+async def _generate_conversational_response_core(
+    user_text: Optional[str],
+    user_name: str = "Friend",
+    is_question_mode: bool = False,
+    client: Optional[Any] = None,
+    user_id: Optional[int] = None,
+    bot_id: Optional[Union[int, str]] = None,
+    chat_id: Optional[int] = None,
+    quoted_context: Optional[str] = None,
+    chat_title: Optional[str] = None,
+    secretary_prompt: Optional[str] = None,
+    *,
+    call_purpose: str = "live",
+) -> str:
     """
     Multi-layer intelligent sweet-girl AI response pipeline:
     1. Multi-turn dialogue context integration (scoped per user and optional bot_id)
@@ -3708,26 +3833,36 @@ async def generate_conversational_response(
     if detect_self_harm_crisis(user_text) or detect_self_harm_crisis(cleaned):
         return get_crisis_support_reply(lang=lang)
 
-    # Multi-turn Context Reset Check (Issue 9h/C1r: unified forget across all memory tiers)
-    if user_id and re.search(r"\b(bhool jao|forget everything|reset chat|clear context|clear history|purani baatein bhool jao)\b", cleaned):
-        from nexichat.database.store_registry import forget_user_everywhere_async
-
-        _forget_receipt = await forget_user_everywhere_async(user_id, bot_id=bot_id, client=client)
-        if bot_id in (None, "", 0, "0", "main"):
-            try:
-                from nexichat.storage_engine.user_graph import user_graph_store
-                user_graph_store.clear_user(user_id)
-            except Exception:
-                pass
-        if not _forget_receipt.get("ok") or _forget_receipt.get("failed"):
-            return "⚠️ Kuch memory stores clear nahi ho paaye — please ek baar dobara `/forget` try karo."
-        if lang == "hindi":
-            return "ठीक है जी! मैंने पुरानी सभी बातें भुला दीं! अब एक नई शुरुआत करते हैं!"
-        elif lang == "telugu":
-            return "సరేనండి! పాత విషయాలన్నీ మర్చిపోయాను! ఇప్పుడు మళ్లీ కొత్తగా మాట్లాడుకుందాం!"
-        elif lang == "english":
-            return "Sure! I've cleared our previous chat history. Let's start fresh!"
-        return "Theek hai ji! Maine purani sabhi baatein bhula di! Ab ek nayi shuruat karte hain!"
+    # Multi-turn Context Reset / STOP Check (LIVE-FORGET-STOP-1: shared detector across Hinglish/Devanagari/English)
+    if user_id:
+        from nexichat.ai.stop_forget_guard import (
+            detect_stop_forget_intent,
+            format_short_forget_confirmation,
+            set_user_stop_cooldown,
+        )
+        _sf_intent = detect_stop_forget_intent(
+            user_text or cleaned,
+            is_group=bool(chat_id),
+            is_addressed=True,
+        )
+        if _sf_intent["forget"] or _sf_intent["stop"]:
+            _sf_chat = chat_id if chat_id is not None else user_id
+            _forget_receipt = {"ok": True}
+            if _sf_intent["forget"]:
+                from nexichat.database.store_registry import forget_user_everywhere_async
+                _forget_receipt = await forget_user_everywhere_async(user_id, bot_id=bot_id, client=client)
+                if bot_id in (None, "", 0, "0", "main"):
+                    try:
+                        from nexichat.storage_engine.user_graph import user_graph_store
+                        user_graph_store.clear_user(user_id)
+                    except Exception:
+                        pass
+            if _sf_intent["stop"]:
+                set_user_stop_cooldown(bot_id or 0, _sf_chat, user_id, reason=_sf_intent["reason"] or "stop_intent")
+                return ""
+            if not _forget_receipt.get("ok") or _forget_receipt.get("failed"):
+                return "⚠️ Kuch memory stores clear nahi ho paaye — please `/forget` try karo."
+            return format_short_forget_confirmation(user_text or cleaned, lang=lang)
 
     # 1. Anti-abuse check, Creepy/Anger boundary & persistent anger strike tracking
     if is_abusive(cleaned):
@@ -4605,7 +4740,6 @@ from nexichat.ai.persona_prompts import (
     _DAILY_MEALS_LUNCH as _DAILY_MEALS_LUNCH,
     _DAILY_MEALS_MORNING as _DAILY_MEALS_MORNING,
     _get_circadian_energy_note as _get_circadian_energy_note,
-    get_current_indian_context as get_current_indian_context,
 )
 from nexichat.ai.text_sanitizer import (
     EMOJI_PATTERN as EMOJI_PATTERN,

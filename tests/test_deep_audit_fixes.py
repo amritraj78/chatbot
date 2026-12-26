@@ -392,6 +392,18 @@ class TestDeepAuditFixes(unittest.TestCase):
             # 2. Verify delete_all_user_clones_cmd & delete_all_cloned_bots clear CLONE_STATS
             clone_mod.CLONE_STATS[("id", 123)] = {"replies": 5}
             clone_mod.CLONE_STATS[("bot", 456)] = {"replies": 7}
+            confirm_id_msg = SimpleNamespace(
+                from_user=msg.from_user,
+                chat=msg.chat,
+                command=["delallidclone", "HAAN", "SAB", "MITAO"],
+                text="/delallidclone HAAN SAB MITAO",
+            )
+            confirm_bot_msg = SimpleNamespace(
+                from_user=msg.from_user,
+                chat=msg.chat,
+                command=["delallclone", "HAAN", "SAB", "MITAO"],
+                text="/delallclone HAAN SAB MITAO",
+            )
             with (
                 patch.object(clone_mod, "cloneuserdb", nexichat.InMemoryCollection()),
                 patch.object(clone_mod, "clonebotdb", nexichat.InMemoryCollection()),
@@ -400,9 +412,13 @@ class TestDeepAuditFixes(unittest.TestCase):
                 patch.object(clone_mod, "safe_edit_text", new=AsyncMock()),
             ):
                 await clone_mod.delete_all_user_clones_cmd(SimpleNamespace(), msg)
+                self.assertIn(("id", 123), clone_mod.CLONE_STATS)
+                await clone_mod.delete_all_user_clones_cmd(SimpleNamespace(), confirm_id_msg)
                 self.assertNotIn(("id", 123), clone_mod.CLONE_STATS)
                 self.assertIn(("bot", 456), clone_mod.CLONE_STATS)
                 await clone_mod.delete_all_cloned_bots(SimpleNamespace(), msg)
+                self.assertIn(("bot", 456), clone_mod.CLONE_STATS)
+                await clone_mod.delete_all_cloned_bots(SimpleNamespace(), confirm_bot_msg)
                 self.assertNotIn(("bot", 456), clone_mod.CLONE_STATS)
 
             # 3. Verify id_clone_txt stops started user_client if a later step fails
@@ -460,6 +476,18 @@ class TestDeepAuditFixes(unittest.TestCase):
                 command=["delallclone"],
                 text="/delallclone",
             )
+            confirm_bot_msg = SimpleNamespace(
+                from_user=msg.from_user,
+                chat=msg.chat,
+                command=["delallclone", "HAAN", "SAB", "MITAO"],
+                text="/delallclone HAAN SAB MITAO",
+            )
+            confirm_id_msg = SimpleNamespace(
+                from_user=msg.from_user,
+                chat=msg.chat,
+                command=["delallidclone", "HAAN", "SAB", "MITAO"],
+                text="/delallidclone HAAN SAB MITAO",
+            )
             with (
                 patch.object(mp_clone, "clonebotdb", nexichat.InMemoryCollection()),
                 patch.object(mp_clone, "cloneownerdb", owner_col),
@@ -467,6 +495,8 @@ class TestDeepAuditFixes(unittest.TestCase):
                 patch.object(mp_clone, "safe_edit_text", new=AsyncMock()),
             ):
                 await mp_clone.delete_all_cloned_bots(SimpleNamespace(), msg)
+                self.assertIsNotNone(await owner_col.find_one({"bot_id": 1001}))
+                await mp_clone.delete_all_cloned_bots(SimpleNamespace(), confirm_bot_msg)
 
             # Bot owner record deleted, but userbot clone_id owner record MUST survive
             self.assertIsNone(await owner_col.find_one({"bot_id": 1001}))
@@ -483,6 +513,8 @@ class TestDeepAuditFixes(unittest.TestCase):
                 patch.object(mp_clone, "safe_edit_text", new=AsyncMock()),
             ):
                 await mp_clone.delete_all_user_clones_cmd(SimpleNamespace(), msg)
+                self.assertIsNotNone(await owner_col.find_one({"clone_id": 2002}))
+                await mp_clone.delete_all_user_clones_cmd(SimpleNamespace(), confirm_id_msg)
             self.assertNotIn(("id", 2002), mod_clone.CLONE_STATS)
             self.assertIsNone(await owner_col.find_one({"clone_id": 2002}))
 

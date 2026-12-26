@@ -25,6 +25,8 @@ nexichat.on_message = MagicMock(return_value=lambda f: f)
 nexichat.on_callback_query = MagicMock(return_value=lambda f: f)
 Client.on_message = MagicMock(return_value=lambda f: f)
 Client.on_callback_query = MagicMock(return_value=lambda f: f)
+from nexichat.utils.leader_gate import install_central_leader_gate
+install_central_leader_gate(client_cls=Client, client_instance=nexichat)
 
 
 class TestAllCommandsAndButtons(unittest.TestCase):
@@ -328,6 +330,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
         # /truth, /dare, /roast, /toss, /quote (/couples & /propose removed in Wave 6)
         self.assertFalse(hasattr(games, "couple_command"))
         self.assertFalse(hasattr(games, "propose_command"))
+        from nexichat.ai import games_evolution as _ge
         for cmd_func in [
             games.truth_command,
             games.dare_command,
@@ -335,6 +338,7 @@ class TestAllCommandsAndButtons(unittest.TestCase):
             games.toss_command,
             games.quote_command,
         ]:
+            _ge._GAME_COOLDOWNS.clear()
             self.message.reply_text.reset_mock()
             self.loop.run_until_complete(cmd_func(self.client, self.message))
             self.message.reply_text.assert_called()

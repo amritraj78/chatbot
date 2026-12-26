@@ -211,6 +211,14 @@ async def run_due_proactive_checkins(
     for row in due_rows:
         row_id = int(row["id"])
         uid = int(row["user_id"])
+        try:
+            from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active
+            if is_user_stop_cooldown_active(eff_bid, uid, uid) or (
+                eff_bid != int(bot_id or 0) and is_user_stop_cooldown_active(int(bot_id or 0), uid, uid)
+            ):
+                continue
+        except Exception:
+            pass
         pref = await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid, bot_id=int(bot_id or 0)), timeout=6.0)
         if not pref.get("enabled", True):
             await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)

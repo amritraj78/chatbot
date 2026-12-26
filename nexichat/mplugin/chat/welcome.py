@@ -80,7 +80,10 @@ def _welcome_panel_markup(mode: str) -> InlineKeyboardMarkup:
     ])
 
 
-_WELCOME_CMD_RATE_BUCKETS: dict[tuple[int, int], list[float]] = {}
+from nexichat.healing.watchdog import register_bounded_cache
+from nexichat.utils.cache_utils import BoundedDict
+
+_WELCOME_CMD_RATE_BUCKETS: BoundedDict = register_bounded_cache(BoundedDict(max_size=1024), "mplugin_welcome_cmd_rate_buckets")
 
 
 def _allow_welcome_cmd(chat_id: int, user_id: int, now: float | None = None) -> bool:
@@ -167,7 +170,7 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     await safe_answer_callback(query, toast)
 
 
-_WELCOME_RATE_BUCKETS: dict[int, list[float]] = {}
+_WELCOME_RATE_BUCKETS: BoundedDict = register_bounded_cache(BoundedDict(max_size=1024), "mplugin_welcome_rate_buckets")
 _WELCOME_RATE_MAX_PER_WINDOW = 5
 _WELCOME_RATE_WINDOW_S = 30.0
 

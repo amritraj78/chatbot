@@ -13,6 +13,8 @@ except ImportError:
 from nexichat import nexichat
 nexichat.on_message = MagicMock(return_value=lambda f: f)
 nexichat.on_callback_query = MagicMock(return_value=lambda f: f)
+from nexichat.utils.leader_gate import install_central_leader_gate
+install_central_leader_gate(client_instance=nexichat)
 
 
 class TestNewFeatures(unittest.TestCase):
@@ -74,21 +76,25 @@ class TestNewFeatures(unittest.TestCase):
             os.remove(filepath)
 
     def test_games_commands(self):
+        from nexichat.ai import games_evolution as _ge
         from nexichat.modules.chat import games
         mock_msg = MagicMock()
         mock_msg.reply_text = AsyncMock()
 
+        _ge._GAME_COOLDOWNS.clear()
         self.loop.run_until_complete(games.truth_command(MagicMock(), mock_msg))
         mock_msg.reply_text.assert_called_once()
         truth_reply = mock_msg.reply_text.call_args[0][0]
         self.assertTrue("TRUTH" in truth_reply or "ᴛʀᴜᴛʜ" in truth_reply)
 
+        _ge._GAME_COOLDOWNS.clear()
         mock_msg.reply_text.reset_mock()
         self.loop.run_until_complete(games.dare_command(MagicMock(), mock_msg))
         mock_msg.reply_text.assert_called_once()
         dare_reply = mock_msg.reply_text.call_args[0][0]
         self.assertTrue("DARE" in dare_reply or "ᴅᴀʀᴇ" in dare_reply)
 
+        _ge._GAME_COOLDOWNS.clear()
         mock_msg.reply_text.reset_mock()
         self.loop.run_until_complete(games.toss_command(MagicMock(), mock_msg))
         mock_msg.reply_text.assert_called_once()

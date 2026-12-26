@@ -78,7 +78,7 @@ async def start_message(client: Client, message: Message):
     )
     if sent and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
 
 
 @Client.on_message(filters.command(["help", "commands", "menu"]))
@@ -97,4 +97,4 @@ async def help_command(client: Client, message: Message):
     )
     if sent and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)

@@ -152,5 +152,5 @@ def detect_contextual_reaction(text: Optional[str]) -> Optional[str]:
     if _RE_FIRE.search(txt):
         return random.choice(["🔥", "⚡", "🎉", "👏", "🫡", "💯"])
     if _RE_SAD.search(txt):
-        return random.choice(["🥺", "😢", "💔", "😭"])
+        return random.choice(["🥺", "😢", "😭"])
     return None

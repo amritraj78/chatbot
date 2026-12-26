@@ -91,6 +91,31 @@ _ANNOTATION_DDL = (
 )
 
 
+_MAX_ANNOTATION_JSON_BYTES = 4096
+
+
+def _bounded_json_dumps(obj: Any, max_bytes: int = _MAX_ANNOTATION_JSON_BYTES) -> str:
+    """Serialize annotation payload capped at max_bytes UTF-8 (S4-15)."""
+    raw = json.dumps(obj, ensure_ascii=False, default=str)
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return raw
+
+    def _trim(val: Any, str_cap: int) -> Any:
+        if isinstance(val, str):
+            return val[:str_cap]
+        if isinstance(val, dict):
+            return {str(k)[:64]: _trim(v, str_cap) for k, v in list(val.items())[:24]}
+        if isinstance(val, (list, tuple)):
+            return [_trim(x, str_cap) for x in list(val)[:16]]
+        return val
+
+    for cap in (256, 96, 32):
+        compact = json.dumps(_trim(obj, cap), ensure_ascii=False, default=str)
+        if len(compact.encode("utf-8")) <= max_bytes:
+            return compact
+    return json.dumps({"_truncated": True, "summary": raw[: max(64, max_bytes - 64)]}, ensure_ascii=False, default=str)
+
+
 class AnnotationStore:
     """Persists message/turn tags, reaction history & opt-out preferences on cold_store's locked SQLite WAL."""
 
@@ -258,7 +283,7 @@ class AnnotationStore:
                             (bot_id, user_id, chat_id, message_id, ts, tags_json, schema_version)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (bid, uid, cid, mid, now, json.dumps(mt, ensure_ascii=False, default=str), _SCHEMA_VERSION),
+                            (bid, uid, cid, mid, now, _bounded_json_dumps(mt), _SCHEMA_VERSION),
                         )
                 turn_tag = analysis.get("turn_tag") or {}
                 t_mid = int(analysis.get("reaction_target_message_id") or turn_tag.get("message_id") or 0)
@@ -268,7 +293,7 @@ class AnnotationStore:
                     (bot_id, user_id, chat_id, target_message_id, ts, turn_json, schema_version)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (bid, uid, cid, t_mid, now, json.dumps(turn_tag, ensure_ascii=False, default=str), _SCHEMA_VERSION),
+                    (bid, uid, cid, t_mid, now, _bounded_json_dumps(turn_tag), _SCHEMA_VERSION),
                 )
                 # 14-day retention prune (T4-18: anchor cutoff to wall-clock, never future caller ts)
                 wall_now = time.time()
@@ -337,7 +362,17 @@ class AnnotationStore:
                         "SELECT turn_json FROM conversation_turn_annotations WHERE bot_id = ? AND user_id = ? ORDER BY ts DESC LIMIT ?",
                         (int(bot_id), int(user_id or 0), cap),
                     ).fetchall()
-                return [json.loads(r[0]) for r in rows if r and r[0]]
+                out: List[Dict[str, Any]] = []
+                for r in rows:
+                    if not r or not r[0]:
+                        continue
+                    try:
+                        parsed = json.loads(r[0])
+                        if isinstance(parsed, dict):
+                            out.append(parsed)
+                    except (ValueError, TypeError):
+                        continue
+                return out
             except Exception:
                 return []
 

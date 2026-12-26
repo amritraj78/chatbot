@@ -87,15 +87,39 @@ HANDLED_QUERIES = {
 _API_REFRESH_COOLDOWN: dict = {}
 _API_REFRESH_TTL_S = 15.0
 _PANEL_OPENERS: dict = {}
+_PANEL_OPENER_TTL_S = 3600.0
 
 
-def register_panel_opener(chat_id: int, message_id: int, opener_user_id: int) -> None:
-    """Record who opened an interactive panel so CLOSE and navigation respect ownership (T1-31)."""
+def register_panel_opener(chat_id: int, message_id: int, opener_user_id: int, *, bot_id: int = 0) -> None:
+    """Record who opened an interactive panel keyed by (bot_id, chat_id, message_id) with TTL (T1-31/R5-Reg10)."""
     if not chat_id or not message_id or not opener_user_id:
         return
+    now = time.monotonic()
     if len(_PANEL_OPENERS) > 500:
-        _PANEL_OPENERS.pop(next(iter(_PANEL_OPENERS)), None)
-    _PANEL_OPENERS[(int(chat_id), int(message_id))] = int(opener_user_id)
+        expired = [k for k, v in list(_PANEL_OPENERS.items()) if isinstance(v, tuple) and v[1] <= now]
+        for k in expired:
+            _PANEL_OPENERS.pop(k, None)
+        while len(_PANEL_OPENERS) > 500:
+            _PANEL_OPENERS.pop(next(iter(_PANEL_OPENERS)), None)
+    _PANEL_OPENERS[(int(bot_id or 0), int(chat_id), int(message_id))] = (int(opener_user_id), now + _PANEL_OPENER_TTL_S)
+
+
+def _lookup_panel_opener(bot_id: int, chat_id: int, message_id: int) -> int:
+    """Look up non-expired panel opener strictly scoped to (bot_id, chat_id, message_id) — no cross-bot bot_id=0 fallback (R5-E/S2-1)."""
+    now = time.monotonic()
+    _bid = int(bot_id or 0)
+    for key in ((_bid, int(chat_id or 0), int(message_id or 0)),):
+        entry = _PANEL_OPENERS.get(key)
+        if entry is None:
+            continue
+        if isinstance(entry, tuple):
+            uid, exp = entry
+            if exp > now:
+                return int(uid)
+            _PANEL_OPENERS.pop(key, None)
+        elif isinstance(entry, int):
+            return entry
+    return 0
 
 _DEFERRED_ANSWER_QUERIES = {
     "soon",
@@ -143,13 +167,20 @@ async def cb_handler(client: Client, query: CallbackQuery):
     _cb_chat = getattr(_cb_msg, "chat", None)
     _cb_clicker = getattr(getattr(query, "from_user", None), "id", 0) or 0
     _cb_is_private = str(getattr(_cb_chat, "type", "")).lower().endswith("private")
+    _cb_bot_id = int(getattr(getattr(client, "me", None), "id", 0) or 0)
     _cb_opener = (
-        _PANEL_OPENERS.get((getattr(_cb_chat, "id", 0) or 0, getattr(_cb_msg, "id", 0) or 0), 0)
+        _lookup_panel_opener(_cb_bot_id, getattr(_cb_chat, "id", 0) or 0, getattr(_cb_msg, "id", 0) or 0)
         or getattr(getattr(getattr(_cb_msg, "reply_to_message", None), "from_user", None), "id", 0)
         or 0
     )
+    _OPENER_GATED_CBS = {
+        "HELP", "BACK", "SBACK", "ABOUT", "ADMINS", "HELP_GAMES", "HELP_GROUP",
+        "TOOLS_DATA", "BACK_HELP", "CHATBOT_BACK", "CHATBOT_CMD", "AI_CHATBOT_CMD",
+        "checkin_toggle", "cb_refresh_api_usage", "cb_mode_auto", "cb_mode_database",
+        "cb_mode_api", "cb_dbmode_enable", "cb_dbmode_disable",
+    }
     if (
-        data in {"HELP", "BACK", "SBACK", "ABOUT", "ADMINS", "HELP_GAMES", "HELP_GROUP", "TOOLS_DATA", "BACK_HELP", "CHATBOT_BACK", "CHATBOT_CMD", "AI_CHATBOT_CMD"}
+        data in _OPENER_GATED_CBS
         and not _cb_is_private
         and _cb_opener
         and _cb_clicker
@@ -157,7 +188,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
         and _cb_clicker not in SUDOERS
         and (int(OWNER_ID or 0) <= 0 or _cb_clicker != int(OWNER_ID))
     ):
-        await _safe_answer(query, "🔒 Only the person who opened this menu can navigate it.", show_alert=True)
+        await _safe_answer(query, "🔒 Only the person who opened this menu can use it.", show_alert=True)
         return
 
     if data == "HELP":
@@ -191,7 +222,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
         _msg = getattr(query, "message", None)
         _chat = getattr(_msg, "chat", None)
         _is_private = str(getattr(_chat, "type", "")).lower().endswith("private")
-        _opener = _PANEL_OPENERS.get((getattr(_chat, "id", 0) or 0, getattr(_msg, "id", 0) or 0), 0) or getattr(getattr(getattr(_msg, "reply_to_message", None), "from_user", None), "id", 0) or 0
+        _opener = _lookup_panel_opener(_cb_bot_id, getattr(_chat, "id", 0) or 0, getattr(_msg, "id", 0) or 0) or getattr(getattr(getattr(_msg, "reply_to_message", None), "from_user", None), "id", 0) or 0
         _allowed = _is_private or (_opener and _clicker == _opener) or (_clicker in SUDOERS) or (int(OWNER_ID or 0) > 0 and _clicker == int(OWNER_ID))
         if not _allowed and _chat and _clicker:
             try:

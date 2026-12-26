@@ -115,6 +115,8 @@ class Wave14FinalRemaindersClosureTests(unittest.TestCase):
         class _DupCol:
             def __init__(self):
                 self.name = "users_dup_test"
+                self.quarantined = []
+                self.database = {"_dedupe_quarantine": MagicMock(insert_one=AsyncMock(side_effect=self.quarantined.append))}
                 self.docs = [
                     {"_id": "1", "user_id": 42},
                     {"_id": "2", "user_id": 42},

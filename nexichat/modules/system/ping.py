@@ -84,7 +84,10 @@ async def bot_sys_stats():
         return UP, "Online", "Normal", "Normal"
 
 
-_PING_COOLDOWN: dict = {}
+from nexichat.utils.cache_utils import BoundedDict as _PingBoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_ping_cache
+
+_PING_COOLDOWN: dict = _reg_ping_cache(_PingBoundedDict(max_size=1000), "ping_cooldown")
 _PING_COOLDOWN_S = 5.0
 
 

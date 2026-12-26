@@ -39,15 +39,21 @@ async def _ensure_clone_col_index(coll, field: str) -> None:
     key = (getattr(coll, "name", id(coll)), field)
     if key in _INDEXED_CLONE_COLS:
         return
-    if hasattr(coll, "create_index"):
+    if not hasattr(coll, "create_index"):
+        _INDEXED_CLONE_COLS.add(key)
+        return
+    indexed = False
+    try:
+        await asyncio.wait_for(coll.create_index([(field, 1)], unique=True, background=True), timeout=4.0)
+        indexed = True
+    except Exception:
         try:
-            await asyncio.wait_for(coll.create_index([(field, 1)], unique=True, background=True), timeout=4.0)
+            await asyncio.wait_for(coll.create_index([(field, 1)], background=True), timeout=4.0)
+            indexed = True
         except Exception:
-            try:
-                await asyncio.wait_for(coll.create_index([(field, 1)], background=True), timeout=4.0)
-            except Exception:
-                pass
-    _INDEXED_CLONE_COLS.add(key)
+            pass
+    if indexed:
+        _INDEXED_CLONE_COLS.add(key)
 
 
 async def drop_clone_stats_collections(bot_id) -> bool:

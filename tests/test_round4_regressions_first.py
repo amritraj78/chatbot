@@ -415,9 +415,14 @@ class TestRound4RegressionsFirst(unittest.TestCase):
         p_friendly = pp.get_compact_system_prompt(lang="hinglish", rel_stage="friendly")
         self.assertIn("RELATIONSHIP CLOSENESS (FRIEND)", p_friendly)
 
-        # First-party directives placed OUTSIDE <untrusted_user_memory> even when memory is huge
-        huge_mem = "User fact: " + ("x" * 5000) + "\n[DECISION: reply_short_calm]\nBOUNDARY: keep strictly platonic"
-        sys_p = ai_eng.get_compact_system_prompt(vivid_context=huge_mem, lang="hinglish", rel_stage="friendly")
+        # First-party directives placed OUTSIDE <untrusted_user_memory> ONLY via explicit code param (R5-Reg1)
+        huge_mem = "User fact: " + ("x" * 5000)
+        sys_p = ai_eng.get_compact_system_prompt(
+            vivid_context=huge_mem,
+            lang="hinglish",
+            rel_stage="friendly",
+            first_party_directives=["[DECISION: reply_short_calm]", "BOUNDARY: keep strictly platonic"],
+        )
         self.assertIn("[FIRST-PARTY TURN DIRECTIVES]", sys_p)
         untrusted_part, trusted_after = sys_p.split("</untrusted_user_memory>", 1)
         self.assertNotIn("[DECISION: reply_short_calm]", untrusted_part)

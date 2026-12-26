@@ -645,12 +645,43 @@ async def check_and_alert_storage(client: Client):
 
 
 async def sentinel_monitor_loop(client: Client):
-    """Background task monitoring storage, server health, and clone watchdog every 10 minutes."""
-    logger.info("Storage & RAM Sentinel Monitor active with 10%-90% milestone tracking.")
+    """Background task monitoring storage, server health, sustained CPU alerts, and clone watchdog (PERF-3f/PERF-10)."""
+    import random as _rnd
+    logger.info("Storage & RAM Sentinel Monitor active with 10%%-90%% milestone tracking.")
     while True:
         try:
-            await asyncio.sleep(600)  # Check every 10 minutes
+            jitter_s = _rnd.uniform(0.0, 25.0) if not os.getenv("TESTING") else 0.0
+            await asyncio.sleep(600 + jitter_s)  # Check every ~10 minutes with jitter
+            # LOAD-1c: yield briefly if live AI replies are active
+            try:
+                from nexichat.ai.load_controller import load_controller as _lc
+                if _lc.is_live_traffic_busy():
+                    await asyncio.sleep(2.0)
+            except Exception:
+                pass
+            _t0 = time.monotonic()
             await check_and_alert_storage(client)
+            # PERF-10: Sustained CPU >=80% for >=5 min owner alert (1h cooldown) + hourly summary
+            try:
+                from nexichat.healing.watchdog import (
+                    sample_process_cpu_percent,
+                    sustained_cpu_tracker,
+                    maybe_log_hourly_perf_summary,
+                    record_bg_job_run,
+                )
+                cpu_val = await asyncio.wait_for(asyncio.to_thread(sample_process_cpu_percent, None, sample_interval_s=0.05), timeout=5.0)
+                if sustained_cpu_tracker.record_sample(cpu_val) and OWNER_ID and getattr(client, "is_connected", False):
+                    await asyncio.wait_for(
+                        client.send_message(
+                            int(OWNER_ID),
+                            f"⚠️ **Sustained High CPU Alert:** Process CPU stayed ≥80% for 5+ min (`{cpu_val}%`). Check `/perf`.",
+                        ),
+                        timeout=10.0,
+                    )
+                maybe_log_hourly_perf_summary()
+                record_bg_job_run("sentinel_monitor", (time.monotonic() - _t0) * 1000.0)
+            except Exception as _cpu_err:
+                logger.debug("Sentinel CPU monitor notice: %s", _cpu_err)
             try:
                 from nexichat.modules.clones.clone import heal_disconnected_clones
                 wd = await heal_disconnected_clones(client)

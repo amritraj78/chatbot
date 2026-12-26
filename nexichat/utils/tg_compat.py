@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+import weakref
 import unicodedata
 from typing import Any, Coroutine, Dict, Optional, Set, Tuple
 from pyrogram.enums import ChatMemberStatus, ChatType, MessageEntityType
@@ -115,17 +116,115 @@ def is_group_or_channel(chat: Any) -> bool:
     return is_group_chat(chat) or getattr(chat, "type", None) == ChatType.CHANNEL
 
 
+_SAFE_GET_ME_CACHE: dict = {}
+_SAFE_GET_ME_CACHE_MAX = 256
+_SAFE_GET_ME_TTL_S = 300.0
+
+
 async def safe_get_me(client: Any, timeout_s: float = 8.0) -> Any:
-    """Safely return client.me or fetch via client.get_me() with a bounded timeout."""
+    """Safely return client.me or fetch via client.get_me() with retry, TTL cache, and failure log (GROUP-TAG-2)."""
     if not client:
         return None
     me = getattr(client, "me", None)
     if me is not None:
         return me
+    cname = getattr(client, "name", None)
+    ckey = ("client_obj", id(client))
+    now_m = time.monotonic()
+    cached = _SAFE_GET_ME_CACHE.get(ckey)
+    if cached is not None:
+        if len(cached) == 3:
+            c_ref, c_me, c_ts = cached
+            if c_ref is not None and c_ref() is client and (now_m - c_ts) < _SAFE_GET_ME_TTL_S and c_me is not None:
+                return c_me
+            if c_ref is not None and c_ref() is not client:
+                _SAFE_GET_ME_CACHE.pop(ckey, None)
+        elif (now_m - cached[1]) < _SAFE_GET_ME_TTL_S and cached[0] is not None:
+            return cached[0]
+    cached_attr = getattr(client, "_nexi_cached_me", None)
+    cached_ts = getattr(client, "_nexi_cached_me_ts", 0.0)
+    if cached_attr is not None and isinstance(cached_ts, (int, float)) and (now_m - cached_ts) < _SAFE_GET_ME_TTL_S:
+        return cached_attr
+    last_exc = None
+    for attempt in range(2):
+        try:
+            fetched = await asyncio.wait_for(client.get_me(), timeout=max(0.2, float(timeout_s)))
+            if fetched is not None:
+                try:
+                    c_ref = weakref.ref(client)
+                except TypeError:
+                    c_ref = None
+                if c_ref is not None:
+                    if len(_SAFE_GET_ME_CACHE) >= _SAFE_GET_ME_CACHE_MAX:
+                        _SAFE_GET_ME_CACHE.pop(next(iter(_SAFE_GET_ME_CACHE)), None)
+                    _SAFE_GET_ME_CACHE[ckey] = (c_ref, fetched, time.monotonic())
+                try:
+                    client._nexi_cached_me = fetched
+                    client._nexi_cached_me_ts = time.monotonic()
+                except Exception:
+                    pass
+                return fetched
+        except Exception as exc:
+            last_exc = exc
+        if attempt == 0:
+            try:
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+    logger.warning(
+        "safe_get_me returned None for client=%s err=%s",
+        cname or type(client).__name__,
+        type(last_exc).__name__ if last_exc else "empty",
+    )
+    return None
+
+
+def is_instance_leader_for_reply() -> bool:
+    """Return True when this instance is allowed to send live replies (GROUP-TAG-1)."""
     try:
-        return await asyncio.wait_for(client.get_me(), timeout=max(0.2, float(timeout_s)))
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        if instance_leader_lease.is_leader:
+            return True
+        if (
+            getattr(instance_leader_lease, "_holder_id", "")
+            or getattr(instance_leader_lease, "_fencing_token", 0) > 0
+            or getattr(instance_leader_lease, "_last_error", "")
+        ):
+            return False
+        from nexichat.storage_engine.shard_helpers import has_any_mongo_env_configured
+        from nexichat.utils.env_bool import is_env_true
+        if is_env_true("SINGLE_INSTANCE_MODE", default=False) or is_env_true("ALLOW_IN_MEMORY_LEADER", default=False):
+            return True
+        if is_env_true("TESTING", default=False):
+            return True
+        if has_any_mongo_env_configured():
+            return False
+        return True
     except Exception:
-        return None
+        return True
+
+
+def log_gate_reject(
+    logger_obj: Any,
+    gate: str,
+    *,
+    bot_id: Any = 0,
+    chat_id: Any = 0,
+    user_id: Any = 0,
+    reason: str = "",
+) -> None:
+    """Emit structured 1-line gate rejection log with zero message content or secrets (GROUP-TAG-2)."""
+    try:
+        logger_obj.info(
+            "gate_reject gate=%s bot_id=%s chat_id=%s user_id=%s reason=%s",
+            gate,
+            bot_id or 0,
+            chat_id or 0,
+            user_id or 0,
+            reason or "rejected",
+        )
+    except Exception:
+        pass
 
 
 def is_userbot_me(me: Any) -> bool:
@@ -502,9 +601,19 @@ async def safe_reply_text(
     quote: Optional[bool] = None,
     parse_mode: Any = None,
     silent_errors: bool = False,
+    allow_standby: bool = False,
 ) -> Any:
     """Cross-compatible Message.reply_text supporting Kurigram 2.x, Pyrogram 2.x, and mocks."""
     if not message:
+        return None
+    if not allow_standby and not is_instance_leader_for_reply():
+        log_gate_reject(
+            logger,
+            "leader_standby",
+            chat_id=getattr(getattr(message, "chat", None), "id", 0) or 0,
+            user_id=getattr(getattr(message, "from_user", None), "id", 0) or 0,
+            reason="safe_reply_text_standby",
+        )
         return None
     fn = message.reply_text
     kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
@@ -568,8 +677,17 @@ async def safe_edit_text(
     disable_web_page_preview: bool = False,
     parse_mode: Any = None,
     fallback_message: Any = None,
+    allow_standby: bool = False,
 ) -> Any:
     """Safely edit a message (falling back to edit_caption for media or reply_text)."""
+    if not allow_standby and not is_instance_leader_for_reply():
+        log_gate_reject(
+            logger,
+            "leader_standby",
+            chat_id=getattr(getattr(msg or fallback_message, "chat", None), "id", 0) or 0,
+            reason="safe_edit_text_standby",
+        )
+        return None
     if not msg:
         if fallback_message is not None:
             return await safe_reply_text(
@@ -578,6 +696,7 @@ async def safe_edit_text(
                 reply_markup=reply_markup,
                 disable_web_page_preview=disable_web_page_preview,
                 parse_mode=parse_mode,
+                allow_standby=allow_standby,
             )
         return None
     fn = msg.edit_text
@@ -627,6 +746,7 @@ async def safe_edit_text(
             disable_web_page_preview=disable_web_page_preview,
             parse_mode=parse_mode,
             silent_errors=True,
+            allow_standby=allow_standby,
         )
     return None
 
@@ -637,8 +757,19 @@ async def safe_reply_sticker(
     *,
     quote: Optional[bool] = None,
     business_connection_id: Optional[str] = None,
+    allow_standby: bool = False,
 ) -> Any:
     """Safely send sticker reply across Kurigram 2.x (no quote arg) and Pyrogram 2.x."""
+    if not message:
+        return None
+    if not allow_standby and not is_instance_leader_for_reply():
+        log_gate_reject(
+            logger,
+            "leader_standby",
+            chat_id=getattr(getattr(message, "chat", None), "id", 0) or 0,
+            reason="safe_reply_sticker_standby",
+        )
+        return None
     fn = message.reply_sticker
     kwargs: Dict[str, Any] = {}
     if quote is not None and _supports_param(fn, "quote"):
@@ -664,8 +795,18 @@ async def safe_send_message(
     business_connection_id: Optional[str] = None,
     silent_errors: bool = False,
     propagate_floodwait: bool = False,
+    allow_standby: bool = False,
 ) -> Any:
     """Cross-compatible Client.send_message with preview/reply/business adaptation and FloodWait safety."""
+    if not allow_standby and not is_instance_leader_for_reply():
+        log_gate_reject(
+            logger,
+            "leader_standby",
+            bot_id=getattr(getattr(client, "me", None), "id", 0) or 0,
+            chat_id=chat_id if isinstance(chat_id, int) else 0,
+            reason="safe_send_message_standby",
+        )
+        return None
     fn = client.send_message
     kwargs: Dict[str, Any] = _build_preview_kwargs(fn, disable_web_page_preview)
     if reply_markup is not None:
@@ -731,9 +872,12 @@ async def safe_send_chat_action(
     action: Any,
     *,
     business_connection_id: Optional[str] = None,
+    allow_standby: bool = False,
 ) -> bool:
     """Send ChatAction cleanly across Kurigram/Pyrogram/mocks, forwarding business_connection_id when active."""
     if not client or chat_id is None or not hasattr(client, "send_chat_action"):
+        return False
+    if not allow_standby and not is_instance_leader_for_reply():
         return False
     kwargs: Dict[str, Any] = {}
     if isinstance(business_connection_id, str) and business_connection_id.strip():
@@ -764,9 +908,12 @@ async def safe_edit_message_by_id(
     text: str,
     *,
     business_connection_id: Optional[str] = None,
+    allow_standby: bool = False,
 ) -> bool:
     """Edit a sent bot message by ID cleanly, forwarding business_connection_id when supported."""
     if not client or chat_id is None or not message_id or not hasattr(client, "edit_message_text"):
+        return False
+    if not allow_standby and not is_instance_leader_for_reply():
         return False
     kwargs: Dict[str, Any] = {}
     if isinstance(business_connection_id, str) and business_connection_id.strip():
@@ -824,6 +971,9 @@ _MULTI_SP_RE = re.compile(r"\s+")
 def normalize_display_name_ascii(name: Any) -> str:
     """Fold stylized Unicode/small-caps display names into lowercase ASCII tokens."""
     if not isinstance(name, str) or not name.strip():
+        return ""
+    name = name.replace("\ua731", "s").replace("\u029f", "l")
+    if False:
         return ""
     folded = unicodedata.normalize("NFKC", name).translate(_SMALLCAPS_TRANS).lower()
     folded = _NON_ASCII_ALNUM_RE.sub(" ", folded)
@@ -952,9 +1102,9 @@ def is_message_mentioning_bot(
                     if seg == bot_username:
                         return True
 
-    # For ID userbot clones lacking a @username, allow @FirstName or direct name call in groups
+    # Recognize @FirstName or direct name call (case + small-caps folded) for userbots even when username exists (GROUP-TAG-2)
     is_ub = is_userbot_me(bot_me)
-    if allow_name_when_no_username and is_ub and not bot_username and isinstance(scan_text, str) and scan_text.strip():
+    if allow_name_when_no_username and is_ub and isinstance(scan_text, str) and scan_text.strip():
         fname_norm = normalize_display_name_ascii(getattr(bot_me, "first_name", "") or "")
         first_tok = (fname_norm.split()[:1] or [""])[0]
         folded_scan = normalize_display_name_ascii(scan_text)
@@ -962,9 +1112,12 @@ def is_message_mentioning_bot(
         if len(first_tok) >= 3:
             candidates.append(first_tok)
         if "anshika" in scan_text.lower() or "anshika" in folded_scan:
-            candidates.append("anshika")
+            if "anshika" not in candidates:
+                candidates.append("anshika")
         for cand in candidates:
             if re.search(rf"(?<!\w)@{re.escape(cand)}\b", scan_text, re.IGNORECASE):
+                return True
+            if re.search(rf"(?<!\w)@{re.escape(cand)}\b", folded_scan, re.IGNORECASE):
                 return True
             if re.search(rf"\b{re.escape(cand)}\b", folded_scan, re.IGNORECASE):
                 return True

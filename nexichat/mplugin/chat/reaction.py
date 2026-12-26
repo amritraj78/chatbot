@@ -231,11 +231,20 @@ async def set_reactions_cmd(client: Client, message: Message):
     if not extracted:
         return await safe_reply_text(message, "❌ **No valid emojis found. Please provide valid Telegram reaction emojis.**")
 
-    await set_chat_emojis(chat_id, extracted, bot_id=bot_id)
+    from nexichat.ai.reaction_policy import filter_platonic_reactions
+    safe_extracted = filter_platonic_reactions(extracted)
+    if not safe_extracted:
+        return await safe_reply_text(
+            message,
+            "❌ **Romantic or heart emojis are disabled by platonic policy. Please choose friendly emojis like 👍 🔥 😊 🎉.**",
+        )
+    saved_ok = await set_chat_emojis(chat_id, safe_extracted, bot_id=bot_id)
+    if not saved_ok:
+        return await safe_reply_text(message, "⚠️ **Failed to save custom reaction emojis. Please try again.**")
     await safe_reply_text(
         message,
         f"✅ **Custom reaction emojis updated successfully!**\n\n"
-        f"**Active Emojis ({len(extracted)}):** {' '.join(extracted)}",
+        f"**Active Emojis ({len(safe_extracted)}):** {' '.join(safe_extracted)}",
     )
 
 
@@ -271,6 +280,9 @@ async def reset_reactions_cmd(client: Client, message: Message):
 async def clone_auto_react_handler(client: Client, message: Message):
     """Automatically reacts to messages and channel posts on cloned bots."""
     try:
+        from nexichat.utils.tg_compat import is_instance_leader_for_reply
+        if not is_instance_leader_for_reply():
+            return
         if (
             getattr(message, "empty", False)
             or getattr(message, "service", False)
@@ -310,7 +322,7 @@ async def clone_auto_react_handler(client: Client, message: Message):
         try:
             from nexichat.ai.chat_flow import _reaction_allowed_by_policy
             _is_grp = message.chat.type != ChatType.PRIVATE
-            if not await _reaction_allowed_by_policy(message, text, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0, is_group=_is_grp):
+            if not await _reaction_allowed_by_policy(message, text, bot_id=bot_id, is_group=_is_grp):
                 return
         except Exception:
             return

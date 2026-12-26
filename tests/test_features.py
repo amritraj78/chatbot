@@ -13,6 +13,8 @@ except ImportError:
 from nexichat import nexichat
 nexichat.on_message = MagicMock(return_value=lambda f: f)
 nexichat.on_callback_query = MagicMock(return_value=lambda f: f)
+from nexichat.utils.leader_gate import install_central_leader_gate
+install_central_leader_gate(client_instance=nexichat)
 
 
 

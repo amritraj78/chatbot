@@ -245,11 +245,14 @@ class TestBugfixRegressions(unittest.TestCase):
 
             fake_cli2 = MagicMock(stop=AsyncMock())
             m_clone.CLONE_CLIENTS[900456] = fake_cli2
-            owner_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), from_user=MagicMock(id=int(m_clone.OWNER_ID)), reply_text=AsyncMock(return_value=MagicMock(edit_text=AsyncMock())))
+            owner_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), from_user=MagicMock(id=int(m_clone.OWNER_ID)), command=["delallclone"], text="/delallclone", reply_text=AsyncMock(return_value=MagicMock(edit_text=AsyncMock())))
+            owner_confirm_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), from_user=MagicMock(id=int(m_clone.OWNER_ID)), command=["delallclone", "HAAN", "SAB", "MITAO"], text="/delallclone HAAN SAB MITAO", reply_text=AsyncMock(return_value=MagicMock(edit_text=AsyncMock())))
             with patch.object(m_clone, "clonebotdb", fake_col), \
                  patch.object(m_clone, "cloneownerdb", InMemoryCollection()), \
                  patch("os._exit") as mock_exit:
                 await m_clone.delete_all_cloned_bots(MagicMock(), owner_msg)
+                fake_cli2.stop.assert_not_awaited()
+                await m_clone.delete_all_cloned_bots(MagicMock(), owner_confirm_msg)
                 mock_exit.assert_not_called()
             fake_cli2.stop.assert_awaited_once()
             self.assertEqual(len(m_clone.CLONE_CLIENTS), 0)
@@ -3033,10 +3036,14 @@ class TestBugfixRegressions(unittest.TestCase):
             # 4. Item #5: Games Natural Hinglish Polish
             g_msg = MagicMock(chat=MagicMock(id=uid), from_user=MagicMock(id=uid, first_name="Aryan"), reply_to_message=None)
             captured_g = []
+            from nexichat.ai import games_evolution as _ge
             with patch.object(mod_games, "safe_reply_text", AsyncMock(side_effect=lambda m, t, **kw: captured_g.append(t))):
+                _ge._GAME_COOLDOWNS.clear()
                 await mod_games.truth_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
                 self.assertFalse(hasattr(mod_games, "flirt_command"))
+                _ge._GAME_COOLDOWNS.clear()
                 await mod_games.dare_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
+                _ge._GAME_COOLDOWNS.clear()
                 await mod_games.roast_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
             self.assertEqual(len(captured_g), 3)
             self.assertFalse(any("haan ji" in g.lower() for g in captured_g))
@@ -5478,7 +5485,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     rights=MagicMock(can_reply=True),
                 )
                 await bot_mod.auto_business_connection_handler(biz_client, conn_obj)
-                saved_conn = await cb.get_business_connection("bc_sec_123")
+                saved_conn = await cb.get_business_connection("bc_sec_123", bot_id=777001)
                 self.assertIsNotNone(saved_conn)
                 self.assertEqual(saved_conn["user_id"], 5001)
                 self.assertTrue(saved_conn["is_enabled"])

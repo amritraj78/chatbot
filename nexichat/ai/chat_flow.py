@@ -345,8 +345,9 @@ def record_group_fight_signal(
     return is_group_heated(bscope, chat_id)
 
 
-# W4-4: Per-(bot_id, chat_id, user_id) crisis dedup stamped ONLY AFTER a delivered crisis reply
+# W4-4 + F4: Crisis dedup stamped ONLY AFTER delivery; distinct message_ids are NEVER suppressed
 _last_crisis_reply_ts: Dict[Tuple[Any, int, int], float] = {}
+_last_crisis_msg_ids: Dict[Tuple[Any, int, int, int], float] = {}
 
 
 def is_crisis_reply_deduped(
@@ -355,17 +356,36 @@ def is_crisis_reply_deduped(
     user_id: int,
     *,
     window_s: float = 120.0,
+    message_id: Optional[int] = None,
 ) -> bool:
-    """Return True ONLY if a crisis reply was already DELIVERED to this (bot, chat, user) within window_s (W4-4)."""
-    key = (bot_id or 0, int(chat_id or 0), int(user_id or 0))
+    """Return True ONLY if an exact duplicate crisis message was already DELIVERED within window_s (W4-4/F4).
+
+    When `message_id` is positive, dedup strictly by (bot, chat, user, message_id) so distinct repeat
+    crisis messages ALWAYS receive an immediate 14416 helpline reply.
+    """
+    bscope = bot_id or 0
+    cid = int(chat_id or 0)
+    uid = int(user_id or 0)
+    if message_id is not None and int(message_id or 0) > 0:
+        prev = _last_crisis_msg_ids.get((bscope, cid, uid, int(message_id)))
+        if prev is None:
+            return False
+        return (time.monotonic() - prev) < float(window_s)
+    key = (bscope, cid, uid)
     prev = _last_crisis_reply_ts.get(key)
     if prev is None:
         return False
     return (time.monotonic() - prev) < float(window_s)
 
 
-def record_crisis_reply_delivered(bot_id: Any, chat_id: int, user_id: int) -> None:
-    """Stamp delivered crisis reply per (bot, chat, user) AND update _last_group_reply_ts (W4-4)."""
+def record_crisis_reply_delivered(
+    bot_id: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    message_id: Optional[int] = None,
+) -> None:
+    """Stamp delivered crisis reply per (bot, chat, user[, message_id]) AND update _last_group_reply_ts (W4-4/F4)."""
     bscope = bot_id or 0
     cid = int(chat_id or 0)
     uid = int(user_id or 0)
@@ -373,10 +393,56 @@ def record_crisis_reply_delivered(bot_id: Any, chat_id: int, user_id: int) -> No
     if len(_last_crisis_reply_ts) >= 1000:
         _last_crisis_reply_ts.pop(next(iter(_last_crisis_reply_ts)), None)
     _last_crisis_reply_ts[(bscope, cid, uid)] = now
+    if message_id is not None and int(message_id or 0) > 0:
+        if len(_last_crisis_msg_ids) >= 2000:
+            _last_crisis_msg_ids.pop(next(iter(_last_crisis_msg_ids)), None)
+        _last_crisis_msg_ids[(bscope, cid, uid, int(message_id))] = now
     if cid:
         _last_group_reply_ts[(bscope, cid)] = now
         if uid:
             _last_group_reply_uid[(bscope, cid)] = (uid, now)
+
+
+async def claim_crisis_delivery(
+    bot_id: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    message_id: Optional[int] = None,
+    window_s: float = 120.0,
+) -> bool:
+    """Atomically claim crisis delivery across instances (MongoDB when live, else RAM) to prevent duplicates."""
+    bscope = bot_id or 0
+    cid = int(chat_id or 0)
+    uid = int(user_id or 0)
+    if window_s > 0 and is_crisis_reply_deduped(bscope, cid, uid, window_s=window_s, message_id=message_id):
+        return False
+    if message_id is not None and int(message_id or 0) > 0:
+        claim_id = f"crisis:{bscope}:{cid}:{uid}:m{int(message_id)}"
+    else:
+        bucket = int(time.time() // max(10.0, float(window_s or 120.0)))
+        claim_id = f"crisis:{bscope}:{cid}:{uid}:b{bucket}"
+    try:
+        import nexichat as _nx
+
+        mongo_db = getattr(_nx, "db", None)
+        if mongo_db is not None and "inmemory" not in type(mongo_db).__name__.lower():
+            coll = mongo_db["crisis_delivery_claims"]
+            now_ts = time.time()
+            if hasattr(coll, "find_one_and_update"):
+                res = coll.find_one_and_update(
+                    {"_id": claim_id, "expires_at": {"$lte": now_ts}},
+                    {"$set": {"claimed_at": now_ts, "expires_at": now_ts + max(30.0, float(window_s or 120.0))}},
+                    upsert=True,
+                    return_document=True,
+                )
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=2.5)
+    except Exception as _ce:
+        err_low = str(_ce).lower()
+        if "duplicate" in err_low or "e11000" in err_low:
+            return False
+    return True
 
 
 async def send_immediate_crisis_reply(
@@ -389,33 +455,39 @@ async def send_immediate_crisis_reply(
     dedup_window_s: float = 120.0,
     user_id: Any = None,
 ) -> bool:
-    """Deliver byte-identical canonical crisis reply immediately (zero delay/split), deduped ONLY after delivery (W4-3/W4-4/W4-9)."""
+    """Deliver byte-identical canonical crisis reply immediately (zero delay/split), never suppressed by leader gate and never duplicated (W4-3/W4-4/F4)."""
     from nexichat.ai.safety_guards import get_crisis_support_reply, detect_crisis_language
     chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
     user_id = int(user_id) if user_id is not None else int(getattr(getattr(message, "from_user", None), "id", 0) or 0)
-    if dedup_window_s > 0 and is_crisis_reply_deduped(bot_id, chat_id, user_id, window_s=dedup_window_s):
-        return False
+    _raw_mid = getattr(message, "id", None)
+    _msg_id = int(_raw_mid) if isinstance(_raw_mid, int) and not isinstance(_raw_mid, bool) and _raw_mid > 0 else None
+    if dedup_window_s > 0:
+        claimed = await claim_crisis_delivery(
+            bot_id, chat_id, user_id, message_id=_msg_id, window_s=dedup_window_s
+        )
+        if not claimed:
+            return False
     crisis_reply = get_crisis_support_reply(detect_crisis_language(trigger_text))
     sent_ok = False
     try:
         if is_private and chat_id and client is not None:
             from nexichat.utils.tg_compat import get_business_connection_id
             bc_id = get_business_connection_id(message)
-            skw: Dict[str, Any] = {"silent_errors": True}
+            skw: Dict[str, Any] = {"silent_errors": True, "allow_standby": True}
             if bc_id:
                 skw["business_connection_id"] = bc_id
             res = await safe_send_message(client, chat_id, crisis_reply, **skw)
             sent_ok = bool(res)
             if not sent_ok:
-                res2 = await safe_reply_text(message, crisis_reply, quote=False)
+                res2 = await safe_reply_text(message, crisis_reply, quote=False, allow_standby=True)
                 sent_ok = bool(res2)
         else:
-            res = await safe_reply_text(message, crisis_reply, quote=True)
+            res = await safe_reply_text(message, crisis_reply, quote=True, allow_standby=True)
             sent_ok = bool(res)
     except Exception:
         sent_ok = False
     if sent_ok:
-        record_crisis_reply_delivered(bot_id, chat_id, user_id)
+        record_crisis_reply_delivered(bot_id, chat_id, user_id, message_id=_msg_id)
     return sent_ok
 
 
@@ -566,10 +638,10 @@ async def mark_as_read(client: Any, message: Any, *, max_id: Optional[int] = Non
             except Exception as eraw:
                 last_err = eraw
         if last_err is not None:
-            logger.warning(f"mark_as_read failed for chat {chat_id}: {last_err}")
+            logger.warning("mark_as_read failed for chat %s: %s", chat_id, last_err)
         return False
     except Exception as e:
-        logger.warning(f"mark_as_read failed for chat {chat_id}: {e}")
+        logger.warning("mark_as_read failed for chat %s: %s", chat_id, e)
         return False
 
 
@@ -579,30 +651,85 @@ async def run_typing_indicator(
     duration_s: float,
     *,
     business_connection_id: Optional[str] = None,
-) -> None:
+    cancel_check: Optional[Callable[[], bool]] = None,
+    log_ctx: Optional[Dict[str, Any]] = None,
+) -> bool:
     """
     Emit periodic TYPING chat actions across duration_s with a realistic mid-thought pause
     on longer replies (>= 4.0s) so typing looks genuinely human.
+    Checks cancel_check() before each TYPING pulse and in short sleep slices so STOP/FORGET
+    aborts typing immediately. Returns True if completed, False if cancelled.
     """
     remaining = max(0.0, float(duration_s))
     pause_done = False
     pause_len = float(TIMING_CONFIG.get("typing_pause_s", 1.1))
     initial_total = remaining
 
+    def _cancelled() -> bool:
+        try:
+            from nexichat.utils.tg_compat import is_instance_leader_for_reply
+            if not is_instance_leader_for_reply():
+                return True
+        except Exception:
+            pass
+        if cancel_check is None:
+            return False
+        try:
+            if cancel_check():
+                if log_ctx:
+                    from nexichat.ai.stop_forget_guard import log_stop_forget_event
+                    log_stop_forget_event(
+                        "typing_cancelled_by_stop",
+                        bot_id=log_ctx.get("bot_id", 0),
+                        chat_id=log_ctx.get("chat_id", chat_id),
+                        user_id=log_ctx.get("user_id", 0),
+                        reason="typing_aborted",
+                    )
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _sleep_cancelable(dur: float) -> bool:
+        left = max(0.0, float(dur))
+        while left > 0.0:
+            if _cancelled():
+                return False
+            step = min(0.15, left) if cancel_check is not None else min(0.25, left)
+            await asyncio.sleep(step)
+            left -= step
+        return not _cancelled()
+
+    _refresh_interval_s = 3.8  # Strictly below Telegram's ~5s TYPING expiry (3-4s window, zero flicker)
     while remaining > 0.0:
+        if _cancelled():
+            return False
         await safe_send_chat_action(
             client,
             chat_id,
             ChatAction.TYPING,
             business_connection_id=business_connection_id,
         )
-        chunk = min(2.4, remaining)
-        await asyncio.sleep(chunk)
+        pause_s = min(pause_len, 1.5) if pause_len > 0.0 else 0.0
+        do_pause = (
+            not pause_done
+            and initial_total >= 4.0
+            and pause_s > 0.0
+            and (remaining - max(0.5, _refresh_interval_s - pause_s)) >= 1.5
+        )
+        if do_pause:
+            # Keep chunk + human pause <= _refresh_interval_s so TYPING never expires mid-pause
+            chunk = min(max(0.5, _refresh_interval_s - pause_s), remaining)
+        else:
+            chunk = min(_refresh_interval_s, remaining)
+        if not await _sleep_cancelable(chunk):
+            return False
         remaining -= chunk
-        if not pause_done and initial_total >= 4.0 and remaining >= 1.5 and pause_len > 0.0:
+        if do_pause:
             pause_done = True
-            # Human momentary pause to re-read / think before finishing typing
-            await asyncio.sleep(min(pause_len, 1.5))
+            if not await _sleep_cancelable(pause_s):
+                return False
+    return True
 
 
 def split_human_bubbles(response_text: str) -> List[str]:
@@ -953,6 +1080,41 @@ async def _reaction_allowed_by_policy(
     """Unified reaction safety gate (A3): enforces REACTIONS_ENABLED, user/chat opt-out, and sensitive-emotion policy."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     user_id = getattr(getattr(message, "from_user", None), "id", None) or chat_id
+    # 0. F3: Zero reactions on stop/forget messages and during active stop cooldown (DM + group, both trees)
+    try:
+        from nexichat.ai.stop_forget_guard import (
+            detect_stop_forget_intent,
+            is_user_stop_cooldown_active,
+            log_stop_forget_event,
+        )
+        _sf_cid = int(chat_id or 0)
+        _sf_uid = int(user_id or 0)
+        _sf_bid = int(bot_id or 0)
+        if _sf_uid > 0:
+            if is_user_stop_cooldown_active(_sf_bid, _sf_cid, _sf_uid) or (
+                _sf_bid != 0 and is_user_stop_cooldown_active(0, _sf_cid, _sf_uid)
+            ):
+                log_stop_forget_event(
+                    "reaction_skipped_cooldown",
+                    bot_id=_sf_bid,
+                    chat_id=_sf_cid,
+                    user_id=_sf_uid,
+                    reason="stop_cooldown_active",
+                )
+                return False
+            _sf_intent = detect_stop_forget_intent(str(text or ""), is_group=False, is_addressed=True)
+            if _sf_intent["stop"] or _sf_intent["forget"]:
+                log_stop_forget_event(
+                    "reaction_skipped_stop_forget",
+                    bot_id=_sf_bid,
+                    chat_id=_sf_cid,
+                    user_id=_sf_uid,
+                    reason=_sf_intent["reason"] or "stop_forget_message",
+                )
+                return False
+    except Exception as _sfe:
+        logger.debug("Stop/forget reaction policy check failed closed: %s", _sfe)
+        return False
     # 1. Global / per-env REACTIONS_ENABLED + user opt-out via reaction_policy (A3/N3-6: fail closed)
     try:
         from nexichat.ai.reaction_policy import load_reaction_policy
@@ -1166,6 +1328,7 @@ async def deliver_chat_reply(
     allow_typo_edit: bool = False,
     selective_quote_id: Optional[int] = None,
     allow_single_bubble_quote: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Any:
     """Send unquoted messages in Private DM (supporting situational quote-tagging & rare self-edited typos) and single quoted replies in Groups."""
     chat_id = getattr(getattr(message, "chat", None), "id", None)
@@ -1199,12 +1362,41 @@ async def deliver_chat_reply(
                 _dm_bot_id = getattr(_dm_me, "id", None)
             except Exception:
                 _dm_bot_id = None
+        def _bubble_cancelled() -> bool:
+            if _is_crisis:
+                return False
+            if cancel_check is not None:
+                try:
+                    if cancel_check():
+                        return True
+                except Exception:
+                    pass
+            if _rep_uid:
+                try:
+                    from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active
+                    if is_user_stop_cooldown_active(_dm_bot_id or _rep_bid, chat_id, _rep_uid):
+                        return True
+                except Exception:
+                    pass
+            return False
+
         last_sent = None
         confirmed_sent = None
         for idx, bubble in enumerate(bubbles):
+            if _bubble_cancelled():
+                break
             if idx > 0:
                 gap = random.uniform(TIMING_CONFIG["bubble_gap_min"], TIMING_CONFIG["bubble_gap_max"])
-                await run_typing_indicator(client, chat_id, gap, business_connection_id=bc_id)
+                _gap_ok = await run_typing_indicator(
+                    client,
+                    chat_id,
+                    gap,
+                    business_connection_id=bc_id,
+                    cancel_check=_bubble_cancelled,
+                    log_ctx={"bot_id": _dm_bot_id or _rep_bid, "chat_id": chat_id, "user_id": _rep_uid},
+                )
+                if not _gap_ok or _bubble_cancelled():
+                    break
             send_txt = typo_str if (idx == 0 and typo_str) else bubble
             should_quote = (
                 idx == 0
@@ -1592,20 +1784,41 @@ async def send_natural_chat_reply(
                 selective_quote_id=selective_quote_id,
                 allow_single_bubble_quote=allow_single_bubble_quote,
             )
+        _me_id = getattr(getattr(client, "me", None), "id", None)
+        _nat_uid = getattr(getattr(message, "from_user", None), "id", None) or chat_id
+
+        def _nat_cancelled() -> bool:
+            if not _nat_uid or chat_id is None:
+                return False
+            try:
+                from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active
+                return bool(is_user_stop_cooldown_active(_me_id or 0, chat_id, _nat_uid))
+            except Exception:
+                return False
+
+        if _nat_cancelled():
+            return None
         if not skip_read_wait:
             await asyncio.sleep(random.uniform(TIMING_CONFIG["read_delay_min"], TIMING_CONFIG["read_delay_max"]))
+            if _nat_cancelled():
+                return None
             await mark_as_read(client, message)
             await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]))
+            if _nat_cancelled():
+                return None
 
-        _me_id = getattr(getattr(client, "me", None), "id", None)
         typing_s = _compute_typing_duration(response_text, bot_id=_me_id)
         if chat_id is not None:
-            await run_typing_indicator(
+            _nat_ok = await run_typing_indicator(
                 client,
                 chat_id,
                 typing_s,
                 business_connection_id=get_business_connection_id(message),
+                cancel_check=_nat_cancelled,
+                log_ctx={"bot_id": _me_id or 0, "chat_id": chat_id, "user_id": _nat_uid or 0},
             )
+            if not _nat_ok or _nat_cancelled():
+                return None
         return await deliver_chat_reply(
             client,
             message,
@@ -1613,9 +1826,10 @@ async def send_natural_chat_reply(
             allow_typo_edit=allow_typo_edit,
             selective_quote_id=selective_quote_id,
             allow_single_bubble_quote=allow_single_bubble_quote,
+            cancel_check=_nat_cancelled,
         )
     except Exception as e:
-        logger.debug(f"Natural chat reply delivery failed: {e}")
+        logger.debug("Natural chat reply delivery failed: %s", e)
         return None
 
 
@@ -1651,6 +1865,27 @@ async def deliver_edited_message_update(
     clean_t = (new_text or "").strip()
     if not clean_t or clean_t.startswith(("/", "!", ".")):
         return False
+    try:
+        from nexichat.ai.stop_forget_guard import (
+            detect_stop_forget_intent,
+            log_stop_forget_event,
+            set_user_stop_cooldown,
+        )
+        _ed_sf = detect_stop_forget_intent(clean_t, is_group=False, is_addressed=True)
+        if _ed_sf["stop"]:
+            _ed_cid = getattr(getattr(message, "chat", None), "id", 0) or 0
+            _ed_uid = getattr(getattr(message, "from_user", None), "id", 0) or _ed_cid
+            chat_turn_coordinator.cancel_user_active_turn(
+                bot_id=bot_id,
+                chat_id=_ed_cid,
+                user_id=_ed_uid,
+                reason="edited_stop_intent",
+            )
+            set_user_stop_cooldown(bot_id, _ed_cid, _ed_uid, reason="edited_stop_intent")
+            log_stop_forget_event("stop_intent", bot_id=bot_id, chat_id=_ed_cid, user_id=_ed_uid, reason="edited_stop_intent")
+            return True
+    except Exception:
+        pass
     return chat_turn_coordinator.update_pending_dm_edit(client, message, clean_t, bot_id=bot_id)
 
 
@@ -1710,13 +1945,78 @@ class ChatTurnCoordinator:
         self._batches: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
         from nexichat.utils.cache_utils import BoundedDict
         self._versions: Dict[Tuple[Any, Any], int] = BoundedDict(max_size=_MAX_TRACKED_CHATS)
+        self._user_turn_versions: Dict[Tuple[int, int, int], int] = BoundedDict(max_size=_MAX_TRACKED_CHATS)
+        self._active_user_tasks: Dict[Tuple[int, int, int], set] = {}
 
     @staticmethod
     def _conv_key(key: Tuple[Any, Any]) -> str:
         return f"{key[0]}:{key[1]}"
 
+    @staticmethod
+    def _user_turn_key(bot_id: Any, chat_id: Any, user_id: Any) -> Tuple[int, int, int]:
+        try:
+            bid = 0 if bot_id in (None, "", 0, "0", "main") else int(bot_id)
+        except (TypeError, ValueError):
+            bid = 0
+        try:
+            cid = int(chat_id or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        try:
+            uid = int(user_id or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        return (bid, cid, uid)
+
     def get_conversation_version(self, chat_id: Any, *, bot_id: Any = 0) -> int:
         return int(self._versions.get((bot_id or 0, chat_id), 0))
+
+    def get_user_turn_version(self, bot_id: Any, chat_id: Any, user_id: Any) -> int:
+        return int(self._user_turn_versions.get(self._user_turn_key(bot_id, chat_id, user_id), 0))
+
+    def cancel_user_active_turn(
+        self,
+        *,
+        bot_id: Any = 0,
+        chat_id: Any = 0,
+        user_id: Any = 0,
+        reason: str = "stop_intent",
+    ) -> int:
+        """Immediately invalidate turn version, cancel pending bursts, and cancel in-flight generation/typing tasks."""
+        ukey = self._user_turn_key(bot_id, chat_id, user_id)
+        self._user_turn_versions[ukey] = int(self._user_turn_versions.get(ukey, 0)) + 1
+        cancelled = 0
+        bscope = ukey[0]
+        if chat_id not in (None, 0):
+            # Bump chat version for DM or matching chat
+            if ukey[1] == ukey[2] or ukey[2] == 0:
+                cancelled += self.cancel_chat_pending_burst(chat_id, bot_id=bscope)
+                self._versions[(bscope, chat_id)] = int(self._versions.get((bscope, chat_id), 0)) + 1
+        if ukey[2] > 0:
+            cancelled += self.cancel_user_pending_bursts(ukey[2], bot_id=bscope)
+        cur_task = None
+        try:
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
+        tasks = list(self._active_user_tasks.get(ukey, ()))
+        for t in tasks:
+            if t is not None and t is not cur_task and not t.done():
+                t.cancel()
+                cancelled += 1
+        if cancelled > 0:
+            try:
+                from nexichat.ai.stop_forget_guard import log_stop_forget_event
+                log_stop_forget_event(
+                    "typing_cancelled_by_stop",
+                    bot_id=ukey[0],
+                    chat_id=ukey[1],
+                    user_id=ukey[2],
+                    reason=str(reason or "stop_intent"),
+                )
+            except Exception:
+                pass
+        return cancelled
 
     def recover_pending_batches(self) -> Dict[str, List[Dict[str, Any]]]:
         """Recover unprocessed pending DM message bursts from SQLite after a restart."""
@@ -1790,6 +2090,20 @@ class ChatTurnCoordinator:
             if not merged_text:
                 continue
             msg_ids = [int(r["message_id"]) for r in fresh_rows if r.get("message_id")]
+            try:
+                from nexichat.ai.safety_guards import detect_self_harm_crisis as _rp_crisis
+                from nexichat.ai.stop_forget_guard import (
+                    detect_stop_forget_intent as _rp_sf,
+                    is_user_stop_cooldown_active as _rp_cd,
+                )
+                if not _rp_crisis(merged_text):
+                    _rp_int = _rp_sf(merged_text, is_group=False, is_addressed=True)
+                    if _rp_int["stop"] or (_rp_cd(b_id or 0, chat_id, uid) and not _rp_int["resume"]):
+                        if msg_ids:
+                            await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key, msg_ids), timeout=5.0)
+                        continue
+            except Exception:
+                pass
             try:
                 reply_text = await asyncio.wait_for(
                     generate_conversational_response(
@@ -1938,104 +2252,130 @@ class ChatTurnCoordinator:
         private_dm = is_private_chat(message) or bool(get_business_connection_id(message))
         key = (bot_id or 0, chat_id)
         lock = self._get_lock(key)
+        _turn_uid = int(getattr(getattr(message, "from_user", None), "id", 0) or (chat_id if private_dm else 0) or 0)
+        _ukey = self._user_turn_key(bot_id, chat_id, _turn_uid)
+        _turn_ver = self.get_user_turn_version(bot_id, chat_id, _turn_uid)
 
-        from nexichat.ai.master_config import get_master_config
-        _mb_cfg = get_master_config().get("message_batching", {})
-        _batching_enabled = bool(_mb_cfg.get("enabled", True))
-        _max_batch_msgs = max(1, int(_mb_cfg.get("max_batch_messages", 12)))
-        _regen_limit = max(0, int(_mb_cfg.get("regeneration_limit", 2)))
-        _persist_pending = bool(_mb_cfg.get("persist_pending", True))
-        conv_key_str = self._conv_key(key)
-
-        # A18: TTL sweep on abandoned in-memory batches
-        _now_sweep = time.monotonic()
-        if len(self._batches) > 64:
-            stale_keys = [k for k, b in list(self._batches.items()) if (_now_sweep - float(b.get("started_at", 0.0))) > 180.0]
-            for sk in stale_keys:
-                self._batches.pop(sk, None)
-
-        if private_dm:
-            mid_in = int(getattr(message, "id", 0) or 0)
-            batch = self._batches.get(key)
-            now = time.monotonic()
-            if batch is None:
-                batch = {"items": [], "seq": 0, "started_at": now}
-                self._batches[key] = batch
-
-            # Duplicate Telegram update guard (in-memory burst + SQLite processed log offloaded via to_thread — A13)
-            if mid_in > 0:
-                if any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
-                    return None
-                if _persist_pending:
-                    try:
-                        from nexichat.database.pending_message_store import pending_message_store
-                        if await asyncio.wait_for(asyncio.to_thread(pending_message_store.is_processed, conv_key_str, mid_in), timeout=5.0):
-                            return None
-                    except Exception:
-                        pass
-
-            # N3-20: Enforce _max_batch_msgs cap before appending
-            if len(batch["items"]) >= _max_batch_msgs:
-                del batch["items"][: max(1, len(batch["items"]) - _max_batch_msgs + 1)]
-            batch["items"].append((mid_in, clean_text, message))
-            batch["seq"] += 1
-            my_seq = batch["seq"]
-            self._versions[key] = int(self._versions.get(key, 0)) + 1
-
-            if _persist_pending:
+        def _is_turn_cancelled(_crisis: bool = False) -> bool:
+            if self.get_user_turn_version(bot_id, chat_id, _turn_uid) != _turn_ver:
+                return True
+            if not _crisis and _turn_uid > 0:
                 try:
-                    from nexichat.database.pending_message_store import pending_message_store
-                    await asyncio.wait_for(asyncio.to_thread(
-                        pending_message_store.enqueue,
-                        conv_key=conv_key_str,
-                        bot_id=bot_id or 0,
-                        chat_id=chat_id,
-                        sender_id=getattr(getattr(message, "from_user", None), "id", "") or "",
-                        message_id=mid_in,
-                        text=clean_text,
-                        caption=str(getattr(message, "caption", "") or ""),
-                        reply_to_id=int(getattr(message, "reply_to_message_id", 0) or 0),
-                        media_type="text",
-                        seq_order=my_seq,
-                    ), timeout=5.0)
+                    from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active
+                    if is_user_stop_cooldown_active(bot_id, chat_id, _turn_uid):
+                        return True
                 except Exception:
                     pass
+            return False
 
-            # A14: Honor master_config DEBOUNCE_SECONDS / MAX_BATCH_WAIT_SECONDS / MESSAGE_BATCHING_ENABLED
-            # while still respecting fast test overrides in TIMING_CONFIG
-            _tc_quiet = float(TIMING_CONFIG["debounce_quiet_s"])
-            _tc_max = float(TIMING_CONFIG["debounce_max_wait_s"])
-            if not _batching_enabled:
-                quiet_s = 0.0
-                max_wait_s = 0.0
-            else:
-                _env_q = os.getenv("DEBOUNCE_SECONDS")
-                _env_m = os.getenv("MAX_BATCH_WAIT_SECONDS")
-                quiet_s = float(_mb_cfg.get("debounce_seconds", _tc_quiet)) if _env_q else _tc_quiet
-                max_wait_s = float(_mb_cfg.get("max_batch_wait_seconds", _tc_max)) if _env_m else _tc_max
-            if quiet_s > 0 and is_incomplete_wait_cue(clean_text):
-                hold_extra = float(TIMING_CONFIG.get("debounce_hold_extra_s", 4.5))
-                quiet_s += hold_extra
-                max_wait_s += hold_extra
-            # A18: Strictly bound sleep by remaining max_batch_wait from batch["started_at"]
-            while quiet_s > 0 and len(batch["items"]) < _max_batch_msgs:
-                elapsed_batch = time.monotonic() - float(batch.get("started_at", now))
-                rem_wait = max_wait_s - elapsed_batch
-                if rem_wait <= 0.0:
-                    break
-                await asyncio.sleep(min(quiet_s, rem_wait))
-                current_batch = self._batches.get(key)
-                if not current_batch or current_batch["seq"] != my_seq:
-                    # A newer message took over leadership of this DM burst
-                    return None
-                if (
-                    len(current_batch["items"]) >= _max_batch_msgs
-                    or (time.monotonic() - float(current_batch.get("started_at", now))) >= max_wait_s
-                    or current_batch["seq"] == my_seq
-                ):
-                    break
+        _cur_task = None
+        try:
+            _cur_task = asyncio.current_task()
+        except RuntimeError:
+            _cur_task = None
+        if _cur_task is not None and _turn_uid > 0:
+            self._active_user_tasks.setdefault(_ukey, set()).add(_cur_task)
 
-        async with lock:
+        try:
+          from nexichat.ai.master_config import get_master_config
+          _mb_cfg = get_master_config().get("message_batching", {})
+          _batching_enabled = bool(_mb_cfg.get("enabled", True))
+          _max_batch_msgs = max(1, int(_mb_cfg.get("max_batch_messages", 12)))
+          _regen_limit = max(0, int(_mb_cfg.get("regeneration_limit", 2)))
+          _persist_pending = bool(_mb_cfg.get("persist_pending", True))
+          conv_key_str = self._conv_key(key)
+
+          # A18: TTL sweep on abandoned in-memory batches
+          _now_sweep = time.monotonic()
+          if len(self._batches) > 64:
+              stale_keys = [k for k, b in list(self._batches.items()) if (_now_sweep - float(b.get("started_at", 0.0))) > 180.0]
+              for sk in stale_keys:
+                  self._batches.pop(sk, None)
+
+          if private_dm:
+              mid_in = int(getattr(message, "id", 0) or 0)
+              batch = self._batches.get(key)
+              now = time.monotonic()
+              if batch is None:
+                  batch = {"items": [], "seq": 0, "started_at": now}
+                  self._batches[key] = batch
+
+              # Duplicate Telegram update guard (in-memory burst + SQLite processed log offloaded via to_thread — A13)
+              if mid_in > 0:
+                  if any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
+                      return None
+                  if _persist_pending:
+                      try:
+                          from nexichat.database.pending_message_store import pending_message_store
+                          if await asyncio.wait_for(asyncio.to_thread(pending_message_store.is_processed, conv_key_str, mid_in), timeout=5.0):
+                              return None
+                      except Exception:
+                          pass
+
+              # N3-20: Enforce _max_batch_msgs cap before appending
+              if len(batch["items"]) >= _max_batch_msgs:
+                  del batch["items"][: max(1, len(batch["items"]) - _max_batch_msgs + 1)]
+              batch["items"].append((mid_in, clean_text, message))
+              batch["seq"] += 1
+              my_seq = batch["seq"]
+              self._versions[key] = int(self._versions.get(key, 0)) + 1
+
+              if _persist_pending:
+                  try:
+                      from nexichat.database.pending_message_store import pending_message_store
+                      await asyncio.wait_for(asyncio.to_thread(
+                          pending_message_store.enqueue,
+                          conv_key=conv_key_str,
+                          bot_id=bot_id or 0,
+                          chat_id=chat_id,
+                          sender_id=getattr(getattr(message, "from_user", None), "id", "") or "",
+                          message_id=mid_in,
+                          text=clean_text,
+                          caption=str(getattr(message, "caption", "") or ""),
+                          reply_to_id=int(getattr(message, "reply_to_message_id", 0) or 0),
+                          media_type="text",
+                          seq_order=my_seq,
+                      ), timeout=5.0)
+                  except Exception:
+                      pass
+
+              # A14: Honor master_config DEBOUNCE_SECONDS / MAX_BATCH_WAIT_SECONDS / MESSAGE_BATCHING_ENABLED
+              # while still respecting fast test overrides in TIMING_CONFIG
+              _tc_quiet = float(TIMING_CONFIG["debounce_quiet_s"])
+              _tc_max = float(TIMING_CONFIG["debounce_max_wait_s"])
+              if not _batching_enabled:
+                  quiet_s = 0.0
+                  max_wait_s = 0.0
+              else:
+                  _env_q = os.getenv("DEBOUNCE_SECONDS")
+                  _env_m = os.getenv("MAX_BATCH_WAIT_SECONDS")
+                  quiet_s = float(_mb_cfg.get("debounce_seconds", _tc_quiet)) if _env_q else _tc_quiet
+                  max_wait_s = float(_mb_cfg.get("max_batch_wait_seconds", _tc_max)) if _env_m else _tc_max
+              if quiet_s > 0 and is_incomplete_wait_cue(clean_text):
+                  hold_extra = float(TIMING_CONFIG.get("debounce_hold_extra_s", 4.5))
+                  quiet_s += hold_extra
+                  max_wait_s += hold_extra
+              # A18: Strictly bound sleep by remaining max_batch_wait from batch["started_at"]
+              while quiet_s > 0 and len(batch["items"]) < _max_batch_msgs:
+                  elapsed_batch = time.monotonic() - float(batch.get("started_at", now))
+                  rem_wait = max_wait_s - elapsed_batch
+                  if rem_wait <= 0.0:
+                      break
+                  await asyncio.sleep(min(quiet_s, rem_wait))
+                  current_batch = self._batches.get(key)
+                  if not current_batch or current_batch["seq"] != my_seq:
+                      # A newer message took over leadership of this DM burst
+                      return None
+                  if (
+                      len(current_batch["items"]) >= _max_batch_msgs
+                      or (time.monotonic() - float(current_batch.get("started_at", now))) >= max_wait_s
+                      or current_batch["seq"] == my_seq
+                  ):
+                      break
+
+          async with lock:
+            if _is_turn_cancelled(False):
+                return None
             selective_qid: Optional[int] = None
             allow_single_q = False
             prev_act = _last_chat_activity.get(key, 0.0)
@@ -2092,7 +2432,11 @@ class ChatTurnCoordinator:
                 selective_qid, allow_single_q = _pick_situational_dm_quote(items, prev_activity_ts=prev_act)
                 return True
 
+            if _is_turn_cancelled(_crisis_turn):
+                return None
             _absorb_late_dm_batch()
+            if _is_turn_cancelled(_crisis_turn):
+                return None
 
             # 2. Mark messages up to latest_msg.id as SEEN (✓✓) FIRST before typing starts
             latest_id = getattr(latest_msg, "id", None)
@@ -2198,6 +2542,8 @@ class ChatTurnCoordinator:
             # 3. Short natural read-to-think pause while sender sees ✓✓ (skipped immediately for crisis turns — W4-9)
             if not _crisis_turn:
                 await asyncio.sleep(random.uniform(TIMING_CONFIG["post_read_min"], TIMING_CONFIG["post_read_max"]) * mult)
+            if _is_turn_cancelled(_crisis_turn):
+                return None
 
             if _absorb_late_dm_batch():
                 latest_id = getattr(latest_msg, "id", None)
@@ -2250,6 +2596,8 @@ class ChatTurnCoordinator:
 
             from nexichat.ai.safety_guards import is_canonical_crisis_reply as _is_crisis_turn_reply
             _is_crisis_reply = _is_crisis_turn_reply(reply_text)
+            if _is_turn_cancelled(_is_crisis_reply):
+                return None
 
             try:
                 if _is_crisis_reply:
@@ -2371,16 +2719,33 @@ class ChatTurnCoordinator:
             _coord_bot_id = bot_id or getattr(getattr(client, "me", None), "id", None)
             typing_s = 0.0 if _is_crisis_reply else _compute_typing_duration(reply_text, bot_id=_coord_bot_id)
             if typing_s > 0.0:
-                await run_typing_indicator(
+                _typed_ok = await run_typing_indicator(
                     client,
                     chat_id,
                     typing_s,
                     business_connection_id=get_business_connection_id(latest_msg),
+                    cancel_check=lambda: _is_turn_cancelled(_is_crisis_reply),
+                    log_ctx={"bot_id": bot_id, "chat_id": chat_id, "user_id": _turn_uid},
                 )
+                if not _typed_ok or _is_turn_cancelled(_is_crisis_reply):
+                    return None
             async with _acquire_global_send_lock(bscope):
+                if _is_turn_cancelled(_is_crisis_reply):
+                    return None
                 if private_dm:
                     pending_b = self._batches.get(key)
                     if pending_b and pending_b.get("items"):
+                        try:
+                            from nexichat.ai.stop_forget_guard import detect_stop_forget_intent
+                            if any(
+                                detect_stop_forget_intent(t, is_group=False, is_addressed=True)["stop"]
+                                for _, t, _ in pending_b["items"]
+                                if t
+                            ):
+                                _last_chat_activity[key] = time.monotonic()
+                                return None
+                        except Exception:
+                            pass
                         newest_msg = pending_b["items"][-1][2]
                         newest_id = getattr(newest_msg, "id", None)
                         if isinstance(newest_id, int) and newest_id > 0:
@@ -2424,6 +2789,8 @@ class ChatTurnCoordinator:
                             return None
                     except Exception:
                         pass
+                if _is_turn_cancelled(_is_crisis_reply):
+                    return None
                 sent_obj = await deliver_chat_reply(
                     client,
                     latest_msg,
@@ -2431,6 +2798,7 @@ class ChatTurnCoordinator:
                     allow_typo_edit=(not _is_crisis_reply),
                     selective_quote_id=selective_qid,
                     allow_single_bubble_quote=allow_single_q,
+                    cancel_check=lambda: _is_turn_cancelled(_is_crisis_reply),
                 )
                 if sent_obj is not None:
                     try:
@@ -2477,6 +2845,17 @@ class ChatTurnCoordinator:
             if sent_obj is not None and not _is_crisis_reply:
                 await maybe_send_spontaneous_sticker(client, latest_msg, reply_text, bot_id=bot_id)
             return reply_text if sent_obj is not None else None
+        except asyncio.CancelledError:
+            if self.get_user_turn_version(bot_id, chat_id, _turn_uid) != _turn_ver:
+                return None
+            raise
+        finally:
+            if _cur_task is not None and _turn_uid > 0:
+                _tset = self._active_user_tasks.get(_ukey)
+                if _tset is not None:
+                    _tset.discard(_cur_task)
+                    if not _tset:
+                        self._active_user_tasks.pop(_ukey, None)
 
     async def process_media_turn(
         self,
@@ -3532,7 +3911,7 @@ async def handle_business_connection_update(client: Any, connection: Any) -> Opt
         is_enabled=is_enabled,
         can_reply=can_reply,
     )
-    return await get_business_connection(clean_cid)
+    return await get_business_connection(clean_cid, bot_id=bot_id)
 
 
 _business_owner_pause: Dict[Tuple[str, int], float] = {}
@@ -3651,7 +4030,7 @@ async def resolve_business_secretary_prompt(message: Any, *, bot_id: Optional[An
         get_business_connection,
         get_secretary_mode,
     )
-    conn = await get_business_connection(bc_id)
+    conn = await get_business_connection(bc_id, bot_id=bot_id)
     owner_uid = int((conn or {}).get("user_id") or 0)
     if owner_uid <= 0:
         return ""
@@ -3695,7 +4074,9 @@ async def handle_secretary_command(client: Any, message: Any, *, bot_id: Optiona
             cnt = 0
             active_bcs = {k[0] for k in list(_business_owner_pause.keys())}
             for bc in active_bcs:
-                conn = await get_business_connection(bc)
+                _me_id = getattr(getattr(client, 'me', None), 'id', None)
+                _eff_bid = bot_id if bot_id is not None else (_me_id if isinstance(_me_id, int) and not isinstance(_me_id, bool) else None)
+                conn = await get_business_connection(bc, bot_id=_eff_bid)
                 if int((conn or {}).get("user_id") or 0) == int(uid):
                     cnt += clear_business_owner_takeovers(bc_id=bc)
         await safe_reply_text(message, f"▶️ **Secretary Mode Resumed!** (Cleared {cnt} manual takeover pause(s)).", quote=True)
@@ -3740,6 +4121,22 @@ async def maybe_handle_game_crisis(client: Any, message: Any) -> bool:
             if detect_self_harm_crisis(joined):
                 crisis_text = joined
         if not crisis_text:
+            # F5: Silence commands during active stop cooldown (crisis already checked above!)
+            try:
+                from nexichat.ai.stop_forget_guard import should_silence_command_in_cooldown
+                _me_cd = getattr(client, "me", None)
+                if _me_cd is None:
+                    try:
+                        _me_cd = await safe_get_me(client)
+                    except Exception:
+                        _me_cd = None
+                _cd_bid = getattr(_me_cd, "id", 0) or 0
+                _cd_cid = getattr(getattr(message, "chat", None), "id", 0) or 0
+                _cd_uid = getattr(getattr(message, "from_user", None), "id", 0) or 0
+                if _cd_uid and should_silence_command_in_cooldown(_cd_bid, _cd_cid, _cd_uid, raw_txt):
+                    return True
+            except Exception:
+                pass
             return False
         me = None
         try:

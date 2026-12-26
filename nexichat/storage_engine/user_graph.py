@@ -8,7 +8,6 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
-from nexichat.brain.config.env_tuning import _env_int
 from nexichat.brain.memory.pyramid import rebuild_master_profile
 from nexichat.storage_engine.graph_cooldowns import get_active_locked_topics, is_candidate_repeating_locked_topic, lock_reply_topics
 from nexichat.storage_engine.graph_merge import clear_user_everywhere, fetch_user_sync, flush_dirty_batch_sync, run_upsert_user
@@ -189,7 +188,7 @@ class UnifiedUserGraphStore:
         rec = self._cache.get(uid)
         if rec is None:
             _, tdb = mongo_shard_router.get_db_with_index(uid)
-            if tdb is not None and getattr(tdb, "is_in_memory", None) is not True and (
+            if tdb is not None and not getattr(tdb, "is_in_memory", False) and (
                 inspect.iscoroutinefunction(getattr(tdb["user_graph"], "find_one", None))
                 or "motor" in type(tdb["user_graph"]).__module__.lower()
             ):
@@ -252,17 +251,6 @@ user_graph_store = UnifiedUserGraphStore()
 
 
 async def user_graph_flush_loop(*, interval_seconds: int = 12) -> None:
-    """Zero-lag background write-behind flusher: coalesces burst messages into bulk shard writes every ~12s."""
-    sleep_s = _env_int("NEXI_FLUSH_INTERVAL_SECONDS", max(5, int(interval_seconds)), low=5, high=120)
-    while True:
-        try:
-            await asyncio.sleep(sleep_s)
-            await user_graph_store.flush_dirty_async(max_batch=150)
-        except asyncio.CancelledError:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(user_graph_store.flush_dirty_sync, max_batch=500), timeout=4.0)
-            except Exception:
-                pass
-            raise
-        except Exception:
-            pass
+    """Idle-aware background write-behind flusher (implementation in graph_snapshots to preserve <=270 line ceiling)."""
+    from nexichat.storage_engine.graph_snapshots import _run_user_graph_flush_loop
+    await _run_user_graph_flush_loop(user_graph_store, interval_seconds=interval_seconds)

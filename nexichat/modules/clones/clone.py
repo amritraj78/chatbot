@@ -18,9 +18,9 @@ Is file ka kya kaam hai?
 """
 
 import logging
-import os
 from nexichat.utils.tg_compat import safe_env_int
 import asyncio
+import os
 import hashlib
 import time
 from datetime import datetime, timedelta, timezone
@@ -84,7 +84,8 @@ def mark_clone_online(kind: str, cid: Any, *, is_reconnect: bool = False) -> Non
 
 def _schedule_userbot_unread_catchup(uc_client: Any, tag: str) -> None:
     """Schedule one background unread-DM catch-up sweep after userbot start/reconnect."""
-    if os.getenv("TESTING") or not uc_client:
+    from config import is_env_true as _is_env_true
+    if _is_env_true("TESTING") or not uc_client:
         return
     try:
         from nexichat.mplugin.chat.chatbot import catchup_userbot_unread_dms
@@ -257,7 +258,7 @@ async def clone_txt(client, message):
                         api_hash=API_HASH,
                         bot_token=bot_token,
                         plugins={"root": "nexichat/mplugin"},
-                        workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                        workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                         in_memory=True,
                     )
                     from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -417,12 +418,22 @@ async def list_cloned_bots(client, message):
 async def clone_fleet_stats_cmd(client, message):
     """Owner command: View detailed metrics of all cloned bots in the fleet."""
     try:
+        _exact_total = None
+        if hasattr(clonebotdb, "count_documents"):
+            try:
+                _exact_total = int(await asyncio.wait_for(clonebotdb.count_documents({}), timeout=6.0))
+            except Exception:
+                _exact_total = None
         cloned_bots = clonebotdb.find()
-        cloned_bots_list = await asyncio.wait_for(cloned_bots.to_list(length=1000), timeout=10.0)
+        cloned_bots_list = await asyncio.wait_for(cloned_bots.to_list(length=1001), timeout=10.0)
         if not cloned_bots_list:
             return await safe_reply_text(message, "ℹ️ **No bots are currently cloned.**")
 
-        total_clones = len(cloned_bots_list)
+        _clones_capped = len(cloned_bots_list) > 1000
+        if _clones_capped:
+            cloned_bots_list = cloned_bots_list[:1000]
+        total_clones = _exact_total if _exact_total is not None else len(cloned_bots_list)
+        total_clones_disp = f"{total_clones}+" if (_clones_capped and _exact_total is None) else str(total_clones)
         active_in_ram = len(CLONES)
 
         total_users = 0
@@ -446,8 +457,9 @@ async def clone_fleet_stats_cmd(client, message):
                     _had_err = True
                 return bdoc, _u, _c, _had_err
 
-        # T1-27: Preserve input order, cancel & await pending tasks on timeout, and mark partial totals honestly.
-        tasks = [track_task(_fetch_one_stat(b), name=f'clonestat_{i}') for i, b in enumerate(cloned_bots_list)]
+        # T1-27 / R5-Reg10: Fetch only the displayed top-15 rows (avoids 20s gather starvation on 100+ slow bots)
+        displayed_bots = cloned_bots_list[:15]
+        tasks = [track_task(_fetch_one_stat(b), name=f'clonestat_{i}') for i, b in enumerate(displayed_bots)]
         done, pending = await asyncio.wait(tasks, timeout=20.0)
         if pending:
             for t in pending:
@@ -455,7 +467,7 @@ async def clone_fleet_stats_cmd(client, message):
             await asyncio.gather(*pending, return_exceptions=True)
 
         partial_failures = 0
-        for bdoc, task in zip(cloned_bots_list, tasks, strict=True):
+        for bdoc, task in zip(displayed_bots, tasks, strict=True):
             if task in pending or task.cancelled():
                 partial_failures += 1
                 bot, b_users, b_chats, had_err = bdoc, None, None, True
@@ -489,15 +501,16 @@ async def clone_fleet_stats_cmd(client, message):
 
         partial_note = f" *(partial — {partial_failures} unavailable)*" if partial_failures > 0 else ""
         shown_lines = lines[:15]
-        extra_count = len(lines) - len(shown_lines)
+        extra_count = max(0, total_clones - len(shown_lines))
         trunc_note = f"\n…and `{extra_count}` more clone(s)" if extra_count > 0 else ""
 
+        _scope_lbl = f" (top {len(shown_lines)} shown)" if extra_count > 0 else ""
         fleet_text = (
             f"🤖 **ᴄʟᴏɴᴇᴅ ғʟᴇᴇᴛ sᴛᴀᴛs**\n\n"
-            f"• **ᴛᴏᴛᴀʟ ᴄʟᴏɴᴇs:** `{total_clones}`\n"
+            f"• **ᴛᴏᴛᴀʟ ᴄʟᴏɴᴇs:** `{total_clones_disp}`\n"
             f"• **ᴀᴄᴛɪᴠᴇ ɪɴ ʀᴀᴍ:** `{active_in_ram}`\n"
-            f"• **ᴄʟᴏɴᴇ ᴜsᴇʀs:** `{total_users}`{partial_note}\n"
-            f"• **ᴄʟᴏɴᴇ ᴄʜᴀᴛs:** `{total_chats}`{partial_note}\n"
+            f"• **ᴄʟᴏɴᴇ ᴜsᴇʀs{_scope_lbl}:** `{total_users}`{partial_note}\n"
+            f"• **ᴄʟᴏɴᴇ ᴄʜᴀᴛs{_scope_lbl}:** `{total_chats}`{partial_note}\n"
             f"• **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 👑\n\n"
             f"📋 **ᴄʟᴏɴᴇs ʟɪsᴛ:**\n"
             + "\n".join(shown_lines)
@@ -681,7 +694,7 @@ async def id_clone_txt(client, message):
             api_hash=API_HASH,
             session_string=session_string,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
             in_memory=True
         )
         from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -959,6 +972,167 @@ def _is_protected_purge_id(norm_kind: str, clone_id: Any) -> bool:
     return False
 
 
+_DELALL_PENDING_CONFIRM: Dict[tuple, Dict[str, Any]] = {}
+_DELALL_CONFIRM_TTL_S: float = 120.0
+_DELALL_CONFIRM_PHRASES = frozenset({
+    "haan sab mitao",
+    "confirm delete all",
+})
+_DELALL_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_delall_lock(norm_kind: str) -> asyncio.Lock:
+    lock = _DELALL_LOCKS.get(norm_kind)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DELALL_LOCKS[norm_kind] = lock
+    return lock
+
+
+def _prune_delall_pending_confirm(now: Optional[float] = None) -> None:
+    """Time-only expiry for pending /delall* confirmations (exempt from size-based trim)."""
+    cur = time.monotonic() if now is None else float(now)
+    expired = [k for k, v in list(_DELALL_PENDING_CONFIRM.items()) if float(v.get("expires_at", 0.0)) <= cur]
+    for k in expired:
+        _DELALL_PENDING_CONFIRM.pop(k, None)
+
+
+def _verified_deleted_count(res: Any) -> Optional[int]:
+    """Return deleted_count only when it is a real non-negative int (never bool/None)."""
+    if res is None:
+        return None
+    dc = getattr(res, "deleted_count", None)
+    if isinstance(dc, int) and not isinstance(dc, bool) and dc >= 0:
+        return dc
+    return None
+
+
+def _extract_delall_arg(message: Any) -> str:
+    """Extract normalized confirmation phrase after /delallclone or /delallidclone."""
+    cmd = getattr(message, "command", None)
+    if isinstance(cmd, (list, tuple)) and len(cmd) > 1:
+        raw = " ".join(str(x) for x in cmd[1:])
+    else:
+        txt = str(getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+        parts = txt.split(None, 1)
+        raw = parts[1] if len(parts) > 1 else ""
+    return " ".join(raw.strip().lower().split())
+
+
+async def _handle_delall_command(
+    client: Any,
+    message: Any,
+    kind: str,
+    *,
+    coll: Any = None,
+    owner_coll: Any = None,
+    stats_dict: Any = None,
+    reply_fn: Any = None,
+    edit_fn: Any = None,
+) -> None:
+    """Leader + owner + 2-step confirmation + verified-count delall handler."""
+    norm_kind = "id" if str(kind or "bot").lower() == "id" else "bot"
+    cmd_label = "/delallidclone" if norm_kind == "id" else "/delallclone"
+    kind_label = "ID clones" if norm_kind == "id" else "cloned bots"
+    _reply = reply_fn or safe_reply_text
+    _edit = edit_fn or safe_edit_text
+
+    if await _enforce_clone_dm_only(message, cmd_label):
+        return
+    if not message.from_user or int(message.from_user.id) != int(OWNER_ID):
+        return
+
+    from nexichat.storage_engine.instance_lease import instance_leader_lease
+    from nexichat.utils.tg_compat import is_instance_leader_for_reply
+    if not is_instance_leader_for_reply() or not instance_leader_lease.check_fencing_token(
+        expected_token=instance_leader_lease.fencing_token
+    ):
+        return
+
+    target_coll = coll if coll is not None else (cloneuserdb if norm_kind == "id" else clonebotdb)
+    target_owner_coll = owner_coll if owner_coll is not None else cloneownerdb
+    target_stats = stats_dict if stats_dict is not None else CLONE_STATS
+    reg = USER_CLONES if norm_kind == "id" else CLONE_CLIENTS
+
+    uid = int(message.from_user.id)
+    _prune_delall_pending_confirm()
+    arg = _extract_delall_arg(message)
+    pending_key = (uid, norm_kind)
+    pending = _DELALL_PENDING_CONFIRM.get(pending_key)
+
+    if not pending or arg not in _DELALL_CONFIRM_PHRASES:
+        db_count = 0
+        count_err = False
+        try:
+            if hasattr(target_coll, "count_documents"):
+                db_count = int(await asyncio.wait_for(target_coll.count_documents({}), timeout=6.0))
+            elif hasattr(target_coll, "find"):
+                db_count = len(await asyncio.wait_for(target_coll.find().to_list(length=5001), timeout=8.0))
+        except Exception:
+            count_err = True
+        ram_count = len(reg)
+        total_est = max(db_count, ram_count)
+        _DELALL_PENDING_CONFIRM[pending_key] = {
+            "expires_at": time.monotonic() + _DELALL_CONFIRM_TTL_S,
+            "db_count": db_count,
+            "ram_count": ram_count,
+            "total": total_est,
+        }
+        what_txt = (
+            "saare ID clones (DB records, active userbot sessions, owner records, ID clone stats)"
+            if norm_kind == "id"
+            else "saare Bot clones (DB records, active bot clients, owner records, sudoers/settings/stats)"
+        )
+        count_note = f"`{db_count}` DB + `{ram_count}` active in RAM (est. `{total_est}`)"
+        if count_err:
+            count_note += " (DB count unavailable)"
+        await _reply(
+            message,
+            f"⚠️ **Confirmation Required (`{cmd_label}`)**\n\n"
+            f"• **Kya mitega:** {what_txt}\n"
+            f"• **Kitna mitega:** {count_note}\n\n"
+            f"Confirm karne ke liye 120s ke andar bhejo:\n`{cmd_label} HAAN SAB MITAO`",
+        )
+        return
+
+    _DELALL_PENDING_CONFIRM.pop(pending_key, None)
+    status_msg = None
+    try:
+        status_msg = await _reply(message, f"⏳ **Stopping and deleting all {kind_label}...**")
+        rep = await _purge_all_clones_of_kind(
+            norm_kind,
+            coll=target_coll,
+            owner_coll=target_owner_coll,
+            stats_dict=target_stats,
+        )
+        db_expected = int(rep.get("db_expected", 0) or 0)
+        verified_del = int(rep.get("verified_deleted", 0) or 0)
+        unverified_failure = db_expected > 0 and verified_del <= 0
+        if rep["failed"] or rep["errors"] or unverified_failure:
+            err_summary = ", ".join(str(x) for x in (rep.get("errors") or ["unverified_deleted_count"]))[:240]
+            await _edit(
+                status_msg,
+                f"❌ **{kind_label.capitalize()} teardown failed / incomplete:** "
+                f"purged `{rep['purged']}/{rep['total']}`, verified DB deleted `{verified_del}`, "
+                f"failed `{rep['failed']}` (`{escape_code(err_summary)}`).",
+                fallback_message=message,
+            )
+        else:
+            await _edit(
+                status_msg,
+                f"✅ **All {kind_label} have been stopped and deleted successfully!** "
+                f"(purged `{rep['purged']}`, verified DB deleted `{verified_del}`)",
+                fallback_message=message,
+            )
+    except Exception as e:
+        logging.exception(e)
+        err_msg = f"❌ **Error deleting all {kind_label}:** `{escape_code(redact_secrets(str(e)))}`"
+        if status_msg:
+            await _edit(status_msg, err_msg, fallback_message=message)
+        else:
+            await _reply(message, err_msg)
+
+
 async def _purge_all_clones_of_kind(
     kind: str,
     *,
@@ -966,164 +1140,321 @@ async def _purge_all_clones_of_kind(
     owner_coll: Any = None,
     stats_dict: Any = None,
 ) -> Dict[str, Any]:
-    """Unified bulk teardown for delallclone / delallidclone across both trees (S2-4, S2-5, W2-2)."""
+    """Unified bulk teardown for delallclone / delallidclone across both trees (S2-4, S2-5, W2-2, DELALL-SAFETY)."""
     norm_kind = "id" if str(kind or "bot").lower() == "id" else "bot"
     target_coll = coll if coll is not None else (cloneuserdb if norm_kind == "id" else clonebotdb)
     target_owner_coll = owner_coll if owner_coll is not None else cloneownerdb
     target_stats = stats_dict if stats_dict is not None else CLONE_STATS
     id_field = "user_id" if norm_kind == "id" else "bot_id"
+    owner_field = "cloned_by" if norm_kind == "id" else "user_id"
     reg = USER_CLONES if norm_kind == "id" else CLONE_CLIENTS
 
-    ids: set = set(reg.keys())
-    orphan_filters: list = []
-    find_failed = False
-    find_capped = False
-    errors: list = []
-    try:
-        docs = await asyncio.wait_for(target_coll.find().to_list(length=5001), timeout=10.0)
-        if len(docs) > 5000:
-            find_capped = True
-            docs = docs[:5000]
-            errors.append("find:cap_exceeded")
-    except Exception as _fe:
-        docs = []
-        find_failed = True
-        errors.append(f"find:{type(_fe).__name__}")
-    for doc in docs:
-        cid = doc.get(id_field)
-        if cid is not None:
-            ids.add(cid)
-        elif doc.get("_id") is not None:
-            orphan_filters.append({"_id": doc["_id"]})
+    from nexichat.storage_engine.instance_lease import instance_leader_lease
+    from nexichat.utils.tg_compat import is_instance_leader_for_reply
 
-    purged = 0
-    failed = (1 if find_failed else 0) + (1 if find_capped else 0)
-    protected_or_failed_ids: set = set()
-    for cid in list(ids):
-        res = await purge_clone_runtime_and_data(
-            norm_kind,
-            cid,
-            stop_client=True,
-            delete_db_record=True,
-            db_coll=target_coll,
-            delete_owner_fn=delete_clone_owner,
-        )
-        if res.get("errors") or res.get("refused") or res.get("stop_failed"):
-            failed += 1
-            protected_or_failed_ids.add(cid)
-            errors.extend(res.get("errors") or [])
-        else:
-            purged += 1
-    for flt in orphan_filters:
-        res = await purge_clone_runtime_and_data(
-            norm_kind,
-            None,
-            stop_client=False,
-            delete_db_record=True,
-            fallback_filter=flt,
-            db_coll=target_coll,
-            delete_owner_fn=delete_clone_owner,
-        )
-        if res.get("errors"):
-            failed += 1
-            errors.extend(res["errors"])
-        else:
-            purged += 1
+    async with _get_delall_lock(norm_kind):
+        _start_token = instance_leader_lease.fencing_token
+        if not is_instance_leader_for_reply() or not instance_leader_lease.check_fencing_token(
+            expected_token=_start_token
+        ):
+            return {
+                "total": 0,
+                "purged": 0,
+                "verified_deleted": 0,
+                "db_expected": 0,
+                "failed": 1,
+                "errors": ["leader:standby_or_fenced"],
+                "capped": False,
+                "owner_sweep_aborted": True,
+            }
 
-    # Sweep only stale stats / clone_brain profiles of this kind not tied to a surviving/failed/protected clone
-    surviving_ids = set(reg.keys()) | protected_or_failed_ids
-    for _sk in [k for k in list(target_stats.keys()) if isinstance(k, tuple) and k[0] == norm_kind and k[1] not in surviving_ids]:
-        target_stats.pop(_sk, None)
-    try:
-        from nexichat.healing.clone_brain import clone_brain
-        for _pk in [k for k in list(clone_brain._profiles.keys()) if isinstance(k, tuple) and k[0] == norm_kind and k[1] not in surviving_ids]:
-            clone_brain._profiles.pop(_pk, None)
-    except Exception:
-        logger.debug("suppressed error clearing clone_brain profiles", exc_info=True)
-
-    # Sweep stale orphan owner-table rows of this kind ONLY when find succeeded completely and zero failures/survivors exist
-    owner_key = "clone_id" if norm_kind == "id" else "bot_id"
-    owner_sweep_aborted = bool(find_failed or find_capped or surviving_ids or failed > 0)
-    if not owner_sweep_aborted:
+        ids: set = set(reg.keys())
+        orphan_filters: list = []
+        find_failed = False
+        find_capped = False
+        errors: list = []
+        db_total_count: Optional[int] = None
+        count_failed = False
         try:
-            _orphan_owners = []
-            if hasattr(target_owner_coll, "find"):
-                try:
-                    _orphan_owners = await asyncio.wait_for(
-                        target_owner_coll.find({owner_key: {"$exists": True}}).to_list(length=5001),
-                        timeout=8.0,
-                    )
-                except Exception as _ofe:
-                    failed += 1
-                    owner_sweep_aborted = True
-                    errors.append(f"owner_sweep_find:{type(_ofe).__name__}")
-            if not owner_sweep_aborted:
-                if len(_orphan_owners) > 5000:
-                    failed += 1
-                    owner_sweep_aborted = True
-                    errors.append("owner_sweep_find:cap_exceeded")
-                else:
-                    _proven_ids = {
-                        d.get(owner_key)
-                        for d in _orphan_owners
-                        if isinstance(d, dict) and d.get(owner_key) is not None
-                    }
-                    if _proven_ids:
-                        await asyncio.wait_for(
-                            target_owner_coll.delete_many({owner_key: {"$in": list(_proven_ids)}}),
-                            timeout=8.0,
-                        )
-                    elif not hasattr(target_owner_coll, "find"):
-                        await asyncio.wait_for(
-                            target_owner_coll.delete_many({owner_key: {"$exists": True}}),
-                            timeout=8.0,
-                        )
-                    from nexichat import BOT_CLONE_OWNERS, CLONE_OWNERS, ID_CLONE_OWNERS
-                    from nexichat.mplugin.helpers.cowner import invalidate_clone_owner_cache
-                    _own_map = ID_CLONE_OWNERS if norm_kind == "id" else BOT_CLONE_OWNERS
-                    _other_map = BOT_CLONE_OWNERS if norm_kind == "id" else ID_CLONE_OWNERS
-                    _swept_ids = set(_proven_ids) | set(_own_map.keys())
-                    for _sid in _swept_ids:
-                        _own_map.pop(_sid, None)
-                        if _sid in _other_map:
-                            CLONE_OWNERS[_sid] = _other_map[_sid]
-                        else:
-                            CLONE_OWNERS.pop(_sid, None)
-                        invalidate_clone_owner_cache(_sid)
-        except Exception as _oe:
+            if hasattr(target_coll, "count_documents"):
+                db_total_count = int(await asyncio.wait_for(target_coll.count_documents({}), timeout=6.0))
+        except Exception as _ce:
+            db_total_count = None
+            count_failed = True
+            errors.append(f"count:{type(_ce).__name__}")
+        try:
+            docs = await asyncio.wait_for(target_coll.find().to_list(length=5001), timeout=10.0)
+            if len(docs) > 5000:
+                find_capped = True
+                if db_total_count is None:
+                    db_total_count = len(docs)
+                docs = docs[:5000]
+                errors.append("find:cap_exceeded")
+        except Exception as _fe:
+            docs = []
+            find_failed = True
+            errors.append(f"find:{type(_fe).__name__}")
+
+        # Snapshot exact _ids and owners before deleting (TOCTOU + dual-field ID guard)
+        doc_ids_by_cid: Dict[Any, list] = {}
+        owners_by_cid: Dict[Any, set] = {}
+        db_cids: set = set()
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            cid = doc.get(id_field)
+            if cid is not None:
+                ids.add(cid)
+                db_cids.add(cid)
+                if doc.get("_id") is not None:
+                    doc_ids_by_cid.setdefault(cid, []).append(doc["_id"])
+                _owner_val = doc.get(owner_field)
+                if _owner_val is not None:
+                    owners_by_cid.setdefault(cid, set()).add(_owner_val)
+            elif doc.get("_id") is not None:
+                orphan_filters.append({"_id": doc["_id"]})
+        initial_ids = set(ids)
+        db_expected = max(len(docs), int(db_total_count or 0))
+        if (db_total_count or 0) > 0 and not docs and not find_failed:
+            errors.append("db:count_mismatch")
+
+        purged = 0
+        verified_deleted = 0
+        failed = (1 if find_failed else 0) + (1 if find_capped else 0) + (1 if count_failed else 0)
+        if "db:count_mismatch" in errors:
             failed += 1
-            owner_sweep_aborted = True
-            errors.append(f"owner_sweep:{type(_oe).__name__}")
-    else:
-        errors.append("owner_sweep:aborted_incomplete_or_surviving")
-    return {
-        "total": len(ids) + len(orphan_filters),
-        "purged": purged,
-        "failed": failed,
-        "errors": errors,
-        "capped": find_capped,
-        "owner_sweep_aborted": owner_sweep_aborted,
-    }
+        protected_or_failed_ids: set = set()
+        for cid in list(ids):
+            if not is_instance_leader_for_reply() or not instance_leader_lease.check_fencing_token(
+                expected_token=_start_token
+            ):
+                failed += 1
+                protected_or_failed_ids.add(cid)
+                errors.append("leader:lost_mid_purge")
+                break
+            _snap_doc_ids = doc_ids_by_cid.get(cid)
+            _owner_set = owners_by_cid.get(cid)
+            _expected_owner = next(iter(_owner_set)) if (_owner_set and len(_owner_set) == 1) else None
+            _in_db = cid in db_cids
+            res = await purge_clone_runtime_and_data(
+                norm_kind,
+                cid,
+                stop_client=True,
+                delete_db_record=True,
+                db_coll=target_coll,
+                delete_owner_fn=delete_clone_owner,
+                defer_shield_persist=True,
+                expected_doc_ids=_snap_doc_ids,
+                expected_owner_id=_expected_owner,
+                require_db_delete_verify=_in_db,
+            )
+            verified_deleted += int(res.get("verified_deleted_count", 0) or 0)
+            if res.get("errors") or res.get("refused") or res.get("stop_failed"):
+                failed += 1
+                protected_or_failed_ids.add(cid)
+                errors.extend(res.get("errors") or [])
+            else:
+                purged += 1
+        if norm_kind == "id":
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                userbot_shield.flush_persisted_state()
+            except Exception:
+                logger.debug("suppressed error flushing userbot_shield state", exc_info=True)
+        for flt in orphan_filters:
+            if not is_instance_leader_for_reply() or not instance_leader_lease.check_fencing_token(
+                expected_token=_start_token
+            ):
+                failed += 1
+                errors.append("leader:lost_mid_purge")
+                break
+            res = await purge_clone_runtime_and_data(
+                norm_kind,
+                None,
+                stop_client=False,
+                delete_db_record=True,
+                fallback_filter=flt,
+                db_coll=target_coll,
+                delete_owner_fn=delete_clone_owner,
+                require_db_delete_verify=True,
+            )
+            verified_deleted += int(res.get("verified_deleted_count", 0) or 0)
+            if res.get("errors"):
+                failed += 1
+                errors.extend(res["errors"])
+            else:
+                purged += 1
+
+        # Sweep only stale stats / clone_brain profiles of this kind not tied to a surviving/failed/protected clone
+        surviving_ids = set(reg.keys()) | protected_or_failed_ids
+        for _sk in [k for k in list(target_stats.keys()) if isinstance(k, tuple) and k[0] == norm_kind and k[1] not in surviving_ids]:
+            target_stats.pop(_sk, None)
+        try:
+            from nexichat.healing.clone_brain import clone_brain
+            for _pk in [k for k in list(clone_brain._profiles.keys()) if isinstance(k, tuple) and k[0] == norm_kind and k[1] not in surviving_ids]:
+                clone_brain._profiles.pop(_pk, None)
+        except Exception:
+            logger.debug("suppressed error clearing clone_brain profiles", exc_info=True)
+
+        # Sweep stale orphan owner-table rows of this kind ONLY when find succeeded completely and zero failures/survivors exist
+        owner_key = "clone_id" if norm_kind == "id" else "bot_id"
+        other_owner_key = "bot_id" if owner_key == "clone_id" else "clone_id"
+        _owner_id_int = int(OWNER_ID or 0)
+        owner_sweep_aborted = bool(find_failed or find_capped or surviving_ids or failed > 0)
+        if not owner_sweep_aborted:
+            try:
+                if not hasattr(target_owner_coll, "find"):
+                    failed += 1
+                    owner_sweep_aborted = True
+                    errors.append("owner_sweep:no_find")
+                else:
+                    try:
+                        _orphan_owners = await asyncio.wait_for(
+                            target_owner_coll.find({owner_key: {"$exists": True}}).to_list(length=5001),
+                            timeout=8.0,
+                        )
+                    except Exception as _ofe:
+                        failed += 1
+                        owner_sweep_aborted = True
+                        errors.append(f"owner_sweep_find:{type(_ofe).__name__}")
+                        _orphan_owners = []
+                if not owner_sweep_aborted:
+                    if len(_orphan_owners) > 5000:
+                        failed += 1
+                        owner_sweep_aborted = True
+                        errors.append("owner_sweep_find:cap_exceeded")
+                    else:
+                        _live_now = set(reg.keys())
+                        _proven_ids = set()
+                        _proven_doc_ids = []
+                        _proven_no_id_vals = set()
+                        _dual_field_ids = set()
+                        for d in _orphan_owners:
+                            if not isinstance(d, dict):
+                                continue
+                            val = d.get(owner_key)
+                            if val is None:
+                                continue
+                            try:
+                                val_int = int(val)
+                            except (TypeError, ValueError):
+                                val_int = None
+                            if d.get(other_owner_key) is not None:
+                                _dual_field_ids.add(val)
+                                if val_int is not None:
+                                    _dual_field_ids.add(val_int)
+                                continue
+                            if _owner_id_int > 0 and val_int == _owner_id_int:
+                                continue
+                            if val in _live_now or (val_int is not None and val_int in _live_now):
+                                continue
+                            if val not in initial_ids and (val_int is None or val_int not in initial_ids):
+                                if hasattr(target_coll, "find_one"):
+                                    try:
+                                        _still = await asyncio.wait_for(target_coll.find_one({id_field: val}), timeout=3.0)
+                                        if _still:
+                                            continue
+                                    except Exception:
+                                        continue
+                                else:
+                                    continue
+                            _proven_ids.add(val)
+                            if d.get("_id") is not None:
+                                _proven_doc_ids.append(d["_id"])
+                            else:
+                                _proven_no_id_vals.add(val)
+                        _no_id_doc_count = sum(
+                            1 for d in _orphan_owners
+                            if isinstance(d, dict) and d.get("_id") is None and d.get(owner_key) in _proven_no_id_vals and d.get(other_owner_key) is None
+                        )
+                        _short_delete_occurred = False
+                        if _proven_doc_ids:
+                            _dr1 = await asyncio.wait_for(
+                                target_owner_coll.delete_many({"_id": {"$in": _proven_doc_ids}}),
+                                timeout=8.0,
+                            )
+                            _dc1 = _verified_deleted_count(_dr1)
+                            if _dc1 is None:
+                                _short_delete_occurred = True
+                                failed += 1
+                                errors.append("owner_sweep:unverified_deleted_count")
+                            elif _dc1 < len(_proven_doc_ids):
+                                _short_delete_occurred = True
+                                failed += 1
+                                errors.append(f"owner_sweep:short_delete:{_dc1}/{len(_proven_doc_ids)}")
+                        if _proven_no_id_vals:
+                            _dr2 = await asyncio.wait_for(
+                                target_owner_coll.delete_many(
+                                    {owner_key: {"$in": list(_proven_no_id_vals)}, other_owner_key: {"$exists": False}}
+                                ),
+                                timeout=8.0,
+                            )
+                            _dc2 = _verified_deleted_count(_dr2)
+                            _exp2 = max(len(_proven_no_id_vals), _no_id_doc_count)
+                            if _dc2 is None:
+                                _short_delete_occurred = True
+                                failed += 1
+                                errors.append("owner_sweep:unverified_deleted_count")
+                            elif _dc2 < _exp2:
+                                _short_delete_occurred = True
+                                failed += 1
+                                errors.append(f"owner_sweep:short_delete:{_dc2}/{_exp2}")
+                        from nexichat import BOT_CLONE_OWNERS, CLONE_OWNERS, ID_CLONE_OWNERS
+                        from nexichat.mplugin.helpers.cowner import invalidate_clone_owner_cache
+                        _own_map = ID_CLONE_OWNERS if norm_kind == "id" else BOT_CLONE_OWNERS
+                        _other_map = BOT_CLONE_OWNERS if norm_kind == "id" else ID_CLONE_OWNERS
+                        if not _short_delete_occurred:
+                            _swept_ids = (set(_proven_ids) | (set(initial_ids) & set(_own_map.keys()))) - _dual_field_ids
+                            for _sid in _swept_ids:
+                                try:
+                                    _sid_int = int(_sid)
+                                except (TypeError, ValueError):
+                                    _sid_int = None
+                                if _sid in _live_now or (_sid_int is not None and _sid_int in _live_now):
+                                    continue
+                                if _sid in _dual_field_ids or (_sid_int is not None and _sid_int in _dual_field_ids):
+                                    continue
+                                if _owner_id_int > 0 and _sid_int == _owner_id_int:
+                                    continue
+                                _own_map.pop(_sid, None)
+                                if _sid in _other_map:
+                                    CLONE_OWNERS[_sid] = _other_map[_sid]
+                                else:
+                                    CLONE_OWNERS.pop(_sid, None)
+                                invalidate_clone_owner_cache(_sid)
+            except Exception as _oe:
+                failed += 1
+                owner_sweep_aborted = True
+                errors.append(f"owner_sweep:{type(_oe).__name__}")
+        else:
+            errors.append("owner_sweep:aborted_incomplete_or_surviving")
+        _honest_total = max(len(ids) + len(orphan_filters), int(db_total_count or 0))
+        return {
+            "total": _honest_total,
+            "purged": purged,
+            "verified_deleted": verified_deleted,
+            "db_expected": db_expected,
+            "failed": failed,
+            "errors": errors,
+            "capped": find_capped,
+            "owner_sweep_aborted": owner_sweep_aborted,
+        }
 
 
 @app.on_message(filters.command("delallidclone"))
 async def delete_all_user_clones_cmd(client, message):
-    """Owner command: Stop and remove all ID clones via unified per-clone purge."""
-    if await _enforce_clone_dm_only(message, "/delallidclone"):
-        return
-    if not message.from_user or message.from_user.id != int(OWNER_ID):
-        return
+    """Owner command: Stop and remove all ID clones via unified per-clone purge (leader + confirm + verified)."""
     try:
-        msg = await safe_reply_text(message, "⏳ **Stopping and deleting all ID clones...**")
-        rep = await _purge_all_clones_of_kind("id")
-        if rep["failed"] or rep["errors"]:
-            await safe_edit_text(
-                msg,
-                f"⚠️ **ID clones teardown finished with warnings:** purged `{rep['purged']}/{rep['total']}`, failed `{rep['failed']}`.",
-                fallback_message=message,
-            )
-        else:
-            await safe_edit_text(msg, "✅ **All ID clones have been stopped and deleted successfully!**", fallback_message=message)
+        await _handle_delall_command(
+            client,
+            message,
+            "id",
+            coll=cloneuserdb,
+            owner_coll=cloneownerdb,
+            stats_dict=CLONE_STATS,
+            reply_fn=safe_reply_text,
+            edit_fn=safe_edit_text,
+        )
     except Exception as e:
         logging.exception(e)
         await safe_reply_text(message, f"❌ **Error deleting all ID clones:** `{escape_code(redact_secrets(str(e)))}`")
@@ -1138,6 +1469,10 @@ async def purge_clone_runtime_and_data(
     fallback_filter: Optional[Dict[str, Any]] = None,
     db_coll: Any = None,
     delete_owner_fn: Any = None,
+    defer_shield_persist: bool = False,
+    expected_doc_ids: Optional[list] = None,
+    expected_owner_id: Any = None,
+    require_db_delete_verify: bool = False,
 ) -> Dict[str, Any]:
     """Unified teardown for deleted or fatally dead bot/id clones (W2-1, S2-2, S2-4, S2-5, W2-2, W1-1).
 
@@ -1150,6 +1485,7 @@ async def purge_clone_runtime_and_data(
         "clone_id": clone_id,
         "stopped": False,
         "db_deleted": False,
+        "verified_deleted_count": 0,
         "refused": False,
         "steps": {},
         "errors": [],
@@ -1201,7 +1537,7 @@ async def purge_clone_runtime_and_data(
         if norm_kind == "id":
             try:
                 from nexichat.healing.userbot_shield import userbot_shield
-                userbot_shield.resume_clone(clone_id)
+                userbot_shield.resume_clone(clone_id, persist=not defer_shield_persist)
                 userbot_shield._session_started_at.pop(str(clone_id), None)
                 if hasattr(userbot_shield, "_afk_notes"):
                     userbot_shield._afk_notes.pop(clone_id, None)
@@ -1246,22 +1582,47 @@ async def purge_clone_runtime_and_data(
     if delete_db_record:
         target_coll = db_coll if db_coll is not None else (cloneuserdb if norm_kind == "id" else clonebotdb)
         id_field = "user_id" if norm_kind == "id" else "bot_id"
+        owner_field = "cloned_by" if norm_kind == "id" else "user_id"
         deleted_any = False
         if clone_id is not None:
+            db_filter: Dict[str, Any] = {id_field: clone_id}
+            # Dual-field ID check: bind delete to expected owner when known so another user's clone can never be deleted
+            if expected_owner_id is not None:
+                db_filter[owner_field] = expected_owner_id
+            # Snapshot/TOCTOU guard: restrict delete to exact snapshotted _ids so rows inserted mid-purge survive
+            if expected_doc_ids:
+                db_filter["_id"] = {"$in": list(expected_doc_ids)}
             try:
-                res = await asyncio.wait_for(target_coll.delete_many({id_field: clone_id}), timeout=8.0)
-                dc = getattr(res, "deleted_count", None)
-                if isinstance(dc, int):
-                    deleted_any = deleted_any or (dc > 0)
+                res = await asyncio.wait_for(target_coll.delete_many(db_filter), timeout=8.0)
+                dc = _verified_deleted_count(res)
+                if dc is None:
+                    summary["steps"]["db"] = "error:unverified_deleted_count"
+                    if require_db_delete_verify:
+                        summary["errors"].append("db:unverified_deleted_count")
+                elif dc <= 0:
+                    summary["steps"]["db"] = "ok:0" if not require_db_delete_verify else "error:zero_deleted"
+                    if require_db_delete_verify:
+                        summary["errors"].append("db:zero_deleted")
                 else:
                     deleted_any = True
-                summary["steps"]["db"] = f"ok:{dc}" if isinstance(dc, int) else "ok"
+                    summary["verified_deleted_count"] += dc
+                    summary["steps"]["db"] = f"ok:{dc}"
             except (TypeError, AttributeError):
                 try:
-                    res = await asyncio.wait_for(target_coll.delete_one({id_field: clone_id}), timeout=8.0)
-                    dc = getattr(res, "deleted_count", None)
-                    deleted_any = deleted_any or (dc > 0 if isinstance(dc, int) else True)
-                    summary["steps"]["db"] = f"ok:{dc}" if isinstance(dc, int) else "ok"
+                    res = await asyncio.wait_for(target_coll.delete_one(db_filter), timeout=8.0)
+                    dc = _verified_deleted_count(res)
+                    if dc is None:
+                        summary["steps"]["db"] = "error:unverified_deleted_count"
+                        if require_db_delete_verify:
+                            summary["errors"].append("db:unverified_deleted_count")
+                    elif dc <= 0:
+                        summary["steps"]["db"] = "ok:0" if not require_db_delete_verify else "error:zero_deleted"
+                        if require_db_delete_verify:
+                            summary["errors"].append("db:zero_deleted")
+                    else:
+                        deleted_any = True
+                        summary["verified_deleted_count"] += dc
+                        summary["steps"]["db"] = f"ok:{dc}"
                 except Exception as _dbe2:
                     summary["steps"]["db"] = f"error:{type(_dbe2).__name__}"
                     summary["errors"].append(f"db:{type(_dbe2).__name__}")
@@ -1273,12 +1634,19 @@ async def purge_clone_runtime_and_data(
             try:
                 # S2-4/S2-5: Always delete_one for fallback_filter (never delete_many on shared token_hash)
                 res_fb = await asyncio.wait_for(target_coll.delete_one(fallback_filter), timeout=8.0)
-                dc_fb = getattr(res_fb, "deleted_count", None)
-                if isinstance(dc_fb, int):
-                    deleted_any = deleted_any or (dc_fb > 0)
+                dc_fb = _verified_deleted_count(res_fb)
+                if dc_fb is None:
+                    summary["steps"]["db_fallback"] = "error:unverified_deleted_count"
+                    if require_db_delete_verify:
+                        summary["errors"].append("db_fallback:unverified_deleted_count")
+                elif dc_fb <= 0:
+                    summary["steps"]["db_fallback"] = "ok:0" if not require_db_delete_verify else "error:zero_deleted"
+                    if require_db_delete_verify:
+                        summary["errors"].append("db_fallback:zero_deleted")
                 else:
                     deleted_any = True
-                summary["steps"]["db_fallback"] = f"ok:{dc_fb}" if isinstance(dc_fb, int) else "ok"
+                    summary["verified_deleted_count"] += dc_fb
+                    summary["steps"]["db_fallback"] = f"ok:{dc_fb}"
             except Exception as _fbe:
                 summary["steps"]["db_fallback"] = f"error:{type(_fbe).__name__}"
                 summary["errors"].append(f"db_fallback:{type(_fbe).__name__}")
@@ -1447,10 +1815,14 @@ async def restart_user_clones():
             logging.info("No valid ID clones found to restart.")
             return
 
-        sem = asyncio.Semaphore(5)
+        _uc_conc = safe_env_int("CLONE_RESTART_CONCURRENCY", 2, low=1, high=8)
+        _uc_gap_s = 0.0 if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes") else max(0.0, float(os.getenv("CLONE_RESTART_STAGGER_S", "0.75") or 0.75))
+        sem = asyncio.Semaphore(_uc_conc)
 
         async def restart_user(user_doc):
             async with sem:
+                if _uc_gap_s > 0.0:
+                    await asyncio.sleep(_uc_gap_s)
                 uid = user_doc.get("user_id")
                 if not uid:
                     logging.warning("Skipping identity-less ID clone doc without user_id during restart (S2-16).")
@@ -1486,7 +1858,7 @@ async def restart_user_clones():
                     api_hash=API_HASH,
                     session_string=session_str,
                     plugins={"root": "nexichat/mplugin"},
-                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                     in_memory=True
                 )
                 try:
@@ -1554,10 +1926,14 @@ async def restart_bots():
             if _bkey is not None:
                 dedup_bots[_bkey] = _b
         bots = list(dedup_bots.values())
-        sem = asyncio.Semaphore(5)
+        _bot_conc = safe_env_int("CLONE_RESTART_CONCURRENCY", 2, low=1, high=8)
+        _bot_gap_s = 0.0 if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes") else max(0.0, float(os.getenv("CLONE_RESTART_STAGGER_S", "0.75") or 0.75))
+        sem = asyncio.Semaphore(_bot_conc)
 
         async def restart_bot(bot):
             async with sem:
+                if _bot_gap_s > 0.0:
+                    await asyncio.sleep(_bot_gap_s)
                 raw_bid = bot.get("bot_id")
                 if raw_bid is not None:
                     existing_live = CLONE_CLIENTS.get(raw_bid)
@@ -1588,7 +1964,7 @@ async def restart_bots():
                     api_hash=API_HASH,
                     bot_token=bot_token,
                     plugins={"root": "nexichat/mplugin"},
-                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                    workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                     in_memory=True,
                 )
                 try:
@@ -1654,29 +2030,17 @@ async def restart_bots():
 
 @app.on_message(filters.command(["delallclone", "delallclones"]))
 async def delete_all_cloned_bots(client, message):
-    if await _enforce_clone_dm_only(message, "/delallclone"):
-        return
-    if not message.from_user or message.from_user.id != int(OWNER_ID):
-        return
-    a = None
-    try:
-        a = await safe_reply_text(message, "**Stopping and deleting all cloned bots...**")
-        rep = await _purge_all_clones_of_kind("bot")
-        if rep["failed"] or rep["errors"]:
-            await safe_edit_text(
-                a,
-                f"⚠️ **Cloned bots teardown finished with warnings:** purged `{rep['purged']}/{rep['total']}`, failed `{rep['failed']}`.",
-                fallback_message=message,
-            )
-        else:
-            await safe_edit_text(a, "**All cloned bots have been stopped and deleted successfully ✅**", fallback_message=message)
-    except Exception as e:
-        err_msg = f"**An error occurred while deleting all cloned bots.** `{escape_code(redact_secrets(str(e)))}`"
-        if a:
-            await safe_edit_text(a, err_msg, fallback_message=message)
-        else:
-            await safe_reply_text(message, err_msg)
-        logging.exception(e)
+    """Owner command: Stop and remove all bot clones (leader + confirm + verified)."""
+    await _handle_delall_command(
+        client,
+        message,
+        "bot",
+        coll=clonebotdb,
+        owner_coll=cloneownerdb,
+        stats_dict=CLONE_STATS,
+        reply_fn=safe_reply_text,
+        edit_fn=safe_edit_text,
+    )
 
 
 _WATCHDOG_BOT_CURSOR = 0
@@ -1751,7 +2115,7 @@ async def heal_disconnected_clones(
                 api_hash=API_HASH,
                 bot_token=token,
                 plugins={"root": "nexichat/mplugin"},
-                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                 in_memory=True,
             )
             from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -1861,7 +2225,7 @@ async def heal_disconnected_clones(
                 api_hash=API_HASH,
                 session_string=session_str,
                 plugins={"root": "nexichat/mplugin"},
-                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                 in_memory=True,
             )
             from nexichat.storage_engine.instance_lease import instance_leader_lease

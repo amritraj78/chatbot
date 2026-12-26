@@ -109,22 +109,27 @@ async def set_reactions_enabled(chat_id: int, enabled: bool, bot_id: Optional[in
     return await _write_setting(reactionsdb, chat_id, {"enabled": bool(enabled)}, bot_id)
 
 async def get_chat_emojis(chat_id: int, bot_id: Optional[int] = None) -> List[str]:
-    """Get the list of emojis configured for a chat. Returns DEFAULT_EMOJIS if unset."""
+    """Get the list of emojis configured for a chat. Returns DEFAULT_EMOJIS if unset (strictly platonic)."""
+    from nexichat.ai.reaction_policy import filter_platonic_reactions
     try:
         chat = await _find_cached_doc(reactionsdb, chat_id, bot_id)
         raw_emojis = chat.get("emojis") if isinstance(chat, dict) else None
         if not isinstance(raw_emojis, (list, tuple)) or not raw_emojis:
-            return list(DEFAULT_EMOJIS)
-        cleaned = [str(e).strip() for e in raw_emojis if isinstance(e, str) and e.strip()]
-        return cleaned or list(DEFAULT_EMOJIS)
+            return filter_platonic_reactions(DEFAULT_EMOJIS) or list(DEFAULT_EMOJIS)
+        cleaned = filter_platonic_reactions(e for e in raw_emojis if isinstance(e, str))
+        return cleaned or filter_platonic_reactions(DEFAULT_EMOJIS) or list(DEFAULT_EMOJIS)
     except Exception as e:
         logger.debug(f"get_chat_emojis error: {e}")
-        return list(DEFAULT_EMOJIS)
+        return filter_platonic_reactions(DEFAULT_EMOJIS) or list(DEFAULT_EMOJIS)
 
 
 async def set_chat_emojis(chat_id: int, emojis: List[str], bot_id: Optional[int] = None) -> bool:
-    """Set custom reaction emojis for a specific chat."""
-    return await _write_setting(reactionsdb, chat_id, {"emojis": list(emojis)}, bot_id)
+    """Set custom reaction emojis for a specific chat (romantic/heart reactions hard-blocked)."""
+    from nexichat.ai.reaction_policy import filter_platonic_reactions
+    safe_emojis = filter_platonic_reactions(e for e in (emojis or []) if isinstance(e, str))
+    if not safe_emojis:
+        return False
+    return await _write_setting(reactionsdb, chat_id, {"emojis": safe_emojis}, bot_id)
 
 async def reset_chat_emojis(chat_id: int, bot_id: Optional[int] = None) -> bool:
     """Reset a chat's custom emojis back to the default list."""

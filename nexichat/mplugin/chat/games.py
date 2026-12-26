@@ -1,3 +1,4 @@
+from typing import Any
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT (Cloned Bot Plugin)
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -83,6 +84,24 @@ async def _is_userbot_stranger_blocked(client: Client, message: Message) -> bool
     return not (uid and (uid == bot_me.id or uid == int(OWNER_ID) or uid in SUDOERS))
 
 
+
+def _game_bot_id(client: Any) -> int:
+    _mid = getattr(getattr(client, "me", None), "id", None)
+    return _mid if isinstance(_mid, int) and not isinstance(_mid, bool) else 0
+
+
+def _register_game_opener(client: Any, message: Any, sent: Any) -> None:
+    try:
+        uid = getattr(getattr(message, "from_user", None), "id", None)
+        cid = getattr(getattr(message, "chat", None), "id", None)
+        mid = getattr(sent, "id", None) or getattr(sent, "message_id", None)
+        if uid and cid and mid:
+            from nexichat.mplugin.system.callback import register_panel_opener
+            register_panel_opener(cid, mid, uid, bot_id=_game_bot_id(client))
+    except Exception:
+        pass
+
+
 async def _safe_game_kb(client: Client, kind: str):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
     try:
@@ -104,14 +123,18 @@ async def truth_command(client: Client, message: Message):
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
+    _uid = getattr(getattr(message, "from_user", None), "id", None)
+    if _uid and not check_game_cooldown(message.chat.id, _uid):
+        return
     truth = pick_evolved_game_prompt(message.chat.id, "truth", TRUTHS)
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         f"🤫 **ᴛʀᴜᴛʜ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n"
         f"• **sᴀᴡᴀʟ:** {truth}\n\n"
         f"🌸 __sach sach batana padega no cheating__",
         reply_markup=await _safe_game_kb(client, "truth"),
     )
+    _register_game_opener(client, message, sent)
 
 
 @Client.on_message(filters.command(["dare"]))
@@ -126,14 +149,18 @@ async def dare_command(client: Client, message: Message):
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
+    _uid = getattr(getattr(message, "from_user", None), "id", None)
+    if _uid and not check_game_cooldown(message.chat.id, _uid):
+        return
     dare = pick_evolved_game_prompt(message.chat.id, "dare", DARES)
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         f"🎯 **ᴅᴀʀᴇ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n"
         f"• **ᴄʜᴀʟʟᴇɴɢᴇ:** {dare}\n\n"
         f"🔥 __Darr ke bhaagna mana hai! Himmat hai toh pura karo!__",
         reply_markup=await _safe_game_kb(client, "dare"),
     )
+    _register_game_opener(client, message, sent)
 
 
 @Client.on_message(filters.command(["roast"]))
@@ -154,8 +181,11 @@ async def roast_command(client: Client, message: Message):
         else ((message.from_user.first_name or "Dost") if message.from_user else "Dost")
     )
     target = escape_md(raw_target)
+    _uid = getattr(getattr(message, "from_user", None), "id", None)
+    if _uid and not check_game_cooldown(message.chat.id, _uid):
+        return
     roast = pick_evolved_game_prompt(message.chat.id, "roast", ROASTS)
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         f"🔥 **ғʀɪᴇɴᴅʟʏ ʀᴏᴀsᴛ**\n\n"
         f"arey {target} 😂\n"
@@ -163,6 +193,7 @@ async def roast_command(client: Client, message: Message):
         f"✨ __dil par mat lena sirf mazaak tha__ 😜",
         reply_markup=await _safe_game_kb(client, "roast"),
     )
+    _register_game_opener(client, message, sent)
 
 
 @Client.on_message(filters.command(["toss", "coin"]))
@@ -177,13 +208,12 @@ async def toss_command(client: Client, message: Message):
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
         pass
-    msg = await safe_reply_text(message, "🪙 **sɪᴋᴋᴀ ʜᴀᴡᴀ ᴍᴇɪɴ ʜᴀɪ...** 🌪️")
-    await asyncio.sleep(0.8)
+    _uid = getattr(getattr(message, "from_user", None), "id", None)
+    if _uid and not check_game_cooldown(message.chat.id, _uid):
+        return
     outcome = random.choice(["HEADS (चित)", "TAILS (पट)"])
-    if msg:
-        await safe_edit_text(msg, f"🪙 **Toss Result:** `{outcome}`! 🎉", reply_markup=await _safe_game_kb(client, "toss"))
-    else:
-        await safe_reply_text(message, f"🪙 **Toss Result:** `{outcome}`! 🎉", reply_markup=await _safe_game_kb(client, "toss"))
+    sent = await safe_reply_text(message, f"🪙 **sɪᴋᴋᴀ ᴜᴄʜʜᴀʟ ɢᴀʏᴀ!** • **Toss Result:** `{outcome}`! 🎉", reply_markup=await _safe_game_kb(client, "toss"))
+    _register_game_opener(client, message, sent)
 
 
 @Client.on_message((filters.command(["roll", "dice", "dart", "basket", "football", "slot", "bowling"], prefixes=["/", "!", "."]) | filters.dice) & ~filters.bot)
@@ -294,13 +324,17 @@ async def quote_command(client: Client, message: Message):
         return
     if await _is_userbot_stranger_blocked(client, message):
         return
+    _uid = getattr(getattr(message, "from_user", None), "id", None)
+    if _uid and not check_game_cooldown(message.chat.id, _uid):
+        return
     quote = pick_evolved_game_prompt(message.chat.id, "quote", QUOTES)
-    await safe_reply_text(
+    sent = await safe_reply_text(
         message,
         f"🌟 **ᴅᴀɪʟʏ ᴍᴏᴛɪᴠᴀᴛɪᴏɴ**\n\n"
         f"{quote}",
         reply_markup=await _safe_game_kb(client, "quote"),
     )
+    _register_game_opener(client, message, sent)
 
 
 def _clone_get_game_evolve_keyboard() -> InlineKeyboardMarkup:
@@ -403,6 +437,30 @@ async def game_replay_callback_handler(client: Client, query):
     parts = (getattr(query, "data", None) or "").split("_")
     kind = parts[2] if len(parts) >= 3 else "truth"
     chat_id = query.message.chat.id if query.message.chat else 0
+    _clicker = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    _msg_id = getattr(query.message, "id", None) or getattr(query.message, "message_id", None) or 0
+    _bid = _game_bot_id(client)
+    # S2-12: Opener check on game replay panels in group chats
+    _chat_type_str = str(getattr(getattr(query.message, "chat", None), "type", "") or "").lower()
+    if "group" in _chat_type_str and _clicker:
+        from config import OWNER_ID
+        from nexichat import SUDOERS
+        from nexichat.mplugin.system.callback import _lookup_panel_opener
+        _opener = _lookup_panel_opener(_bid, chat_id, _msg_id)
+        if not _opener:
+            _rtm = getattr(query.message, "reply_to_message", None)
+            _opener = getattr(getattr(_rtm, "from_user", None), "id", 0) or 0
+        _is_priv = _clicker == int(OWNER_ID) or _clicker in (SUDOERS or ())
+        if not _is_priv and _bid:
+            from nexichat import BOT_CLONE_OWNERS, ID_CLONE_OWNERS
+            _is_priv = _clicker in (BOT_CLONE_OWNERS.get(_bid), ID_CLONE_OWNERS.get(_bid))
+        if _opener and _clicker != _opener and not _is_priv:
+            return await safe_answer_callback(
+                query, "⚠️ Only the player who started this game can replay it!", show_alert=True
+            )
+    # S2-12 / N2-33: Cooldown on game replay callbacks
+    if _clicker and not check_game_cooldown(chat_id, _clicker):
+        return await safe_answer_callback(query, "⏳ Slow down a bit before replaying!", show_alert=False)
     if kind == "truth":
         val = pick_evolved_game_prompt(chat_id, "truth", TRUTHS)
         txt = f"🤫 **ᴛʀᴜᴛʜ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n• **sᴀᴡᴀʟ:** {val}\n\n🌸 __sach sach batana padega no cheating__"

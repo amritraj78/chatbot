@@ -16,12 +16,20 @@ import gc
 import inspect
 import logging
 import os
+import random
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 LOGGER = logging.getLogger("nexichat.self_heal")
 
 _REGISTERED_CACHES: List[Any] = []
+_REGISTERED_CACHE_NAMES: Dict[int, str] = {}
+_TRIM_EXEMPT_CACHE_IDS: set = set()
+_TRIM_EXEMPT_PRUNERS: Dict[int, Callable[[], int]] = {}
+_BG_JOB_METRICS: Dict[str, Dict[str, Any]] = {}
+_PSUTIL_PROC: Any = None
+_PSUTIL_PRIMED: bool = False
+_LAST_HOURLY_PERF_LOG_TS: float = 0.0
 _MONGO_HEALTHY: bool = True
 _DEAD_MODEL_LAST_RESET_TS: float = 0.0
 
@@ -43,11 +51,149 @@ _HEAL_STATS: Dict[str, Any] = {
 }
 
 
-def register_bounded_cache(cache_obj: Any) -> Any:
-    """Register a BoundedDict/dict so the self-healer can trim it under RAM pressure."""
-    if cache_obj is not None and not any(c is cache_obj for c in _REGISTERED_CACHES):
-        _REGISTERED_CACHES.append(cache_obj)
+def register_bounded_cache(
+    cache_obj: Any,
+    name: str = "",
+    *,
+    trim_exempt: bool = False,
+    expired_pruner: Optional[Callable[[], int]] = None,
+) -> Any:
+    """Register a BoundedDict/dict so the self-healer can monitor/trim it under RAM pressure.
+
+    Caches marked ``trim_exempt=True`` (e.g. /forget tombstones, STOP cooldowns, pending-confirm
+    states) are NEVER size-trimmed by ``heal_ram_pressure``; only time-expired entries are pruned
+    when ``expired_pruner`` is provided.
+    """
+    if cache_obj is not None:
+        cid = id(cache_obj)
+        if not any(c is cache_obj for c in _REGISTERED_CACHES):
+            _REGISTERED_CACHES.append(cache_obj)
+        if name:
+            _REGISTERED_CACHE_NAMES[cid] = str(name)[:48]
+        if trim_exempt:
+            _TRIM_EXEMPT_CACHE_IDS.add(cid)
+        if expired_pruner is not None:
+            _TRIM_EXEMPT_PRUNERS[cid] = expired_pruner
     return cache_obj
+
+
+def get_top_cache_sizes(top_n: int = 5) -> List[Tuple[str, int]]:
+    """Return top-N registered caches sorted by current entry count (PERF-10)."""
+    items: List[Tuple[str, int]] = []
+    for idx, cache in enumerate(tuple(_REGISTERED_CACHES)):
+        try:
+            sz = len(cache)
+        except Exception:
+            continue
+        cname = _REGISTERED_CACHE_NAMES.get(id(cache)) or f"cache_{idx + 1}"
+        items.append((cname, int(sz)))
+    items.sort(key=lambda x: x[1], reverse=True)
+    return items[: max(1, int(top_n))]
+
+
+def record_bg_job_run(job_name: str, duration_ms: float, *, now_ts: Optional[float] = None) -> None:
+    """Record last-run timestamp and duration for a background job (PERF-10)."""
+    jname = str(job_name or "unknown").strip()[:40]
+    if not jname:
+        return
+    if len(_BG_JOB_METRICS) >= 64 and jname not in _BG_JOB_METRICS:
+        _BG_JOB_METRICS.pop(next(iter(_BG_JOB_METRICS)), None)
+    prev = _BG_JOB_METRICS.get(jname) or {}
+    _BG_JOB_METRICS[jname] = {
+        "last_run_ts": float(now_ts if now_ts is not None else time.time()),
+        "duration_ms": round(max(0.0, float(duration_ms)), 1),
+        "runs": int(prev.get("runs", 0)) + 1,
+    }
+
+
+def get_bg_job_metrics() -> Dict[str, Dict[str, Any]]:
+    """Return shallow snapshot of recorded background job timings (PERF-10)."""
+    return {k: dict(v) for k, v in _BG_JOB_METRICS.items()}
+
+
+def sample_process_cpu_percent(proc: Any = None, *, sample_interval_s: float = 0.05) -> float:
+    """Sample process CPU% reliably without returning unprimed 0.0 on first call (PERF-10)."""
+    global _PSUTIL_PROC, _PSUTIL_PRIMED
+    try:
+        target = proc
+        if target is None:
+            if _PSUTIL_PROC is None:
+                import psutil
+                _PSUTIL_PROC = psutil.Process()
+                _PSUTIL_PRIMED = False
+            target = _PSUTIL_PROC
+        if proc is not None:
+            val = float(target.cpu_percent(interval=sample_interval_s))
+            return round(max(0.0, val), 1)
+        if not _PSUTIL_PRIMED:
+            val = float(target.cpu_percent(interval=sample_interval_s))
+            _PSUTIL_PRIMED = True
+            return round(max(0.0, val), 1)
+        val = float(target.cpu_percent(interval=None))
+        return round(max(0.0, val), 1)
+    except Exception:
+        return 0.0
+
+
+class SustainedCpuTracker:
+    """Detect sustained high CPU (>=80% for >=5 min) with 1-hour owner alert cooldown (PERF-10)."""
+
+    def __init__(
+        self,
+        *,
+        threshold_pct: float = 80.0,
+        sustain_seconds: float = 300.0,
+        cooldown_seconds: float = 3600.0,
+    ) -> None:
+        self.threshold_pct = float(threshold_pct)
+        self.sustain_seconds = float(sustain_seconds)
+        self.cooldown_seconds = float(cooldown_seconds)
+        self._high_since_ts: Optional[float] = None
+        self._last_alert_ts: float = 0.0
+
+    def record_sample(self, cpu_pct: float, *, now_ts: Optional[float] = None) -> bool:
+        """Return True when sustained high CPU crosses threshold+duration and cooldown allows alerting."""
+        now = float(now_ts if now_ts is not None else time.monotonic())
+        if float(cpu_pct) < self.threshold_pct:
+            self._high_since_ts = None
+            return False
+        if self._high_since_ts is None:
+            self._high_since_ts = now
+            return False
+        if (now - self._high_since_ts) < self.sustain_seconds:
+            return False
+        if self._last_alert_ts > 0.0 and (now - self._last_alert_ts) < self.cooldown_seconds:
+            return False
+        self._last_alert_ts = now
+        return True
+
+    def reset(self) -> None:
+        self._high_since_ts = None
+        self._last_alert_ts = 0.0
+
+
+sustained_cpu_tracker = SustainedCpuTracker()
+
+
+def maybe_log_hourly_perf_summary(*, now_ts: Optional[float] = None) -> bool:
+    """Emit at most one compact perf summary INFO line per hour (PERF-10)."""
+    global _LAST_HOURLY_PERF_LOG_TS
+    now = float(now_ts if now_ts is not None else time.monotonic())
+    if _LAST_HOURLY_PERF_LOG_TS > 0.0 and (now - _LAST_HOURLY_PERF_LOG_TS) < 3600.0:
+        return False
+    _LAST_HOURLY_PERF_LOG_TS = now
+    rss = round(get_process_rss_mb(), 1)
+    cpu = sample_process_cpu_percent(sample_interval_s=0.0)
+    top_caches = get_top_cache_sizes(3)
+    cache_str = ",".join(f"{n}:{sz}" for n, sz in top_caches) or "none"
+    LOGGER.info(
+        "[PERF-HOURLY] rss=%.1fMB cpu=%.1f%% cycles=%d top_caches=%s",
+        rss,
+        cpu,
+        int(_HEAL_STATS.get("cycles", 0)),
+        cache_str,
+    )
+    return True
 
 
 def get_process_rss_mb() -> float:
@@ -74,6 +220,12 @@ def heal_ram_pressure(threshold_mb: float = 380.0, force: bool = False) -> Dict[
     trimmed = 0
     for cache in tuple(_REGISTERED_CACHES):
         try:
+            cid = id(cache)
+            if cid in _TRIM_EXEMPT_CACHE_IDS:
+                pruner = _TRIM_EXEMPT_PRUNERS.get(cid)
+                if pruner is not None:
+                    trimmed += int(pruner() or 0)
+                continue
             if hasattr(cache, "trim_to"):
                 trimmed += cache.trim_to(max(100, len(cache) // 2))
             elif isinstance(cache, dict) and len(cache) > 500:
@@ -819,12 +971,23 @@ class SelfHealWatchdog:
     async def _loop(self) -> None:
         while self._running:
             try:
-                await asyncio.sleep(self.interval_s)
+                jitter_s = random.uniform(0.0, 12.0) if not os.getenv("TESTING") else 0.0
+                await asyncio.sleep(self.interval_s + jitter_s)
                 if not self._running:
                     break
+                # LOAD-1c / PERF-3: yield briefly when live AI replies are active
+                try:
+                    from nexichat.ai.load_controller import load_controller as _lc
+                    if _lc.is_live_traffic_busy():
+                        await asyncio.sleep(2.0)
+                except Exception:
+                    pass
                 self._tick_count += 1
+                _t0 = time.monotonic()
                 # Run heavy SQLite/disk/12-pillar audit every 3rd tick (~9 min at 180s interval) to stay lean on 0.1 vCPU
                 await self.run_once(heavy=(self._tick_count % 3 == 1))
+                record_bg_job_run("watchdog", (time.monotonic() - _t0) * 1000.0)
+                maybe_log_hourly_perf_summary()
             except asyncio.CancelledError:
                 break
             except Exception as ex:

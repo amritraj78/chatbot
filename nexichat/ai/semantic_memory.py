@@ -238,7 +238,10 @@ def _human_age(ts: float, now_ts: Optional[float] = None) -> str:
     return f"~{months}mo ago"
 
 
-_ABUSIVE_PENALTY_DAILY: Dict[Tuple[str, int, str], int] = {}
+from nexichat.healing.watchdog import register_bounded_cache
+from nexichat.utils.cache_utils import BoundedDict
+
+_ABUSIVE_PENALTY_DAILY: BoundedDict = register_bounded_cache(BoundedDict(max_size=4096), "abusive_penalty_daily")
 
 _SECRET_STORE_RE = re.compile(
     r"(?i)(?:\botp\b|\bpassword\b|\bpasscode\b|\bcvv\b|\bpin\b\s*[:=]?\s*\d{4,8}|\\b\\d{6,10}:[A-Za-z0-9_-]{25,}|sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})"
@@ -495,7 +498,7 @@ def build_semantic_and_mood_context(
     parts: List[str] = []
 
     # 1. Relationship Evolution + Mood + Sharp Group vs DM Personality
-    rel = load_relationship_evolution(int(user_id))
+    rel = load_relationship_evolution(int(user_id), bot_id=bot_id)
     score = int(rel.get("score") or 0)
     stage_code, stage_label = compute_relationship_stage(score)
     live_mood = detect_user_mood(query_text) if query_text else str(rel.get("last_mood") or "chill")

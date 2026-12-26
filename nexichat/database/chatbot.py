@@ -142,7 +142,9 @@ _dm_history_cache: Dict[Any, List[Dict[str, Any]]] = _reg_cache(_BoundedDict(max
 from nexichat.utils.cache_utils import BoundedDict as _HydrationBoundedDict
 _dm_history_hydrated: Dict[Any, bool] = _reg_cache(_HydrationBoundedDict(max_size=2000))
 _dm_tg_refs: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=2000))
-_DM_FORGET_TIMESTAMPS: Dict[Any, float] = _reg_cache(_BoundedDict(max_size=5000))
+_DM_FORGET_TIMESTAMPS: Dict[Any, float] = _reg_cache(
+    _BoundedDict(max_size=5000), "dm_forget_timestamps", trim_exempt=True
+)
 _HYDRATED_TL_BUCKETS: Set[int] = set()
 _group_user_last_write: Dict[Any, float] = _reg_cache(BoundedDict(max_size=2000))
 _last_group_turn: Dict[Any, Dict[str, Any]] = _reg_cache(_BoundedDict(max_size=2000))
@@ -288,9 +290,18 @@ async def _get_cached_chat_status(chat_id: int, bot_id: Optional[int] = None) ->
 
 
 async def is_chatbot_enabled(chat_id: int, bot_id: Optional[int] = None) -> bool:
-    """Check if chatbot is enabled for a given chat (defaults to True)."""
+    """Check if chatbot is enabled for a given chat (defaults to True; DB timeout/error fails open with log, GROUP-TAG-2)."""
     from nexichat.utils.env_bool import parse_stored_bool
-    status_doc = await _get_cached_chat_status(chat_id, bot_id)
+    try:
+        status_doc = await _get_cached_chat_status(chat_id, bot_id)
+    except Exception as exc:
+        logger.warning(
+            "is_chatbot_enabled DB error/timeout chat_id=%s bot_id=%s err=%s; failing open",
+            chat_id,
+            bot_id,
+            type(exc).__name__,
+        )
+        return True
     if not status_doc:
         return True
     return parse_stored_bool(status_doc.get("enabled", True), default=True)
@@ -406,8 +417,10 @@ async def ensure_database_indexes():
             for doc in docs:
                 if not isinstance(doc, dict) or "_id" not in doc:
                     continue
+                if any(f not in doc or doc.get(f) is None for f in fields):
+                    continue
                 kval = tuple(
-                    v if isinstance(v, (str, int, float, bool, type(None))) else json.dumps(v, sort_keys=True, default=str)
+                    (type(v).__name__, v) if isinstance(v, (str, int, float, bool)) else ("json", json.dumps(v, sort_keys=True, default=str))
                     for v in (doc.get(f) for f in fields)
                 )
                 if kval in seen:
@@ -438,9 +451,22 @@ async def ensure_database_indexes():
                 else:
                     seen[kval] = doc
             all_losers = [ld for ls in losers_by_winner.values() for ld in ls]
-            if not all_losers:
-                return 0
             col_name = str(getattr(col, "name", col))
+            if not all_losers:
+                if scan_truncated:
+                    logger.warning("Dedupe scan for %s (%s) hit cap %d; duplicates beyond cap not inspected.", col_name, key_spec, max_scan)
+                    _DEDUPE_QUARANTINE_REPORT.append({
+                        "collection": col_name,
+                        "key_spec": str(key_spec),
+                        "quarantined_count": 0,
+                        "retained_count": 0,
+                        "scan_truncated": True,
+                        "loser_ids": [],
+                        "ts": time.time(),
+                    })
+                    if len(_DEDUPE_QUARANTINE_REPORT) > 100:
+                        del _DEDUPE_QUARANTINE_REPORT[:-100]
+                return 0
             # Persist merged fields onto winners first; abort deletion for any winner whose merge fails
             failed_winners: set = set()
             if merged_winners and hasattr(col, "update_one"):
@@ -474,7 +500,8 @@ async def ensure_database_indexes():
                     except Exception:
                         logger.warning("Dedupe quarantine failed for loser %s in %s; aborting delete of this loser", _ld.get("_id"), col_name)
             else:
-                quarantined_losers = eligible_losers
+                logger.warning("Dedupe quarantine collection unavailable for %s; retaining all %d loser(s) without deleting.", col_name, len(eligible_losers))
+                quarantined_losers = []
             _DEDUPE_QUARANTINE_REPORT.append({
                 "collection": col_name,
                 "key_spec": str(key_spec),
@@ -490,8 +517,9 @@ async def ensure_database_indexes():
                 return 0
             dup_ids = [d["_id"] for d in quarantined_losers]
             try:
-                await asyncio.wait_for(col.delete_many({"_id": {"$in": dup_ids}}), timeout=6.0)
-                return len(dup_ids)
+                del_res = await asyncio.wait_for(col.delete_many({"_id": {"$in": dup_ids}}), timeout=6.0)
+                del_cnt = getattr(del_res, "deleted_count", None)
+                return int(del_cnt) if isinstance(del_cnt, int) else len(dup_ids)
             except Exception:
                 return 0
 
@@ -614,7 +642,7 @@ async def load_replies_cache(client: Optional[Any] = None):
                 return
 
             # 2nd Priority: MongoDB Atlas backfill (bounded strictly for #3 Koyeb low RAM)
-            track_task(ensure_database_indexes(), name="ensure_db_indexes")
+            # PERF-5: ensure_database_indexes() runs once in boot Phase B (avoid duplicate shard warmup).
 
             cursor = chatai_db.find().sort([("priority", -1), ("score", -1), ("_id", -1)]).limit(1200)
             loaded_replies = await asyncio.wait_for(cursor.to_list(length=1200), timeout=12.0)
@@ -3481,20 +3509,34 @@ async def get_business_connection(connection_id: str, *, bot_id: Optional[Any] =
         legacy = _business_connections.get(cid)
         if isinstance(legacy, dict) and legacy.get("bot_id") == bot_id:
             cached = legacy
+    def _biz_scope_matches(doc_obj: Dict[str, Any]) -> bool:
+        doc_bid = doc_obj.get("bot_id")
+        if bot_id is None:
+            return doc_bid in (None, 0, "0", "main", "")
+        return doc_bid == bot_id
+
     if isinstance(cached, dict):
         if "_cached_at" not in cached and "updated_at" not in cached:
             cached["_cached_at"] = now
         if (now - float(cached.get("_cached_at", cached.get("updated_at", 0.0)) or 0.0)) < _BIZ_CACHE_TTL_SEC:
-            if bot_id is not None and cached.get("bot_id") != bot_id:
+            if not _biz_scope_matches(cached):
                 return None
             return cached
     try:
         flt: Dict[str, Any] = {"setting": "business_connection", "connection_id": cid}
         if bot_id is not None:
             flt["bot_id"] = bot_id
+        else:
+            flt["$or"] = [
+                {"bot_id": {"$exists": False}},
+                {"bot_id": None},
+                {"bot_id": 0},
+                {"bot_id": "0"},
+                {"bot_id": "main"},
+            ]
         doc = await asyncio.wait_for(chatbot_status_db.find_one(flt), timeout=6.0)
         if isinstance(doc, dict):
-            if bot_id is not None and doc.get("bot_id") != bot_id:
+            if not _biz_scope_matches(doc):
                 return None
             doc_copy = dict(doc)
             doc_copy["_cached_at"] = now

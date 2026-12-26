@@ -43,7 +43,7 @@ app = Flask("VIP_Reaction_HealthServer")
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256 KB max body to block memory/DoS abuse
 
 
-_WEBAPP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="webapp_rpc")
+_WEBAPP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="webapp_rpc")
 
 
 def _apply_security_headers_impl(response, req_path: str = "", *, csp_nonce: str = ""):
@@ -89,7 +89,10 @@ def _handle_payload_too_large(_err):
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 _main_event_loop = None
-_chat_rate_limits = {}
+from nexichat.utils.cache_utils import BoundedDict as _KABoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_ka_cache
+
+_chat_rate_limits = _reg_ka_cache(_KABoundedDict(max_size=2000), "webapp_chat_rate_limits")
 _rate_limit_lock = threading.Lock()
 
 
@@ -448,7 +451,7 @@ def api_chat():
         import concurrent.futures as _cf_mod
         if anon_budget_consumed and not isinstance(e, (TimeoutError, asyncio.TimeoutError, _cf_mod.TimeoutError)):
             _refund_anon_daily_budget()
-        logger.error(f"Mini App /api/chat error: {e}")
+        logger.error("Mini App /api/chat error: %s", e)
         resp = jsonify({"reply": "Hii! Thoda phone door rakha tha abhi dekha, aap kaise ho? 🌸"})
         _apply_cors_headers(resp)
         return resp
@@ -528,7 +531,7 @@ def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
             if isinstance(vibe_data, dict):
                 payload.update(vibe_data)
         except Exception as e:
-            logger.debug(f"WebApp /api/profile fallback notice: {e}")
+            logger.debug("WebApp /api/profile fallback notice: %s", e)
     # Stamp auth fields AFTER merging user profile data so profile data can never overwrite auth (S4-30)
     payload["authenticated"] = bool(verified_uid)
     payload["is_owner"] = _is_verified_admin_uid(verified_uid)
@@ -689,7 +692,7 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
             else:
                 _run_fresh_loop()
     except Exception as e:
-        logger.warning(f"WebApp /api/forget clear error: {e}")
+        logger.warning("WebApp /api/forget clear error: %s", e)
         return {"ok": False, "error": "Failed to completely clear memory. Please retry."}, 500
 
     failed_snapshot = list(failed_stores)
@@ -778,7 +781,7 @@ def _build_webapp_tts_payload(
     try:
         audio_bytes = _synthesize_webapp_tts_bytes(raw_text)
     except Exception as e:
-        logger.debug(f"WebApp /api/tts notice: {e}")
+        logger.debug("WebApp /api/tts notice: %s", e)
     if not audio_bytes:
         return None, {"error": "tts_unavailable"}, 503
     return audio_bytes, None, 200
@@ -1278,9 +1281,9 @@ def configure_telegram_menu_button(bot_token: str, public_url: str, text: str = 
             data=json.dumps(payload, default=str).encode()
         )
         with urllib.request.urlopen(req, timeout=10) as r:
-            logger.info(f"Telegram Menu Button configured ({text} -> {clean_url}): {r.read(65_536).decode('utf-8', errors='replace')}")
+            logger.info("Telegram Menu Button configured (%s -> %s): %s", text, clean_url, r.read(65_536).decode("utf-8", errors="replace"))
     except Exception as e:
-        logger.debug(f"Failed to set Telegram menu button: {e}")
+        logger.debug("Failed to set Telegram menu button: %s", e)
 
 
 def start_flask_server(port: int = 8000):
@@ -1294,18 +1297,18 @@ def start_flask_server(port: int = 8000):
         try:
             try:
                 from waitress import serve as _waitress_serve
-                logger.info(f"Serving Web Health Server via Waitress WSGI on port {port}.")
+                logger.info("Serving Web Health Server via Waitress WSGI on port %s.", port)
                 _waitress_serve(app, host="0.0.0.0", port=port, threads=4)
                 return
             except ImportError:
                 pass
             app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False, threaded=True)
         except Exception as e:
-            logger.error(f"Flask Web Health Server failed on port {port}: {e}")
+            logger.error("Flask Web Health Server failed on port %s: %s", port, e)
 
     flask_thread = threading.Thread(target=_run, name="FlaskHealthServer", daemon=True)
     flask_thread.start()
-    logger.info(f"Flask Web Health Server starting on port {port}.")
+    logger.info("Flask Web Health Server starting on port %s.", port)
 
 
 def _http_get_ping(url: str, timeout: int = 8, *, allow_loopback: bool = False) -> None:
@@ -1372,7 +1375,7 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
     fail_streak = 0
     while True:
         try:
-            sleep_duration = 120 + random.randint(10, 45)
+            sleep_duration = max(60, int(os.environ.get("KEEPALIVE_INTERVAL_S", "600") or 600)) + random.randint(10, 45)
             await asyncio.sleep(sleep_duration)
 
             if ping_targets:
@@ -1385,7 +1388,7 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
                     except Exception as _t_err:
                         last_err = _t_err
                 if ok_count > 0:
-                    logger.info(f"Koyeb 24/7 Keep-Alive Ping successful ({ok_count}/{len(ping_targets)} target(s)).")
+                    logger.debug("Koyeb 24/7 Keep-Alive Ping successful (%d/%d target(s)).", ok_count, len(ping_targets))
                     fail_streak = 0
                 else:
                     try:
@@ -1403,6 +1406,6 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
         except Exception as e:
             fail_streak += 1
             if fail_streak in (1, 3) or fail_streak % 10 == 0:
-                logger.warning(f"Koyeb Keep-Alive Ping notice (streak={fail_streak}): {e}")
+                logger.warning("Koyeb Keep-Alive Ping notice (streak=%s): %s", fail_streak, e)
             else:
-                logger.debug(f"Keep-Alive notice: {e}")
+                logger.debug("Keep-Alive notice: %s", e)

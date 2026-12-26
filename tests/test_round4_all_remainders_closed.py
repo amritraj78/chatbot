@@ -214,7 +214,7 @@ class TestRound4AllRemaindersClosed(unittest.TestCase):
                 patch.object(mod_start, "add_served_chat", AsyncMock()),
             ):
                 await mod_start.help_command(SimpleNamespace(username="testbot"), msg)
-            self.assertEqual(mod_cb._PANEL_OPENERS.get((-100555, 991)), 44001)
+            self.assertEqual(mod_cb._lookup_panel_opener(0, -100555, 991), 44001)
 
             sent_msg2 = SimpleNamespace(chat=SimpleNamespace(id=-100555), id=992)
             with (
@@ -222,7 +222,7 @@ class TestRound4AllRemaindersClosed(unittest.TestCase):
                 patch.object(mp_start, "safe_reply_text", AsyncMock(return_value=sent_msg2)),
             ):
                 await mp_start.help_command(SimpleNamespace(username="testbot"), msg)
-            self.assertEqual(mp_cb._PANEL_OPENERS.get((-100555, 992)), 44001)
+            self.assertEqual(mp_cb._lookup_panel_opener(0, -100555, 992), 44001)
 
         asyncio.run(_run())
 
@@ -314,7 +314,7 @@ class TestRound4AllRemaindersClosed(unittest.TestCase):
                 patch.object(mod_cb, "safe_reply_text", AsyncMock(return_value=sent_stub)),
             ):
                 await mod_cb.checkin_pref_command(client, msg)
-            self.assertEqual(mod_sys_cb._PANEL_OPENERS.get((chat_id, sent_msg_id)), opener_uid)
+            self.assertEqual(mod_sys_cb._lookup_panel_opener(0, chat_id, sent_msg_id), opener_uid)
 
             # 2. Clone tree /checkin registers opener
             sent_msg_id_2 = 77882
@@ -325,7 +325,7 @@ class TestRound4AllRemaindersClosed(unittest.TestCase):
                 patch.object(mp_cb, "safe_reply_text", AsyncMock(return_value=sent_stub_2)),
             ):
                 await mp_cb.checkin_pref_command(client, msg)
-            self.assertEqual(mp_sys_cb._PANEL_OPENERS.get((chat_id, sent_msg_id_2)), opener_uid)
+            self.assertEqual(mp_sys_cb._lookup_panel_opener(0, chat_id, sent_msg_id_2), opener_uid)
 
             # 3. Non-opener clicking CHATBOT_BACK on registered panel in group is rejected
             query = SimpleNamespace(

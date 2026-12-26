@@ -218,5 +218,6 @@ async def remove_sudo(user_id: int, bot_id: Optional[int] = None) -> bool:
                 return True
             return True
         except Exception:
+            invalidate_sudoers_cache(bot_id)
             return False
 

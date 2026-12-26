@@ -50,6 +50,8 @@ from nexichat.utils.tg_compat import (
     is_group_chat,
     is_group_directed_to_other_bot,
     is_message_mentioning_bot,
+    is_instance_leader_for_reply,
+    log_gate_reject,
     is_userbot_me,
     safe_edit_text,
     safe_get_me,
@@ -204,7 +206,7 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
     sent = await safe_reply_text(message, text, reply_markup=btn)
     if sent and btn and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
 
 
 async def chatbot_callback_handler(client: Client, query: CallbackQuery):
@@ -270,7 +272,7 @@ async def api_usage_cmd(client: Client, message: Message):
         sent = await safe_reply_text(message, dashboard_text, reply_markup=btn)
     if sent and btn and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
 
 
 async def api_usage_callback_handler(client: Client, query: CallbackQuery):
@@ -328,7 +330,7 @@ async def db_mode_cmd(client: Client, message: Message):
     sent = await safe_reply_text(message, text, reply_markup=eff_btn)
     if sent and eff_btn and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
 
 
 _db_maint_locks = LoopLockRegistry()
@@ -1079,17 +1081,35 @@ async def auto_chatbot_listener(client: Client, message: Message):
     """Conversational girl listener for cloned bots."""
     global _message_counts, _blocklist
 
+    _chat_id_early = getattr(getattr(message, "chat", None), "id", 0) or 0
+    _uid_early = getattr(getattr(message, "from_user", None), "id", 0) or 0
+    if not is_instance_leader_for_reply():
+        log_gate_reject(
+            logger,
+            "leader_standby",
+            bot_id=getattr(getattr(client, "me", None), "id", 0) or 0,
+            chat_id=_chat_id_early,
+            user_id=_uid_early,
+            reason="standby",
+        )
+        return
+
     is_priv_chat = getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
+    if not getattr(message, "from_user", None):
+        _reason = "anonymous_admin" if getattr(message, "sender_chat", None) is not None else "no_from_user"
+        log_gate_reject(logger, "sender_filter", chat_id=_chat_id_early, user_id=0, reason=_reason)
+        return
     if (
-        not getattr(message, "from_user", None)
-        or getattr(message.from_user, "id", None) in {777000, 42777, 429000}
+        getattr(message.from_user, "id", None) in {777000, 42777, 429000}
         or getattr(message.from_user, "is_support", False) is True
         or is_bot_or_automated_sender(message, allow_private_channel=is_priv_chat)
     ):
+        log_gate_reject(logger, "sender_filter", chat_id=_chat_id_early, user_id=_uid_early, reason="bot_or_service")
         return
 
     bot_me = await safe_get_me(client)
     if not bot_me:
+        log_gate_reject(logger, "get_me_none", chat_id=_chat_id_early, user_id=_uid_early, reason="safe_get_me_failed")
         return
     bot_id = bot_me.id
 
@@ -1117,6 +1137,21 @@ async def auto_chatbot_listener(client: Client, message: Message):
                 _pre_raw_text,
                 bot_id=bot_id,
                 is_private=is_priv_chat,
+            )
+            from nexichat.ai.stop_forget_guard import apply_post_crisis_stop_forget
+            _crisis_addr = is_priv_chat or is_message_mentioning_bot(message, bot_me, _pre_raw_text) or bool(
+                getattr(getattr(message, "reply_to_message", None), "from_user", None)
+                and bot_id
+                and getattr(message.reply_to_message.from_user, "id", None) == bot_id
+            )
+            await apply_post_crisis_stop_forget(
+                client,
+                message,
+                _pre_raw_text,
+                bot_id=bot_id,
+                is_private=is_priv_chat,
+                is_addressed=_crisis_addr,
+                is_main_bot=False,
             )
             return
 
@@ -1146,9 +1181,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
     else:
         await add_served_cchat(bot_id, chat_id, client=log_client, chat=message.chat)
 
-    if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
-        return
-
     bot_username = (getattr(bot_me, "username", None) or "").lower()
     is_private = message.chat.type == ChatType.PRIVATE
     is_reply_to_bot = bool(
@@ -1157,6 +1189,20 @@ async def auto_chatbot_listener(client: Client, message: Message):
         and message.reply_to_message.from_user.id == bot_id
     )
     is_mentioned = is_message_mentioning_bot(message, bot_me, raw_text)
+
+    if not await is_chatbot_enabled(chat_id, bot_id=bot_id):
+        from nexichat.utils.env_bool import is_env_true
+        _mention_override = is_env_true("CHATBOT_MENTION_OVERRIDE_WHEN_OFF", default=True)
+        if not is_private and _mention_override and (is_mentioned or is_reply_to_bot):
+            logger.info(
+                "gate_override gate=chatbot_disabled bot_id=%s chat_id=%s user_id=%s reason=direct_mention_override",
+                bot_id,
+                chat_id,
+                user_id,
+            )
+        else:
+            log_gate_reject(logger, "chatbot_disabled", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="disabled_in_chat")
+            return
 
     if not is_private and is_group_directed_to_other_bot(
         message,
@@ -1171,6 +1217,20 @@ async def auto_chatbot_listener(client: Client, message: Message):
     # Userbot ID Clones: In groups, ONLY reply when directly replied to or tagged/mentioned by a real member!
     # Check BEFORE userbot_shield.allow_reply so random unmentioned group chatter never burns reply quota.
     if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
+        log_gate_reject(logger, "userbot_unmentioned", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="group_not_mentioned")
+        return
+
+    # LIVE-FORGET-STOP-1: Unified STOP/FORGET/cooldown gate (clone/userbot parity)
+    from nexichat.ai.stop_forget_guard import handle_stop_forget_gate
+    if await handle_stop_forget_gate(
+        client,
+        message,
+        raw_text,
+        bot_id=bot_id,
+        is_private=is_private,
+        is_addressed=(is_private or is_mentioned or is_reply_to_bot),
+        is_main_bot=False,
+    ):
         return
 
     # Persistent Ignore ACL & Anti-Ban Safety Shield for Telegram Userbots
@@ -1192,6 +1252,7 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     if _allowed or _reason != "minute_rate_limit":
                         break
             if not _allowed:
+                log_gate_reject(logger, "userbot_shield", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason=str(_reason or "blocked"))
                 return
             if message.chat.type == ChatType.PRIVATE:
                 from nexichat.ai.human_realism import is_owner_takeover_active, note_user_dm_during_owner_takeover
@@ -1599,7 +1660,8 @@ async def _maybe_send_business_crisis_bypass(client: Client, message: Message) -
     if _bcid:
         try:
             from nexichat.database.chatbot import get_business_connection
-            _conn = await get_business_connection(str(_bcid))
+            _me_bid = getattr(getattr(client, 'me', None), 'id', None)
+            _conn = await get_business_connection(str(_bcid), bot_id=_me_bid if isinstance(_me_bid, int) and not isinstance(_me_bid, bool) else None)
             if isinstance(_conn, dict) and int(_conn.get("user_id") or 0) == _b_uid:
                 return
         except Exception:
@@ -1718,7 +1780,7 @@ async def checkin_pref_command(client: Client, message: Message):
     )
     if sent and markup and getattr(message, "from_user", None):
         from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id)
+        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
 
 
 from nexichat.healing.watchdog import register_bounded_cache as _reg_catchup_cache
@@ -2242,6 +2304,47 @@ async def catchup_userbot_unread_dms(
                 continue
             if _cu_crisis and is_crisis_reply_deduped(bot_id, chat_id, chat_id):
                 continue
+            _sf_cu_forget = False
+            if not _cu_crisis:
+                from nexichat.ai.stop_forget_guard import (
+                    clear_user_stop_cooldown as _cu_clear_cd,
+                    detect_stop_forget_intent as _cu_detect_sf,
+                    is_user_stop_cooldown_active as _cu_cd_active,
+                    log_stop_forget_event as _cu_log_sf,
+                    set_user_stop_cooldown as _cu_set_cd,
+                    _run_forget_memory as _cu_run_forget,
+                )
+                _sf_cu = _cu_detect_sf(full_merged_text, is_group=False, is_addressed=True)
+                _sf_cu_forget = bool(_sf_cu["forget"])
+                if _sf_cu["stop"]:
+                    if _sf_cu["forget"]:
+                        await _cu_run_forget(chat_id, bot_id=bot_id, is_main_bot=False, client=client)
+                    _cu_set_cd(bot_id, chat_id, chat_id, reason=_sf_cu["reason"] or "stop_intent")
+                    _cu_log_sf(
+                        "forget_stop_silent" if _sf_cu["forget"] else "stop_intent",
+                        bot_id=bot_id,
+                        chat_id=chat_id,
+                        user_id=chat_id,
+                        reason="catchup_silent_stop",
+                    )
+                    if top_id is not None:
+                        _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                    if resume_hint:
+                        mark_owner_resume_handled(bot_id, chat_id)
+                    skipped["ignored"] += 1
+                    continue
+                if _cu_cd_active(bot_id, chat_id, chat_id):
+                    if _sf_cu["resume"]:
+                        _cu_clear_cd(bot_id, chat_id, chat_id)
+                        _cu_log_sf("cooldown_resumed", bot_id=bot_id, chat_id=chat_id, user_id=chat_id, reason="catchup_explicit_resume")
+                    else:
+                        _cu_log_sf("cooldown_active", bot_id=bot_id, chat_id=chat_id, user_id=chat_id, reason="catchup_quiet_cooldown")
+                        if top_id is not None:
+                            _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                        if resume_hint:
+                            mark_owner_resume_handled(bot_id, chat_id)
+                        skipped["ignored"] += 1
+                        continue
             if not _cu_crisis:
                 _is_vip = has_userbot_acl(bot_id, chat_id, "vip")
                 _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=chat_id)
@@ -2270,7 +2373,7 @@ async def catchup_userbot_unread_dms(
                 if not _cu_crisis and is_owner_takeover_active(bot_id, chat_id):
                     skipped["paused_takeover"] += 1
                     continue
-                if not _cu_crisis and hasattr(client, "send_chat_action"):
+                if not _cu_crisis and not _sf_cu_forget and hasattr(client, "send_chat_action"):
                     try:
                         await asyncio.wait_for(client.send_chat_action(chat_id, ChatAction.TYPING), timeout=4.0)
                     except Exception:
@@ -2302,12 +2405,27 @@ async def catchup_userbot_unread_dms(
                 for _b in split_human_bubbles(response_text):
                     userbot_shield.mark_bot_sent(bot_id, chat_id, _b)
 
+                if not _cu_crisis:
+                    from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active as _cu_cd_now
+                    if _cu_cd_now(bot_id, chat_id, chat_id):
+                        skipped["ignored"] += 1
+                        continue
                 _delivered = await deliver_chat_reply(client, top_msg, response_text)
                 if not _delivered:
                     skipped["send_failed"] = skipped.get("send_failed", 0) + 1
                     continue
                 if _cu_crisis:
                     record_crisis_reply_delivered(bot_id, chat_id, chat_id)
+                    from nexichat.ai.stop_forget_guard import apply_post_crisis_stop_forget as _cu_post_crisis_sf
+                    await _cu_post_crisis_sf(
+                        client,
+                        top_msg,
+                        full_merged_text,
+                        bot_id=bot_id,
+                        is_private=True,
+                        is_addressed=True,
+                        is_main_bot=False,
+                    )
                 await mark_as_read(client, top_msg, max_id=top_id if isinstance(top_id, int) else None)
                 if top_id is not None:
                     _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
@@ -2356,19 +2474,27 @@ async def catchup_userbot_unread_dms(
 
 async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
     """Adaptive background sweep clearing remaining unread userbot DMs & expired Owner resumes."""
+    import random
     if config.is_env_true("TESTING"):
         return
-    await asyncio.sleep(35.0)
+    await asyncio.sleep(35.0 + random.uniform(2.0, 12.0))
     while True:
+        t0 = time.monotonic()
         try:
             from nexichat.modules.clones.clone import USER_CLONES
+            from nexichat.ai.load_controller import load_controller
 
             had_pending = False
-            for _uid, uc in list(USER_CLONES.items()):
+            clone_items = list(USER_CLONES.items())
+            for idx, (_uid, uc) in enumerate(clone_items):
                 if not uc or not getattr(uc, "is_connected", False):
                     continue
                 if config.is_env_true("TESTING"):
                     break
+                if load_controller.is_live_traffic_busy():
+                    await asyncio.sleep(5.0)
+                if idx > 0:
+                    await asyncio.sleep(random.uniform(2.0, 5.0))
                 try:
                     await asyncio.wait_for(
                         catchup_userbot_unread_dms(
@@ -2385,14 +2511,20 @@ async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as uc_exc:
-                    logger.debug(f"userbot_unread_catchup_loop isolated error for {_uid}: {uc_exc}")
+                    logger.debug("userbot_unread_catchup_loop isolated error for %s: %s", _uid, uc_exc)
             snap = get_userbot_catchup_snapshot()
             if int(snap.get("pending_remaining") or 0) > 0:
                 had_pending = True
-            sleep_s = max(60, int(interval_seconds)) if had_pending else 600
+            base_sleep = max(60, int(interval_seconds)) if had_pending else 600
+            sleep_s = base_sleep + random.uniform(5.0, 25.0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug(f"userbot_unread_catchup_loop notice: {exc}")
-            sleep_s = 120
+            logger.debug("userbot_unread_catchup_loop notice: %s", exc)
+            sleep_s = 120 + random.uniform(5.0, 20.0)
+        try:
+            from nexichat.healing.watchdog import record_bg_job_run
+            record_bg_job_run("userbot_unread_catchup", time.monotonic() - t0)
+        except Exception:
+            pass
         await asyncio.sleep(sleep_s)

@@ -234,11 +234,20 @@ async def set_reactions_cmd(client: Client, message: Message):
     if not extracted:
         return await safe_reply_text(message, "❌ **No valid emojis found. Please provide valid Telegram reaction emojis.**")
 
-    await set_chat_emojis(chat_id, extracted)
+    from nexichat.ai.reaction_policy import filter_platonic_reactions
+    safe_extracted = filter_platonic_reactions(extracted)
+    if not safe_extracted:
+        return await safe_reply_text(
+            message,
+            "❌ **Romantic or heart emojis are disabled by platonic policy. Please choose friendly emojis like 👍 🔥 😊 🎉.**",
+        )
+    saved_ok = await set_chat_emojis(chat_id, safe_extracted)
+    if not saved_ok:
+        return await safe_reply_text(message, "⚠️ **Failed to save custom reaction emojis. Please try again.**")
     await safe_reply_text(
         message,
         f"✅ **Custom reaction emojis updated successfully!**\n\n"
-        f"**Active Emojis ({len(extracted)}):** {' '.join(extracted)}"
+        f"**Active Emojis ({len(safe_extracted)}):** {' '.join(safe_extracted)}"
     )
 
 
@@ -266,6 +275,10 @@ async def reset_reactions_cmd(client: Client, message: Message):
 )
 async def auto_react_handler(client: Client, message: Message):
     """Automatically reacts to messages and channel posts."""
+    from nexichat.utils.tg_compat import is_instance_leader_for_reply, log_gate_reject
+    if not is_instance_leader_for_reply():
+        log_gate_reject(logger, "leader_standby", chat_id=getattr(getattr(message, "chat", None), "id", 0) or 0, reason="reaction_standby")
+        return
     try:
         # Ignore empty, service, or Telegram Business Secretary Mode messages
         if (

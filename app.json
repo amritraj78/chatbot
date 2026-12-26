@@ -140,6 +140,10 @@
       "description": "Comma-separated trusted reverse proxy IPs for X-Forwarded-For rate limiting",
       "required": false,
       "value": ""
+    },
+    "SAMBANOVA_API_KEYS": {
+      "description": "Optional comma-separated SambaNova Cloud API keys for LLM fallback",
+      "required": false
     }
   }
 }

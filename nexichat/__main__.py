@@ -27,6 +27,7 @@ Execution Flow:
 import os
 from nexichat.utils.tg_compat import safe_env_int
 import asyncio
+import random
 try:
     _loop = asyncio.get_event_loop()
     if _loop.is_closed():
@@ -66,6 +67,37 @@ def _global_asyncio_exception_handler(loop, context):
         LOGGER.debug("Asyncio global guard caught (%s): %s", type(exc).__name__, msg)
     else:
         LOGGER.debug("Asyncio global guard notice: %s", msg)
+
+
+def get_boot_phase_delays(*, testing: bool = False) -> dict:
+    """Return staggered boot phase delays (seconds) for Phases B, C, and D with jitter (PERF-1)."""
+    if testing:
+        return {
+            "phase_b_indexes": 0.0,
+            "phase_b_cache": 0.0,
+            "phase_c_bots": 0.0,
+            "phase_c_user_clones": 0.0,
+            "phase_d_tg_initial": 0.0,
+            "phase_d_sentinel": 0.0,
+            "phase_d_catchup": 0.0,
+            "phase_d_tg_periodic": 0.0,
+            "phase_d_proactive": 0.0,
+            "phase_d_evolution": 0.0,
+            "phase_d_distiller": 0.0,
+        }
+    return {
+        "phase_b_indexes": round(30.0 + random.uniform(0.0, 15.0), 2),
+        "phase_b_cache": round(40.0 + random.uniform(0.0, 20.0), 2),
+        "phase_c_bots": round(25.0 + random.uniform(0.0, 10.0), 2),
+        "phase_c_user_clones": round(45.0 + random.uniform(0.0, 15.0), 2),
+        "phase_d_tg_initial": round(35.0 + random.uniform(0.0, 10.0), 2),
+        "phase_d_sentinel": round(60.0 + random.uniform(0.0, 15.0), 2),
+        "phase_d_tg_periodic": round(90.0 + random.uniform(0.0, 20.0), 2),
+        "phase_d_catchup": round(115.0 + random.uniform(0.0, 20.0), 2),
+        "phase_d_proactive": round(150.0 + random.uniform(0.0, 25.0), 2),
+        "phase_d_evolution": round(210.0 + random.uniform(0.0, 30.0), 2),
+        "phase_d_distiller": round(270.0 + random.uniform(0.0, 30.0), 2),
+    }
 
 
 async def anony_boot():
@@ -135,7 +167,7 @@ async def anony_boot():
     try:
         await nexichat.start()
         db_mode = "MongoDB Atlas" if config.MONGO_URL else "In-Memory RAM Engine + Telegram Cloud DB"
-        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=safe_env_int("PYROGRAM_WORKERS", 4, low=2, high=16))
+        log_startup_banner(nexichat.username, OWNER_ID, db_mode, port, workers=safe_env_int("PYROGRAM_WORKERS", 2, low=1, high=16))
 
         try:
             await nexichat.send_message(
@@ -146,7 +178,7 @@ async def anony_boot():
                 f"✦ **RAM & Storage Sentinel:** Active 🛡️"
             )
         except Exception:
-            LOGGER.info(f"@{nexichat.username} Started. (Tip: Send /start from owner account {OWNER_ID} to enable private alerts).")
+            LOGGER.info("@%s Started. (Tip: Send /start from owner account %s to enable private alerts).", nexichat.username, OWNER_ID)
 
     except Exception as ex:
         diag = explain_telegram_login_error(ex)
@@ -158,27 +190,85 @@ async def anony_boot():
             pass
         raise SystemExit(1)
 
-    # 4. Load All Command Modules Dynamically before restarting clones
+    # 4. Load All Command Modules Dynamically before restarting clones (PERF-8: 1 summary INFO line)
+    _loaded_modules_n = 0
     for all_module in ALL_MODULES:
         try:
             importlib.import_module("nexichat.modules." + all_module)
-            LOGGER.info(f"📦 Successfully imported : {all_module}")
+            _loaded_modules_n += 1
+            LOGGER.debug("📦 Successfully imported : %s", all_module)
         except Exception as err:
-            LOGGER.error(f"❌ Failed to load module '{all_module}': {err}", exc_info=True)
+            LOGGER.error("❌ Failed to load module '%s': %s", all_module, err, exc_info=True)
+    LOGGER.info("📦 Imported %d/%d command modules.", _loaded_modules_n, len(ALL_MODULES))
 
     await load_clone_owners()
 
     from nexichat.storage_engine.instance_lease import instance_leader_lease as _bg_lease
 
-    async def _run_when_leader(coro_factory, name: str, *, restart_on_exit: bool = True):
-        """Continuously enforce leader lease: start when leader, cancel on lease loss, retry on crash (A2, N4-25, S1-3, T1-2)."""
+    _boot_delays = get_boot_phase_delays(testing=config.is_env_true("TESTING"))
+    _leader_state_event = asyncio.Event()
+    _leader_lost_event = asyncio.Event()
+    _main_loop = asyncio.get_running_loop()
+
+    def _apply_leader_events(is_leader_now: bool) -> None:
+        if is_leader_now:
+            _leader_lost_event.clear()
+            _leader_state_event.set()
+        else:
+            _leader_state_event.clear()
+            _leader_lost_event.set()
+
+    _apply_leader_events(_bg_lease.is_leader)
+
+    def _on_lease_state_change(is_leader_now: bool) -> None:
+        """Instant push callback from InstanceLeaderLease: closes the 30s lease-loss window."""
+        try:
+            _main_loop.call_soon_threadsafe(_apply_leader_events, bool(is_leader_now))
+        except RuntimeError:
+            pass
+
+    if hasattr(_bg_lease, "add_state_listener"):
+        _bg_lease.add_state_listener(_on_lease_state_change)
+
+    async def _leader_event_bridge():
+        """Event-driven leader watcher with instant lease-loss push + >=30s safety fallback poll (PERF-2)."""
+        _fallback_s = max(30.0, float(safe_env_int("LEADER_BRIDGE_FALLBACK_S", 30, low=30, high=120)))
+        last_state = _bg_lease.is_leader
+        _apply_leader_events(last_state)
+        while True:
+            try:
+                await asyncio.sleep(_fallback_s)
+                cur = _bg_lease.is_leader
+                if cur != last_state:
+                    last_state = cur
+                    _apply_leader_events(cur)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.debug("Leader event bridge notice: %s", exc)
+
+    track_task(_leader_event_bridge(), name="leader_event_bridge")
+
+    async def _run_when_leader(coro_factory, name: str, *, restart_on_exit: bool = True, initial_delay_s: float = 0.0):
+        """Event-driven leader lease wrapper with >=30s safety fallback poll (A2, PERF-1, PERF-2)."""
         _completed_once = False
         _prev_child = None
+        _first_run = True
         while True:
             if not restart_on_exit and _completed_once:
                 return
             while not _bg_lease.is_leader:
-                await asyncio.sleep(3.0)
+                _leader_state_event.clear()
+                try:
+                    await asyncio.wait_for(_leader_state_event.wait(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    pass
+            if _first_run and initial_delay_s > 0.0 and not config.is_env_true("TESTING"):
+                _first_run = False
+                await asyncio.sleep(initial_delay_s)
+                if not _bg_lease.is_leader:
+                    continue
+            _first_run = False
             # Never start a second singleton while a previous cancelled child is still alive (T1-2, U1-7)
             if _prev_child is not None:
                 _wait_deadline = asyncio.get_running_loop().time() + 15.0
@@ -224,7 +314,12 @@ async def anony_boot():
                         if not child.done():
                             _prev_child = child
                         break
-                    await asyncio.sleep(2.0)
+                    _lost_wait = track_task(_leader_lost_event.wait(), name=f"leader_lost_wait:{name}")
+                    try:
+                        await asyncio.wait({child, _lost_wait}, timeout=60.0, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if not _lost_wait.done():
+                            _lost_wait.cancel()
                 if child.done() and not child.cancelled() and not lease_lost:
                     exc = child.exception()
                     if exc is not None:
@@ -261,8 +356,9 @@ async def anony_boot():
             await _stop_clone_registry_on_lease_loss(kind)
             raise
 
-    track_task(_run_when_leader(lambda: _leader_managed_clones("bot", restart_bots), "restart_bots", restart_on_exit=True), name="restart_bots")
-    track_task(_run_when_leader(lambda: _leader_managed_clones("id", restart_user_clones), "restart_user_clones", restart_on_exit=True), name="restart_user_clones")
+    # Phase C (PERF-1): stagger clone startups after Phase A bot online
+    track_task(_run_when_leader(lambda: _leader_managed_clones("bot", restart_bots), "restart_bots", restart_on_exit=True, initial_delay_s=_boot_delays["phase_c_bots"]), name="restart_bots")
+    track_task(_run_when_leader(lambda: _leader_managed_clones("id", restart_user_clones), "restart_user_clones", restart_on_exit=True, initial_delay_s=_boot_delays["phase_c_user_clones"]), name="restart_user_clones")
 
     # 5. Restore & Sync Database Strictly by Priority: #1 Telegram Cloud -> #2 MongoDB Atlas -> #3 Koyeb Cache
     try:
@@ -284,13 +380,13 @@ async def anony_boot():
             else:
                 await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=5.0)
         except Exception as ex:
-            LOGGER.debug(f"Telegram Cloud Master Index startup notice: {ex}")
+            LOGGER.debug("Telegram Cloud Master Index startup notice: %s", ex)
 
         try:
             from nexichat.ai.engine import load_runtime_state_from_db
             await asyncio.wait_for(load_runtime_state_from_db(), timeout=4.0)
         except Exception as ex:
-            LOGGER.debug(f"AI runtime state restore notice: {ex}")
+            LOGGER.debug("AI runtime state restore notice: %s", ex)
 
         # Tier 2 & 3: Recover live MongoDB if cold-boot timed out, then ensure indexes & warm 8 shards
         async def _boot_mongo_and_shards():
@@ -299,17 +395,21 @@ async def anony_boot():
                 try:
                     await asyncio.wait_for(_nx_mod.retry_primary_mongo_boot(), timeout=24.0)
                 except Exception as _re:
-                    LOGGER.debug(f"Background Mongo boot recovery notice: {_re}")
+                    LOGGER.debug("Background Mongo boot recovery notice: %s", _re)
+            if _boot_delays["phase_b_indexes"] > 0.0:
+                await asyncio.sleep(_boot_delays["phase_b_indexes"])
             await ensure_database_indexes()
-            if getattr(_nx_mod.db, "is_in_memory", None) is not True and not config.is_env_true("TESTING"):
-                from nexichat.storage_engine.shard_router import mongo_shard_router
-                await mongo_shard_router.warmup_all_shards()
+
+        async def _staggered_cache_preload():
+            if _boot_delays["phase_b_cache"] > 0.0:
+                await asyncio.sleep(_boot_delays["phase_b_cache"])
+            await load_replies_cache(client=nexichat)
 
         track_task(_boot_mongo_and_shards(), name="db_indexes_and_shard_warmup")
-        track_task(load_replies_cache(client=nexichat), name="db_cache_preload")
+        track_task(_staggered_cache_preload(), name="db_cache_preload")
 
         async def _initial_tg_sync():
-            await asyncio.sleep(2)
+            await asyncio.sleep(_boot_delays["phase_d_tg_initial"] if _boot_delays["phase_d_tg_initial"] > 0.0 else 2.0)
             from nexichat.storage_engine.instance_lease import instance_leader_lease as _ill
             if not _ill.is_leader:
                 LOGGER.info("Standby instance skipping initial Telegram DB write/sync.")
@@ -328,9 +428,9 @@ async def anony_boot():
                 pass
 
         track_task(_initial_tg_sync(), name="tg_db_initial_sync")
-        track_task(_run_when_leader(lambda: start_periodic_telegram_sync(nexichat, interval_seconds=600), "tg_db_periodic_sync"), name="tg_db_periodic_sync")
+        track_task(_run_when_leader(lambda: start_periodic_telegram_sync(nexichat, interval_seconds=600), "tg_db_periodic_sync", initial_delay_s=_boot_delays["phase_d_tg_periodic"]), name="tg_db_periodic_sync")
     except Exception as ex:
-        LOGGER.warning(f"Telegram DB sync task startup notice: {ex}")
+        LOGGER.warning("Telegram DB sync task startup notice: %s", ex)
 
     # 5b. Recover & replay unprocessed pending DM batches persisted before restart (A4)
     async def _replay_recovered_on_boot():
@@ -349,19 +449,19 @@ async def anony_boot():
     try:
 
         from nexichat.modules.admin.sentinel import sentinel_monitor_loop
-        track_task(_run_when_leader(lambda: sentinel_monitor_loop(nexichat), "sentinel_monitor"), name="sentinel_monitor")
+        track_task(_run_when_leader(lambda: sentinel_monitor_loop(nexichat), "sentinel_monitor", initial_delay_s=_boot_delays["phase_d_sentinel"]), name="sentinel_monitor")
         from nexichat.ai.proactive_checkin import proactive_checkin_loop
-        track_task(_run_when_leader(lambda: proactive_checkin_loop(nexichat, interval_seconds=900), "proactive_checkin"), name="proactive_checkin_loop")
+        track_task(_run_when_leader(lambda: proactive_checkin_loop(nexichat, interval_seconds=900), "proactive_checkin", initial_delay_s=_boot_delays["phase_d_proactive"]), name="proactive_checkin_loop")
         from nexichat.mplugin.chat.chatbot import userbot_unread_catchup_loop
-        track_task(_run_when_leader(lambda: userbot_unread_catchup_loop(interval_seconds=90), "userbot_unread_catchup"), name="userbot_unread_catchup")
+        track_task(_run_when_leader(lambda: userbot_unread_catchup_loop(interval_seconds=90), "userbot_unread_catchup", initial_delay_s=_boot_delays["phase_d_catchup"]), name="userbot_unread_catchup")
         from nexichat.ai.self_evolution import auto_evolution_background_loop
-        track_task(_run_when_leader(lambda: auto_evolution_background_loop(interval_seconds=1800), "auto_evolution"), name="auto_evolution_loop")
+        track_task(_run_when_leader(lambda: auto_evolution_background_loop(interval_seconds=1800), "auto_evolution", initial_delay_s=_boot_delays["phase_d_evolution"]), name="auto_evolution_loop")
         from nexichat.healing.nightly_quota_distiller import nightly_quota_distiller_loop
-        track_task(_run_when_leader(lambda: nightly_quota_distiller_loop(interval_seconds=900), "nightly_quota_distiller"), name="nightly_quota_distiller")
+        track_task(_run_when_leader(lambda: nightly_quota_distiller_loop(interval_seconds=900), "nightly_quota_distiller", initial_delay_s=_boot_delays["phase_d_distiller"]), name="nightly_quota_distiller")
         from nexichat.database.nextgen_storage import user_graph_flush_loop
         track_task(_run_when_leader(lambda: user_graph_flush_loop(interval_seconds=12), "user_graph_flush"), name="user_graph_write_behind_flush")
     except Exception as ex:
-        LOGGER.warning(f"Storage sentinel monitor startup notice: {ex}")
+        LOGGER.warning("Storage sentinel monitor startup notice: %s", ex)
 
     # 7. Start Instagram AI Userbot (leader-owned lifetime; stops cleanly on lease loss — T1-3)
     try:
@@ -390,7 +490,7 @@ async def anony_boot():
 
         track_task(_run_when_leader(_ig_leader_job, "instagram_userbot", restart_on_exit=True), name="instagram_userbot")
     except Exception as ex:
-        LOGGER.warning(f"Instagram userbot startup notice: {ex}")
+        LOGGER.warning("Instagram userbot startup notice: %s", ex)
 
     # 8. Register Global Bot Commands in Telegram UI
 
@@ -459,7 +559,7 @@ async def anony_boot():
         )
         LOGGER.info("Bot commands set successfully.")
     except Exception as ex:
-        LOGGER.error(f"Failed to set bot commands: {ex}")
+        LOGGER.error("Failed to set bot commands: %s", ex)
 
     _self_heal_wd = None
     try:
@@ -482,12 +582,11 @@ async def anony_boot():
                         ensure_database_indexes as _ensure_idx,
                         purge_low_quality_db_entries as _purge_low,
                     )
-                    from nexichat.storage_engine.shard_router import mongo_shard_router as _msr
+                    # PERF-5: _ensure_idx() already performs warmup_all_shards() once
                     await _ensure_idx()
-                    await _msr.warmup_all_shards()
                     await _purge_low()
                 except Exception as _rec_err:
-                    LOGGER.debug(f"Post-recovery Mongo maintenance notice: {_rec_err}")
+                    LOGGER.debug("Post-recovery Mongo maintenance notice: %s", _rec_err)
             await heal_disconnected_clones(CLONE_CLIENTS)
             await heal_disconnected_clones(USER_CLONES, kind="id")
             await maybe_send_live_low_api_alert(nexichat, live_ping=False)
@@ -520,13 +619,13 @@ async def anony_boot():
                 len(fw_snap["middleware"]),
             )
         except Exception as fw_ex:
-            LOGGER.debug(f"NexiCore framework bootstrap notice: {fw_ex}")
+            LOGGER.debug("NexiCore framework bootstrap notice: %s", fw_ex)
         _self_heal_wd.start()
         LOGGER.info("🩺 12-Pillar SelfHealWatchdog (CPU-tuned 180s/9m) + Live Low-API Owner Alert started.")
     except Exception as ex:
-        LOGGER.warning(f"SelfHealWatchdog startup notice: {ex}")
+        LOGGER.warning("SelfHealWatchdog startup notice: %s", ex)
 
-    LOGGER.info(f"@{nexichat.username} Started.")
+    LOGGER.info("@%s Started.", nexichat.username)
     try:
         await idle()
     except (asyncio.CancelledError, KeyboardInterrupt):
@@ -538,22 +637,22 @@ async def anony_boot():
             from nexichat.ai.engine import persist_runtime_state_now
             await asyncio.wait_for(persist_runtime_state_now(), timeout=3.0)
         except Exception as e:
-            LOGGER.debug(f"AI runtime state flush notice: {e}")
+            LOGGER.debug("AI runtime state flush notice: %s", e)
         try:
             from nexichat.database.telegram_db import flush_all_dm_chat_uploads
             await asyncio.wait_for(flush_all_dm_chat_uploads(nexichat), timeout=5.0)
         except Exception as e:
-            LOGGER.debug(f"DM upload flush notice: {e}")
+            LOGGER.debug("DM upload flush notice: %s", e)
         try:
             from nexichat.database.telegram_db import save_self_learning_vault_to_telegram
             await asyncio.wait_for(save_self_learning_vault_to_telegram(nexichat, force=True), timeout=4.0)
         except Exception as e:
-            LOGGER.debug(f"Self-learning vault flush notice: {e}")
+            LOGGER.debug("Self-learning vault flush notice: %s", e)
         try:
             from nexichat.database.telegram_db import flush_master_index_if_dirty
             await asyncio.wait_for(flush_master_index_if_dirty(nexichat, force=True), timeout=4.0)
         except Exception as e:
-            LOGGER.debug(f"Master index flush notice: {e}")
+            LOGGER.debug("Master index flush notice: %s", e)
         try:
             from nexichat.storage_engine.user_graph import user_graph_store
             await asyncio.wait_for(user_graph_store.flush_dirty_async(max_batch=500), timeout=3.0)
@@ -568,9 +667,11 @@ async def anony_boot():
         try:
             await asyncio.wait_for(cancel_tracked_tasks(), timeout=5.0)
         except Exception as e:
-            LOGGER.debug(f"Background task cancellation notice: {e}")
+            LOGGER.debug("Background task cancellation notice: %s", e)
         try:
             from nexichat.storage_engine.instance_lease import instance_leader_lease
+            instance_leader_lease.force_step_down("shutdown")
+            _bg_lease.remove_state_listener(_on_lease_state_change)
             await asyncio.wait_for(
                 instance_leader_lease.release_async(_live_mongo_db()),
                 timeout=2.0,
@@ -591,7 +692,7 @@ async def anony_boot():
             from nexichat.integrations.instagram_bot import stop_instagram_bot
             await asyncio.wait_for(stop_instagram_bot(), timeout=4.0)
         except Exception as e:
-            LOGGER.debug(f"Instagram stop notice: {e}")
+            LOGGER.debug("Instagram stop notice: %s", e)
         # Phase 3: Parallel clone stop under a strict total shutdown budget (N4-25)
         try:
             from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
@@ -606,12 +707,12 @@ async def anony_boot():
             if stop_coros:
                 await asyncio.wait_for(asyncio.gather(*stop_coros, return_exceptions=True), timeout=6.0)
         except Exception as e:
-            LOGGER.debug(f"Clone stop notice: {e}")
+            LOGGER.debug("Clone stop notice: %s", e)
         try:
             if getattr(nexichat, "is_connected", False):
                 await asyncio.wait_for(nexichat.stop(), timeout=5.0)
         except Exception as e:
-            LOGGER.debug(f"Stop exception notice: {e}")
+            LOGGER.debug("Stop exception notice: %s", e)
         try:
             from nexichat.database.cold_store import close_cold_store
             await asyncio.wait_for(asyncio.to_thread(close_cold_store), timeout=3.0)
@@ -629,7 +730,7 @@ async def anony_boot():
             from nexichat.storage_engine.shard_router import mongo_shard_router
             mongo_shard_router.configure([])
         except Exception as e:
-            LOGGER.debug(f"MongoDB client close notice: {e}")
+            LOGGER.debug("MongoDB client close notice: %s", e)
         LOGGER.info("✅ All sessions safely flushed. Ready for clean Koyeb rebuild.")
 
 

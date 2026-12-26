@@ -52,7 +52,7 @@ SECRET_PATTERNS = (
         "credential_uri",
         re.compile(
             r"""\b(?:postgres(?:ql)?|redis|rediss|amqp|amqps|mysql|https?)://(?!user:pass@|username:password@|<)[^:\s"'/]+:"""
-            r"""(?!<|your_password@|pass@|password@|dummy@|example@)[^@\s"'/]{6,}@(?!example\.com\b|example\.net\b|example\.org\b)"""
+            r"""(?!<|your_password@|pass@|password@|dummy@|example@)[^@\s"'/]{6,}@[A-Za-z0-9._\-]+"""
         ),
     ),
     (
@@ -71,7 +71,7 @@ SECRET_PATTERNS = (
         "mongodb_credentials",
         re.compile(
             r"mongodb(?:\+srv)?://(?!user:pass@|username:password@|<)[^:\s\"']+:"
-            r"(?!<|your_password@|pass@|password@|dummy@|example@)[^@\s\"']{8,}@(?!example\.net\b|example\.com\b|example\.org\b)"
+            r"(?!<|your_password@|pass@|password@|dummy@|example@)[^@\s\"']{6,}@[A-Za-z0-9._\-]+"
         ),
     ),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -90,7 +90,7 @@ SECRET_PATTERNS = (
     (
         "bare_session_string",
         re.compile(
-            r"""(?:^|[\s"'=:])([A-Za-z0-9_\-+/]{140,}=*)(?:$|[\s"'])"""
+            r"""(?:^|[\s"'=:,\(\[])([A-Za-z0-9_\-+/]{90,}=*)(?:$|[\s"',\)\]])"""
         ),
     ),
 )
@@ -195,6 +195,14 @@ ALLOWED_TEST_FIXTURE_HASHES = frozenset({
     ('tests/test_wave6_platonic_and_carryovers.py', 'telegram_bot_token', '726f9416a3450841'),
     ('tests/test_pass106_comprehensive_fixes.py', 'generic_secret_assignment', '09211017ae864cb0'),
     ('tests/test_self_heal_and_persona.py', 'generic_sk_key', 'd2eb22573a0c7e96'),
+    ('tests/test_bugfixes.py', 'groq_key', '08c72dd41fccf709'),
+    ('tests/test_bugfixes.py', 'nvidia_key', '08c72dd41fccf709'),
+    ('tests/test_bugfixes.py', 'google_api_key', '08c72dd41fccf709'),
+    ('tests/test_bugfixes.py', 'mongodb_credentials', '08c72dd41fccf709'),
+    ('tests/test_pass111_regressions.py', 'telegram_api_hash', '848f22565e0edc34'),
+    ('tests/test_pass109_regressions.py', 'groq_key', 'f4b35271d372b817'),
+    ('tests/test_pass112_regressions.py', 'groq_key', '65dbf6f762487c7f'),
+    ('tests/test_wave12_13_full_closure.py', 'groq_key', '39308ef6e479cf4f'),
 })
 
 
@@ -231,7 +239,7 @@ def _has_real_media_magic(suffix: str, header: bytes) -> bool:
 
 def _is_high_entropy_session_candidate(val: str) -> bool:
     """Require mixed character classes so long normal text/URLs are not false-flagged as bare sessions."""
-    if len(val) < 140:
+    if len(val) < 90:
         return False
     if "://" in val or "/" * 2 in val or " " in val:
         return False
@@ -269,7 +277,10 @@ def _decode_chunk_variants(raw: bytes) -> list[str]:
 
 
 # Collapse adjacent string literal concatenations including mixed quotes and inline comments (V5-4)
-_JOIN_LIST_RE = re.compile(r"""(?:""|'')\.join\(\s*[\[\(]([^\]\)]+)[\]\)]\s*\)""")
+_JOIN_LIST_RE = re.compile(r"""(?:""|'')\.join\(\s*[\[\(]([^\]\)]+)[\]\)]\s*\)""", re.DOTALL)
+_FSTRING_RE = re.compile(r'''\bf(["'])(.*?)\1''')
+_FROMHEX_RE = re.compile(r'''fromhex\(\s*["']([0-9a-fA-F\s]{24,})["']\s*\)''')
+_B64DEC_RE = re.compile(r'''(?:urlsafe_)?b64decode\(\s*b?["']([A-Za-z0-9+/=_\-]{24,})["']\s*\)''')
 _QUOTED_ATOM_RE = re.compile(r"""["']([^"'\r\n]*)["']""")
 _CONCAT_LIT_RE = re.compile(r"""["']\s*(?:\+\s*)?(?:#[^\r\n]*)?(?:\r?\n\s*)?["']""")
 
@@ -356,13 +367,11 @@ def _scan_text_lines(rel_posix: str, text: str, line_offset: int = 0) -> list[tu
 
 
     def _check_line(lineno: int, line: str, orig_line_hash: str | None = None) -> None:
-        if is_scanner_self:
-            stripped_l = line.lstrip()
-            if stripped_l.startswith("re.compile(") or ('re.compile(r"' in stripped_l and not stripped_l.startswith("#")):
-                return
         for label, pat in SECRET_PATTERNS:
             m = pat.search(line)
             if not m:
+                continue
+            if is_scanner_self and any(tok in m.group(0) for tok in ("(?:", "(?!", "[A-Za-z", "{20,", "{24,", "\\b", "\\d")):
                 continue
             if label == "bare_session_string" and not _is_high_entropy_session_candidate(m.group(1)):
                 continue
@@ -403,8 +412,17 @@ def _scan_text_lines(rel_posix: str, text: str, line_offset: int = 0) -> list[tu
     for idx, line in enumerate(lines, 1):
         if ".join(" in line:
             def _repl_join(jm: re.Match[str]) -> str:
-                parts = _QUOTED_ATOM_RE.findall(jm.group(1))
-                return '"' + "".join(parts) + '"' if parts else jm.group(0)
+                body = jm.group(1)
+                resolved_parts = []
+                for item in body.split(","):
+                    tok = item.strip()
+                    if not tok:
+                        continue
+                    if (len(tok) >= 2 and tok[0] in ("'", '"') and tok[-1] == tok[0]):
+                        resolved_parts.append(tok[1:-1])
+                    elif tok in local_str_vars:
+                        resolved_parts.append(local_str_vars[tok])
+                return '"' + "".join(resolved_parts) + '"' if resolved_parts else jm.group(0)
             collapsed = _JOIN_LIST_RE.sub(_repl_join, line)
             if collapsed != line:
                 _check_line(line_offset + idx, collapsed, line_hashes[idx - 1])
@@ -426,6 +444,58 @@ def _scan_text_lines(rel_posix: str, text: str, line_offset: int = 0) -> list[tu
             if resolved != line:
                 collapsed_v = _CONCAT_LIT_RE.sub("", resolved)
                 _check_line(line_offset + idx, collapsed_v, line_hashes[idx - 1])
+
+    # R5-Reg11: f-string interpolation, bytes.fromhex, and base64.b64decode passes
+    import base64 as _b64
+    for idx, line in enumerate(lines, 1):
+        if local_str_vars and ("{" in line and "}" in line) and ('f"' in line or "f'" in line):
+            def _repl_fstr(fm: re.Match[str]) -> str:
+                body = fm.group(2)
+                def _sub_var(vm: re.Match[str]) -> str:
+                    k = vm.group(1).strip()
+                    return local_str_vars.get(k, vm.group(0))
+                return '"' + re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)(?:![rsa])?(?::[^}]*)?\}", _sub_var, body) + '"'
+            f_resolved = _FSTRING_RE.sub(_repl_fstr, line)
+            if f_resolved != line:
+                _check_line(line_offset + idx, f_resolved, line_hashes[idx - 1])
+        if "fromhex(" in line:
+            _fh_line = _CONCAT_LIT_RE.sub("", line)
+            for hm in _FROMHEX_RE.finditer(_fh_line):
+                try:
+                    dec_h = bytes.fromhex(hm.group(1)).decode("utf-8", errors="ignore")
+                    if dec_h:
+                        _check_line(line_offset + idx, dec_h, line_hashes[idx - 1])
+                except Exception:
+                    pass
+        if "b64decode(" in line:
+            _b64_line = _CONCAT_LIT_RE.sub("", line)
+            for bm in _B64DEC_RE.finditer(_b64_line):
+                try:
+                    raw_b = bm.group(1)
+                    pad = "=" * ((4 - len(raw_b) % 4) % 4)
+                    dec_b = _b64.urlsafe_b64decode(raw_b + pad).decode("utf-8", errors="ignore")
+                    if dec_b:
+                        _check_line(line_offset + idx, dec_b, line_hashes[idx - 1])
+                except Exception:
+                    pass
+
+    # R5-Reg11: Multiline "".join([...]) pass (up to 10 lines)
+    if ".join(" in text:
+        for idx in range(len(lines)):
+            if ".join(" not in lines[idx]:
+                continue
+            window_j = "\n".join(lines[idx : idx + 40])
+            def _repl_mjoin(jm: re.Match[str]) -> str:
+                body = jm.group(1)
+                if local_str_vars:
+                    for _vn, _vv in local_str_vars.items():
+                        if _vn in body:
+                            body = re.sub(rf"\b{re.escape(_vn)}\b", lambda _m, _v=_vv: f'"{_v}"', body)
+                parts = _QUOTED_ATOM_RE.findall(body)
+                return '"' + "".join(parts) + '"' if parts else jm.group(0)
+            collapsed_j = _JOIN_LIST_RE.sub(_repl_mjoin, window_j)
+            if collapsed_j != window_j:
+                _check_line(line_offset + idx + 1, collapsed_j.splitlines()[0], line_hashes[idx])
 
     # U5-4 / V5-4: Multi-line / mixed-quote / comment-tolerant string literal concatenation pass (up to 6 lines)
     if _CONCAT_LIT_RE.search(text):
@@ -476,16 +546,30 @@ def _iter_tree_entries(root: pathlib.Path) -> Iterable[tuple[pathlib.Path, pathl
                             except OSError:
                                 pass
                     else:
-                        try:
-                            for sub in sorted(os.scandir(p), key=lambda e: e.name):
-                                if sub.is_file(follow_symlinks=False) and (
+                        _skip_scan_exts = (
+                            ".py", ".txt", ".yml", ".yaml", ".ini", ".cfg", ".sh",
+                            ".md", ".json", ".js", ".ts", ".toml",
+                        )
+                        _skip_stack = [p]
+                        while _skip_stack:
+                            _cur_s = _skip_stack.pop()
+                            try:
+                                _s_entries = sorted(os.scandir(_cur_s), key=lambda e: e.name)
+                            except OSError:
+                                continue
+                            _s_dirs = []
+                            for sub in _s_entries:
+                                sp = pathlib.Path(sub.path)
+                                if sub.is_symlink():
+                                    continue
+                                if sub.is_dir(follow_symlinks=False):
+                                    _s_dirs.append(sp)
+                                elif sub.is_file(follow_symlinks=False) and (
                                     sub.name.startswith(".env")
-                                    or pathlib.Path(sub.name).suffix.lower() in (".py", ".txt", ".yml", ".yaml", ".ini", ".cfg", ".sh")
+                                    or pathlib.Path(sub.name).suffix.lower() in _skip_scan_exts
                                 ):
-                                    sp = pathlib.Path(sub.path)
                                     yield sp, sp.relative_to(root), "file"
-                        except OSError:
-                            pass
+                            _skip_stack.extend(reversed(_s_dirs))
                     continue
                 subdirs.append(p)
             elif entry.is_file(follow_symlinks=False):
@@ -526,9 +610,10 @@ def scan_directory(root: pathlib.Path) -> list[tuple[str, int, str]]:
             continue
 
         suffix = p.suffix.lower()
-        # Inside __pycache__, skip only genuine .pyc/.pyo bytecode verified by Python magic + marshal header (R4-Reg10)
+        # Inside __pycache__, skip only genuine .pyc/.pyo bytecode with ZERO trailing bytes (R4-Reg10/R5-Reg11)
         if "__pycache__" in rel.parts and suffix in (".pyc", ".pyo"):
             try:
+                import io as _io
                 import marshal as _marshal
                 import types as _types
                 with p.open("rb") as fh:
@@ -537,8 +622,9 @@ def scan_directory(root: pathlib.Path) -> list[tuple[str, int, str]]:
                     _magic_num = int.from_bytes(pyc_raw[:2], "little")
                     if 3300 <= _magic_num <= 3700:
                         try:
-                            _code_obj = _marshal.loads(pyc_raw[16:])
-                            if isinstance(_code_obj, _types.CodeType):
+                            _bio = _io.BytesIO(pyc_raw[16:])
+                            _code_obj = _marshal.load(_bio)
+                            if isinstance(_code_obj, _types.CodeType) and _bio.tell() == len(pyc_raw) - 16:
                                 continue
                         except Exception:
                             pass

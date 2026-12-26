@@ -17,6 +17,7 @@ Is file ka kya kaam hai?
 ================================================================================
 """
 
+import asyncio
 import time
 import logging
 from pyrogram import Client, filters
@@ -40,7 +41,10 @@ from nexichat.database.chats import count_served_chats, get_served_chats
 from nexichat.database.users import count_served_users, get_served_users
 _ORIG_GET_SERVED_USERS = get_served_users
 _ORIG_GET_SERVED_CHATS = get_served_chats
-_STATS_REFRESH_COOLDOWN: dict = {}
+from nexichat.utils.cache_utils import BoundedDict as _StatsBoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_stats_cache
+
+_STATS_REFRESH_COOLDOWN: dict = _reg_stats_cache(_StatsBoundedDict(max_size=1000), "stats_refresh_cooldown")
 _STATS_REFRESH_TTL_S = 5.0
 
 
@@ -130,9 +134,15 @@ def _stats_inline_markup() -> InlineKeyboardMarkup:
 async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     _chat_id = getattr(getattr(query, "message", None), "chat", None)
     _chat_key = getattr(_chat_id, "id", 0) or 0
+    _msg_id = getattr(getattr(query, "message", None), "id", 0) or 0
     _uid = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    # S1-12: Restrict refresh on owner/sudo panels (containing API block) to owner/sudoers; cooldown per panel
+    _existing_txt = str(getattr(getattr(query, "message", None), "text", "") or "")
+    _is_priv_clicker = (_uid in SUDOERS or _uid == int(OWNER_ID))
+    if ("API" in _existing_txt or "Quota" in _existing_txt or "🔑" in _existing_txt) and not _is_priv_clicker:
+        return await safe_answer_callback(query, "🔒 Only bot admins can refresh this stats panel.", show_alert=True)
     _now = time.monotonic()
-    _ckey = (_chat_key, _uid)
+    _ckey = (_chat_key, _msg_id or _uid)
     _last = _STATS_REFRESH_COOLDOWN.get(_ckey, 0.0)
     if (_now - _last) < _STATS_REFRESH_TTL_S:
         return await safe_answer_callback(query, "⏳ Please wait a few seconds before refreshing again.")
@@ -141,8 +151,7 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     _STATS_REFRESH_COOLDOWN[_ckey] = _now
     users, chats = await _get_main_stats_counts()
     api_info = ""
-    user_id = query.from_user.id if query.from_user else 0
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
+    if _is_priv_clicker:
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             api_info = _format_owner_api_usage(await get_api_usage_stats())
@@ -155,9 +164,10 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
         f"• **ᴄʜᴀᴛs:** `{chats}`\n"
         f"• **ᴜsᴇʀs:** `{users}`{api_info}"
     )
+    edited = True
     if query.message:
-        await safe_edit_text(query.message, text, reply_markup=_stats_inline_markup())
-    await safe_answer_callback(query, "🔄 Stats refreshed!")
+        edited = bool(await safe_edit_text(query.message, text, reply_markup=_stats_inline_markup()))
+    await safe_answer_callback(query, "🔄 Stats refreshed!" if edited else "⚠️ Could not refresh panel right now.")
 
 
 @nexichat.on_message(filters.command("id"))
@@ -277,3 +287,79 @@ async def user_profile(client: Client, message: Message):
         ]
     ])
     await safe_reply_text(message, text, reply_markup=btn, disable_web_page_preview=True)
+
+
+@nexichat.on_message(filters.command("perf"))
+async def perf_diagnostics_cmd(client: Client, message: Message):
+    """Owner-only live CPU/RAM/uptime/cache/jobs/queue performance snapshot (PERF-10)."""
+    uid = getattr(getattr(message, "from_user", None), "id", 0) or 0
+    if uid != int(OWNER_ID) and uid not in SUDOERS:
+        return await safe_reply_text(message, "❌ **This command is reserved for the Bot Owner/Sudoers.**")
+    rss_mb = 0.0
+    cpu_pct = 0.0
+    try:
+        import psutil
+        from nexichat.healing.watchdog import sample_process_cpu_percent
+        proc = psutil.Process()
+        rss_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
+        cpu_pct = await asyncio.wait_for(asyncio.to_thread(sample_process_cpu_percent, proc, sample_interval_s=0.05), timeout=5.0)
+    except Exception:
+        pass
+    uptime_str = get_readable_time(max(0.0, time.time() - _boot_))
+    lease_state = "UNKNOWN"
+    try:
+        from nexichat.storage_engine.instance_lease import instance_leader_lease
+        lease_state = "LEADER" if instance_leader_lease.is_leader else "STANDBY"
+    except Exception:
+        pass
+    clone_count = 0
+    try:
+        from nexichat.modules.clones.clone import CLONE_CLIENTS, USER_CLONES
+        clone_count = len(CLONE_CLIENTS) + len(USER_CLONES)
+    except Exception:
+        pass
+    lc_snap = {}
+    try:
+        from nexichat.ai.load_controller import load_controller
+        lc_snap = load_controller.snapshot()
+    except Exception:
+        pass
+    retry_q = 0
+    try:
+        from nexichat.database.cold_store import get_cold_store_stats
+        retry_q = int((get_cold_store_stats() or {}).get("tg_retry_queue", 0) or 0)
+    except Exception:
+        pass
+    dirty_graph_q = 0
+    try:
+        from nexichat.storage_engine.user_graph import user_graph_store
+        dirty_graph_q = len(getattr(user_graph_store, "_dirty_ids", ()))
+    except Exception:
+        pass
+    top_caches_str = "none"
+    bg_jobs_str = "none"
+    try:
+        from nexichat.healing.watchdog import get_top_cache_sizes, get_bg_job_metrics
+        top_c = get_top_cache_sizes(5)
+        if top_c:
+            top_caches_str = ", ".join(f"{name}:{sz}" for name, sz in top_c)
+        jobs = get_bg_job_metrics()
+        if jobs:
+            now_t = time.time()
+            parts = []
+            for jn, jm in list(jobs.items())[:5]:
+                ago_s = max(0, int(now_t - float(jm.get("last_run_ts", now_t))))
+                parts.append(f"{jn}({ago_s}s ago, {jm.get('duration_ms', 0)}ms)")
+            bg_jobs_str = "; ".join(parts)
+    except Exception:
+        pass
+    text = (
+        f"⚡ **ʀᴜɴᴛɪᴍᴇ ᴘᴇʀғᴏʀᴍᴀɴᴄᴇ (/perf)**\n\n"
+        f"• **RAM (RSS):** `{rss_mb} MB` | **CPU:** `{cpu_pct}%` | **Uptime:** `{uptime_str}`\n"
+        f"• **Instance Role:** `{lease_state}` | **Active Clones:** `{clone_count}`\n"
+        f"• **AI Load:** `in_flight={lc_snap.get('in_flight', 0)} waiting={lc_snap.get('waiting', 0)} completed={lc_snap.get('completed', 0)} busy_rej={lc_snap.get('rejected_busy', 0)}`\n"
+        f"• **DB Write Queues:** `user_graph_dirty={dirty_graph_q} | tg_retry_queue={retry_q}`\n"
+        f"• **Top-5 Caches:** `{top_caches_str}`\n"
+        f"• **BG Jobs:** `{bg_jobs_str}`\n"
+    )
+    await safe_reply_text(message, text)

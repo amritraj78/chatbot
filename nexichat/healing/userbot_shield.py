@@ -1,3 +1,7 @@
+import asyncio
+import logging
+
+logger = logging.getLogger(__name__)
 """Anti-Ban Safety Shield, Persistent Ignore/VIP ACL, AFK Summary & Owner-Continuity Helpers for Telegram & Instagram Userbots."""
 
 import random
@@ -43,6 +47,8 @@ class UserbotSafetyShield:
         self._last_flood_wait_ts: Dict[str, float] = register_bounded_cache(BoundedDict(max_size=500))
         self._user_hour_windows: Dict[Tuple[str, str], List[float]] = register_bounded_cache(BoundedDict(max_size=2000))
         self.max_per_user_busy_hour: int = max(8, min(30, int(self.max_per_hour // 12) or 20))
+        self._dirty_pauses: bool = False
+        self._dirty_quotas: bool = False
         self._load_persisted_pauses()
         self._load_persisted_quotas()
 
@@ -151,7 +157,92 @@ class UserbotSafetyShield:
             return (False, "", 0)
         return (True, reason, max(1, int(until - ts)))
 
-    def pause_clone(self, clone_id: Any, reason: str, duration_s: float = 600.0, *, now: Optional[float] = None) -> None:
+    def _persist_quotas_checked(self, *, now: Optional[float] = None) -> bool:
+        from nexichat.database.cold_store import save_evolution_meta
+        now_ts = time.time() if now is None else float(now)
+        hw_out = {str(cid): [float(t) for t in dq if (now_ts - float(t)) <= 3600.0][-600:] for cid, dq in list(self._hour_windows.items())}
+        hw_out = {k: v for k, v in hw_out.items() if v}
+        sw_out = {str(cid): [float(t) for t in dq if (now_ts - float(t)) <= 3600.0][-300:] for cid, dq in list(self._stranger_hour_windows.items())}
+        sw_out = {k: v for k, v in sw_out.items() if v}
+        fw_out = {
+            str(cid): [int(cnt), float(self._last_flood_wait_ts.get(cid, 0.0) or 0.0)]
+            for cid, cnt in list(self._flood_wait_counts.items())
+            if int(cnt or 0) > 0 and (now_ts - float(self._last_flood_wait_ts.get(cid, 0.0) or 0.0)) < 7200.0
+        }
+        return bool(save_evolution_meta(
+            "userbot_shield_quotas",
+            {"hour_windows": hw_out, "stranger_hour_windows": sw_out, "flood_wait_counts": fw_out},
+        ))
+
+    def _persist_pauses_checked(self) -> bool:
+        from nexichat.database.cold_store import save_evolution_meta
+        now_ts = time.time()
+        payload = {
+            str(cid): [float(u), str(r)]
+            for cid, (u, r) in list(self._paused_until.items())
+            if float(u) > now_ts
+        }
+        return bool(save_evolution_meta("userbot_shield_pauses", payload))
+
+    def _dispatch_persist(self, *, pauses: bool = False, quotas: bool = False, now: Optional[float] = None, sync: bool = False) -> bool:
+        """Persist shield state and clear dirty flags ONLY after confirmed write (R5-B)."""
+        def _run_io() -> bool:
+            ok_p = True
+            ok_q = True
+            if pauses:
+                try:
+                    ok_p = self._persist_pauses_checked()
+                except Exception as exc:
+                    ok_p = False
+                    logger.warning("userbot_shield pause persist failed: %s", exc)
+                if ok_p:
+                    self._dirty_pauses = False
+                else:
+                    self._dirty_pauses = True
+            if quotas:
+                try:
+                    ok_q = self._persist_quotas_checked(now=now)
+                except Exception as exc:
+                    ok_q = False
+                    logger.warning("userbot_shield quota persist failed: %s", exc)
+                if ok_q:
+                    self._dirty_quotas = False
+                else:
+                    self._dirty_quotas = True
+            return ok_p and ok_q
+
+        if not sync:
+            try:
+                loop = asyncio.get_running_loop()
+                fut = loop.run_in_executor(None, _run_io)
+
+                def _log_done(f: Any) -> None:
+                    try:
+                        exc = f.exception()
+                        if exc is not None:
+                            logger.warning("userbot_shield background persist exception: %s", exc)
+                            if pauses:
+                                self._dirty_pauses = True
+                            if quotas:
+                                self._dirty_quotas = True
+                    except Exception:
+                        pass
+
+                if fut is not None and hasattr(fut, "add_done_callback"):
+                    fut.add_done_callback(_log_done)
+                return True
+            except RuntimeError:
+                pass
+        return _run_io()
+
+    def flush_persisted_state(self, *, sync: bool = False) -> bool:
+        pauses = self._dirty_pauses
+        quotas = self._dirty_quotas
+        if not pauses and not quotas:
+            return False
+        return self._dispatch_persist(pauses=pauses, quotas=quotas, sync=sync)
+
+    def pause_clone(self, clone_id: Any, reason: str, duration_s: float = 600.0, *, now: Optional[float] = None, persist: bool = True) -> None:
         ts = time.time() if now is None else float(now)
         cid = self._cid(clone_id)
         candidate_until = ts + max(30.0, float(duration_s))
@@ -160,16 +251,22 @@ class UserbotSafetyShield:
             # Never shorten an active longer pause (A27)
             return
         self._paused_until[cid] = (candidate_until, str(reason)[:120])
-        self._persist_pauses()
+        if persist:
+            self._dispatch_persist(pauses=True)
+        else:
+            self._dirty_pauses = True
 
-    def resume_clone(self, clone_id: Any) -> bool:
+    def resume_clone(self, clone_id: Any, *, persist: bool = True) -> bool:
         cid = self._cid(clone_id)
         self._flood_wait_counts.pop(cid, None)
         self._last_flood_wait_ts.pop(cid, None)
         removed = self._paused_until.pop(cid, None) is not None
-        if removed:
-            self._persist_pauses()
-        self._persist_quotas()
+        if persist:
+            self._dispatch_persist(pauses=removed, quotas=True)
+        else:
+            if removed:
+                self._dirty_pauses = True
+            self._dirty_quotas = True
         return removed
 
     def record_safety_event(

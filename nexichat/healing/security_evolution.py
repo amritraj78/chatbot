@@ -37,10 +37,15 @@ _MAX_PATTERNS = 60
 _DOMAIN_RE = re.compile(r"(?:https?://)?(?:www\.)?([a-z0-9-]+\.[a-z]{2,12})", re.IGNORECASE)
 _HOST_EXTRACT_RE = re.compile(r"(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)", re.IGNORECASE)
 
+_PERSIST_DEBOUNCE_S = 5.0
+
 _STATE: Dict[str, Any] = {
     "auto_enabled": True,
     "loaded": False,
     "load_failed": False,
+    "persist_failed": False,
+    "dirty": False,
+    "last_persist_ts": 0.0,
     "threats_blocked": 0,
     "raids_deflected": 0,
     "self_heals": 0,
@@ -81,21 +86,28 @@ def _ensure_loaded() -> None:
             _STATE["load_failed"] = True
 
 
-def _persist() -> None:
+def is_security_persistence_degraded() -> bool:
+    """Return True when initial load or last persistence failed (in-memory only state) (T2-10)."""
+    return bool(_STATE.get("load_failed") or _STATE.get("persist_failed"))
+
+
+def _persist() -> bool:
     if _STATE.get("load_failed"):
-        return
+        _STATE["dirty"] = True
+        return False
     try:
         from nexichat.database.cold_store import _connect, _lock as _cs_lock
-        payload = {
-            "auto_enabled": bool(_STATE["auto_enabled"]),
-            "threats_blocked": int(_STATE["threats_blocked"]),
-            "raids_deflected": int(_STATE["raids_deflected"]),
-            "self_heals": int(_STATE["self_heals"]),
-            "strike_threshold": int(_STATE["strike_threshold"]),
-            "last_threat_ts": round(float(_STATE["last_threat_ts"]), 1),
-            "last_heal_ts": round(float(_STATE["last_heal_ts"]), 1),
-            "learned_threats": dict(list(_STATE["learned_threats"].items())[:_MAX_PATTERNS]),
-        }
+        with _LOCK:
+            payload = {
+                "auto_enabled": bool(_STATE["auto_enabled"]),
+                "threats_blocked": int(_STATE["threats_blocked"]),
+                "raids_deflected": int(_STATE["raids_deflected"]),
+                "self_heals": int(_STATE["self_heals"]),
+                "strike_threshold": int(_STATE["strike_threshold"]),
+                "last_threat_ts": round(float(_STATE["last_threat_ts"]), 1),
+                "last_heal_ts": round(float(_STATE["last_heal_ts"]), 1),
+                "learned_threats": dict(list(_STATE["learned_threats"].items())[:_MAX_PATTERNS]),
+            }
         with _cs_lock:
             conn = _connect()
             conn.execute(
@@ -106,8 +118,49 @@ def _persist() -> None:
                 (_META_KEY, json.dumps(payload, ensure_ascii=False, default=str), time.time()),
             )
             conn.commit()
-    except Exception:
-        pass
+        with _LOCK:
+            _STATE["persist_failed"] = False
+            _STATE["dirty"] = False
+            _STATE["last_persist_ts"] = time.monotonic()
+        return True
+    except Exception as exc:
+        with _LOCK:
+            _STATE["persist_failed"] = True
+            _STATE["dirty"] = True
+        logger.warning("security_evolution persist failed (degraded in-memory only): %s", exc)
+        return False
+
+
+def _dispatch_persist(*, sync: bool = False, debounce_s: float = 0.0) -> bool:
+    """Offload/debounce SQLite persistence so guard bursts never block the event loop (T2-10)."""
+    if _STATE.get("load_failed"):
+        _STATE["dirty"] = True
+        return False
+    now_m = time.monotonic()
+    if debounce_s > 0.0 and (now_m - float(_STATE.get("last_persist_ts", 0.0) or 0.0)) < debounce_s:
+        _STATE["dirty"] = True
+        return True
+    _STATE["last_persist_ts"] = now_m
+    if not sync:
+        try:
+            import asyncio
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, _persist)
+            if fut is not None and hasattr(fut, "add_done_callback"):
+                def _done(f):
+                    try:
+                        exc = f.exception()
+                        if exc is not None:
+                            _STATE["persist_failed"] = True
+                            _STATE["dirty"] = True
+                            logger.warning("security_evolution background persist error: %s", exc)
+                    except Exception:
+                        pass
+                fut.add_done_callback(_done)
+            return True
+        except RuntimeError:
+            pass
+    return _persist()
 
 
 def is_security_auto_evolve_enabled() -> bool:
@@ -119,7 +172,7 @@ def set_security_auto_evolve_enabled(enabled: bool) -> bool:
     _ensure_loaded()
     with _LOCK:
         _STATE["auto_enabled"] = bool(enabled)
-        _persist()
+        _dispatch_persist(sync=False, debounce_s=0.0)
         return bool(_STATE["auto_enabled"])
 
 
@@ -220,7 +273,7 @@ def learn_security_threat(kind: str, sample_text: str = "") -> Dict[str, Any]:
                     ),
                 )
                 threats.pop(victim, None)
-        _persist()
+        _dispatch_persist(sync=False, debounce_s=_PERSIST_DEBOUNCE_S)
         return {
             "learned_token": learned_token,
             "strike_threshold": int(_STATE["strike_threshold"]),
@@ -311,6 +364,8 @@ def get_security_evolution_stats(now: float | None = None) -> Dict[str, Any]:
         return {
             "auto_enabled": bool(_STATE["auto_enabled"]),
             "load_failed": bool(_STATE.get("load_failed", False)),
+            "persist_failed": bool(_STATE.get("persist_failed", False)),
+            "degraded": is_security_persistence_degraded(),
             "grade": grade,
             "generation": gen,
             "threats_blocked": int(_STATE["threats_blocked"]),
@@ -338,10 +393,12 @@ def format_security_evolve_report(notice: str = "") -> str:
             for tok, info in top_t
         )
     notice_line = f"\n✅ **Action:** {notice}\n" if notice else ""
+    degraded_line = "\n⚠️ **Persistence:** DEGRADED (in-memory only — changes may not survive restart)\n" if st.get("degraded") else ""
     return (
         "🛡️ **SECURITY AUTO SELF-EVOLUTION** 🛡️\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         f"{notice_line}"
+        f"{degraded_line}"
         f"• **AUTO Mode:** {badge}\n"
         f"• **Shield Grade / Gen:** `{st['grade']}` • `Gen {st['generation']}`\n"
         f"• **Adaptive Strike Threshold:** `{st['strike_threshold']}` strikes\n"

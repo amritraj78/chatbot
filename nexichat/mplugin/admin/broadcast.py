@@ -196,9 +196,24 @@ async def broadcast_message(client, message):
             except TypeError:
                 users = await get_served_cusers(bot_id)
             user_ids = _extract_valid_ids(users, "user_id")
+            from nexichat.ai.stop_forget_guard import is_user_stop_cooldown_active, log_stop_forget_event
+            _eligible_uids = []
+            _skipped_cd = 0
+            for _u in user_ids:
+                if is_user_stop_cooldown_active(bot_id, _u, _u):
+                    _skipped_cd += 1
+                    log_stop_forget_event(
+                        "broadcast_skipped_cooldown",
+                        bot_id=bot_id,
+                        chat_id=_u,
+                        user_id=_u,
+                        reason="stop_cooldown_active",
+                    )
+                else:
+                    _eligible_uids.append(_u)
             _u_shield_stats: Dict[str, Any] = {}
             susr, _, pruned_u = await execute_broadcast_pass(
-                user_ids,
+                _eligible_uids,
                 _send_target,
                 prune_fn=lambda uid: remove_served_cuser(bot_id, uid),
                 sender_id=bot_id,
@@ -209,7 +224,8 @@ async def broadcast_message(client, message):
             prune_unote = f" | Cleaned `{pruned_u}` blocked/deactivated users." if pruned_u else ""
             _u_skip = int(_u_shield_stats.get("skipped_by_shield", 0) or 0)
             shield_unote = f" | Skipped `{_u_skip}` by shield ({_u_shield_stats.get('abort_reason') or 'quota'})." if _u_skip else ""
-            await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}{shield_unote}**")
+            cd_unote = f" | Skipped `{_skipped_cd}` cooldown users." if _skipped_cd else ""
+            await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}{shield_unote}{cd_unote}**")
     finally:
         ACTIVE_BROADCASTS.pop(bot_id, None)
 

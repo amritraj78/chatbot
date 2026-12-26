@@ -116,9 +116,13 @@ def get_daily_life_state(now_ist: Optional[datetime] = None) -> Dict[str, str]:
     return {"meal": meal, "weather": weather, "activity": act}
 
 
-def get_current_indian_context() -> str:
+_DYNAMIC_IST_CONTEXT_MARKER = "\x00__NEXICHAT_IST_CONTEXT__\x00"
+
+
+def get_current_indian_context(now_ist: Optional[datetime] = None) -> str:
     """Compute real-time IST date, Daily Life Simulator state, mood energy & festivals."""
-    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    if now_ist is None:
+        now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     today_key = now_ist.strftime("%Y-%m-%d")
     _, energy_note = _get_circadian_energy_note(now_ist)
     life = get_daily_life_state(now_ist)
@@ -185,9 +189,16 @@ def _sanitize_untrusted_context(raw: str, max_chars: int = 3200) -> str:
     )
 
 
-def get_base_system_prompt(vivid_context: Optional[str] = None, *, lang: str = "hinglish", rel_stage: str = "new") -> str:
+def get_base_system_prompt(
+    vivid_context: Optional[str] = None,
+    *,
+    lang: str = "hinglish",
+    rel_stage: str = "new",
+    _static_template: bool = False,
+) -> str:
     """Build complete character prompt with real-time Indian date, circadian energy, trust boundaries & memory context."""
-    prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{get_current_indian_context()}"
+    ctx_block = _DYNAMIC_IST_CONTEXT_MARKER if _static_template else get_current_indian_context()
+    prompt = f"{ANSHIKA_CHARACTER_PROMPT}\n\n{ctx_block}"
     if lang == "english":
         prompt += "\nVIBE MIRROR: The user is texting in relaxed casual English — reply naturally in short casual lowercase English to match them."
     elif lang == "hindi":

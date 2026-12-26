@@ -246,7 +246,7 @@ def run_upsert_user(store: Any, user_id: int, fields: Dict[str, Any], mongo_shar
     uid = int(user_id)
     shard_idx, target_db = (0, mongo_db) if mongo_db is not None else mongo_shard_router.get_db_with_index(uid)
     was_cached = uid in store._cache
-    is_async_db = bool(target_db is not None and getattr(target_db, "is_in_memory", None) is not True and (inspect.iscoroutinefunction(getattr(target_db["user_graph"], "find_one", None)) or "motor" in type(target_db["user_graph"]).__module__.lower()))
+    is_async_db = bool(target_db is not None and not getattr(target_db, "is_in_memory", False) and (inspect.iscoroutinefunction(getattr(target_db["user_graph"], "find_one", None)) or "motor" in type(target_db["user_graph"]).__module__.lower()))
     if is_async_db and not was_cached:
         coro = async_load_merge_and_write(target_db, uid, cache=store._cache, lock=store._lock, kwargs=fields, on_done=_make_write_done_cb(store, mongo_shard_router, uid, shard_idx))
         try:

@@ -37,6 +37,7 @@ except RuntimeError:
 import logging
 import re
 import copy
+from types import SimpleNamespace
 import time
 import config
 
@@ -60,17 +61,28 @@ ID_CLONE_OWNERS = {}
 
 # Rotating file handler caps logs to 5MB (max 10MB total on disk forever)
 _log_handlers = [logging.StreamHandler()]
-try:
-    _log_handlers.insert(
-        0, RotatingFileHandler(
-            os.path.join(tempfile.gettempdir(), "nexichat_test.log")
-            if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes")
-            else "log.txt",
-            maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8",
+def _should_enable_file_logging(env=None) -> bool:
+    """Disable RotatingFileHandler by default on Koyeb (PERF-8) unless ENABLE_FILE_LOGGING=1."""
+    _e = os.environ if env is None else env
+    _on_koyeb = any(_e.get(k) for k in ("KOYEB_APP_NAME", "KOYEB_SERVICE_NAME", "KOYEB_REGION"))
+    _file_log_env = (_e.get("ENABLE_FILE_LOGGING") or "").strip().lower()
+    if _file_log_env:
+        return _file_log_env in ("1", "true", "yes")
+    return not _on_koyeb
+
+
+if _should_enable_file_logging():
+    try:
+        _log_handlers.insert(
+            0, RotatingFileHandler(
+                os.path.join(tempfile.gettempdir(), "nexichat_test.log")
+                if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes")
+                else "log.txt",
+                maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8",
+            )
         )
-    )
-except OSError:
-    pass
+    except OSError:
+        pass
 
 logging.basicConfig(
     format="[%(asctime)s - %(levelname)s] - %(name)s - %(message)s",
@@ -487,25 +499,30 @@ class InMemoryCollection:
         norm_filt = copy.deepcopy(filt) if isinstance(filt, dict) else {}
         self._record_tombstone(norm_filt, kind="one", allow_empty=True)
         self._record_op("delete_one", copy.deepcopy(norm_filt))
+        removed = 0
         for i, d in enumerate(self._data):
             if self._matches(d, norm_filt):
                 self._data.pop(i)
+                removed = 1
                 break
-        return AwaitableResult(True)
+        return AwaitableResult(SimpleNamespace(deleted_count=removed, acknowledged=True))
 
     def delete_many(self, filt=None):
         norm_filt = copy.deepcopy(filt) if isinstance(filt, dict) else {}
         if not norm_filt:
+            removed = len(self._data)
             self._tombstones.clear()
             self._record_tombstone({}, kind="many", allow_empty=True)
             seq = self._next_seq()
             self._ops = [(seq, "delete_many", {})]
             self._data.clear()
         else:
+            before = len(self._data)
             self._record_tombstone(norm_filt, kind="many")
             self._record_op("delete_many", copy.deepcopy(norm_filt))
             self._data = [d for d in self._data if not self._matches(d, norm_filt)]
-        return AwaitableResult(True)
+            removed = before - len(self._data)
+        return AwaitableResult(SimpleNamespace(deleted_count=removed, acknowledged=True))
 
     def update_many(self, filt, update, upsert=False):
         is_ops = any(k.startswith("$") for k in update)
@@ -1509,7 +1526,7 @@ class VIPClient(Client):
             bot_token=config.BOT_TOKEN,
             in_memory=True,
             parse_mode=ParseMode.DEFAULT,
-            workers=safe_env_int("PYROGRAM_WORKERS", 4, low=2, high=16),
+            workers=safe_env_int("PYROGRAM_WORKERS", 2, low=1, high=16),
             sleep_threshold=60,
         )
 
@@ -1552,5 +1569,9 @@ def get_readable_time(seconds: int) -> str:
     return ping_time
 
 
+from nexichat.utils.leader_gate import install_central_leader_gate as _install_central_leader_gate
+
+_install_central_leader_gate(client_cls=Client)
 sudo()
 nexichat = VIPClient()
+_install_central_leader_gate(client_cls=VIPClient, client_instance=nexichat)

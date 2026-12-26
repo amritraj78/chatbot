@@ -156,7 +156,7 @@ async def clone_txt(client, message):
                 api_hash=API_HASH,
                 bot_token=bot_token,
                 plugins={"root": "nexichat/mplugin"},
-                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+                workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                 in_memory=True,
             )
             from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -439,31 +439,22 @@ async def delete_cloned_bot(client, message):
 
 @Client.on_message(filters.command(["delallclone", "delallclones"]))
 async def delete_all_cloned_bots(client, message):
+    """Owner command: Stop and remove all bot clones (leader + confirm + verified)."""
     if await _enforce_clone_dm_only(message, "/delallclone"):
         return
     if await _userbot_clone_cmd_blocked(client, message):
         return
-    if not message.from_user or message.from_user.id != int(OWNER_ID):
-        return
-    a = None
-    try:
-        from nexichat.modules.clones.clone import _purge_all_clones_of_kind
-        a = await safe_reply_text(message, "**Stopping and deleting all cloned bots...**")
-        rep = await _purge_all_clones_of_kind("bot", coll=clonebotdb, owner_coll=cloneownerdb, stats_dict=CLONE_STATS)
-        if rep["failed"] or rep["errors"]:
-            await safe_edit_text(
-                a,
-                f"⚠️ **Cloned bots teardown finished with warnings:** purged `{rep['purged']}/{rep['total']}`, failed `{rep['failed']}`.",
-                fallback_message=message,
-            )
-        else:
-            await safe_edit_text(a, "**All cloned bots have been stopped and deleted successfully ✅**", fallback_message=message)
-    except Exception as e:
-        logging.exception(e)
-        if a:
-            await safe_edit_text(a, f"**An error occurred while deleting all cloned bots.** `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
-        else:
-            await safe_reply_text(message, f"**An error occurred while deleting all cloned bots.** `{escape_code(redact_secrets(str(e)))}`")
+    from nexichat.modules.clones.clone import _handle_delall_command
+    await _handle_delall_command(
+        client,
+        message,
+        "bot",
+        coll=clonebotdb,
+        owner_coll=cloneownerdb,
+        stats_dict=CLONE_STATS,
+        reply_fn=safe_reply_text,
+        edit_fn=safe_edit_text,
+    )
 
 
 # ==============================================================================
@@ -553,7 +544,7 @@ async def id_clone_txt(client, message):
             api_hash=API_HASH,
             session_string=session_string,
             plugins={"root": "nexichat/mplugin"},
-            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 8, low=1, high=12),
+            workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
             in_memory=True,
         )
         from nexichat.storage_engine.instance_lease import instance_leader_lease
@@ -702,7 +693,7 @@ async def del_id_clone_txt(client, message):
 
         arg = get_msg_arg(message)
         if arg:
-            if arg.isdigit():
+            if arg.lstrip("-").isdigit():
                 target_uid = int(arg)
             else:
                 if len(arg) > 50:
@@ -810,29 +801,19 @@ async def list_id_clones(client, message):
 
 @Client.on_message(filters.command("delallidclone"))
 async def delete_all_user_clones_cmd(client, message):
-    """Owner command: Stop and remove all ID clones via unified per-clone purge."""
+    """Owner command: Stop and remove all ID clones via unified per-clone purge (leader + confirm + verified)."""
     if await _enforce_clone_dm_only(message, "/delallidclone"):
         return
     if await _userbot_clone_cmd_blocked(client, message):
         return
-    if not message.from_user or message.from_user.id != int(OWNER_ID):
-        return
-    msg = None
-    try:
-        from nexichat.modules.clones.clone import _purge_all_clones_of_kind
-        msg = await safe_reply_text(message, "⏳ **Stopping and deleting all ID clones...**")
-        rep = await _purge_all_clones_of_kind("id", coll=cloneuserdb, owner_coll=cloneownerdb, stats_dict=CLONE_STATS)
-        if rep["failed"] or rep["errors"]:
-            await safe_edit_text(
-                msg,
-                f"⚠️ **ID clones teardown finished with warnings:** purged `{rep['purged']}/{rep['total']}`, failed `{rep['failed']}`.",
-                fallback_message=message,
-            )
-        else:
-            await safe_edit_text(msg, "✅ **All ID clones have been stopped and deleted successfully!**", fallback_message=message)
-    except Exception as e:
-        logging.exception(e)
-        if msg:
-            await safe_edit_text(msg, f"❌ **Error deleting all ID clones:** `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
-        else:
-            await safe_reply_text(message, f"❌ **Error deleting all ID clones:** `{escape_code(redact_secrets(str(e)))}`")
+    from nexichat.modules.clones.clone import _handle_delall_command
+    await _handle_delall_command(
+        client,
+        message,
+        "id",
+        coll=cloneuserdb,
+        owner_coll=cloneownerdb,
+        stats_dict=CLONE_STATS,
+        reply_fn=safe_reply_text,
+        edit_fn=safe_edit_text,
+    )

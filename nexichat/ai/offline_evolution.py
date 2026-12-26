@@ -41,8 +41,11 @@ logger = logging.getLogger(__name__)
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 _OFFLINE_AUTO_MODE = True
-_OFFLINE_VAULT: Dict[str, Dict[str, Any]] = {}
-_LAST_OFFLINE_SERVED: Dict[Tuple[int, int], Dict[str, Any]] = {}
+from nexichat.healing.watchdog import register_bounded_cache
+from nexichat.utils.cache_utils import BoundedDict
+
+_OFFLINE_VAULT: BoundedDict = register_bounded_cache(BoundedDict(max_size=800), "offline_vault")
+_LAST_OFFLINE_SERVED: BoundedDict = register_bounded_cache(BoundedDict(max_size=512), "last_offline_served")
 _VAULT_LOADED = False
 
 _OUTAGE_STATE: Dict[str, Any] = {

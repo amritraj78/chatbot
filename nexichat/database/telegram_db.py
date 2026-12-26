@@ -111,7 +111,10 @@ def get_db_chats() -> List[str]:
 
 _TG_FLOODWAIT_UNTIL: float = 0.0
 _ARCHIVE_TIP_MID_MAX = 256
-_ARCHIVE_TIP_MID: Dict[str, int] = {}
+from nexichat.utils.cache_utils import BoundedDict as _TGBoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_tg_cache
+
+_ARCHIVE_TIP_MID: Dict[str, int] = _reg_tg_cache(_TGBoundedDict(max_size=2000), "tg_archive_tip_mid")
 
 
 def is_telegram_channel_cooling_down() -> bool:
@@ -410,6 +413,7 @@ async def _edit_or_send_db_message(
 
     _rpc_timeout = 15.0
     if isinstance(existing_msg_id, int) and not isinstance(existing_msg_id, bool) and existing_msg_id > 0:
+        _missing_confirmed = False
         for cli in clients:
             edit_fn = getattr(cli, "edit_message_text", None)
             if not edit_fn:
@@ -431,10 +435,43 @@ async def _edit_or_send_db_message(
                 logger.warning("edit_message_text timed out for peer=%s msg_id=%s; aborting to prevent duplicate send", peer, existing_msg_id)
                 return None
             except Exception as err:
-                if "MESSAGE_NOT_MODIFIED" in str(err).upper():
+                _edit_id = str(getattr(err, "ID", "") or "").upper()
+                _edit_cls = type(err).__name__.upper()
+                if "MESSAGE_NOT_MODIFIED" in str(err).upper() or _edit_id == "MESSAGE_NOT_MODIFIED":
                     return (peer, existing_msg_id)
+                # R5-Reg7: Only fall through to send_message on proven message-missing errors; abort on ambiguous edit errors
+                _missing_ids = {"MESSAGE_ID_INVALID", "MESSAGE_NOT_FOUND"}
+                _missing_cls = {"MESSAGEIDINVALID", "MESSAGENOTFOUND"}
+                if _edit_id in _missing_ids or _edit_cls in _missing_cls:
+                    _missing_confirmed = True
+                    continue
+                logger.warning(
+                    "edit_message_text raised ambiguous error (%s) for peer=%s msg_id=%s; aborting without duplicate send",
+                    type(err).__name__,
+                    peer,
+                    existing_msg_id,
+                )
+                return None
+        if not _missing_confirmed:
+            logger.warning(
+                "edit_message_text unavailable on connected clients for peer=%s msg_id=%s; aborting to prevent duplicate send",
+                peer,
+                existing_msg_id,
+            )
+            return None
 
     # First try sending directly to the requested peer so secondary mirrors never duplicate into primary
+    _pre_send_rpc_ids = {
+        "CHANNEL_PRIVATE",
+        "CHAT_WRITE_FORBIDDEN",
+        "PEER_ID_INVALID",
+        "USER_IS_BLOCKED",
+        "BOT_METHOD_INVALID",
+        "AUTH_KEY_UNREGISTERED",
+        "CHAT_ADMIN_REQUIRED",
+        "USER_BANNED_IN_CHANNEL",
+    }
+    _pre_send_rpc_cls = {x.replace("_", "") for x in _pre_send_rpc_ids}
     for cli in clients:
         send_fn = getattr(cli, "send_message", None)
         if not send_fn:
@@ -449,6 +486,9 @@ async def _edit_or_send_db_message(
             mid = int(getattr(sent, "id", 0) or 0)
             if mid > 0:
                 return (peer, mid)
+            # R5-Reg7: send_fn returned without raising but produced mid<=0 — delivery ambiguous, abort instead of resending
+            logger.warning("send_message returned non-positive mid (%s) for peer=%s; aborting to prevent duplicate send", mid, peer)
+            return None
         except FloodWait as fw:
             _note_telegram_floodwait(fw)
             return None
@@ -457,19 +497,10 @@ async def _edit_or_send_db_message(
             logger.warning("send_message timed out for peer=%s; aborting to prevent duplicate DB message", peer)
             return None
         except Exception as _send_err:
-            # R4-Reg6: Only fall through on proven pre-send/refused-by-peer errors; ambiguous errors may have delivered
-            _err_up = f"{type(_send_err).__name__} {_send_err}".upper()
-            _pre_send_markers = (
-                "CHANNEL_PRIVATE",
-                "CHAT_WRITE_FORBIDDEN",
-                "PEER_ID_INVALID",
-                "USER_IS_BLOCKED",
-                "BOT_METHOD_INVALID",
-                "AUTH_KEY_UNREGISTERED",
-                "CHAT_ADMIN_REQUIRED",
-                "USER_BANNED_IN_CHANNEL",
-            )
-            if any(m in _err_up for m in _pre_send_markers):
+            # R5-Reg7: Require structured RPC error code/class match (never free-text substring matching)
+            _err_id = str(getattr(_send_err, "ID", "") or "").upper()
+            _err_cls = type(_send_err).__name__.upper()
+            if _err_id in _pre_send_rpc_ids or _err_cls in _pre_send_rpc_cls:
                 continue
             logger.warning(
                 "send_message raised ambiguous error (%s) for peer=%s; aborting without blind resend to prevent duplicate DB message",
@@ -547,7 +578,9 @@ def _load_master_index_spill() -> Dict[str, Any]:
     return _MASTER_INDEX_EVICTED_USERS
 
 
-_MASTER_INDEX_FORGOTTEN_USERS: Dict[str, float] = {}
+_MASTER_INDEX_FORGOTTEN_USERS: Dict[str, float] = _reg_tg_cache(
+    _TGBoundedDict(max_size=2000), "tg_forgotten_users", trim_exempt=True
+)
 _MASTER_INDEX_FORGOTTEN_LOADED: bool = False
 
 
@@ -673,7 +706,7 @@ _MASTER_INDEX_LOAD_STATE: str = "not_loaded"
 _MASTER_INDEX_RESIGNED_ONCE: bool = False
 _LAST_INDEX_FLUSH_TS: float = 0.0
 _LAST_INDEX_LOOKUP_FAIL: float = 0.0
-_USER_DM_EDIT_STATE: Dict[Tuple[Any, int], Dict[str, Any]] = {}
+_USER_DM_EDIT_STATE: Dict[Tuple[Any, int], Dict[str, Any]] = _reg_tg_cache(_TGBoundedDict(max_size=2000), "tg_dm_edit_state")
 
 _TOPIC_BUCKETS = {
     "greetings": ("hi", "hello", "hey", "morning", "night", "gm", "gn", "namaste", "bye", "kaise ho", "haal"),
@@ -1062,10 +1095,7 @@ async def load_master_index_from_telegram(
                             break
                         elif "#master_index" in txt.lower():
                             _saw_untrusted_or_invalid = True
-                except Exception as _pin_err:
-                    # 400 MESSAGE_IDS_EMPTY means the chat is reachable and simply has no pinned message yet
-                    if type(_pin_err).__name__ == "MessageIdsEmpty" or "MESSAGE_IDS_EMPTY" in str(_pin_err).upper():
-                        continue
+                except Exception:
                     _had_lookup_error = True
                     continue
             if found_data:
@@ -1552,7 +1582,7 @@ async def save_topic_shards_to_telegram(
     return {k: v["msg_id"] for k, v in updated_refs.items()}
 
 
-_LAST_BUCKET_STATE: Dict[str, Tuple[int, str]] = {}
+_LAST_BUCKET_STATE: Dict[str, Tuple[int, str]] = _reg_tg_cache(_TGBoundedDict(max_size=2000), "tg_last_bucket_state")
 
 
 def _resolve_user_dm_ref(
@@ -4826,6 +4856,16 @@ async def start_periodic_telegram_sync(client: Client, interval_seconds: int = 6
     while True:
         try:
             await asyncio.sleep(interval_seconds)
+            try:
+                from nexichat.ai.load_controller import load_controller as _lc
+                for _ in range(3):
+                    if not _lc.is_live_traffic_busy():
+                        break
+                    await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
             try:
                 await flush_master_index_if_dirty(client, force=False)
                 await save_nextgen_brain_to_telegram(client)

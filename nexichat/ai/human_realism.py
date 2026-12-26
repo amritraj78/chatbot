@@ -332,10 +332,13 @@ def deduplicate_recent_bot_reply(
 # 4. OWNER MANUAL-TAKEOVER AUTO-PAUSE & CONTINUITY BRIDGE
 # ==============================================================================
 # Tracks (bot_id, user_id) -> pause_until_ts when the account owner manually sends a DM reply.
-_OWNER_TAKEOVER_UNTIL: Dict[Tuple[Any, int], float] = {}
-_OWNER_TAKEOVER_CONTEXT: Dict[Tuple[Any, int], Tuple[str, float]] = {}
-_OWNER_RESUME_WATCH: Dict[Tuple[Any, int], Dict[str, Any]] = {}
-_BOT_SENT_SIGS: Dict[Tuple[Any, int], List[Tuple[str, float]]] = {}
+from nexichat.utils.cache_utils import BoundedDict as _HRBoundedDict
+from nexichat.healing.watchdog import register_bounded_cache as _reg_hr_cache
+
+_OWNER_TAKEOVER_UNTIL: Dict[Tuple[Any, int], float] = _reg_hr_cache(_HRBoundedDict(max_size=1000), "hr_owner_takeover_until")
+_OWNER_TAKEOVER_CONTEXT: Dict[Tuple[Any, int], Tuple[str, float]] = _reg_hr_cache(_HRBoundedDict(max_size=1000), "hr_owner_takeover_ctx")
+_OWNER_RESUME_WATCH: Dict[Tuple[Any, int], Dict[str, Any]] = _reg_hr_cache(_HRBoundedDict(max_size=1000), "hr_owner_resume_watch")
+_BOT_SENT_SIGS: Dict[Tuple[Any, int], List[Tuple[str, float]]] = _reg_hr_cache(_HRBoundedDict(max_size=1000), "hr_bot_sent_sigs")
 
 
 def mark_bot_sent_dm(
@@ -555,7 +558,7 @@ def get_human_realism_stats() -> Dict[str, int]:
     }
 
 
-_GROUP_BOT_SENT: Dict[Tuple[Any, int], List[Tuple[str, float]]] = {}
+_GROUP_BOT_SENT: Dict[Tuple[Any, int], List[Tuple[str, float]]] = _reg_hr_cache(_HRBoundedDict(max_size=1000), "hr_group_bot_sent")
 _GROUP_BOT_SENT_MAX_GROUPS = 300
 _GROUP_BOT_SENT_TTL_SEC = 600.0
 

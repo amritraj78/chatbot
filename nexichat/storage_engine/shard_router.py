@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
 import time
@@ -11,16 +10,11 @@ from typing import Any, Dict, List, Optional
 from nexichat.brain.config.env_tuning import _env_int
 from nexichat.utils.tg_compat import redact_secrets
 from nexichat.storage_engine.shard_helpers import (
-    build_hash_ring,
-    check_and_persist_shard_fingerprint,
-    close_clients_safely, notify_degraded_recovery,
-    connect_async_shard,
-    connect_sync_shard,
-    ensure_dns_resolver,
-    lookup_hash_ring,
-    record_shard_io_impl,
-    sync_pool_status,
-    warm_single_shard,
+    build_hash_ring, check_and_persist_shard_fingerprint, close_clients_safely,
+    connect_async_shard, connect_sync_shard, ensure_dns_resolver, lookup_hash_ring,
+    normalize_cluster_identity, notify_degraded_recovery, record_shard_io_impl,
+    sync_pool_status, warm_single_shard,
+    warm_shards_sequentially,
 )
 class MongoShardRouter:
     """Routes users evenly across N free MongoDB Atlas clusters with lazy pool & circuit-breaker failover."""
@@ -40,32 +34,23 @@ class MongoShardRouter:
         self._hash_ring_shards: List[int] = []
         self._hash_ring_key: Any = None
         self._degraded: bool = False
+        self._generation: int = 0
         self._last_warmup: Dict[str, Any] = {"ran": False, "total": 0, "warmed": 0, "failed": 0}
         self._cooldown_s = max(15.0, float(cooldown_seconds))
         self._pool_opts: Dict[str, Any] = {
-            "serverSelectionTimeoutMS": 8000,
-            "connectTimeoutMS": 7000,
-            "socketTimeoutMS": 10000,
-            "maxPoolSize": _env_int("NEXI_SHARD_POOL_SIZE", 2, low=1, high=10),
-            "minPoolSize": 0,
-            "maxIdleTimeMS": 30000,
-            "heartbeatFrequencyMS": 30000,
-            "retryWrites": True,
+            "serverSelectionTimeoutMS": 8000, "connectTimeoutMS": 7000, "socketTimeoutMS": 10000,
+            "maxPoolSize": _env_int("NEXI_SHARD_POOL_SIZE", 2, low=1, high=10), "minPoolSize": 0,
+            "maxIdleTimeMS": 30000, "heartbeatFrequencyMS": 30000, "retryWrites": True,
         }
-    def configure(
-        self,
-        uris: Optional[List[str]] = None,
-        *,
-        primary_db: Any = None,
-        primary_async_db: Any = None,
-        primary_index: int = 0,
-        prebuilt_dbs: Optional[Dict[int, Any]] = None,
-        prebuilt_async_dbs: Optional[Dict[int, Any]] = None,
-    ) -> None:
+    def configure(self, uris: Optional[List[str]] = None, *, primary_db: Any = None, primary_async_db: Any = None,
+                  primary_index: int = 0, prebuilt_dbs: Optional[Dict[int, Any]] = None,
+                  prebuilt_async_dbs: Optional[Dict[int, Any]] = None) -> None:
         clean_uris = [str(u).strip() for u in (uris or []) if str(u).strip()]
         with self._connect_lock:
-            prev = list(self._uris)
-            if prev and len(prev) == len(clean_uris) and prev != clean_uris and set(prev) == set(clean_uris):
+            self._generation += 1
+            prev_n = [normalize_cluster_identity(u) for u in self._uris]
+            cur_n = [normalize_cluster_identity(u) for u in clean_uris]
+            if prev_n and len(prev_n) == len(cur_n) and prev_n != cur_n and set(prev_n) == set(cur_n):
                 logging.getLogger(__name__).warning("MongoShardRouter URI order changed for %d shards (S4-17).", len(clean_uris))
             old_clients = (*self._sync_clients.values(), *self._async_clients.values())
             self._sync_clients.clear()
@@ -119,49 +104,65 @@ class MongoShardRouter:
     def _connect_shard_lazy(self, idx: int) -> Any:
         if self.is_degraded():
             return None
-        if idx in self._dbs and self._dbs[idx] is not None:
-            return self._dbs[idx]
-        if idx < 0 or idx >= len(self._uris):
-            return None
         with self._connect_lock:
-            slock = self._shard_locks.setdefault(idx, threading.RLock())
-        with slock:
             if idx in self._dbs and self._dbs[idx] is not None:
                 return self._dbs[idx]
-            now = time.time()
-            if self._failed_until.get(idx, 0.0) > now:
+            if idx < 0 or idx >= len(self._uris):
                 return None
+            gen, uri, slock = self._generation, self._uris[idx], self._shard_locks.setdefault(idx, threading.RLock())
+        with slock:
+            with self._connect_lock:
+                if self._generation != gen:
+                    return None
+                if idx in self._dbs and self._dbs[idx] is not None:
+                    return self._dbs[idx]
+                now = time.time()
+                if self._failed_until.get(idx, 0.0) > now:
+                    return None
             try:
-                client, shard_db = connect_sync_shard(self._uris[idx], self._pool_opts)
-                self._sync_clients[idx] = client
-                self._dbs[idx] = shard_db
-                return shard_db
+                client, shard_db = connect_sync_shard(uri, self._pool_opts)
             except Exception:
-                self._failed_until[idx] = now + self._cooldown_s
+                with self._connect_lock:
+                    if self._generation == gen:
+                        self._failed_until[idx] = time.time() + self._cooldown_s
                 return None
+            with self._connect_lock:
+                if self._generation != gen:
+                    close_clients_safely((client,))
+                    return None
+                self._sync_clients[idx], self._dbs[idx] = client, shard_db
+                return shard_db
     def _connect_async_shard_lazy(self, idx: int) -> Any:
         if self.is_degraded():
             return None
-        if idx in self._async_dbs and self._async_dbs[idx] is not None:
-            return self._async_dbs[idx]
-        if idx < 0 or idx >= len(self._uris):
-            return None
         with self._connect_lock:
-            slock = self._shard_locks.setdefault(idx, threading.RLock())
-        with slock:
             if idx in self._async_dbs and self._async_dbs[idx] is not None:
                 return self._async_dbs[idx]
-            now = time.time()
-            if self._failed_until.get(idx, 0.0) > now:
+            if idx < 0 or idx >= len(self._uris):
                 return None
+            gen, uri, slock = self._generation, self._uris[idx], self._shard_locks.setdefault(idx, threading.RLock())
+        with slock:
+            with self._connect_lock:
+                if self._generation != gen:
+                    return None
+                if idx in self._async_dbs and self._async_dbs[idx] is not None:
+                    return self._async_dbs[idx]
+                now = time.time()
+                if self._failed_until.get(idx, 0.0) > now:
+                    return None
             try:
-                async_cli, async_db = connect_async_shard(self._uris[idx], self._pool_opts)
-                self._async_clients[idx] = async_cli
-                self._async_dbs[idx] = async_db
-                return async_db
+                async_cli, async_db = connect_async_shard(uri, self._pool_opts)
             except Exception:
-                self._failed_until[idx] = now + self._cooldown_s
+                with self._connect_lock:
+                    if self._generation == gen:
+                        self._failed_until[idx] = time.time() + self._cooldown_s
                 return None
+            with self._connect_lock:
+                if self._generation != gen:
+                    close_clients_safely((async_cli,))
+                    return None
+                self._async_clients[idx], self._async_dbs[idx] = async_cli, async_db
+                return async_db
     def mark_shard_failed(self, idx: int) -> None:
         self._failed_until[idx] = time.time() + self._cooldown_s
     def get_db_with_index(self, user_id: int) -> tuple[int, Any]:
@@ -213,10 +214,8 @@ class MongoShardRouter:
             return {"total": total, "warmed": int(self._last_warmup["warmed"]), "failed": int(self._last_warmup["failed"])}
         self._last_warmup = {"ran": False, "started": True, "total": total, "warmed": 0, "failed": 0, "ts": now}
         errors: Dict[str, str] = {}
-        sem = asyncio.Semaphore(4)
         order = ([self._primary_idx] + [i for i in range(total) if i != self._primary_idx]) if 0 <= self._primary_idx < total else list(range(total))
-        results = await asyncio.gather(*(warm_single_shard(self, i, sem=sem, pool=pool, ensure_indexes=ensure_indexes, errors=errors) for i in order), return_exceptions=True)
-        warmed = sum(1 for r in results if r is True)
+        warmed = await warm_shards_sequentially(self, order, pool=pool, ensure_indexes=ensure_indexes, errors=errors, warm_fn=warm_single_shard)
         self._last_warmup = {"ran": True, "started": True, "total": total, "warmed": warmed, "failed": total - warmed, "primary_index": self._primary_idx, "ts": time.time(), "errors": errors}
         return {"total": total, "warmed": warmed, "failed": total - warmed}
     def legacy_shard_index_for_user(self, user_id: int) -> int:
@@ -258,13 +257,10 @@ class MongoShardRouter:
     def get_snapshot(self) -> Dict[str, Any]:
         now = time.time()
         return {
-            "primary_index": self._primary_idx,
-            "total_shards": max(len(self._uris), len(self._dbs)),
-            "live_connected_shards": len(self._dbs),
-            "live_async_shards": len(self._async_dbs),
+            "primary_index": self._primary_idx, "total_shards": max(len(self._uris), len(self._dbs)),
+            "live_connected_shards": len(self._dbs), "live_async_shards": len(self._async_dbs),
             "cooling_shards": sum(1 for ts in self._failed_until.values() if ts > now),
             "pool_per_shard": self._pool_opts["maxPoolSize"],
-            "strategy": "user_id_mod_n_with_zero_loss_fallback",
-            "warmup": dict(self._last_warmup),
+            "strategy": "user_id_mod_n_with_zero_loss_fallback", "warmup": dict(self._last_warmup),
         }
 mongo_shard_router = MongoShardRouter()

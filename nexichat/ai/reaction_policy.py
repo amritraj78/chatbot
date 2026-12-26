@@ -98,16 +98,59 @@ def load_reaction_policy(overrides: Optional[Dict[str, Any]] = None) -> Dict[str
 
 
 BLOCKED_ROMANTIC_REACTIONS: FrozenSet[str] = frozenset({
-    "❤️", "❤", "♥️", "♥", "❤️‍🔥", "💘", "💝", "💖", "💗", "💓",
-    "💞", "💕", "💟", "❣️", "❣", "😍", "🥰", "😘", "💋", "💑", "💏", "🫶",
+    "❤️", "❤", "♥️", "♥", "❤️‍🔥", "❤️‍🩹", "💔", "💘", "💝", "💖", "💗", "💓",
+    "💞", "💕", "💟", "❣️", "❣", "🩷", "🧡", "💛", "💚", "💙", "🩵", "💜",
+    "🤎", "🖤", "🩶", "🤍", "😍", "🥰", "😘", "😚", "😙", "😗", "💋", "💑",
+    "💏", "🫶", "🌹", "🫦",
 })
+
+
+def _normalize_emoji_base(emoji: str) -> str:
+    """Strip Unicode variation selectors (FE0E/FE0F), ZWJ, and Fitzpatrick skin-tone modifiers (R5-A)."""
+    import unicodedata
+    s = unicodedata.normalize("NFC", str(emoji or "").strip())
+    out_chars = []
+    for ch in s:
+        cp = ord(ch)
+        if cp in (0xFE0E, 0xFE0F, 0x200D) or (0x1F3FB <= cp <= 0x1F3FF):
+            continue
+        out_chars.append(ch)
+    return "".join(out_chars)
+
+
+_BLOCKED_ROMANTIC_BASES: FrozenSet[str] = frozenset(
+    _normalize_emoji_base(x) for x in BLOCKED_ROMANTIC_REACTIONS if _normalize_emoji_base(x)
+)
+
+
+def is_blocked_romantic_reaction(emoji: str) -> bool:
+    s = str(emoji or "").strip()
+    if not s:
+        return True
+    if s in BLOCKED_ROMANTIC_REACTIONS:
+        return True
+    base = _normalize_emoji_base(s)
+    return not base or base in _BLOCKED_ROMANTIC_BASES
+
+
+def filter_platonic_reactions(emojis: Iterable[str]) -> list:
+    """Return ordered list of emojis with all romantic/heart/broken-heart variants hard-blocked (R5-A)."""
+    out = []
+    seen = set()
+    for e in emojis:
+        s = str(e).strip()
+        if not s or is_blocked_romantic_reaction(s) or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
 
 
 def _strip_blocked_romantic(emojis: Iterable[str]) -> FrozenSet[str]:
     cleaned = frozenset(
         str(e).strip()
         for e in emojis
-        if str(e).strip() and str(e).strip() not in BLOCKED_ROMANTIC_REACTIONS
+        if str(e).strip() and not is_blocked_romantic_reaction(str(e).strip())
     )
     return cleaned
 
