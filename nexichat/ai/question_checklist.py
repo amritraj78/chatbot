@@ -195,6 +195,11 @@ def add_dynamic_question(
         bucket = _checklist_store.setdefault(uk, {})
         bucket[qkey] = entry
         _evict_if_over_cap()
+    try:
+        from nexichat.ai.realism_guard import record_topic_cooldown as _rg_rec_cd
+        _rg_rec_cd(bot_id, user_id, qkey, answered=False, now_ts=now)
+    except Exception:
+        pass
     return dict(entry)
 
 
@@ -553,6 +558,12 @@ def should_skip_question(
     if not user_id or not question_key:
         return False
     now = float(now_ts if now_ts is not None else time.time())
+    try:
+        from nexichat.ai.realism_guard import is_topic_on_cooldown as _rg_is_cd
+        if _rg_is_cd(bot_id, user_id, question_key, now_ts=now):
+            return True
+    except Exception:
+        pass
     uk = _user_key(bot_id, user_id)
     with _lock:
         bucket = _checklist_store.get(uk) or {}

@@ -1782,13 +1782,22 @@ def _compute_typing_duration(response_text: str, *, bot_id: Optional[Any] = None
     else:
         # U3-10: Distinct short / medium / long bounded typing bands
         # R3-3: Bounded log-normal human jitter (+/-35%) while keeping short replies like "haan" fast (<3.5s)
-        _jitter = min(1.35, max(0.65, random.lognormvariate(0.0, 0.16)))
-        if n <= 20:
-            dur = min(max((1.15 * mult + n * 0.07 * mult) * _jitter, 1.0 * mult), t_min, 3.4 * mult)
-        elif n <= 90:
-            dur = min(max((t_min * 0.75 + (n - 20) * 0.07 * mult) * _jitter, 3.6 * mult), t_max * 0.65, 9.5 * mult)
+        _rg_dur = None
+        try:
+            from nexichat.ai.realism_guard import compute_human_typing_delay as _rg_typing
+            _rg_dur = _rg_typing(response_text, is_fast_test=(t_min < 0.5))
+        except Exception:
+            _rg_dur = None
+        if _rg_dur is not None:
+            dur = _rg_dur
         else:
-            dur = min(max((t_min + (n - 90) * 0.045 * mult) * _jitter, 9.8 * mult), t_max)
+            _jitter = min(1.35, max(0.65, random.lognormvariate(0.0, 0.16)))
+            if n <= 20:
+                dur = min(max((1.15 * mult + n * 0.07 * mult) * _jitter, 1.0 * mult), t_min, 3.4 * mult)
+            elif n <= 90:
+                dur = min(max((t_min * 0.75 + (n - 20) * 0.07 * mult) * _jitter, 3.6 * mult), t_max * 0.65, 9.5 * mult)
+            else:
+                dur = min(max((t_min + (n - 90) * 0.045 * mult) * _jitter, 9.8 * mult), t_max)
     if bot_id is not None and t_min >= 0.5:
         try:
             from nexichat.healing.userbot_shield import userbot_shield
@@ -2830,7 +2839,13 @@ class ChatTurnCoordinator:
                                 )
                             )
                         )
-                        if (not _single_trivial_ack) and dm_q_rate > 0.0 and random.random() < dm_q_rate:
+                        _rg_q_ok = True
+                        try:
+                            from nexichat.ai.realism_guard import should_quote_dm_reply as _rg_should_quote
+                            _rg_q_ok = _rg_should_quote(bot_id, int(getattr(getattr(latest_msg, "from_user", None), "id", 0) or 0), is_catchup=False, has_multi_question=(len(items) >= 2), is_group=False)
+                        except Exception:
+                            _rg_q_ok = True
+                        if _rg_q_ok and (not _single_trivial_ack) and dm_q_rate > 0.0 and random.random() < dm_q_rate:
                             _picked_qid = latest_id
                             if len(items) >= 2:
                                 _substantive = [
@@ -3839,6 +3854,17 @@ async def handle_incoming_media_message(
         from nexichat.ai.engine import generate_photo_vision_reply
 
         async def _handle_photo():
+            try:
+                from nexichat.ai.realism_guard import handle_explicit_media_turn as _rg_exp_media
+                from nexichat.ai.safety_guards import detect_self_harm_crisis as _rg_is_crisis
+                _is_exp_flag = bool(getattr(message, "is_explicit_media", False) or getattr(getattr(message, "photo", None), "is_explicit", False))
+                _em = _rg_exp_media(db_bot_id, int(user_id or 0), is_explicit_media=_is_exp_flag, caption_text=raw_text or "", is_crisis=bool(raw_text and _rg_is_crisis(raw_text)))
+                if _em.get("handled"):
+                    if _em.get("reply"):
+                        await send_natural_chat_reply(client, message, _em["reply"], skip_read_wait=True)
+                    return
+            except Exception:
+                pass
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=raw_text or "cute")
             p_reply = await generate_photo_vision_reply(
                 client,

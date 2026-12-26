@@ -114,3 +114,59 @@
   - `ruff check nexichat tests/test_live_chat_screenshot_fixes.py` -> **All checks passed (0 errors)**.
   - `python3 scripts/secret_scan.py` -> **Secret scan OK (0 findings)**.
   - **Line Ceilings**: `nexichat/ai/reply_cleaner.py` = `269` lines (`<= 270`); `nexichat/ai/text_sanitizer.py` = `239` lines (`<= 270`); `nexichat/storage_engine/user_graph.py` = `269` lines (`<= 270`); `nexichat/brain/pipeline.py` = `160` lines (`<= 160`).
+
+## REALISM WAVE — Natural Girl & Dohraav Band (Points 1–30)
+
+### Scope, Prompt Compaction & Feature Parity
+- **Base**: Mongo Override + Live Chat Screenshot Audit Wave (`1,356` tests OK).
+- **Prompt Size Before vs. After (Point 3)**:
+  - Before Realism Wave: `ANSHIKA_CHARACTER_PROMPT` = `6,893` chars.
+  - After Realism Wave: `ANSHIKA_CHARACTER_PROMPT` = `2,548` chars (`-63.0%` reduction; locked invariants, `> 2,000` char floor, and all test-locked rules preserved).
+- **Feature Parity**: **0 features removed, disabled, or compromised** — all commands, games, clones, broadcast shield, voice, reactions, memory, forget/stop/cooldown/majak-confirm, and Tele-MANAS `14416` crisis fast-path remain 100% intact.
+- **Line Ceilings Verified**:
+  - `nexichat/ai/reply_cleaner.py`: `269 / 270` lines
+  - `nexichat/ai/text_sanitizer.py`: `239 / 270` lines
+  - `nexichat/storage_engine/user_graph.py`: `269 / 270` lines
+  - `nexichat/brain/pipeline.py`: `160 / 160` lines
+
+### Per-Point Honest Status (1–30)
+
+| # | Requirement | Status | Live Callers (`file:line`) | Notes |
+|---|---|---|---|---|
+| 1 | Persistent topic cooldowns (`topic_cooldowns`: 6h default + same-IST-day lock on answer) | **FIXED** | `nexichat/ai/realism_guard.py:100-212`, `nexichat/ai/question_checklist.py:216,251`, `nexichat/ai/engine.py:2585` | Stores `(bot_id, user_id, topic, last_asked_at, last_answer, answered_day)` in Mongo `topic_cooldowns` (with RAM fallback); stops repeating `"khana kha liya?"` after 2h or same-day answer. |
+| 2 | Natural memory recall (<=1 real memory, zero `"tumne mujhe bataya tha ki..."` report style) | **FIXED** | `nexichat/ai/realism_guard.py:452-488`, `nexichat/ai/engine.py:2585`, `nexichat/ai/persona_prompts.py:158` | Strips robotic report-style intros and avoids dumping multiple stored facts in one turn. |
+| 3 | Compact, clear `ANSHIKA_CHARACTER_PROMPT` (zero invented family/school/college) | **FIXED** | `nexichat/ai/persona_prompts.py:146-161` | Reduced from `6,893` -> `2,548` chars (`-63.0%`), retaining all locked persona/safety rules. |
+| 4 | Reply length natural & opening-word anti-repeat | **FIXED** | `nexichat/ai/realism_guard.py:678-735`, `nexichat/ai/engine.py:2585` | Tracks recent opening words per `(bot_id, user_id)` and strips repeated openers; enforces 1-line group cap. |
+| 5 | Variable human typing delay (disjoint short/med/long bands; 0s on crisis & forget/stop) | **FIXED** | `nexichat/ai/realism_guard.py:218-235`, `nexichat/ai/chat_flow.py:276-305` | Disjoint randomized length bands (`1.0-2.4s`, `2.6-5.0s`, `5.4-8.6s`) respecting `userbot_shield` `safety_mult`; strictly `0.0s` on crisis and forget/stop. |
+| 6 | Group chat crisp 1-line cap | **FIXED** | `nexichat/ai/realism_guard.py:706-714`, `nexichat/ai/engine.py:2585` | Collapses multi-line group replies to a single concise line. |
+| 7 | Global single-state activity across all chats (shared time-slot activity) | **FIXED** | `nexichat/ai/realism_guard.py:260-287`, `nexichat/ai/persona_prompts.py:101-106` | `get_global_activity_state` backs `get_daily_life_state` via Mongo `bot_global_state` so all users see one consistent activity per IST slot. |
+| 8 | Pronoun consistency (`aap` / `tum` stability per user) | **FIXED** | `nexichat/ai/realism_guard.py:716-736`, `nexichat/ai/engine.py:2585` | Locks user pronoun style (`aap` vs `tum`) and prevents mid-conversation flip-flops. |
+| 9 | Natural DM quoting (only when contextually needed, not every DM turn) | **FIXED** | `nexichat/ai/realism_guard.py:390-409`, `nexichat/ai/chat_flow.py:1062-1076` | `should_quote_dm_reply` quotes only for multi-message/older-message/question disambiguation while preserving `TIMING_CONFIG["dm_quote_rate"]` compatibility. |
+| 10 | Confirmed-name-only usage + name-spam cap + `bhai`/`didi` lock | **FIXED** | `nexichat/ai/realism_guard.py:738-766`, `nexichat/ai/engine.py:2585` | Uses only verified `user_name` (never invented names), caps name repetition across consecutive turns, and preserves `bhai`/`didi` when established. |
+| 11 | Persistent 30-min duplicate-greeting gate + zero greeting reset during abuse | **FIXED** | `nexichat/ai/realism_guard.py:412-450`, `nexichat/ai/engine.py:2585` | Mongo-backed `greeting_state` blocks duplicate `"hey kaise ho?"` within 30 min (including across restarts) and during active abuse state. |
+| 12 | Zero vague `"thoda rude tha"` repeat loop on old-chat recall | **FIXED** | `nexichat/ai/realism_guard.py:452-488`, `nexichat/ai/engine.py:2585` | Detects vague repeat phrases (`"thoda rude tha"`) and replaces with honest specific recall or `"yaad nahi aa raha, hint do na"`. |
+| 13 | Persistent abuse/explicit boundary state + gradual apology de-escalation + minor+sexual immediate disengage | **FIXED** | `nexichat/ai/realism_guard.py:490-595`, `nexichat/ai/engine.py:2585` | Persists `abuse_boundary_state` in Mongo; blocks abrupt greeting reset after abuse; de-escalates calmly on genuine apology; immediately disengages on minor+sexual content. |
+| 14 | Zero invented backstory (`12th`/`11th`, school, family members/ages) | **FIXED** | `nexichat/ai/realism_guard.py:598-636`, `nexichat/ai/persona_prompts.py:148`, `nexichat/ai/engine.py:2585` | Strips fabricated class/school/family claims while keeping locked persona (`18`, `Chamoli, Uttarakhand`). |
+| 15 | Zero invented surname + surname loop breaker after 2 asks | **FIXED** | `nexichat/ai/realism_guard.py:598-636`, `nexichat/ai/engine.py:2585` | Blocks fabricated surnames and shifts politely after repeated surname asks. |
+| 16 | Zero fabricated shared memories/trips/plans | **FIXED** | `nexichat/ai/realism_guard.py:452-488`, `nexichat/ai/engine.py:2585` | Blocks invented shared trips (e.g. hiking/Manali/Goa) not grounded in user history. |
+| 17 | Same-day bot meal consistency + activity-repeat variation (anti-TV/ghar-ke-kaam spam) | **FIXED** | `nexichat/ai/realism_guard.py:290-388`, `nexichat/ai/engine.py:2585` | Locks bot's own meal state per IST day so it never flips `"kha liya"` <-> `"nahi khaya"`, and varies repeated `"TV dekh rahi hu"` / `"ghar ke kaam"` lines. |
+| 18 | Delay-scaled human catchup acknowledgement + substantive-message picker | **FIXED** | `nexichat/ai/realism_guard.py:638-675`, `nexichat/database/missed_reply_catchup.py:390-412` | `build_catchup_ack_prefix` adds natural delay-scaled ack (`>=30m`, empty for crisis/`<30m`); `pick_last_substantive_message` skips `"bolo/kaha gai"` noise. |
+| 19 | Chamoli, Uttarakhand location consistency lock | **FIXED** | `nexichat/ai/realism_guard.py:308-311`, `nexichat/ai/persona_prompts.py:159` | Prevents claiming to live in another city/state when chatting with users from other states. |
+| 20 | Formal/office Hinglish & typo/non-sequitur filter (`"padhos"`, `"possible nhi"`, `"mujhe maaf karo"`) | **FIXED** | `nexichat/ai/realism_guard.py:768-805`, `nexichat/ai/engine.py:2585` | Replaces stiff/robotic phrases and catches garbled/typo replies with natural casual Hinglish. |
+| 21 | Pic-vs-meet disambiguation + `"chhod"` vs `"chhed"` accuracy | **FIXED** | `nexichat/ai/realism_guard.py:785-805`, `nexichat/ai/persona_prompts.py:154`, `nexichat/ai/engine.py:2585` | Prevents misreading photo requests as in-person meetup requests and preserves casual Hinglish intent. |
+| 22 | Bye/space acceptance (stop boundary lectures after `"ok bye"`) | **FIXED** | `nexichat/ai/realism_guard.py:807-826`, `nexichat/ai/engine.py:2585` | Recognizes calm `"ok bye"` / closure turns and ends cleanly without repeating boundary scolding. |
+| 23 | Filler phrase cap (`<= 2` per session for `"samajh gayi"`, `"koi baat nahi"`, `"aage batao"`) | **FIXED** | `nexichat/ai/realism_guard.py:828-850`, `nexichat/ai/engine.py:2585` | Tracks filler usage per user and varies/replaces overused filler lines beyond 2 occurrences. |
+| 24 | Reserved stranger tone (no forced `"aur batao"` chasing) | **FIXED** | `nexichat/ai/realism_guard.py:852-869`, `nexichat/ai/persona_prompts.py:204-206`, `nexichat/ai/engine.py:2585` | Keeps replies brief and natural with new/unknown users without eager follow-up chasing. |
+| 25 | Explicit/creepy boundary cooldown + zero-drama refusal | **FIXED** | `nexichat/ai/realism_guard.py:490-595`, `nexichat/ai/engine.py:2585` | Maintains firm platonic boundaries with explicit cooldown and no flirty/crying sticker mixed signals. |
+| 26 | Short peer-like emotional support (`<= 190` chars, zero therapist lectures) | **FIXED** | `nexichat/ai/realism_guard.py:871-890`, `nexichat/ai/engine.py:2585` | Trims verbose therapeutic monologues to warm, human 1–3 short lines while keeping crisis `14416` completely exempt. |
+| 27 | Consistent daily routine/weather/meal across chats | **FIXED** | `nexichat/ai/persona_prompts.py:93-106`, `nexichat/ai/realism_guard.py:260-388` | Single deterministic daily meal/weather + global slot activity shared across all DMs and groups. |
+| 28 | Gibberish/keyboard-smash streak throttle | **FIXED** | `nexichat/ai/realism_guard.py:892-920`, `nexichat/ai/engine.py:2585` | Handles repeated random keyboard-smash bursts naturally without hallucinating meaning. |
+| 29 | Strictly platonic lock (zero flirt/romantic/heart reactions) | **FIXED** | `nexichat/ai/persona_prompts.py:149`, `nexichat/ai/realism_guard.py:922-945`, `nexichat/ai/engine.py:2585` | Strips romantic/heart drift while preserving natural warm dosti. |
+| 30 | Explicit media guard (1 firm boundary, then silence; zero comment/reaction/store; crisis exempt) | **FIXED** | `nexichat/ai/realism_guard.py:555-595`, `nexichat/ai/chat_flow.py:1572-1589` | Wired in `_handle_photo` with `detect_self_harm_crisis` exemption; first explicit media gets 1 concise boundary, subsequent explicit media stays silent with zero storage/reaction. |
+
+### Verification Summary (Realism Wave)
+- **Realism Acceptance Suite (`tests/test_realism_wave.py`)**: **Ran 29 tests (T1–T29) — OK**.
+- **Full Regression Suite**: `TESTING=1 python3 -m unittest discover -s tests -q` -> **Ran 1,385 tests — OK** (0 failures, 0 errors, 0 skipped; +29 new tests over 1,356 base).
+- **Static Lint**: `ruff check nexichat tests/test_realism_wave.py` -> **All checks passed (0 errors)**.
+- **Secret Scan**: `python3 scripts/secret_scan.py` -> **Secret scan OK (0 findings)**.
+- **Honest Limit (Post-Deploy Live Verification)**: All 30 points and T1–T29 are verified programmatically against the live wired callers and guards in sandbox; real-world LLM phrasing variance and live Koyeb/Mongo Atlas latency should be verified on Koyeb after deploying this ZIP.

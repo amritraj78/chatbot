@@ -4553,7 +4553,7 @@ class TestStrictCodebaseAuditSuite(unittest.TestCase):
         ug.record_interaction_signal(
             95002,
             user_text="aap kaise ho, main Patna se hu aur JEE ki taiyari kar raha hu, kal mera exam hai aur thoda bukhar hai, abhi dal chawal khaya",
-            user_name="Atharv",
+            user_name="User-J",
             is_group=False,
         )
         rec2 = ug.get_user(95002)

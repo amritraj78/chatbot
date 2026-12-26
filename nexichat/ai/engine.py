@@ -3691,6 +3691,23 @@ async def _generate_conversational_response_core(
             pass
         reply_str = auto_self_improve_reply(reply_str, user_text=user_text)
         try:
+            from nexichat.ai.realism_guard import apply_realism_post_guards as _rg_post
+            from nexichat.ai.safety_guards import is_canonical_crisis_reply as _rg_is_canon
+            if not _rg_is_canon(reply_str):
+                reply_str = _rg_post(
+                    bot_id,
+                    int(user_id or 0),
+                    user_text,
+                    reply_str,
+                    rel_stage=rel_stage,
+                    confirmed_name=str(user_name or ""),
+                    is_group=bool(chat_id is not None),
+                    is_crisis=False,
+                    is_ask=bool(is_question_mode),
+                )
+        except Exception:
+            pass
+        try:
             from nexichat.ai.emotional_intelligence import sanitize_manipulative_empathy
             from nexichat.ai.feature_flags import is_feature_enabled
             from nexichat.ai.quality_evaluator import validate_reply_completeness

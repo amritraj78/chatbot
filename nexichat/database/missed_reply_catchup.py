@@ -445,6 +445,18 @@ async def drain_pending_replies_once(
             continue
 
         lead_claimed = claimed_docs[-1]
+        try:
+            from nexichat.ai.realism_guard import build_catchup_ack_prefix, pick_last_substantive_message
+            _oldest_created = min(float(d.get("ts") or d.get("enqueued_at") or d.get("created_at") or now_t) for d in claimed_docs)
+            lead_claimed["catchup_ack_prefix"] = build_catchup_ack_prefix(
+                lead_claimed.get("bot_id", 0),
+                int(lead_claimed.get("user_id", 0) or 0),
+                max(0.0, now_t - _oldest_created),
+                is_crisis=bool(lead_claimed.get("is_crisis", False)),
+            )
+            lead_claimed["substantive_text"] = pick_last_substantive_message([str(d.get("text") or "") for d in claimed_docs])
+        except Exception:
+            pass
         # Point 23: Mark SEEN only right before generating/sending the real reply
         if callable(seen_callback):
             try:
