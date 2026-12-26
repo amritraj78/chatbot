@@ -189,7 +189,7 @@ class UnifiedUserGraphStore:
         rec = self._cache.get(uid)
         if rec is None:
             _, tdb = mongo_shard_router.get_db_with_index(uid)
-            if tdb is not None and not getattr(tdb, "is_in_memory", False) and (
+            if tdb is not None and getattr(tdb, "is_in_memory", None) is not True and (
                 inspect.iscoroutinefunction(getattr(tdb["user_graph"], "find_one", None))
                 or "motor" in type(tdb["user_graph"]).__module__.lower()
             ):

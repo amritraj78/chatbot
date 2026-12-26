@@ -1062,7 +1062,10 @@ async def load_master_index_from_telegram(
                             break
                         elif "#master_index" in txt.lower():
                             _saw_untrusted_or_invalid = True
-                except Exception:
+                except Exception as _pin_err:
+                    # 400 MESSAGE_IDS_EMPTY means the chat is reachable and simply has no pinned message yet
+                    if type(_pin_err).__name__ == "MessageIdsEmpty" or "MESSAGE_IDS_EMPTY" in str(_pin_err).upper():
+                        continue
                     _had_lookup_error = True
                     continue
             if found_data:

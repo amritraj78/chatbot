@@ -2391,3 +2391,38 @@ class TestPass111Wave7Acceptance(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(out)
         self.assertIn("tum batao", out.lower())
         self.assertNotIn("ap ", out.lower())
+
+    def test_pymongo_style_db_is_in_memory_identity_check(self):
+        """Collection-returning db.is_in_memory attribute must not trigger bool(Collection) NotImplementedError."""
+        from unittest.mock import patch as _patch
+        from nexichat.storage_engine.user_graph import UnifiedUserGraphStore
+
+        class _NoBoolCollection:
+            def __bool__(self):
+                raise NotImplementedError("Collection objects do not implement truth value testing or bool()")
+
+            def find_one(self, _q):
+                return None
+
+            def update_one(self, _q, _u, upsert=False):
+                return None
+
+        class _PyMongoLikeDB:
+            def __getattr__(self, name):
+                return _NoBoolCollection()
+
+            def __getitem__(self, name):
+                return _NoBoolCollection()
+
+        fake_db = _PyMongoLikeDB()
+        store = UnifiedUserGraphStore()
+        with _patch("nexichat.storage_engine.user_graph.mongo_shard_router") as mock_router:
+            mock_router.get_db_with_index.return_value = (0, fake_db)
+            mock_router.get_db_for_user.return_value = fake_db
+            mock_router.get_legacy_db_for_user.return_value = None
+            mock_router.get_primary_fallback_db.return_value = None
+            mock_router.record_shard_io.return_value = None
+            locked = store.record_bot_reply_topics(991155, "khana kha liya kya?")
+            self.assertIsInstance(locked, list)
+            rec = store.upsert_user(991155, trust_delta=1)
+            self.assertEqual(rec.user_id, 991155)

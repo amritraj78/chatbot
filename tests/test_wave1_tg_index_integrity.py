@@ -551,6 +551,48 @@ class TestWave1TelegramDbIndexIntegrity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_spoof_uid, 0)
         self.assertIsNone(spoof_store.get_user(wrong_uid))
 
+    async def test_message_ids_empty_pinned_lookup_is_not_found(self):
+        """Empty pinned lookup (400 MESSAGE_IDS_EMPTY) marks index provably absent instead of load_failed."""
+        import nexichat.database.telegram_db as tdb
+
+        class MessageIdsEmpty(Exception):
+            pass
+
+        orig_cache = dict(tdb._MASTER_INDEX_CACHE)
+        orig_loc = tdb._MASTER_INDEX_LOC
+        orig_state = tdb._MASTER_INDEX_LOAD_STATE
+        orig_status = tdb._MASTER_INDEX_LOOKUP_STATUS
+        orig_fail = tdb._LAST_INDEX_LOOKUP_FAIL
+        try:
+            tdb._MASTER_INDEX_CACHE = {}
+            tdb._MASTER_INDEX_LOC = (None, 0)
+            tdb._MASTER_INDEX_LOAD_STATE = "not_loaded"
+            tdb._MASTER_INDEX_LOOKUP_STATUS = "unloaded"
+            tdb._LAST_INDEX_LOOKUP_FAIL = 0.0
+
+            cli = MagicMock(is_connected=True)
+            cli.get_messages = AsyncMock(side_effect=MessageIdsEmpty("[400 MESSAGE_IDS_EMPTY]"))
+            with patch.object(tdb, "get_db_chats", return_value=["-1005657786734"]):
+                res = await tdb.load_master_index_from_telegram(cli, force=True)
+            self.assertIsNone(res)
+            self.assertEqual(tdb._MASTER_INDEX_LOAD_STATE, "not_found")
+            self.assertEqual(tdb._MASTER_INDEX_LOOKUP_STATUS, "not_found")
+
+            # Real transport errors must still fail closed as load_failed/error
+            tdb._LAST_INDEX_LOOKUP_FAIL = 0.0
+            cli.get_messages = AsyncMock(side_effect=RuntimeError("network timeout"))
+            with patch.object(tdb, "get_db_chats", return_value=["-1005657786734"]):
+                res2 = await tdb.load_master_index_from_telegram(cli, force=True)
+            self.assertIsNone(res2)
+            self.assertEqual(tdb._MASTER_INDEX_LOAD_STATE, "load_failed")
+            self.assertEqual(tdb._MASTER_INDEX_LOOKUP_STATUS, "error")
+        finally:
+            tdb._MASTER_INDEX_CACHE = orig_cache
+            tdb._MASTER_INDEX_LOC = orig_loc
+            tdb._MASTER_INDEX_LOAD_STATE = orig_state
+            tdb._MASTER_INDEX_LOOKUP_STATUS = orig_status
+            tdb._LAST_INDEX_LOOKUP_FAIL = orig_fail
+
 
 if __name__ == "__main__":
     unittest.main()
