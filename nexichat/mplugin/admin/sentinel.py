@@ -26,13 +26,17 @@ from typing import Dict, Tuple, Any, Optional
 from pyrogram import Client, filters
 from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from config import OWNER_ID
-from nexichat.mplugin.helpers import is_owner
 from nexichat.utils.tg_compat import is_userbot_me, safe_answer_callback, safe_get_me
 
 logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-CACHE_DIR = os.path.join(BASE_DIR, "cache")
+import tempfile as _tempfile
+CACHE_DIR = (
+    os.path.join(_tempfile.gettempdir(), "nexichat_test_cache")
+    if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes")
+    else os.path.join(BASE_DIR, "cache")
+)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 
@@ -87,7 +91,10 @@ def get_process_ram_mb() -> float:
         pass
     try:
         import psutil
-        return round(psutil.Process().memory_info().rss / (1024 ** 2), 1)
+        _rss = psutil.Process().memory_info().rss
+        if not isinstance(_rss, (int, float)) or isinstance(_rss, bool):
+            raise TypeError('non-numeric rss')
+        return round(float(_rss) / (1024 ** 2), 1)
     except Exception:
         return 85.0
 
@@ -136,32 +143,9 @@ PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt", "col
 
 
 def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
-    """Remove temporary cache files while preserving critical session/config files."""
-    files_deleted = 0
-    bytes_freed = 0
-    now = time.time()
-    try:
-        if os.path.exists(CACHE_DIR):
-            for filename in os.listdir(CACHE_DIR):
-                if filename in PROTECTED_CACHE_FILES:
-                    continue
-                filepath = os.path.join(CACHE_DIR, filename)
-                if os.path.isfile(filepath):
-                    file_age = now - os.path.getmtime(filepath)
-                    if max_age_seconds <= 0 or file_age >= max_age_seconds:
-                        size = os.path.getsize(filepath)
-                        try:
-                            os.remove(filepath)
-                            files_deleted += 1
-                            bytes_freed += size
-                        except Exception:
-                            pass
-    except Exception:
-        pass
-
-    gc.collect()
-    mb_freed = round(bytes_freed / (1024 ** 2), 2)
-    return files_deleted, mb_freed
+    """Delegate to the single shared recursive sentinel cache cleaner with internal min-age floor (N2-37/R1-13/S4-24)."""
+    from nexichat.modules.admin.sentinel import clean_cache as _shared_clean_cache
+    return _shared_clean_cache(max_age_seconds)
 
 
 def get_cache_size() -> Tuple[int, float]:
@@ -299,8 +283,10 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 async def storage_command(client: Client, message: Message):
     """Display real-time server disk, RAM, and cache diagnostics card."""
     from nexichat import SUDOERS
-    from nexichat.utils.tg_compat import safe_edit_text, safe_reply_text
+    from nexichat.utils.tg_compat import safe_edit_text, safe_reply_text, should_clone_handle_global_command
 
+    if not await should_clone_handle_global_command(client, message, "storage"):
+        return
     user_id = message.from_user.id if message.from_user else 0
     if user_id not in SUDOERS and user_id != int(OWNER_ID):
         return await _deny_panel_access(client, message, "❌ **Only the host Owner/Sudoers can inspect container storage.**")
@@ -332,8 +318,10 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
         deleted, freed = await asyncio.wait_for(asyncio.to_thread(clean_cache, 0), timeout=20.0)
         off_res = {}
         try:
+            from nexichat import nexichat as _main_app
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(client, idle_seconds=120, shrink_caches=True, upload_snapshot=True, save_shards=True, save_buckets=True, prune_mongo=True)
+            from nexichat.modules.admin.sentinel import _run_guarded_offload
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(_main_app, idle_seconds=120, shrink_caches=True, upload_snapshot=True, save_shards=True, save_buckets=True, prune_mongo=False)) or {}
         except Exception:
             pass
         await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
@@ -390,7 +378,7 @@ async def clone_dbstats_refresh_callback(client: Client, query: CallbackQuery):
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     await safe_answer_callback(query, "DB Stats refreshed! 🔄", show_alert=False)
     await safe_edit_text(
         query.message,
@@ -407,7 +395,7 @@ async def clone_master_panel_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_master_panel_text, get_panel_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can access /panel.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can access /panel.**")
     text = await format_master_panel_text(client)
     markup = None if is_userbot_me(await safe_get_me(client)) else get_panel_keyboard()
     await safe_reply_text(message, text, reply_markup=markup, quote=True)
@@ -422,7 +410,7 @@ async def clone_panel_callback_handler(client: Client, query: CallbackQuery):
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Only Bot/Clone Owner can use /panel!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Only Host Owner/Sudo can use /panel!", show_alert=True)
 
     notice, toast = await execute_panel_action(client, query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -437,7 +425,7 @@ async def clone_dbhealth_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_dbhealth_text, get_dbhealth_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can run /dbhealth.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can run /dbhealth.**")
     text = await format_dbhealth_text()
     markup = None if is_userbot_me(await safe_get_me(client)) else get_dbhealth_keyboard()
     await safe_reply_text(message, text, reply_markup=markup, quote=True)
@@ -451,7 +439,7 @@ async def clone_dbhealth_refresh_cb(client: Client, query: CallbackQuery):
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     await safe_answer_callback(query, "Health refreshed! 🩺", show_alert=False)
     await safe_edit_text(
         query.message,
@@ -468,7 +456,7 @@ async def clone_evolve_command(client: Client, message: Message):
     from nexichat.modules.admin.sentinel import format_evolve_text, get_evolve_keyboard
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /evolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /evolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("auto", "on", "off"):
@@ -489,7 +477,7 @@ async def clone_evolve_callback_handler(client: Client, query: CallbackQuery):
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -513,7 +501,7 @@ async def clone_offline_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /offlineevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /offlineevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -541,7 +529,7 @@ async def clone_offline_evolve_callback_handler(client: Client, query: CallbackQ
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_offline_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -564,7 +552,7 @@ async def clone_master_autoevolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /autoevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /autoevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -592,7 +580,7 @@ async def clone_master_autoevolve_callback_handler(client: Client, query: Callba
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_master_autoevolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -612,7 +600,7 @@ async def clone_db_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /dbevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /dbevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -639,7 +627,7 @@ async def clone_db_evolve_callback_handler(client: Client, query: CallbackQuery)
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_db_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -659,7 +647,7 @@ async def clone_memory_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /memevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /memevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -686,7 +674,7 @@ async def clone_memory_evolve_callback_handler(client: Client, query: CallbackQu
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_memory_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -710,7 +698,7 @@ async def clone_command_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /cmdevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /cmdevolve.**")
     t0 = time.perf_counter()
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -739,7 +727,7 @@ async def clone_command_evolve_callback_handler(client: Client, query: CallbackQ
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_command_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     await safe_edit_text(
@@ -765,7 +753,7 @@ async def clone_persona_evolve_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /personaevolve.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /personaevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2:
@@ -796,7 +784,7 @@ async def clone_persona_evolve_callback_handler(client: Client, query: CallbackQ
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_persona_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_persona_evolution_report() + (f"\n✨ **{notice}**" if notice else "")
@@ -817,7 +805,7 @@ async def clone_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /framework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /framework.**")
     bootstrap_framework()
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -840,7 +828,7 @@ async def clone_framework_callback_handler(client: Client, query: CallbackQuery)
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_framework_report() + (f"\n✨ **{notice}**" if notice else "")
@@ -861,7 +849,7 @@ async def clone_db_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /dbframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /dbframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -883,7 +871,7 @@ async def clone_db_framework_callback_handler(client: Client, query: CallbackQue
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_db_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_db_framework_report() + (f"\n✨ **{notice}**" if notice else "")
@@ -907,7 +895,7 @@ async def clone_fleet_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /cloneframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /cloneframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -932,7 +920,7 @@ async def clone_fleet_framework_callback_handler(client: Client, query: Callback
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_clone_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_clone_framework_report() + (f"\n✨ **{notice}**" if notice else "")
@@ -956,7 +944,7 @@ async def clone_userbot_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /userbotframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /userbotframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -981,7 +969,7 @@ async def clone_userbot_framework_callback_handler(client: Client, query: Callba
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_userbot_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_userbot_framework_report() + (f"\n✨ **{notice}**" if notice else "")
@@ -1004,7 +992,7 @@ async def clone_offline_framework_command(client: Client, message: Message):
 
     uid = message.from_user.id if message.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await _deny_panel_access(client, message, "❌ **Only Bot/Clone Owner can open /offlineframework.**")
+        return await _deny_panel_access(client, message, "❌ **Only Host Owner/Sudo can open /offlineframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
     if len(parts) >= 2 and parts[1].lower() in ("heal", "fix"):
@@ -1029,7 +1017,7 @@ async def clone_offline_framework_callback_handler(client: Client, query: Callba
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
     if not await _is_clone_panel_admin(client, uid):
-        return await safe_answer_callback(query, "❌ Bot/Clone Owner only!", show_alert=True)
+        return await safe_answer_callback(query, "❌ Host Owner/Sudo only!", show_alert=True)
     notice, toast = await execute_offline_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
     body = format_offline_framework_report() + (f"\n✨ **{notice}**" if notice else "")

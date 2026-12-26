@@ -1,3 +1,4 @@
+from pyrogram.enums import ChatMemberStatus as ChatMemberStatus
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -26,7 +27,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pyrogram import Client, filters
-from pyrogram.enums import ChatMemberStatus, MessageEntityType
+from pyrogram.enums import MessageEntityType
 try:
     from pyrogram import StopPropagation
 except ImportError:
@@ -72,7 +73,12 @@ from nexichat.database.reactions import (
 
 logger = logging.getLogger(__name__)
 
-LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+|tg://\S+|www\.\S+)", re.IGNORECASE)
+LINK_REGEX = re.compile(
+    r"(https?://\S+|t\s*\.\s*me/\S+|telegram\.me/\S+|telegram\.dog/\S+|tg://\S+|www\.\S+|"
+    r"(?<![\w@.])(?!(?:hai|nahi|nhi|kya|tha|thi|the|ho|yaar|bro|bhai|ok|okay|haan|han|ji|kar|aur|par|bhi|ab|kal|aaj|baat|kuch|sab|theek|thik|sahi|achha|acha|sorry|thanks|please|good|nice|yes|no|hi|hey|bye|lol|haha|hmm|wow)\.(?:me|in|to|co|us|uk|ai|tv|cc|ly|gg|io)(?![/\w]))"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|gg|ly|me|co|in|uk|us|xyz|info|biz|app|dev|ai|site|online|club|vip|live|pro|shop|store|click|link|top|ru|cn|tk|ml|ga|cf|gq|tv|cc|to)(?:/\S*)?(?![\w@]))",
+    re.IGNORECASE,
+)
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -355,13 +361,17 @@ async def _stop_prop(message: Message) -> None:
 # High-priority security listener
 @nexichat.on_message(
     (filters.group & ~filters.bot),
-    group=1,
+    group=-1,
+)
+@nexichat.on_edited_message(
+    (filters.group & ~filters.bot),
+    group=-1,
 )
 async def auto_security_guard(client: Client, message: Message):
     """
     Automatic guard checking incoming messages for unauthorized links, mass spam,
     and AI-detected crypto/fake-job/phishing scams or toxic raid floods.
-    Runs with high priority (group=1) before AFK, chatbot, and reaction handlers.
+    Runs with high priority (group=-1) before AFK, chatbot, and reaction handlers.
     """
     if not message.from_user and not getattr(message, "sender_chat", None):
         return
@@ -371,6 +381,11 @@ async def auto_security_guard(client: Client, message: Message):
     raw_text = (message.text if isinstance(getattr(message, "text", None), str) else "") or (
         message.caption if isinstance(getattr(message, "caption", None), str) else ""
     )
+    # W4-3r: Never delete/mute/stop a crisis message at group=1 before the chatbot listener delivers 14416
+    if raw_text:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(raw_text):
+            return
 
     link_enabled = await is_antilink_enabled(chat_id)
     spam_enabled = await is_antispam_enabled(chat_id)
@@ -413,9 +428,10 @@ async def auto_security_guard(client: Client, message: Message):
         except Exception as e:
             logger.debug(f"AI Anti-Scam delete notice: {e}")
         label = scam_verdict.get("label") or "Scam / Raid"
-        learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
         if not deleted:
+            await _stop_prop(message)
             return
+        learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
         adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
         strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
         if should_mute:
@@ -470,9 +486,9 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5), name="sec_del_antilink")
         except Exception as e:
             logger.debug(f"Anti-link action notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        # T1-16: Always stop propagation for flagged messages even when delete fails
+        await _stop_prop(message)
+        return
 
     # 3. Anti-Spam Filter (mass mentions >= 5)
     if has_spam:
@@ -490,9 +506,9 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5), name="sec_del_antispam")
         except Exception as e:
             logger.debug(f"Anti-spam action notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        # T1-16: Always stop propagation for flagged messages even when delete fails
+        await _stop_prop(message)
+        return
 
 
 def get_security_evolve_keyboard() -> InlineKeyboardMarkup:

@@ -86,6 +86,16 @@ HANDLED_QUERIES = {
 
 _API_REFRESH_COOLDOWN: dict = {}
 _API_REFRESH_TTL_S = 15.0
+_PANEL_OPENERS: dict = {}
+
+
+def register_panel_opener(chat_id: int, message_id: int, opener_user_id: int) -> None:
+    """Record who opened an interactive panel so CLOSE and navigation respect ownership (T1-31)."""
+    if not chat_id or not message_id or not opener_user_id:
+        return
+    if len(_PANEL_OPENERS) > 500:
+        _PANEL_OPENERS.pop(next(iter(_PANEL_OPENERS)), None)
+    _PANEL_OPENERS[(int(chat_id), int(message_id))] = int(opener_user_id)
 
 _DEFERRED_ANSWER_QUERIES = {
     "soon",
@@ -129,6 +139,27 @@ async def cb_handler(client: Client, query: CallbackQuery):
     if data not in _DEFERRED_ANSWER_QUERIES:
         await _safe_answer(query)
 
+    _cb_msg = getattr(query, "message", None)
+    _cb_chat = getattr(_cb_msg, "chat", None)
+    _cb_clicker = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    _cb_is_private = str(getattr(_cb_chat, "type", "")).lower().endswith("private")
+    _cb_opener = (
+        _PANEL_OPENERS.get((getattr(_cb_chat, "id", 0) or 0, getattr(_cb_msg, "id", 0) or 0), 0)
+        or getattr(getattr(getattr(_cb_msg, "reply_to_message", None), "from_user", None), "id", 0)
+        or 0
+    )
+    if (
+        data in {"HELP", "BACK", "SBACK", "ABOUT", "ADMINS", "HELP_GAMES", "HELP_GROUP", "TOOLS_DATA", "BACK_HELP", "CHATBOT_BACK", "CHATBOT_CMD", "AI_CHATBOT_CMD"}
+        and not _cb_is_private
+        and _cb_opener
+        and _cb_clicker
+        and _cb_clicker != _cb_opener
+        and _cb_clicker not in SUDOERS
+        and (int(OWNER_ID or 0) <= 0 or _cb_clicker != int(OWNER_ID))
+    ):
+        await _safe_answer(query, "🔒 Only the person who opened this menu can navigate it.", show_alert=True)
+        return
+
     if data == "HELP":
         await _safe_edit(query, text=HELP_READ, reply_markup=InlineKeyboardMarkup(HELP_BTN))
     elif data == "checkin_toggle":
@@ -136,9 +167,9 @@ async def cb_handler(client: Client, query: CallbackQuery):
 
         uid = query.from_user.id if query.from_user else 0
         if uid:
-            curr = bool(get_checkin_pref(uid).get("enabled", True))
+            curr = bool((await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid), timeout=4.0)).get("enabled", True))
             new_state = not curr
-            set_checkin_enabled(uid, new_state)
+            await asyncio.wait_for(asyncio.to_thread(set_checkin_enabled, uid, new_state), timeout=4.0)
             status_str = "🟢 **ON (Smart Human Follow-ups Active)**" if new_state else "🔴 **OFF**"
             btn_txt = "🔕 Turn OFF Check-ins" if new_state else "🔔 Turn ON Check-ins"
             markup = InlineKeyboardMarkup([
@@ -156,6 +187,22 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 reply_markup=markup,
             )
     elif data == "CLOSE":
+        _clicker = getattr(getattr(query, "from_user", None), "id", 0) or 0
+        _msg = getattr(query, "message", None)
+        _chat = getattr(_msg, "chat", None)
+        _is_private = str(getattr(_chat, "type", "")).lower().endswith("private")
+        _opener = _PANEL_OPENERS.get((getattr(_chat, "id", 0) or 0, getattr(_msg, "id", 0) or 0), 0) or getattr(getattr(getattr(_msg, "reply_to_message", None), "from_user", None), "id", 0) or 0
+        _allowed = _is_private or (_opener and _clicker == _opener) or (_clicker in SUDOERS) or (int(OWNER_ID or 0) > 0 and _clicker == int(OWNER_ID))
+        if not _allowed and _chat and _clicker:
+            try:
+                _mem = await asyncio.wait_for(client.get_chat_member(_chat.id, _clicker), timeout=4.0)
+                _raw_st = getattr(_mem, "status", None)
+                _st = str(getattr(_raw_st, "name", _raw_st) or "").upper()
+                _allowed = _st in ("OWNER", "CREATOR", "ADMINISTRATOR")
+            except Exception:
+                _allowed = False
+        if not _allowed:
+            return await safe_answer_callback(query, "Only the requester or group admin can close this panel.", show_alert=True)
         try:
             await query.message.delete()
         except Exception:
@@ -170,7 +217,7 @@ async def cb_handler(client: Client, query: CallbackQuery):
             f"• 🌸 **sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ ᴄʜᴀᴛ** (ᴛᴇxᴛ, sᴛɪᴄᴋᴇʀs, ᴍᴇᴅɪᴀ)\n"
             f"• ⚡ **ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴs** (ɢʀᴏᴜᴘs & ᴄʜᴀɴɴᴇʟs)\n"
             f"• 🧠 **ᴘᴇʀsɪsᴛᴇɴᴛ ᴅᴍ ᴍᴇᴍᴏʀʏ ʀᴇᴄᴀʟʟ**\n"
-            f"• 🎮 **ғᴜɴ ɢᴀᴍᴇs, ʟᴏᴠᴇ ᴛᴇsᴛs & sʜᴀʏᴀʀɪs**\n"
+            f"• 🎮 **ғᴜɴ ɢᴀᴍᴇs, ʀᴏᴀsᴛs & sʜᴀʏᴀʀɪs**\n"
             f"• 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns)\n\n"
             f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
         )
@@ -227,7 +274,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
             "cb_mode_api": "api"
         }
         target_mode = mode_map[data]
-        await set_chatbot_mode(target_mode)
+        if not await set_chatbot_mode(target_mode):
+            return await _safe_answer(query, "❌ Failed to persist mode change to database. Please retry.", show_alert=True)
         await _safe_answer(query, f"✅ Switched to {target_mode.upper()} mode!", show_alert=True)
 
         text, btn = await format_mode_dashboard()
@@ -239,7 +287,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
             return await _safe_answer(query, "❌ Only Creator/Sudoers can change this!", show_alert=True)
 
         is_en = (data == "cb_dbmode_enable")
-        await set_chatbot_mode("auto" if is_en else "api")
+        if not await set_chatbot_mode("auto" if is_en else "api"):
+            return await _safe_answer(query, "❌ Failed to persist mode change to database. Please retry.", show_alert=True)
         await _safe_answer(query, "✅ Database fallback mode ENABLED!" if is_en else "🛑 Strict API-only mode ENABLED!", show_alert=True)
 
         text, btn = await format_mode_dashboard()

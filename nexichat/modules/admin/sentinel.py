@@ -44,7 +44,12 @@ from nexichat.utils.tg_compat import safe_answer_callback, safe_edit_text, safe_
 logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-CACHE_DIR = os.path.join(BASE_DIR, "cache")
+import tempfile as _tempfile
+CACHE_DIR = (
+    os.path.join(_tempfile.gettempdir(), "nexichat_test_cache")
+    if os.getenv("TESTING", "").strip().lower() in ("1", "true", "yes")
+    else os.path.join(BASE_DIR, "cache")
+)
 os.makedirs(CACHE_DIR, exist_ok=True)
 PROTECTED_CACHE_FILES = {".gitkeep", "ig_session.json", "chatbot_mode.txt", "cold_memory.sqlite", "cold_memory.sqlite-wal", "cold_memory.sqlite-shm"}
 
@@ -56,6 +61,7 @@ _last_clean_time = 0
 _last_auto_clean_report_time = 0
 _last_nightly_clean_date = ""
 _last_care_ping_time = 0.0
+_last_care_attempt_time = 0.0
 
 
 def get_disk_stats() -> Dict[str, float]:
@@ -108,7 +114,10 @@ def get_process_ram_mb() -> float:
         pass
     try:
         import psutil
-        return round(psutil.Process().memory_info().rss / (1024 ** 2), 1)
+        _rss = psutil.Process().memory_info().rss
+        if not isinstance(_rss, (int, float)) or isinstance(_rss, bool):
+            raise TypeError('non-numeric rss')
+        return round(float(_rss) / (1024 ** 2), 1)
     except Exception:
         return 85.0
 
@@ -305,7 +314,7 @@ async def run_preventive_optimization(
     if client is not None:
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=180,
                 shrink_caches=True,
@@ -314,7 +323,7 @@ async def run_preventive_optimization(
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=600,
-            )
+            ))
             evicted_users = int(off_res.get("evicted_users", 0))
             record_backup_result(True)
         except Exception as exc:
@@ -341,22 +350,25 @@ def clean_cache(max_age_seconds: int = 600) -> Tuple[int, float]:
     files_deleted = 0
     bytes_freed = 0
     now = time.time()
+    effective_min_age = max(30, int(max_age_seconds)) if max_age_seconds > 0 else 30
     try:
         if os.path.exists(CACHE_DIR):
-            for filename in os.listdir(CACHE_DIR):
-                if filename in PROTECTED_CACHE_FILES:
-                    continue
-                filepath = os.path.join(CACHE_DIR, filename)
-                if os.path.isfile(filepath):
-                    file_age = now - os.path.getmtime(filepath)
-                    if max_age_seconds <= 0 or file_age >= max_age_seconds:
-                        size = os.path.getsize(filepath)
-                        try:
+            for root_dir, _dirs, filenames in os.walk(CACHE_DIR):
+                for filename in filenames:
+                    if filename in PROTECTED_CACHE_FILES:
+                        continue
+                    filepath = os.path.join(root_dir, filename)
+                    try:
+                        if not os.path.isfile(filepath):
+                            continue
+                        file_age = now - os.path.getmtime(filepath)
+                        if file_age >= effective_min_age:
+                            size = os.path.getsize(filepath)
                             os.remove(filepath)
                             files_deleted += 1
                             bytes_freed += size
-                        except Exception:
-                            pass
+                    except OSError:
+                        continue
     except Exception as e:
         logger.error(f"Error cleaning cache: {e}")
 
@@ -406,6 +418,25 @@ def get_sentinel_keyboard() -> InlineKeyboardMarkup:
 _SENTINEL_OFFLOAD_LOCK: asyncio.Lock | None = None
 
 
+async def _run_guarded_offload(coro_factory, *, timeout_s: float = 90.0):
+    """Single-flight bounded sentinel offload (per-event-loop lock, N2-16)."""
+    global _SENTINEL_OFFLOAD_LOCK
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _SENTINEL_OFFLOAD_LOCK is None or getattr(_SENTINEL_OFFLOAD_LOCK, "_owner_loop", None) is not loop:
+        _SENTINEL_OFFLOAD_LOCK = asyncio.Lock()
+        try:
+            _SENTINEL_OFFLOAD_LOCK._owner_loop = loop
+        except Exception:
+            pass
+    if _SENTINEL_OFFLOAD_LOCK.locked():
+        return None
+    async with _SENTINEL_OFFLOAD_LOCK:
+        return await asyncio.wait_for(coro_factory(), timeout=timeout_s)
+
+
 async def check_and_alert_storage(client: Client):
     """
     Periodic sentinel check:
@@ -426,7 +457,7 @@ async def check_and_alert_storage(client: Client):
         try:
             from nexichat.database.chatbot import purge_low_quality_db_entries, offload_ram_to_telegram
             await purge_low_quality_db_entries()
-            await offload_ram_to_telegram(
+            await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=120,
                 shrink_caches=True,
@@ -435,7 +466,7 @@ async def check_and_alert_storage(client: Client):
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=200,
-            )
+            ))
             try:
                 from nexichat.ai.question_checklist import cleanup_expired_checklist_entries
                 cleanup_expired_checklist_entries(max_age_hours=72.0)
@@ -452,7 +483,7 @@ async def check_and_alert_storage(client: Client):
         _last_clean_time = now
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            await offload_ram_to_telegram(
+            await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=300,
                 shrink_caches=True,
@@ -461,7 +492,7 @@ async def check_and_alert_storage(client: Client):
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=1200,
-            )
+            ))
         except Exception as e:
             logger.debug(f"Periodic active-only RAM offload notice: {e}")
 
@@ -484,7 +515,7 @@ async def check_and_alert_storage(client: Client):
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
             high_ram = ram["used_mb"] >= 380.0
-            offload_res = await offload_ram_to_telegram(
+            offload_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=180 if high_ram else 300,
                 shrink_caches=True,
@@ -493,7 +524,7 @@ async def check_and_alert_storage(client: Client):
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=400 if high_ram else 1000,
-            )
+            ))
             if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned"):
                 logger.info(
                     f"Koyeb RAM Watchdog ({ram['used_mb']}MB / 400MB budget): offloaded {offload_res.get('evicted_users', 0)} idle users, "
@@ -504,7 +535,7 @@ async def check_and_alert_storage(client: Client):
             logger.debug(f"High-RAM Telegram offload notice: {e}")
 
     # Caring daytime unprompted check-in (IST 9 AM - 9 PM, once per hour max 1 engaged user)
-    if 9 <= ist_now.hour <= 21 and (now - _last_care_ping_time) >= 3600 and "unittest" not in sys.modules:
+    if 9 <= ist_now.hour <= 21 and (now - max(_last_care_ping_time, _last_care_attempt_time)) >= 3600 and "unittest" not in sys.modules:
         try:
             await run_caring_followup_pass(client, now_ts=now)
         except Exception as e:
@@ -522,8 +553,6 @@ async def check_and_alert_storage(client: Client):
     current_ram_p = int(ram["percent"])
     new_ram_ms = [m for m in MILESTONES if current_ram_p >= m and m not in _reported_ram_milestones]
     if new_ram_ms:
-        for m in new_ram_ms:
-            _reported_ram_milestones.add(m)
         m = max(new_ram_ms)
         alert_msg = (
             f"📊 **ᴋᴏʏᴇʙ ᴍᴇᴍᴏʀʏ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 📊\n\n"
@@ -537,7 +566,10 @@ async def check_and_alert_storage(client: Client):
             f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ᴀʟʟ ʟᴇᴀʀɴᴇᴅ ǫ&ᴀ & ᴄʜᴀᴛs ᴀʀᴇ 100% ᴘᴇʀᴍᴀɴᴇɴᴛʟʏ sᴛᴏʀᴇᴅ ɪɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ."
         )
         try:
-            await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
+            _sent_r = await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
+            if _sent_r is not None:
+                for _rm in new_ram_ms:
+                    _reported_ram_milestones.add(_rm)
         except Exception as e:
             logger.debug(f"Failed to send RAM milestone alert: {e}")
 
@@ -547,8 +579,6 @@ async def check_and_alert_storage(client: Client):
     current_disk_p = int(disk["percent"])
     new_disk_ms = [m for m in MILESTONES if current_disk_p >= m and m not in _reported_disk_milestones]
     if new_disk_ms:
-        for m in new_disk_ms:
-            _reported_disk_milestones.add(m)
         m = max(new_disk_ms)
         alert_msg = (
             f"💾 **ᴋᴏʏᴇʙ sᴛᴏʀᴀɢᴇ ᴍɪʟᴇsᴛᴏɴᴇ : {m}%** 💾\n\n"
@@ -562,7 +592,10 @@ async def check_and_alert_storage(client: Client):
             f"🛡️ **sᴀғᴇᴛʏ ɢᴜᴀʀᴀɴᴛᴇᴇ:** ʏᴏᴜʀ ᴅᴀᴛᴀʙᴀsᴇ ᴏɴ ᴛᴇʟᴇɢʀᴀᴍ ᴄʟᴏᴜᴅ (>1000ɢʙ) & ᴍᴏɴɢᴏᴅʙ ɪs ᴄᴏᴍᴘʟᴇᴛᴇʟʏ sᴀғᴇ ᴀɴᴅ ᴜɴᴀғғᴇᴄᴛᴇᴅ!"
         )
         try:
-            await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
+            _sent_d = await asyncio.wait_for(client.send_message(int(OWNER_ID), alert_msg, reply_markup=keyboard), timeout=10.0)
+            if _sent_d is not None:
+                for _dm in new_disk_ms:
+                    _reported_disk_milestones.add(_dm)
         except Exception as e:
             logger.debug(f"Failed to send Disk milestone alert: {e}")
 
@@ -576,7 +609,7 @@ async def check_and_alert_storage(client: Client):
         evicted_n = 0
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=45,
                 shrink_caches=True,
@@ -585,7 +618,7 @@ async def check_and_alert_storage(client: Client):
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=150,
-            )
+            ))
             evicted_n = int(off_res.get("evicted_users", 0))
         except Exception:
             pass
@@ -811,13 +844,17 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 💖"""
 
 
+_CARE_PING_IDEMPOTENCY: Dict[Any, float] = {}
+
+
 async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = None) -> int:
-    """Send at most 1 gentle unprompted follow-up check-in to an engaged sad/exam friend."""
-    global _last_care_ping_time
+    """Send at most 1 gentle unprompted follow-up check-in to an engaged sad/exam friend (T1-18)."""
+    global _last_care_ping_time, _last_care_attempt_time
     now = float(now_ts if now_ts is not None else time.time())
-    _last_care_ping_time = now
     if not client:
         return 0
+    # Stamp attempt timestamp regardless of outcome so failures don't retry every tick (T1-18)
+    _last_care_attempt_time = now
     from pyrogram.errors import FloodWait
     from nexichat.database.chatbot import find_caring_followup_candidates, mark_caring_followup_sent
     try:
@@ -829,6 +866,10 @@ async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = 
         return 0
     sent = 0
     for uid, msg_txt, b_val in candidates:
+        _idem_key = (b_val, uid)
+        _prev_idem = _CARE_PING_IDEMPOTENCY.get(_idem_key)
+        if _prev_idem is not None and (now - float(_prev_idem)) < 21600.0:
+            continue
         target_cli = client
         is_userbot_target = False
         if b_val is not None:
@@ -843,11 +884,17 @@ async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = 
                 target_cli = None
         if is_userbot_target:
             try:
+                from nexichat.database.cold_store import has_userbot_acl
+                if has_userbot_acl(b_val, uid, "ignore"):
+                    continue
                 from nexichat.healing.userbot_shield import userbot_shield
                 if userbot_shield.is_paused(b_val)[0]:
                     continue
-            except Exception:
-                pass
+                if hasattr(userbot_shield, "allow_reply") and not userbot_shield.allow_reply(b_val, user_id=uid, now=now)[0]:
+                    continue
+            except Exception as _care_gate_err:
+                logger.warning("Caring follow-up gate error (fail-closed) bot=%s uid=%s: %s", b_val, uid, _care_gate_err)
+                continue
         if target_cli and getattr(target_cli, "is_connected", False):
             try:
                 res = await asyncio.wait_for(
@@ -865,10 +912,14 @@ async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = 
             except Exception:
                 res = None
             if res:
+                _CARE_PING_IDEMPOTENCY[_idem_key] = now
+                if len(_CARE_PING_IDEMPOTENCY) > 500:
+                    _CARE_PING_IDEMPOTENCY.pop(next(iter(_CARE_PING_IDEMPOTENCY)), None)
                 try:
                     await asyncio.wait_for(mark_caring_followup_sent(uid, bot_id=b_val, ts=now), timeout=6.0)
-                except Exception:
-                    pass
+                except Exception as _mk_err:
+                    logger.warning("Caring follow-up mark-sent failed for %s: %s", uid, _mk_err)
+                _last_care_ping_time = now
                 sent += 1
     return sent
 
@@ -986,7 +1037,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=120,
                 shrink_caches=True,
@@ -994,7 +1045,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
                 save_shards=True,
                 save_buckets=True,
                 prune_mongo=True,
-            )
+            ))
         except Exception:
             pass
         evicted_n = int(off_res.get("evicted_users", 0))
@@ -1112,7 +1163,7 @@ async def execute_panel_action(client: Client, action: str) -> Tuple[str, str]:
         off_res = {}
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
-            off_res = await offload_ram_to_telegram(
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=120,
                 shrink_caches=True,
@@ -1120,7 +1171,7 @@ async def execute_panel_action(client: Client, action: str) -> Tuple[str, str]:
                 save_shards=True,
                 save_buckets=True,
                 prune_mongo=True,
-            )
+            ))
         except Exception:
             pass
         ev_n = int(off_res.get("evicted_users", 0))
@@ -2281,7 +2332,7 @@ async def owner_userbot_pending_command(client: Client, message: Message):
     """Owner/Sudo live pending unread DM counter & instant catchup trigger across live Userbots."""
     from nexichat.modules.clones.clone import USER_CLONES
     from nexichat.mplugin.chat.chatbot import catchup_userbot_unread_dms, scan_userbot_pending_summary
-    from nexichat.utils.tg_compat import is_userbot_me, safe_get_me, track_task
+    from nexichat.utils.tg_compat import track_task
 
     uid = message.from_user.id if message.from_user else 0
     if uid != int(OWNER_ID) and uid not in SUDOERS:

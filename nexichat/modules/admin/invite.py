@@ -31,7 +31,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import OWNER_ID
 from nexichat import nexichat, SUDOERS
-from nexichat.utils.tg_compat import escape_code, redact_secrets, escape_md, is_userbot_me, normalize_peer, safe_get_me, safe_reply_text
+from nexichat.utils.tg_compat import escape_code, redact_secrets, escape_md, is_userbot_me, normalize_peer, safe_get_me, safe_reply_text, safe_send_message
 
 _INVITE_RPC_TIMEOUT_S = 10.0
 
@@ -41,8 +41,26 @@ async def give_link_command(client, message):
     if not getattr(message, "chat", None):
         return
     chat = message.chat.id
+    _cmd_args = [str(a).strip().lower() for a in (getattr(message, "command", None) or [])[1:]]
+    _confirmed_rotate = any(a in ("confirm", "--confirm", "rotate", "yes") for a in _cmd_args)
     try:
-        link = await asyncio.wait_for(client.export_chat_invite_link(chat), timeout=_INVITE_RPC_TIMEOUT_S)
+        chat_obj = None
+        try:
+            chat_obj = await asyncio.wait_for(client.get_chat(chat), timeout=_INVITE_RPC_TIMEOUT_S)
+        except (asyncio.TimeoutError, FloodWait):
+            raise
+        except Exception:
+            chat_obj = None
+        link = getattr(chat_obj, "invite_link", None) if chat_obj is not None else None
+        if not link:
+            if not _confirmed_rotate:
+                return await safe_reply_text(
+                    message,
+                    "⚠️ **No existing invite link is visible for this chat.**\n"
+                    "Generating a new one will **rotate (invalidate)** the current primary invite link.\n"
+                    "Run `/givelink confirm` to proceed.",
+                )
+            link = await asyncio.wait_for(client.export_chat_invite_link(chat), timeout=_INVITE_RPC_TIMEOUT_S)
         me = await safe_get_me(client)
         markup = (
             InlineKeyboardMarkup(
@@ -51,7 +69,23 @@ async def give_link_command(client, message):
             if (not is_userbot_me(me) and isinstance(link, str) and link.startswith("http"))
             else None
         )
-        await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
+        _req_uid = getattr(getattr(message, "from_user", None), "id", None)
+        _chat_type = str(getattr(getattr(message, "chat", None), "type", "")).upper()
+        _is_group_chat = "GROUP" in _chat_type
+        if isinstance(_req_uid, int) and _is_group_chat:
+            _dm_ok = await safe_send_message(
+                client,
+                _req_uid,
+                f"**Here's the invite link for chat `{chat}`:**\n\n{link}",
+                reply_markup=markup,
+                silent_errors=True,
+            )
+            if _dm_ok:
+                await safe_reply_text(message, "📩 **Invite link sent to your DM.**")
+            else:
+                await safe_reply_text(message, "⚠️ **Could not DM you the invite link. Please start me in Private DM and retry `/givelink`.**")
+        else:
+            await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
     except asyncio.TimeoutError:
         await safe_reply_text(message, "⚠️ **Invite link request timed out. Please try again.**")
     except FloodWait as e:
@@ -81,7 +115,7 @@ async def link_command_handler(client: Client, message: Message):
             return
 
         try:
-            invite_link = await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=_INVITE_RPC_TIMEOUT_S)
+            invite_link = getattr(chat, 'invite_link', None) or await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=_INVITE_RPC_TIMEOUT_S)
         except asyncio.TimeoutError:
             await safe_reply_text(message, "⚠️ **Exporting invite link timed out. Please try again.**")
             return

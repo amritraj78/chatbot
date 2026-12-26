@@ -17,7 +17,7 @@ Is file ka kya kaam hai?
 import asyncio
 import time
 import logging
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -34,9 +34,13 @@ from nexichat.utils.tg_compat import (
 )
 from nexichat.mplugin.helpers import is_owner
 
+from nexichat.utils.cache_utils import BoundedDict as _BoundedDict
+
 logger = logging.getLogger(__name__)
 
 ACTIVE_TAGALL: Dict[Tuple[int, int], object] = {}
+TAGALL_LAST_RUN: Any = _BoundedDict(max_size=1000)
+TAGALL_COOLDOWN_SECONDS = 30.0
 MAX_USERBOT_TAGALL_MEMBERS = 100
 MAX_BOT_TAGALL_MEMBERS = 500
 MAX_CONSECUTIVE_SEND_FAILURES = 3
@@ -54,7 +58,7 @@ async def tagall_command(client: Client, message: Message):
     is_ub = bool(bot_me and is_userbot_me(bot_me))
     if is_ub:
         uid = message.from_user.id if message.from_user else 0
-        if not uid or not await is_owner(bot_me.id, uid):
+        if not uid or not await is_owner(bot_me.id, uid, kind="id"):
             return
     if not is_group_chat(message.chat):
         if is_ub:
@@ -84,11 +88,16 @@ async def tagall_command(client: Client, message: Message):
 
     if ACTIVE_TAGALL.get(tag_key) is not None:
         return await safe_reply_text(message, "⚠️ **Ek tag-all process pehle se chal raha hai ji!**\nUse `/cancel` to stop it.")
+    _now_cd = time.monotonic()
+    _last_cd = TAGALL_LAST_RUN.get(tag_key, 0.0)
+    if _last_cd > 0.0 and (_now_cd - _last_cd) < TAGALL_COOLDOWN_SECONDS:
+        _rem_cd = max(1, int(TAGALL_COOLDOWN_SECONDS - (_now_cd - _last_cd)))
+        return await safe_reply_text(message, f"⏳ **Tag-all cooldown active hai ji — `{_rem_cd}s` baad dobara try karein.**")
+    TAGALL_LAST_RUN[tag_key] = _now_cd
 
     custom_text = get_msg_arg(message) or "Utho sabhi, gupshup ka time ho gaya! 🌸✨"
-    safe_custom_text = escape_md(custom_text)[:1500]
+    safe_custom_text = escape_md(custom_text[:1200])
     run_token = object()
-    ACTIVE_TAGALL[tag_key] = run_token
     stop_markup = (
         None
         if is_ub
@@ -101,11 +110,17 @@ async def tagall_command(client: Client, message: Message):
             ]
         )
     )
-    status_msg = await safe_reply_text(
-        message,
-        "📢 **ᴛᴀɢ-ᴀʟʟ sᴛᴀʀᴛᴇᴅ...** 🌸\n__Stop karne ke liye `/cancel` likhein!__",
-        reply_markup=stop_markup,
-    )
+    ACTIVE_TAGALL[tag_key] = run_token
+    try:
+        status_msg = await safe_reply_text(
+            message,
+            "📢 **ᴛᴀɢ-ᴀʟʟ sᴛᴀʀᴛᴇᴅ...** 🌸\n__Stop karne ke liye `/cancel` likhein!__",
+            reply_markup=stop_markup,
+        )
+    except Exception:
+        if ACTIVE_TAGALL.get(tag_key) is run_token:
+            ACTIVE_TAGALL.pop(tag_key, None)
+        raise
 
     emojis = ["🌸", "✨", "💖", "🦋", "💫"]
     batch = []
@@ -122,14 +137,30 @@ async def tagall_command(client: Client, message: Message):
         sent = await safe_send_message(client, chat_id, text_payload[:4096], silent_errors=True)
         return count if sent is not None else 0
 
+    failed_batches = 0
+    truncated_reason = ""
     try:
-        async for member in client.get_chat_members(chat_id):
+        _member_iter = client.get_chat_members(chat_id).__aiter__()
+        while ACTIVE_TAGALL.get(tag_key) is run_token:
+            try:
+                member = await asyncio.wait_for(_member_iter.__anext__(), timeout=15.0)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                truncated_reason = "iterator_timeout"
+                logger.warning("Clone tagall member iterator timed out in %s after %s tagged.", chat_id, total_tagged)
+                break
             if ACTIVE_TAGALL.get(tag_key) is not run_token:
                 break
             if queued_members >= max_members:
+                truncated_reason = f"member_cap ({max_members})"
                 break
             scanned_raw += 1
-            if scanned_raw > max_raw_scan or (time.monotonic() - tagall_started_ts) > 180.0:
+            if scanned_raw > max_raw_scan:
+                truncated_reason = "scan_cap"
+                break
+            if (time.monotonic() - tagall_started_ts) > 180.0:
+                truncated_reason = "time_cap"
                 break
 
             if member.user and not member.user.is_bot and not member.user.is_deleted:
@@ -148,8 +179,10 @@ async def tagall_command(client: Client, message: Message):
                         total_tagged += sent_cnt
                         consecutive_failures = 0
                     else:
+                        failed_batches += 1
                         consecutive_failures += 1
                         if consecutive_failures >= MAX_CONSECUTIVE_SEND_FAILURES:
+                            truncated_reason = "send_failures"
                             logger.warning(f"Aborting tagall in {chat_id} after {consecutive_failures} consecutive send failures.")
                             break
                     await asyncio.sleep(batch_delay)
@@ -161,10 +194,26 @@ async def tagall_command(client: Client, message: Message):
                 f"• **ᴍᴇssᴀɢᴇ:** {safe_custom_text}\n\n"
                 + "\n".join(lines)
             )
-            total_tagged += await _send_batch(tag_text, len(batch))
+            rem_sent = await _send_batch(tag_text, len(batch))
+            if rem_sent > 0:
+                total_tagged += rem_sent
+            else:
+                failed_batches += 1
 
         if ACTIVE_TAGALL.get(tag_key) is run_token:
-            await safe_reply_text(message, f"✅ **Tag-all completed successfully!** 🌸\nTotal **{total_tagged}** members ko tag kar diya ji! 🥰")
+            if truncated_reason or failed_batches > 0:
+                details = []
+                if truncated_reason:
+                    details.append(f"stopped early: {truncated_reason}")
+                if failed_batches > 0:
+                    details.append(f"{failed_batches} batch(es) failed")
+                await safe_reply_text(
+                    message,
+                    f"⚠️ **Tag-all finished partially** ({', '.join(details)}).\n"
+                    f"Total **{total_tagged}** members tagged.",
+                )
+            else:
+                await safe_reply_text(message, f"✅ **Tag-all completed successfully!** 🌸\nTotal **{total_tagged}** members ko tag kar diya ji! 🥰")
     except Exception as e:
         logger.error(f"Error in tagall: {e}")
         await safe_reply_text(message, "❌ Tag-all mein thodi pareshani aayi ji!")
@@ -188,7 +237,7 @@ async def cancel_tagall_command(client: Client, message: Message):
     is_ub = bool(bot_me and is_userbot_me(bot_me))
     if is_ub:
         uid = message.from_user.id if message.from_user else 0
-        if not uid or not await is_owner(bot_me.id, uid):
+        if not uid or not await is_owner(bot_me.id, uid, kind="id"):
             return
 
     if not await is_admin_or_sudo(client, message):

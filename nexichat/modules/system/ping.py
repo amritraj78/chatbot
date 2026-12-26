@@ -84,15 +84,36 @@ async def bot_sys_stats():
         return UP, "Online", "Normal", "Normal"
 
 
+_PING_COOLDOWN: dict = {}
+_PING_COOLDOWN_S = 5.0
+
+
 @nexichat.on_message(filters.command("ping"))
 async def ping(client: Client, message: Message):
-    start = time.perf_counter()
+    _p_uid = message.from_user.id if getattr(message, "from_user", None) else 0
+    _now_p = time.monotonic()
+    _is_privileged = False
+    if _p_uid:
+        try:
+            import config as _cfg
+            from nexichat import SUDOERS as _SUDOERS
+            _is_privileged = (_p_uid == int(getattr(_cfg, "OWNER_ID", 0) or 0)) or (_p_uid in _SUDOERS)
+        except Exception:
+            _is_privileged = False
     bot_me = await safe_get_me(client)
+    _ping_bid = int(getattr(bot_me, "id", 0) or 0)
+    _ping_key = (_ping_bid, _p_uid)
+    if _p_uid and not _is_privileged and (_now_p - _PING_COOLDOWN.get(_ping_key, -999.0)) < _PING_COOLDOWN_S:
+        return
+    if _p_uid and not _is_privileged:
+        if len(_PING_COOLDOWN) > 500:
+            _PING_COOLDOWN.pop(next(iter(_PING_COOLDOWN)), None)
+        _PING_COOLDOWN[_ping_key] = _now_p
     is_ub = is_userbot_me(bot_me)
-    ms = round((time.perf_counter() - start) * 1000, 2)
     UP, CPU, RAM, DISK = await bot_sys_stats()
     markup = None if is_ub else InlineKeyboardMarkup(PNG_BTN)
     is_photo = False
+    start = time.perf_counter()
     try:
         resp_msg = await asyncio.wait_for(
             message.reply_photo(
@@ -104,18 +125,28 @@ async def ping(client: Client, message: Message):
         is_photo = resp_msg is not None
     except Exception:
         resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
+    ms = round((time.perf_counter() - start) * 1000, 2)
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
-    caption_text = (
-        f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
-        f"ᴠ2.0\n\n"
-        f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
-        f"• **ᴘɪɴɢ:** `{ms}` ms\n"
-        f"• **ᴄᴘᴜ:** {CPU}\n"
-        f"• **ʀᴀᴍ:** {RAM}\n"
-        f"• **ᴅɪsᴋ:** {DISK}\n"
-        f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
-        f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
-    )
+    if _is_privileged:
+        caption_text = (
+            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
+            f"ᴠ2.0\n\n"
+            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
+            f"• **ᴘɪɴɢ:** `{ms}` ms\n"
+            f"• **ᴄᴘᴜ:** {CPU}\n"
+            f"• **ʀᴀᴍ:** {RAM}\n"
+            f"• **ᴅɪsᴋ:** {DISK}\n"
+            f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
+            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
+        )
+    else:
+        caption_text = (
+            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
+            f"ᴠ2.0\n\n"
+            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
+            f"• **ᴘɪɴɢ:** `{ms}` ms\n\n"
+            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
+        )
     if is_photo and resp_msg is not None:
         try:
             await asyncio.wait_for(
@@ -136,8 +167,11 @@ async def ping(client: Client, message: Message):
             fallback_message=message,
         )
     if message.chat:
-        if message.chat.type == ChatType.PRIVATE:
-            if message.from_user:
-                await add_served_user(message.from_user.id, client=client, user=message.from_user)
-        else:
-            await add_served_chat(message.chat.id, client=client, chat=message.chat)
+        try:
+            if message.chat.type == ChatType.PRIVATE:
+                if message.from_user:
+                    await asyncio.wait_for(add_served_user(message.from_user.id, client=client, user=message.from_user), timeout=4.0)
+            else:
+                await asyncio.wait_for(add_served_chat(message.chat.id, client=client, chat=message.chat), timeout=4.0)
+        except Exception:
+            pass

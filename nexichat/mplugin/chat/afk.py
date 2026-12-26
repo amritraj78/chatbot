@@ -44,6 +44,45 @@ from nexichat.healing.watchdog import register_bounded_cache as _reg_cache
 _afk_notified = _reg_cache(_BoundedDict(max_size=1000))
 
 
+def _is_afk_command_text(raw_text: str, bot_username: str = "") -> bool:
+    """Unified AFK command recognizer shared across handler and listener (T1-51/V2-3 parity)."""
+    t = (raw_text or "").strip().lower()
+    if not t:
+        return False
+    first = t.split()[0]
+    if "@" in first:
+        cmd, mentioned = first.split("@", 1)
+        if not mentioned:
+            return False
+        own_uname = (bot_username or "").strip().lstrip("@").lower()
+        if not own_uname or mentioned != own_uname:
+            return False
+        first = cmd
+    return first in {"/afk", "!afk", ".afk"}
+
+
+async def _afk_membership_ok(client: Client, chat_id: int, target_user_id: int, message: Message) -> bool:
+    """Fail-closed group membership check for AFK mention notices across bots and userbots (T1-22/V2-3)."""
+    import inspect as _inspect
+    chat_obj = getattr(message, "chat", None)
+    if not chat_obj or str(getattr(chat_obj, "type", "")).lower().endswith("private"):
+        return True
+    get_member = getattr(client, "get_chat_member", None)
+    if not callable(get_member):
+        return False
+    try:
+        cm_call = get_member(chat_id, target_user_id)
+        if not _inspect.isawaitable(cm_call):
+            return False
+        cm = await asyncio.wait_for(cm_call, timeout=4.0)
+        cm_st = str(getattr(getattr(cm, "status", None), "name", getattr(cm, "status", "")) or "").upper()
+        if cm is None or cm_st in ("LEFT", "BANNED", "KICKED"):
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def format_duration(seconds: float) -> str:
     """Format seconds into readable time string."""
     seconds = max(0, int(seconds))
@@ -71,7 +110,7 @@ async def afk_command(client: Client, message: Message):
     bot_me = await safe_get_me(client)
     bot_id = getattr(bot_me, "id", None)
     is_ub = is_userbot_me(bot_me)
-    if is_ub and not await is_owner(bot_id, user.id):
+    if is_ub and not await is_owner(bot_id, user.id, kind="id"):
         return
 
     reason = (get_msg_arg(message).strip()[:200]) or "Busy with life / offline"
@@ -199,7 +238,7 @@ async def afk_listener(client: Client, message: Message):
 
     # 1. Check if the sender was AFK
     user_afk = await get_user_afk(user.id, bot_id=db_bot_id)
-    if user_afk and not raw_text.lower().startswith(("/afk", "!afk")):
+    if user_afk and not _is_afk_command_text(raw_text, bot_username=getattr(bot_me, "username", "") or ""):
         await remove_user_afk(user.id, bot_id=db_bot_id)
         elapsed = time.time() - user_afk.get("time", time.time())
         duration_str = format_duration(elapsed)
@@ -314,9 +353,12 @@ async def afk_listener(client: Client, message: Message):
                     target_user = bot_me
                 else:
                     mention_checks += 1
-                target_user = await safe_get_user_cached(client, uname)
+                    target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
+                # T1-22 / V2-3 parity: only announce AFK for actual group members (bots & userbots)
+                if not await _afk_membership_ok(client, chat_id, target_user.id, message):
+                    continue
                 t_afk = await get_user_afk(target_user.id, bot_id=db_bot_id)
                 if t_afk:
                     notice_key = (bot_id, chat_id, target_user.id)
@@ -340,3 +382,9 @@ async def afk_listener(client: Client, message: Message):
                         )
                         await safe_reply_text(message, text, silent_errors=True)
                         notices_sent += 1
+
+
+@Client.on_edited_message((filters.group | filters.private) & ~filters.bot, group=2)
+async def afk_edited_listener(client: Client, message: Message):
+    """Handle edited messages for AFK clear & mention notices (S1-16)."""
+    return await afk_listener(client, message)

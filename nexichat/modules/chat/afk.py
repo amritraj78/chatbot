@@ -67,6 +67,24 @@ def format_duration(seconds: float) -> str:
     return f"{days}d {rem_hours}h"
 
 
+def _is_afk_command_text(raw_text: str, bot_username: str = "") -> bool:
+    """Unified AFK command recognizer shared by handler and listener (T1-51/V2-3)."""
+    txt = (raw_text or "").lstrip()
+    if not txt:
+        return False
+    head = txt.split(None, 1)[0].lower()
+    if head in ("/afk", "!afk", ".afk"):
+        return True
+    own_uname = (bot_username or "").strip().lstrip("@").lower()
+    for pref in ("/afk@", "!afk@", ".afk@"):
+        if head.startswith(pref) and len(head) > len(pref):
+            mentioned = head[len(pref):]
+            if not own_uname or mentioned != own_uname:
+                return False
+            return True
+    return False
+
+
 @nexichat.on_message(filters.command(["afk"]))
 async def afk_command(client: Client, message: Message):
     """Set AFK status with optional reason."""
@@ -180,8 +198,8 @@ async def afk_listener(client: Client, message: Message):
             _afk_notified.pop(_k, None)
 
     raw_text = get_msg_text(message)
-    cmd_head = raw_text.lstrip().split(None, 1)[0].lower() if raw_text.strip() else ""
-    is_afk_cmd = cmd_head in ("/afk", "!afk") or cmd_head.startswith(("/afk@", "!afk@"))
+    _own_u = getattr(getattr(client, "me", None), "username", "") or getattr(nexichat, "username", "") or ""
+    is_afk_cmd = _is_afk_command_text(raw_text, bot_username=_own_u)
 
     # 1. Check if the sender was AFK
     user_afk = await get_user_afk(user.id)
@@ -262,6 +280,18 @@ async def afk_listener(client: Client, message: Message):
                 target_user = await safe_get_user_cached(client, uname)
 
             if target_user and target_user.id != user.id and not getattr(target_user, "is_bot", False):
+                # T1-22: Only announce AFK for actual group members (do not leak non-member AFK status/reason)
+                if getattr(message, "chat", None) and not str(getattr(message.chat, "type", "")).lower().endswith("private") and callable(getattr(client, "get_chat_member", None)):
+                    try:
+                        _cm_call = client.get_chat_member(chat_id, target_user.id)
+                        if asyncio.iscoroutine(_cm_call):
+                            _cm = await asyncio.wait_for(_cm_call, timeout=4.0)
+                            _cm_st = str(getattr(getattr(_cm, "status", None), "name", getattr(_cm, "status", "")) or "").upper()
+                            if _cm is None or _cm_st in ("LEFT", "BANNED", "KICKED"):
+                                continue
+                    except Exception:
+                        # T1-22: Fail closed — never leak AFK status/reason if membership cannot be verified
+                        continue
                 t_afk = await get_user_afk(target_user.id)
                 if t_afk:
                     tkey = (chat_id, target_user.id)
@@ -285,3 +315,9 @@ async def afk_listener(client: Client, message: Message):
                         )
                         await safe_reply_text(message, text, silent_errors=True)
                         notices_sent += 1
+
+
+@nexichat.on_edited_message((filters.group | filters.private) & ~filters.bot, group=2)
+async def afk_edited_listener(client: Client, message: Message):
+    """Handle edited messages for AFK clear & mention notices (S1-16)."""
+    return await afk_listener(client, message)

@@ -16,14 +16,14 @@ Kaise kaam karta hai?
   1. Instant Emojis: Jab bhi koi user ya channel message bhejta hai, ye bot
      turant Telegram HTTP MTProto endpoint par message_id par emoji react karta hai.
   2. Smart Contextual Triggers:
-     - Morning / Love text -> ❤️, 🥰
+     - Morning / Greeting text -> 👋, 😊
      - Funny / Joke text -> 😂, 🤣, 😁
      - Question mark (?) -> 🤔, 👀
      - Fire / OP text -> 🔥, ⚡
      - Sad text -> 🥺, 🫂
   3. Commands:
      - /reactions on|off - Reactions chalu ya band karein.
-     - /setreactions 👍 ❤️ 🔥 - Har group ke liye alag emojis set karein.
+     - /setreactions 👍 🔥 😊 - Har group ke liye alag emojis set karein.
      - /resetreactions - Default emojis par reset karein.
 ================================================================================
 """
@@ -154,7 +154,7 @@ def _format_reaction_panel(chat_title: str, enabled: bool, emojis: list) -> str:
         f"**Commands:**\n"
         f"• `/reactions on` - Turn reactions ON\n"
         f"• `/reactions off` - Turn reactions OFF\n"
-        f"• `/setreactions 👍 ❤️ 🔥` - Set custom emojis\n"
+        f"• `/setreactions 👍 🔥 😊` - Set custom emojis\n"
         f"• `/resetreactions` - Reset to default emojis"
     )
 
@@ -212,7 +212,7 @@ async def reaction_panel_callback(client: Client, query: CallbackQuery):
 async def set_reactions_cmd(client: Client, message: Message):
     """
     Set custom emojis for this chat.
-    Usage: /setreactions 👍 ❤️ 🔥 🥰
+    Usage: /setreactions 👍 🔥 😊 👏
     """
     chat_id = message.chat.id
 
@@ -225,7 +225,7 @@ async def set_reactions_cmd(client: Client, message: Message):
         return await safe_reply_text(
             message,
             "⚠️ **Please provide one or more emojis after the command.**\n\n"
-            "**Example:** `/setreactions 👍 ❤️ 🔥 🥰 👏`"
+            "**Example:** `/setreactions 👍 🔥 😊 👏 🎉`"
         )
 
     # Extract valid Unicode emojis (supports both spaced and concatenated emojis, rejects plain text)
@@ -285,16 +285,6 @@ async def auto_react_handler(client: Client, message: Message):
         if me and message.from_user and message.from_user.id == me.id:
             return
 
-        # Deduplicate multi-photo album triggers so only first item triggers reaction
-        mgid = getattr(message, "media_group_id", None)
-        if isinstance(mgid, (str, int)):
-            mkey = (message.chat.id, mgid)
-            if mkey in _SEEN_MEDIA_GROUPS:
-                return
-            _SEEN_MEDIA_GROUPS[mkey] = True
-            if len(_SEEN_MEDIA_GROUPS) > 500:
-                _SEEN_MEDIA_GROUPS.pop(next(iter(_SEEN_MEDIA_GROUPS)), None)
-
         # Ignore bot commands so we don't react to commands like /start, /help, etc.
         text = get_msg_text(message)
         if text and text.startswith(("/", "!", ".")):
@@ -322,6 +312,23 @@ async def auto_react_handler(client: Client, message: Message):
         # Check if reactions are enabled in this chat
         if not await is_reactions_enabled(chat_id):
             return
+        # Deduplicate multi-photo album triggers so only first item triggers reaction
+        mgid = getattr(message, "media_group_id", None)
+        if isinstance(mgid, (str, int)):
+            mkey = (message.chat.id, mgid)
+            if mkey in _SEEN_MEDIA_GROUPS:
+                return
+            _SEEN_MEDIA_GROUPS[mkey] = True
+            if len(_SEEN_MEDIA_GROUPS) > 500:
+                _SEEN_MEDIA_GROUPS.pop(next(iter(_SEEN_MEDIA_GROUPS)), None)
+        # A3: Enforce global REACTIONS_ENABLED, user opt-out, and sensitive-emotion policy
+        try:
+            from nexichat.ai.chat_flow import _reaction_allowed_by_policy
+            _is_grp = message.chat.type != ChatType.PRIVATE
+            if not await _reaction_allowed_by_policy(message, text, bot_id=getattr(me, "id", 0) or 0, is_group=_is_grp):
+                return
+        except Exception:
+            return
 
         # Private DM with AI Chatbot enabled defers cleanly to delayed human reactions (after read ✓✓)
         if message.chat.type == ChatType.PRIVATE:
@@ -340,8 +347,10 @@ async def auto_react_handler(client: Client, message: Message):
         if not emojis:
             emojis = DEFAULT_EMOJIS
 
-        # Smart contextual reaction detection (Whole-word boundaries, Telegram Bot API safe emojis)
+        # Smart contextual reaction detection intersected with configured chat emoji set (S1-14)
         chosen_emoji = detect_contextual_reaction(text)
+        if chosen_emoji and emojis and set(emojis) != set(DEFAULT_EMOJIS) and chosen_emoji not in emojis:
+            chosen_emoji = None
 
         if not chosen_emoji:
             if me and is_userbot_me(me):
@@ -352,7 +361,7 @@ async def auto_react_handler(client: Client, message: Message):
         token = getattr(client, "bot_token", None) or getattr(client, "token", None)
         if token:
             await asyncio.wait_for(send_bot_reaction(token, chat_id, message.id, chosen_emoji), timeout=8.0)
-        elif getattr(me, "is_bot", True) is not False and config.BOT_TOKEN:
+        elif getattr(me, "is_bot", True) is not False and config.BOT_TOKEN and client is nexichat:
             await asyncio.wait_for(send_bot_reaction(config.BOT_TOKEN, chat_id, message.id, chosen_emoji), timeout=8.0)
         else:
             ub_id = getattr(me, "id", 0) or 0

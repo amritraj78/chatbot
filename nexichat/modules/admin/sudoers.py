@@ -28,6 +28,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from config import OWNER_ID
 from nexichat import nexichat as app
 from nexichat import SUDOERS
+from nexichat.utils.cache_utils import LoopLockRegistry
 from nexichat.utils.tg_compat import escape_code, escape_md, get_msg_arg, is_userbot_me, safe_get_me, safe_get_user_cached as safe_get_user, safe_reply_text
 from nexichat.database import add_sudo, remove_sudo
 
@@ -35,6 +36,9 @@ _SUDOLIST_COOLDOWN: "OrderedDict[tuple, float]" = OrderedDict()
 _SUDOLIST_COOLDOWN_S = 5.0
 _SUDOLIST_COOLDOWN_MAX = 500
 _SUDOLIST_DISPLAY_CAP = 50
+
+
+_sudo_mutation_locks = LoopLockRegistry()
 
 
 @app.on_message(filters.command("addsudo") & filters.user(int(OWNER_ID)))
@@ -48,11 +52,13 @@ async def useradd(client, message: Message):
         user = await safe_get_user(app, target)
         if not user:
             return await safe_reply_text(message, f"❌ **User not found:** `{escape_code(target)}`")
-        if user.id in SUDOERS:
-            return await safe_reply_text(message, f"{user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ.")
-        added = await add_sudo(user.id)
+        async with _sudo_mutation_locks.acquire("sudo_mut"):
+            if user.id in SUDOERS:
+                return await safe_reply_text(message, f"{user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ.")
+            added = await add_sudo(user.id)
+            if added:
+                SUDOERS.add(user.id)
         if added:
-            SUDOERS.add(user.id)
             await safe_reply_text(message, f"ᴀᴅᴅᴇᴅ **{user.mention}** ᴛᴏ sᴜᴅᴏ ᴜsᴇʀs.")
         else:
             await safe_reply_text(message, "ғᴀɪʟᴇᴅ")
@@ -60,14 +66,16 @@ async def useradd(client, message: Message):
     if not message.reply_to_message.from_user:
         return await safe_reply_text(message, "❌ **Cannot get user information from this message.**")
     target_user = message.reply_to_message.from_user
-    if target_user.id in SUDOERS:
-        return await safe_reply_text(
-            message,
-            f"{target_user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ."
-        )
-    added = await add_sudo(target_user.id)
+    async with _sudo_mutation_locks.acquire("sudo_mut"):
+        if target_user.id in SUDOERS:
+            return await safe_reply_text(
+                message,
+                f"{target_user.mention} ɪs ᴀʟʀᴇᴀᴅʏ ᴀ sᴜᴅᴏ ᴜsᴇʀ."
+            )
+        added = await add_sudo(target_user.id)
+        if added:
+            SUDOERS.add(target_user.id)
     if added:
-        SUDOERS.add(target_user.id)
         await safe_reply_text(
             message,
             f"ᴀᴅᴅᴇᴅ **{target_user.mention}** ᴛᴏ sᴜᴅᴏ ᴜsᴇʀs."
@@ -91,9 +99,11 @@ async def userdel(client, message: Message):
             return await safe_reply_text(message, "❌ **Cannot remove the Bot Owner from sudoers.**")
         if user.id not in SUDOERS:
             return await safe_reply_text(message, "ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
-        removed = await remove_sudo(user.id)
+        async with _sudo_mutation_locks.acquire("sudo_mut"):
+            removed = await remove_sudo(user.id)
+            if removed:
+                SUDOERS.discard(user.id)
         if removed:
-            SUDOERS.discard(user.id)
             await safe_reply_text(message, "ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
             return
         await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ")
@@ -105,9 +115,11 @@ async def userdel(client, message: Message):
         return await safe_reply_text(message, "❌ **Cannot remove the Bot Owner from sudoers.**")
     if user_id not in SUDOERS:
         return await safe_reply_text(message, "ɴᴏᴛ ᴀ ᴘᴀʀᴛ ᴏꜰ ʙᴏᴛ's sᴜᴅᴏ.")
-    removed = await remove_sudo(user_id)
+    async with _sudo_mutation_locks.acquire("sudo_mut"):
+        removed = await remove_sudo(user_id)
+        if removed:
+            SUDOERS.discard(user_id)
     if removed:
-        SUDOERS.discard(user_id)
         await safe_reply_text(message, "ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ʙᴏᴛ's sᴜᴅᴏ ᴜsᴇʀ.")
         return
     await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")

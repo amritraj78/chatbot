@@ -137,7 +137,7 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     if (_now - _last) < _STATS_REFRESH_TTL_S:
         return await safe_answer_callback(query, "⏳ Please wait a few seconds before refreshing again.")
     if len(_STATS_REFRESH_COOLDOWN) > 500:
-        _STATS_REFRESH_COOLDOWN.clear()
+        _STATS_REFRESH_COOLDOWN.pop(next(iter(_STATS_REFRESH_COOLDOWN)), None)
     _STATS_REFRESH_COOLDOWN[_ckey] = _now
     users, chats = await _get_main_stats_counts()
     api_info = ""
@@ -234,15 +234,19 @@ async def user_profile(client: Client, message: Message):
 
     uptime = get_readable_time(time.time() - _boot_)
     is_owner = (user.id == int(OWNER_ID))
-    role = "👑 ᴏᴡɴᴇʀ / ʙᴏss" if is_owner else "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ"
+    is_sudo = user.id in SUDOERS
+    role = "👑 ᴏᴡɴᴇʀ / ʙᴏss" if is_owner else ("🛡️ sᴜᴅᴏ ᴀᴅᴍɪɴ" if is_sudo else "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ")
 
     nickname = await get_user_nickname(user.id)
     nick_str = f"• **ɴɪᴄᴋɴᴀᴍᴇ:** `{escape_code(nickname)}`\n" if nickname else ""
 
     vibe = await get_profile_vibe_data(user.id)
-    topics_str = escape_code(", ".join(vibe["topics"]))
-    mood_str = escape_md(vibe["mood"])
-    vibe_line = f"• **ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ:** {vibe['stage_label']} (`{topics_str}` | {mood_str})\n"
+    vibe = vibe if isinstance(vibe, dict) else {}
+    raw_topics = vibe.get("topics") or []
+    topics_str = escape_code(", ".join(str(x) for x in raw_topics if x is not None) or "general")
+    mood_str = escape_md(str(vibe.get("mood") or "neutral"))
+    stage_label = escape_md(str(vibe.get("stage_label") or "New Friend"))
+    vibe_line = f"• **ᴀɴsʜɪᴋᴀ ᴠɪʙᴇ:** {stage_label} (`{topics_str}` | {mood_str})\n"
 
     ig_handle = clean_handle(INSTAGRAM, "ex_amrit")
     snap_handle = clean_handle(SNAPCHAT, "ex_amrit")
@@ -256,7 +260,7 @@ async def user_profile(client: Client, message: Message):
 
 • **ɴᴀᴍᴇ:** {escape_md(user.first_name or "User")}
 • **ᴜsᴇʀ ɪᴅ:** `{user.id}`
-• **ᴜsᴇʀɴᴀᴍᴇ:** @{user.username or 'None'}
+• **ᴜsᴇʀɴᴀᴍᴇ:** {('@' + escape_md(user.username)) if user.username else 'None'}
 {nick_str}{vibe_line}• **sᴛᴀᴛᴜs:** {role}
 • **ᴅᴄ ɪᴅ:** `{getattr(user, 'dc_id', None) or 'Unknown'}`
 • **ʙᴏᴛ ᴜᴘᴛɪᴍᴇ:** `{uptime}`

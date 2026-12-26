@@ -1,3 +1,4 @@
+import time
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -46,7 +47,7 @@ async def useradd(client, message: Message):
         return
     bot_id = bot_me.id
     user_id = message.from_user.id
-    if not await is_strict_clone_owner(bot_id, user_id):
+    if not await is_strict_clone_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
@@ -86,7 +87,7 @@ async def userdel(client, message: Message):
         return
     bot_id = bot_me.id
     user_id = message.from_user.id
-    if not await is_strict_clone_owner(bot_id, user_id):
+    if not await is_strict_clone_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         return await safe_reply_text(message, "❌ Only the clone bot owner can use this command.")
@@ -108,7 +109,7 @@ async def userdel(client, message: Message):
     if not target_id or target_id <= 0:
         return await safe_reply_text(message, "❌ **Invalid user ID.**")
 
-    clone_owner_id = await get_clone_owner(bot_id)
+    clone_owner_id = await get_clone_owner(bot_id, kind="id" if is_userbot_me(bot_me) else "bot")
     if target_id == int(OWNER_ID) or (clone_owner_id and target_id == clone_owner_id):
         return await safe_reply_text(message, "❌ **Cannot remove the bot owner from sudoers.**")
 
@@ -123,19 +124,33 @@ async def userdel(client, message: Message):
         await safe_reply_text(message, "sᴏᴍᴇᴛʜɪɴɢ ᴡʀᴏɴɢ ʜᴀᴘᴘᴇɴᴇᴅ.")
 
 
+_SUDOLIST_COOLDOWN: dict = {}
+
+
 @Client.on_message(filters.command(["sudo", "sudolist"]))
 async def sudoers_list(client, message: Message):
-    text = "🔥 **ᴏᴡɴᴇʀ:**\n"
-    count = 0
+    _uid_rl = message.from_user.id if message.from_user else 0
+    _now_rl = time.monotonic()
+    if _uid_rl and (_now_rl - _SUDOLIST_COOLDOWN.get(_uid_rl, 0.0)) < 10.0:
+        return
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
     bot_id = bot_me.id
-    if is_userbot_me(bot_me):
-        uid = message.from_user.id if message.from_user else 0
-        if not uid or not await is_owner(bot_id, uid):
-            return
-    clone_owner_id = await get_clone_owner(bot_id) or int(OWNER_ID)
+    _caller_uid = message.from_user.id if message.from_user else 0
+    if not _caller_uid or not await is_owner(bot_id, _caller_uid, kind="id" if is_userbot_me(bot_me) else "bot"):
+        return
+    if _uid_rl:
+        if len(_SUDOLIST_COOLDOWN) >= 500:
+            _expired = [k for k, ts in _SUDOLIST_COOLDOWN.items() if (_now_rl - ts) >= 10.0]
+            for k in _expired:
+                _SUDOLIST_COOLDOWN.pop(k, None)
+            while len(_SUDOLIST_COOLDOWN) >= 500:
+                _SUDOLIST_COOLDOWN.pop(next(iter(_SUDOLIST_COOLDOWN)), None)
+        _SUDOLIST_COOLDOWN[_uid_rl] = _now_rl
+    text = "🔥 **ᴏᴡɴᴇʀ:**\n"
+    count = 0
+    clone_owner_id = await get_clone_owner(bot_id, kind="id" if is_userbot_me(bot_me) else "bot") or int(OWNER_ID)
     user = await safe_get_user(client, clone_owner_id)
     if user:
         user_name = user.mention if getattr(user, "mention", None) else user.first_name
@@ -144,7 +159,7 @@ async def sudoers_list(client, message: Message):
 
     smex = 0
     clone_sudos = await get_sudoers(bot_id=bot_id)
-    for uid in clone_sudos:
+    for uid in list(clone_sudos)[:25]:
         if uid != clone_owner_id:
             s_user = await safe_get_user(client, uid)
             if not s_user:

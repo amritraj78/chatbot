@@ -19,7 +19,6 @@ Is file ka kya kaam hai?
 """
 
 import io
-import re
 import time
 import json
 import logging
@@ -41,32 +40,42 @@ IS_BROADCASTING = False
 from nexichat.utils.cache_utils import LoopLockRegistry
 _broadcast_locks = LoopLockRegistry()
 
-_FLAG_TOKENS = {"-pin", "-pinloud", "-nogroup", "-user"}
+_FLAG_TOKENS = {"-pin", "-pinloud", "-nogroup", "-user", "-group"}
+_export_db_locks = LoopLockRegistry()
+_EXPORT_DB_IN_FLIGHT = False
 
 
 def _parse_broadcast_flags(raw_args: str):
-    """Parse exact whitespace-delimited broadcast flags case-insensitively while preserving newlines."""
-    tokens = str(raw_args or "").split()
+    """Parse leading whitespace-delimited broadcast flags only (never strip mid-message text — T1-13)."""
+    s = str(raw_args or "")
     flags = dict.fromkeys(_FLAG_TOKENS, False)
-    remaining = []
-    for tok in tokens:
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        end = pos
+        while end < n and not s[end].isspace():
+            end += 1
+        tok = s[pos:end]
+        if tok == "--":
+            pos = end
+            break
         low = tok.lower()
         if low in _FLAG_TOKENS:
             flags[low] = True
+            pos = end
         else:
-            remaining.append(tok)
-    cleaned_text = str(raw_args or "")
-    for flag, active in flags.items():
-        if active:
-            cleaned_text = re.sub(rf"(?<!\S){re.escape(flag)}(?!\S)", "", cleaned_text, flags=re.IGNORECASE)
-    cleaned_text = cleaned_text.strip()
-    if not cleaned_text and remaining:
-        cleaned_text = " ".join(remaining)
+            break
+    cleaned_text = s[pos:].strip()
     return flags, cleaned_text
 
 
 def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
     out = []
+    seen = set()
     for doc in docs or []:
         if not isinstance(doc, dict):
             continue
@@ -79,6 +88,9 @@ def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
             continue
         if exclude_id is not None and val == exclude_id:
             continue
+        if val in seen:
+            continue
+        seen.add(val)
         out.append(val)
     return out
 
@@ -86,14 +98,18 @@ def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
 @app.on_message(filters.command(["broadcast", "gcast"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def broadcast_message(client: Client, message: Message):
     global IS_BROADCASTING
-    lock = _broadcast_locks.get_lock("main")
-    if IS_BROADCASTING or lock.locked():
+    if IS_BROADCASTING:
         return await safe_reply_text(
             message,
             "A broadcast is already in progress. Please wait for it to complete."
         )
 
-    async with lock:
+    async with _broadcast_locks.acquire("main"):
+        if IS_BROADCASTING:
+            return await safe_reply_text(
+                message,
+                "A broadcast is already in progress. Please wait for it to complete."
+            )
         IS_BROADCASTING = True
         try:
             raw_text = get_msg_text(message).strip()
@@ -109,7 +125,7 @@ async def broadcast_message(client: Client, message: Message):
                     return await safe_reply_text(
                         message,
                         "**Please provide a valid text message or reply to a message.**\n\n"
-                        "**Flags:** `-pin`, `-pinloud`, `-nogroup`, `-user`"
+                        "**Flags:** `-pin`, `-pinloud`, `-nogroup`, `-user`, `-group`"
                     )
                 broadcast_content = clean_query
                 broadcast_type = "text"
@@ -130,7 +146,16 @@ async def broadcast_message(client: Client, message: Message):
                     timeout=15.0,
                 )
 
-            if not flags.get("-nogroup", False):
+            _me_bc = getattr(client, "me", None)
+            if _me_bc is None:
+                try:
+                    from nexichat.utils.tg_compat import safe_get_me
+                    _me_bc = await safe_get_me(client)
+                except Exception:
+                    _me_bc = None
+            main_sender_id = getattr(_me_bc, "id", None)
+
+            if not flags.get("-nogroup", False) and (not flags.get("-user", False) or flags.get("-group", False)):
                 chats = await get_served_chats()
                 chat_ids = _extract_valid_ids(chats, "chat_id", exclude_id=message.chat.id)
                 sent, pin_count, pruned_c = await execute_broadcast_pass(
@@ -139,6 +164,7 @@ async def broadcast_message(client: Client, message: Message):
                     pin=flags.get("-pin", False),
                     pin_loud=flags.get("-pinloud", False),
                     prune_fn=remove_served_chat,
+                    sender_id=main_sender_id,
                 )
                 prune_note = f" | Cleaned `{pruned_c}` dead chats." if pruned_c else ""
                 await safe_reply_text(
@@ -156,6 +182,7 @@ async def broadcast_message(client: Client, message: Message):
                     user_ids,
                     _send_target,
                     prune_fn=remove_served_user,
+                    sender_id=main_sender_id,
                 )
                 prune_unote = f" | Cleaned `{pruned_u}` blocked/deactivated users." if pruned_u else ""
                 await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}**")
@@ -166,9 +193,21 @@ async def broadcast_message(client: Client, message: Message):
 
 @app.on_message(filters.command(["exportdb", "backupdb"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def export_database(client, message):
-    status_msg = await safe_reply_text(message, "⏳ **Exporting database, please wait...**")
+    from nexichat.ai.chat_flow import is_private_chat
+    if not is_private_chat(message):
+        return await safe_reply_text(
+            message,
+            "🔒 **Security:** `/exportdb` can only be run in Private DM to prevent leaking database backups in groups.",
+            quote=True,
+        )
+    global _EXPORT_DB_IN_FLIGHT
+    if _EXPORT_DB_IN_FLIGHT:
+        return await safe_reply_text(message, "⏳ **A database export is already running. Please wait for it to finish.**")
+    _EXPORT_DB_IN_FLIGHT = True
+    status_msg = None
     buf_name = f"db_backup_{int(time.time())}.json"
     try:
+        status_msg = await safe_reply_text(message, "⏳ **Exporting database, please wait...**")
         from nexichat.database import chatbot as cb_mod
         from nexichat.database.cold_store import count_cold_entries
         if not cb_mod._cache_loaded:
@@ -243,6 +282,8 @@ async def export_database(client, message):
                 pass
     except Exception as e:
         await safe_edit_text(status_msg, f"❌ **Export failed:** `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
+    finally:
+        _EXPORT_DB_IN_FLIGHT = False
 
 
 def _get_bc_evolve_keyboard():

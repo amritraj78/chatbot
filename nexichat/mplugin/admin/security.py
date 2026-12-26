@@ -66,7 +66,12 @@ from nexichat.database.reactions import (
 
 logger = logging.getLogger(__name__)
 
-LINK_REGEX = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+|tg://\S+|www\.\S+)", re.IGNORECASE)
+LINK_REGEX = re.compile(
+    r"(https?://\S+|t\s*\.\s*me/\S+|telegram\.me/\S+|telegram\.dog/\S+|tg://\S+|www\.\S+|"
+    r"(?<![\w@.])(?!(?:hai|nahi|nhi|kya|tha|thi|the|ho|yaar|bro|bhai|ok|okay|haan|han|ji|kar|aur|par|bhi|ab|kal|aaj|baat|kuch|sab|theek|thik|sahi|achha|acha|sorry|thanks|please|good|nice|yes|no|hi|hey|bye|lol|haha|hmm|wow)\.(?:me|in|to|co|us|uk|ai|tv|cc|ly|gg|io)(?![/\w]))"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|gg|ly|me|co|in|uk|us|xyz|info|biz|app|dev|ai|site|online|club|vip|live|pro|shop|store|click|link|top|ru|cn|tk|ml|ga|cf|gq|tv|cc|to)(?:/\S*)?(?![\w@]))",
+    re.IGNORECASE,
+)
 
 
 async def is_admin_or_sudo(client: Client, message: Message) -> bool:
@@ -171,7 +176,7 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
     is_priv = bool(
         user_id == int(OWNER_ID)
         or user_id in SUDOERS
-        or (bot_id is not None and await is_owner(bot_id, user_id))
+        or (bot_id is not None and await is_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"))
     )
     if not is_priv:
         from nexichat.utils.tg_compat import is_callback_admin_cached
@@ -383,21 +388,30 @@ async def _stop_prop(message: Message) -> None:
 
 @Client.on_message(
     (filters.group & ~filters.bot),
-    group=1,
+    group=-1,
+)
+@Client.on_edited_message(
+    (filters.group & ~filters.bot),
+    group=-1,
 )
 async def auto_security_guard(client: Client, message: Message):
     """Automatic guard for cloned bots checking for links, mass spam, and AI scams/raids."""
-    if not message.from_user:
+    if not message.from_user and not getattr(message, "sender_chat", None):
         return
 
     bot_me = await safe_get_me(client)
-    if not bot_me or is_userbot_me(bot_me) or message.from_user.id == bot_me.id:
+    if not bot_me or is_userbot_me(bot_me) or (message.from_user and message.from_user.id == bot_me.id):
         return
 
     bot_id = bot_me.id
     chat_id = message.chat.id
-    user_id = message.from_user.id
+    user_id = message.from_user.id if message.from_user else 0
     raw_text = get_msg_text(message)
+    # W4-3r: Never delete/mute/stop a crisis message at group=1 before the chatbot listener delivers 14416
+    if raw_text:
+        from nexichat.ai.safety_guards import detect_self_harm_crisis
+        if detect_self_harm_crisis(raw_text):
+            return
 
     antilink_on = await is_antilink_enabled(chat_id, bot_id=bot_id)
     antispam_on = await is_antispam_enabled(chat_id, bot_id=bot_id)
@@ -427,7 +441,7 @@ async def auto_security_guard(client: Client, message: Message):
     if await is_admin_or_sudo(client, message):
         return
 
-    mention_str = message.from_user.mention if message.from_user else "User"
+    mention_str = message.from_user.mention if message.from_user else (getattr(getattr(message, "sender_chat", None), "title", None) or "Channel") if message.from_user else "User"
 
     # 1. AI Anti-Scam & Toxic Raid Filter (3-Strike Auto-Warn -> Auto-Mute)
     if has_scam:
@@ -438,12 +452,13 @@ async def auto_security_guard(client: Client, message: Message):
         except Exception as e:
             logger.debug(f"AI Anti-Scam delete notice: {e}")
         label = scam_verdict.get("label") or "Scam / Raid"
-        learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
         if not deleted:
+            await _stop_prop(message)
             return
+        learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
         adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
         strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
-        if should_mute:
+        if should_mute and user_id:
             muted = False
             try:
                 until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
@@ -494,9 +509,9 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5))
         except Exception as e:
             logger.debug(f"Anti-link action notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        # T1-16: Always stop propagation for flagged messages even when delete fails
+        await _stop_prop(message)
+        return
 
     if is_spam:
         deleted = False
@@ -513,9 +528,9 @@ async def auto_security_guard(client: Client, message: Message):
                 track_task(_delete_later(warn, 5))
         except Exception as e:
             logger.debug(f"Anti-spam action notice: {e}")
-        if deleted:
-            await _stop_prop(message)
-            return
+        # T1-16: Always stop propagation for flagged messages even when delete fails
+        await _stop_prop(message)
+        return
 
 
 @Client.on_message(filters.command(["secevolve", "secauto", "secheal"]))
@@ -529,7 +544,7 @@ async def clone_security_evolve_command(client: Client, message: Message):
     from nexichat import SUDOERS
     from nexichat.mplugin.helpers import is_owner
     is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
-    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid, kind="id" if is_userbot_me(bot_me) else "bot")))
     if not is_allowed:
         if is_userbot_me(bot_me):
             return
@@ -564,7 +579,7 @@ async def clone_security_evolve_callback_handler(client: Client, query: Callback
     from nexichat import SUDOERS
     from nexichat.mplugin.helpers import is_owner
     is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
-    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid, kind="id" if is_userbot_me(bot_me) else "bot")))
     if not is_allowed:
         return await safe_answer_callback(query, "Bot/Clone Owner only!", show_alert=True)
     if query.data != "sentinel_secevo_refresh" and not is_host_admin:

@@ -33,7 +33,13 @@ except ImportError:
     class StopPropagation(Exception):
         pass
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
-from pyrogram.errors import ChatAdminRequired, UserNotParticipant, ChatWriteForbidden
+from pyrogram.errors import ChatAdminRequired, UserNotParticipant, ChatWriteForbidden, FloodWait
+
+_NO_FALLBACK_ERRORS = (
+    (asyncio.TimeoutError, FloodWait)
+    if isinstance(FloodWait, type) and issubclass(FloodWait, Exception)
+    else (asyncio.TimeoutError,)
+)
 from nexichat import nexichat as app, SUDOERS
 from nexichat.utils.tg_compat import LIVE_DEFAULT_IMAGE, clean_handle, normalize_peer, safe_reply_text
 from config import UPDATE_CHNL as MUST_JOIN, OWNER_ID
@@ -41,20 +47,39 @@ from config import UPDATE_CHNL as MUST_JOIN, OWNER_ID
 logger = logging.getLogger(__name__)
 _last_admin_warning = 0
 
-MUST_JOIN_CACHE_TTL_S = 600.0
+MUST_JOIN_CACHE_TTL_S = 120.0
+NEGATIVE_JOIN_CACHE_TTL_S = 15.0
 INVITE_LINK_CACHE_TTL_S = 1800.0
 _MAX_JOIN_CACHE_SIZE = 5000
 PROMPT_COOLDOWN_TTL_S = 5.0
 _verified_join_cache: Dict[Tuple[str, int], float] = BoundedDict(max_size=2000)
+_negative_join_cache: Dict[Tuple[str, int], float] = BoundedDict(max_size=2000)
 _invite_link_cache: Dict[Tuple[int, str], Tuple[Optional[str], float]] = BoundedDict(max_size=500)
 _prompt_cooldown_cache: Dict[Tuple[str, int], float] = BoundedDict(max_size=2000)
 
 
 def clear_must_join_cache() -> None:
-    """Clear verified member, prompt cooldown, and invite-link caches (mainly for tests/admin resets)."""
+    """Clear verified member, negative-join, prompt cooldown, and invite-link caches (mainly for tests/admin resets)."""
     _verified_join_cache.clear()
+    _negative_join_cache.clear()
     _invite_link_cache.clear()
     _prompt_cooldown_cache.clear()
+
+
+def _is_negative_join_cached(channel_key: str, user_id: int, now: float) -> bool:
+    key = (channel_key, user_id)
+    exp = _negative_join_cache.get(key)
+    if exp is None:
+        return False
+    if now < exp:
+        return True
+    _negative_join_cache.pop(key, None)
+    return False
+
+
+def _mark_negative_join_cached(channel_key: str, user_id: int, now: float) -> None:
+    _verified_join_cache.pop((channel_key, user_id), None)
+    _negative_join_cache[(channel_key, user_id)] = now + NEGATIVE_JOIN_CACHE_TTL_S
 
 
 def _is_join_cached(channel_key: str, user_id: int, now: float) -> bool:
@@ -77,6 +102,7 @@ def _mark_join_cached(channel_key: str, user_id: int, now: float) -> None:
             overflow = len(_verified_join_cache) - _MAX_JOIN_CACHE_SIZE + 1
             for k in list(_verified_join_cache.keys())[:overflow]:
                 _verified_join_cache.pop(k, None)
+    _negative_join_cache.pop((channel_key, user_id), None)
     _verified_join_cache[(channel_key, user_id)] = now + MUST_JOIN_CACHE_TTL_S
 
 
@@ -125,13 +151,18 @@ async def must_join_channel(app: Client, msg: Message):
 
     try:
         try:
+            if _is_negative_join_cached(channel_key, user_id, now_mono):
+                raise UserNotParticipant
             member = await asyncio.wait_for(app.get_chat_member(channel_peer, user_id), timeout=8.0)
             status_name = getattr(getattr(member, "status", None), "name", None)
-            if isinstance(status_name, str) and status_name.upper() in ("LEFT", "BANNED"):
+            upper_status = status_name.upper() if isinstance(status_name, str) else ""
+            if upper_status not in ("OWNER", "CREATOR", "ADMINISTRATOR", "MEMBER", "RESTRICTED"):
+                raise UserNotParticipant
+            if upper_status == "RESTRICTED" and not bool(getattr(member, "is_member", False)):
                 raise UserNotParticipant
             _mark_join_cached(channel_key, user_id, now_mono)
         except UserNotParticipant:
-            _verified_join_cache.pop((channel_key, user_id), None)
+            _mark_negative_join_cached(channel_key, user_id, now_mono)
             link = await _resolve_channel_link(app, channel_peer, now_mono)
 
             if link and link.startswith(("https://", "http://", "tg://")):
@@ -159,9 +190,9 @@ async def must_join_channel(app: Client, msg: Message):
                 prompt_key = (channel_key, user_id)
                 last_prompt = _prompt_cooldown_cache.get(prompt_key, 0.0)
                 if (now_mono - last_prompt) >= PROMPT_COOLDOWN_TTL_S:
-                    _prompt_cooldown_cache[prompt_key] = now_mono
+                    _sent_ok = False
                     try:
-                        await asyncio.wait_for(
+                        _res_p = await asyncio.wait_for(
                             msg.reply_photo(
                                 photo=LIVE_DEFAULT_IMAGE,
                                 caption=notice_caption,
@@ -169,14 +200,23 @@ async def must_join_channel(app: Client, msg: Message):
                             ),
                             timeout=8.0,
                         )
+                        _sent_ok = _res_p is not None
+                    except _NO_FALLBACK_ERRORS as _fw_or_to:
+                        # S1-12: Do NOT fallback-send text on TimeoutError/FloodWait (avoids double-sends/flooding).
+                        logger.debug("Must-join photo timeout/floodwait for %s: %s", user_id, _fw_or_to)
+                        _prompt_cooldown_cache[prompt_key] = time.monotonic()
+                        _sent_ok = False
                     except Exception:
-                        await safe_reply_text(
+                        _res_t = await safe_reply_text(
                             msg,
                             notice_caption,
                             reply_markup=join_btn,
                             disable_web_page_preview=True,
                             silent_errors=True,
                         )
+                        _sent_ok = _res_t is not None
+                    if _sent_ok:
+                        _prompt_cooldown_cache[prompt_key] = time.monotonic()
             except ChatWriteForbidden:
                 pass
             except Exception as ex:
@@ -212,4 +252,20 @@ async def must_join_channel(app: Client, msg: Message):
             except Exception:
                 pass
     except Exception as e:
-        logger.debug(f"Must join check notice: {e}")
+        logger.warning("Must-join check failed (fail-closed) for user=%s: %s", getattr(getattr(msg, "from_user", None), "id", None), e)
+        # N2-14: Never suppress crisis messages during API errors; fail-closed for ordinary messages
+        try:
+            from nexichat.ai.safety_guards import detect_self_harm_crisis
+            _txt = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+            if _txt and detect_self_harm_crisis(_txt):
+                return
+        except Exception:
+            pass
+        try:
+            res = msg.stop_propagation()
+            if asyncio.iscoroutine(res):
+                await res
+        except StopPropagation:
+            raise
+        except Exception:
+            pass

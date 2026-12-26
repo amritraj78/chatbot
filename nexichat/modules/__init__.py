@@ -20,5 +20,6 @@ def __list_all_modules():
 
 
 ALL_MODULES = __list_all_modules()
+if not ALL_MODULES:
+    raise RuntimeError("No modules discovered under nexichat/modules/")
 __all__ = ["ALL_MODULES"]
-__all__.extend(ALL_MODULES)

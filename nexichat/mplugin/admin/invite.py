@@ -1,3 +1,4 @@
+from nexichat.mplugin.helpers import is_owner as is_owner
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -31,9 +32,9 @@ from nexichat.utils.tg_compat import (
     is_userbot_me,
     normalize_peer,
     safe_get_me,
-    safe_reply_text,
+    safe_reply_text, safe_send_message,
 )
-from nexichat.mplugin.helpers import is_owner
+from nexichat.mplugin.helpers.cowner import is_strict_clone_owner
 
 
 def _record_ub_floodwait(bot_me, exc) -> None:
@@ -53,13 +54,31 @@ async def give_link_command(client, message):
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
-    if not await is_owner(bot_me.id, message.from_user.id):
+    if not await is_strict_clone_owner(bot_me.id, message.from_user.id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
         return
+    _cmd_args = [str(a).strip().lower() for a in (getattr(message, "command", None) or [])[1:]]
+    _confirmed_rotate = any(a in ("confirm", "--confirm", "rotate", "yes") for a in _cmd_args)
     try:
-        link = await asyncio.wait_for(client.export_chat_invite_link(message.chat.id), timeout=10.0)
+        chat_obj = None
+        try:
+            chat_obj = await asyncio.wait_for(client.get_chat(message.chat.id), timeout=10.0)
+        except (asyncio.TimeoutError, FloodWait):
+            raise
+        except Exception:
+            chat_obj = None
+        link = getattr(chat_obj, "invite_link", None) if chat_obj is not None else None
+        if not link:
+            if not _confirmed_rotate:
+                return await safe_reply_text(
+                    message,
+                    "⚠️ **No existing invite link is visible for this chat.**\n"
+                    "Generating a new one will **rotate (invalidate)** the current primary invite link.\n"
+                    "Run `/givelink confirm` to proceed.",
+                )
+            link = await asyncio.wait_for(client.export_chat_invite_link(message.chat.id), timeout=10.0)
         is_ub = bool(is_userbot_me(bot_me))
         markup = (
             InlineKeyboardMarkup(
@@ -68,7 +87,23 @@ async def give_link_command(client, message):
             if (not is_ub and isinstance(link, str) and link.startswith("http"))
             else None
         )
-        await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
+        _req_uid = getattr(getattr(message, "from_user", None), "id", None)
+        _chat_type = str(getattr(getattr(message, "chat", None), "type", "")).upper()
+        _is_group_chat = "GROUP" in _chat_type
+        if isinstance(_req_uid, int) and _is_group_chat:
+            _dm_ok = await safe_send_message(
+                client,
+                _req_uid,
+                f"**Here's the invite link for chat `{message.chat.id}`:**\n\n{link}",
+                reply_markup=markup,
+                silent_errors=True,
+            )
+            if _dm_ok:
+                await safe_reply_text(message, "📩 **Invite link sent to your DM.**")
+            else:
+                await safe_reply_text(message, "⚠️ **Could not DM you the invite link. Please start me in Private DM and retry `/givelink`.**")
+        else:
+            await safe_reply_text(message, f"**Here's the invite link for this chat:**\n\n{link}", reply_markup=markup)
     except FloodWait as e:
         _record_ub_floodwait(bot_me, e)
         await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
@@ -83,7 +118,7 @@ async def link_command_handler(client: Client, message: Message):
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
-    if not await is_owner(bot_me.id, message.from_user.id):
+    if not await is_strict_clone_owner(bot_me.id, message.from_user.id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
@@ -96,16 +131,38 @@ async def link_command_handler(client: Client, message: Message):
     safe_group_slug = re.sub(r"[^A-Za-z0-9_-]", "", group_id.replace("@", "")) or "chat"
     file_name = f"group_info_{safe_group_slug}_{uuid.uuid4().hex[:8]}.txt"
 
-    try:
-        chat_target = normalize_peer(group_id)
-        chat = await asyncio.wait_for(client.get_chat(chat_target), timeout=10.0)
+    # T2-8: Authorize and enforce private-DM constraint BEFORE probing client.get_chat,
+    # require target-chat admin for everyone except host OWNER_ID, and return indistinguishable denial.
+    import config as _cfg
+    _req_uid = int(message.from_user.id)
+    _is_host_owner = _req_uid == int(getattr(_cfg, "OWNER_ID", 0) or 0)
+    _cur_chat_type = str(getattr(getattr(message, "chat", None), "type", "") or "").lower()
+    chat_target = normalize_peer(group_id)
+    _same_chat = isinstance(chat_target, int) and getattr(message.chat, "id", None) == chat_target
+    if not _cur_chat_type.endswith("private") and not _same_chat:
+        await safe_reply_text(message, "🔒 **For security, `/link <group_id>` for another chat can only be used in Private DM.**")
+        return
 
+    _GENERIC_DENY = "🔒 **Unable to access or verify administrator permissions for the specified group.**"
+    try:
+        if not _is_host_owner:
+            try:
+                _tmem = await asyncio.wait_for(client.get_chat_member(chat_target, _req_uid), timeout=8.0)
+                _tst = str(getattr(getattr(_tmem, "status", None), "name", getattr(_tmem, "status", "")) or "").upper()
+                if _tst not in ("OWNER", "CREATOR", "ADMINISTRATOR"):
+                    await safe_reply_text(message, _GENERIC_DENY)
+                    return
+            except Exception:
+                await safe_reply_text(message, _GENERIC_DENY)
+                return
+
+        chat = await asyncio.wait_for(client.get_chat(chat_target), timeout=10.0)
         if chat is None:
-            await safe_reply_text(message, "**Unable to get information for the specified group ID.**")
+            await safe_reply_text(message, _GENERIC_DENY)
             return
 
         try:
-            invite_link = await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=10.0)
+            invite_link = getattr(chat, 'invite_link', None) or await asyncio.wait_for(client.export_chat_invite_link(chat.id), timeout=10.0)
         except FloodWait as e:
             _record_ub_floodwait(bot_me, e)
             await safe_reply_text(message, f"**FloodWait: {getattr(e, 'value', 0)} seconds.**")
@@ -145,7 +202,7 @@ async def link_command_handler(client: Client, message: Message):
             client.send_document(
                 chat_id=message.chat.id,
                 document=doc_buf,
-                caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title)}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
+                caption=f"📋 **ɢʀᴏᴜᴘ ɪɴғᴏʀᴍᴀᴛɪᴏɴ**\n• **ᴛɪᴛʟᴇ:** {escape_md(chat.title or 'Chat')}\n• **ɪᴅ:** `{chat.id}`\n\n🌸 **sᴄʀᴀᴘᴇᴅ ʙʏ:** @{bot_uname}",
                 reply_markup=doc_markup,
             ),
             timeout=15.0,

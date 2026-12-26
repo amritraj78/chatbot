@@ -34,6 +34,7 @@ import time
 import uuid
 import random
 import asyncio
+import threading
 import logging
 from collections import deque
 from typing import Optional, Dict, Any, Set, Deque, List
@@ -230,6 +231,9 @@ class InstagramUserbot:
         self._seen_order: Deque[str] = deque()
         self._sender_turn_times: Dict[str, List[float]] = {}
         self._worker_task: Optional[asyncio.Task] = None
+        self._login_lock = threading.Lock()
+        self._seeded: bool = False
+        self._crisis_delivered_ts: Dict[str, float] = {}
 
     def _is_sender_flooded(self, sender_id: str, now_ts: Optional[float] = None, *, max_turns: int = 5, window_s: float = 60.0) -> bool:
         """Protect AI APIs & IG account from spam bursts by capping per-sender turns per 60s."""
@@ -276,8 +280,14 @@ class InstagramUserbot:
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             fd = os.open(tmp_path, flags, 0o600)
             try:
+                raw_json = json.dumps(settings, default=str)
+                try:
+                    from nexichat.utils.crypto_vault import encrypt_secret
+                    payload_to_write = json.dumps({"enc": encrypt_secret(raw_json)}, default=str)
+                except Exception:
+                    payload_to_write = raw_json
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(settings, f, indent=2, default=str)
+                    f.write(payload_to_write)
                 try:
                     os.chmod(tmp_path, 0o600)
                 except OSError:
@@ -302,17 +312,26 @@ class InstagramUserbot:
             try:
                 with open(self.session_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    if isinstance(data, dict) and "cookie" in data:
-                        return data
+                if isinstance(data, dict) and isinstance(data.get("enc"), str):
+                    from nexichat.utils.crypto_vault import decrypt_secret
+                    dec_res = decrypt_secret(data["enc"])
+                    dec = dec_res[0] if isinstance(dec_res, tuple) else dec_res
+                    if dec:
+                        data = json.loads(dec)
+                if isinstance(data, dict) and "cookie" in data:
+                    return data
             except Exception as ex:
                 LOGGER.warning(f"⚠️ [Instagram] Failed to read session cache: {ex}")
         return None
 
     def login(self) -> bool:
         """
-        Authenticates with Instagram. Uses cached session first,
-        falling back to fresh credentials if expired.
+        Authenticates with Instagram under a single-flight lock (N4-17).
         """
+        with self._login_lock:
+            return self._login_locked()
+
+    def _login_locked(self) -> bool:
         if not INSTAGRAM_LIBRARY_AVAILABLE:
             LOGGER.error("❌ [Instagram] instagram_private_api library is not installed.")
             return False
@@ -350,6 +369,11 @@ class InstagramUserbot:
             return True
 
         except (ClientCheckpointRequiredError, ClientChallengeRequiredError) as cp_err:
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                userbot_shield.record_safety_event("instagram", f"checkpoint challenge: {cp_err}")
+            except Exception:
+                pass
             LOGGER.error(
                 "🚨 [Instagram CHECKPOINT REQUIRED]\n"
                 f"Instagram flagged this login from your IP: {redact_secrets(str(cp_err))}\n"
@@ -361,6 +385,11 @@ class InstagramUserbot:
             LOGGER.error(f"❌ [Instagram Login Failed] Incorrect username or password: {redact_secrets(str(login_err))}")
             return False
         except (ClientThrottledError, ClientSentryBlockError) as block_err:
+            try:
+                from nexichat.healing.userbot_shield import userbot_shield
+                userbot_shield.record_safety_event("instagram", str(block_err))
+            except Exception:
+                pass
             LOGGER.error(f"⚠️ [Instagram Blocked] Rate limit or temporary block by Instagram: {redact_secrets(str(block_err))}")
             return False
         except Exception as general_err:
@@ -374,27 +403,135 @@ class InstagramUserbot:
         except StopIteration:
             return {}
 
-    async def _seed_existing_messages(self) -> None:
+    async def _deliver_crisis_reply(
+        self,
+        *,
+        thread_id: str,
+        sender_id: str,
+        sender_name: str,
+        full_text: str,
+        item_ids: List[str],
+    ) -> bool:
+        """W4-7 / V3-4: Deliver intact canonical crisis reply directly (no split/delay/rewrite), deduped only AFTER delivery."""
+        from nexichat.ai.safety_guards import detect_crisis_language, get_crisis_support_reply
+        now_ts = time.monotonic()
+        dedup_key = (thread_id, sender_id)
+        last_ts = self._crisis_delivered_ts.get(dedup_key, 0.0)
+        if last_ts > 0.0 and (now_ts - last_ts) < 90.0:
+            for _iid in item_ids:
+                self._mark_seen(_iid)
+            return True
+        crisis_reply = get_crisis_support_reply(detect_crisis_language(full_text))
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.client.send_direct_text,
+                    text=crisis_reply,
+                    thread_id=thread_id,
+                ),
+                timeout=20.0,
+            )
+        except (
+            ClientCookieExpiredError,
+            ClientLoginRequiredError,
+            ClientThrottledError,
+            ClientSentryBlockError,
+            ClientCheckpointRequiredError,
+            ClientChallengeRequiredError,
+        ):
+            raise
+        except Exception as send_err:
+            LOGGER.error(f"❌ [Instagram Crisis Send Error] Failed to reply in thread {thread_id}: {send_err}")
+            return False
+        if len(self._crisis_delivered_ts) > 500:
+            self._crisis_delivered_ts.pop(next(iter(self._crisis_delivered_ts)), None)
+        self._crisis_delivered_ts[dedup_key] = time.monotonic()
+        for _iid in item_ids:
+            self._mark_seen(_iid)
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            if sender_id.isdigit():
+                userbot_shield.mark_bot_sent("instagram", int(sender_id), crisis_reply)
+        except Exception:
+            pass
+        LOGGER.info(f"🆘 [Instagram DM] Delivered canonical crisis helpline reply to {sender_name}")
+        return True
+
+    async def _seed_existing_messages(self) -> bool:
         """
-        Pre-seeds seen message IDs from the existing inbox on startup
-        so historical messages are not repeatedly replied to.
+        Pre-seeds seen message IDs from the existing inbox on startup (N4-17 fail-closed).
+        Returns True on success, False on error so worker_loop never mass-replies historical DMs.
         """
         if not self.client:
-            return
+            return False
+        _seed_paused = False
+        try:
+            from nexichat.healing.userbot_shield import userbot_shield
+            _seed_paused = bool(userbot_shield.is_paused("instagram")[0])
+        except Exception:
+            pass
         try:
             inbox_data = await asyncio.wait_for(asyncio.to_thread(self._safe_get_inbox_threads), timeout=15.0)
-            threads = (((inbox_data if isinstance(inbox_data, dict) else {}).get("inbox")) or {}).get("threads") or []
+            if not isinstance(inbox_data, dict):
+                return False
+            threads = (inbox_data.get("inbox") or {}).get("threads") or []
+            my_id = str(getattr(self.client, "authenticated_user_id", ""))
             for thread in threads:
+                thread_id = str(thread.get("thread_id", ""))
                 for item in thread.get("items", []):
                     item_id = str(item.get("item_id", ""))
-                    if item_id:
-                        self._mark_seen(item_id)
+                    if not item_id:
+                        continue
+                    sender_id = str(item.get("user_id", ""))
+                    if sender_id and sender_id != my_id:
+                        try:
+                            from nexichat.ai.safety_guards import detect_self_harm_crisis
+                            _seed_txt = _extract_ig_item_context(item)
+                            if _seed_txt and detect_self_harm_crisis(_seed_txt):
+                                _s_name = "Friend"
+                                for _u in thread.get("users", []):
+                                    if str(_u.get("pk", "")) == sender_id:
+                                        _s_name = _u.get("full_name") or _u.get("username") or "Friend"
+                                        break
+                                delivered = await self._deliver_crisis_reply(
+                                    thread_id=thread_id,
+                                    sender_id=sender_id,
+                                    sender_name=_s_name,
+                                    full_text=_seed_txt,
+                                    item_ids=[item_id],
+                                )
+                                if not delivered:
+                                    # Keep unseen so worker_loop retries delivery
+                                    continue
+                                continue
+                        except (
+                            ClientCheckpointRequiredError,
+                            ClientChallengeRequiredError,
+                            ClientSentryBlockError,
+                            ClientLoginRequiredError,
+                            ClientCookieExpiredError,
+                        ):
+                            raise
+                        except Exception:
+                            pass
+                    self._mark_seen(item_id)
+            self._seeded = True
             LOGGER.info(
                 f"📥 [Instagram] Seeded {len(self.seen_message_ids)} existing inbox messages. "
                 "Only new incoming messages will receive AI replies."
             )
+            return True
+        except (
+            ClientCheckpointRequiredError,
+            ClientChallengeRequiredError,
+            ClientSentryBlockError,
+            ClientLoginRequiredError,
+            ClientCookieExpiredError,
+        ):
+            raise
         except Exception as ex:
-            LOGGER.warning(f"⚠️ [Instagram] Inbox pre-seeding notice: {ex}")
+            LOGGER.warning(f"⚠️ [Instagram] Inbox pre-seeding failed (fail-closed): {redact_secrets(ex)}")
+            return False
 
     async def worker_loop(self) -> None:
         """
@@ -402,7 +539,8 @@ class InstagramUserbot:
         """
         LOGGER.info(f"🚀 [Instagram] Auto-reply userbot started for @{self.username} (Poll: {self.poll_interval}s).")
 
-        await self._seed_existing_messages()
+        if (await self._seed_existing_messages()) is not False:
+            self._seeded = True
         idle_polls = 0
 
         while self.is_running:
@@ -419,6 +557,26 @@ class InstagramUserbot:
 
                 if not self.is_running or not self.client:
                     break
+
+                _ig_paused = False
+                _ig_reason = ""
+                _ig_rem = 0
+                try:
+                    from nexichat.healing.userbot_shield import userbot_shield
+                    _ig_paused, _ig_reason, _ig_rem = userbot_shield.is_paused("instagram")
+                    if _ig_paused:
+                        LOGGER.debug(
+                            "🛡️ [Instagram] Shield pause active (%s, %ds left); polling in crisis-only screening mode (W4-7r).",
+                            _ig_reason,
+                            _ig_rem,
+                        )
+                except Exception:
+                    pass
+
+                if not self._seeded:
+                    if (await self._seed_existing_messages()) is False:
+                        continue
+                    self._seeded = True
 
                 inbox = await asyncio.wait_for(asyncio.to_thread(self._safe_get_inbox_threads), timeout=15.0)
                 threads = (((inbox if isinstance(inbox, dict) else {}).get("inbox")) or {}).get("threads") or []
@@ -438,11 +596,9 @@ class InstagramUserbot:
                         if not item_id or item_id in self.seen_message_ids:
                             continue
 
-                        # Record message as seen in FIFO order
-                        self._mark_seen(item_id)
-
                         sender_id = str(msg_item.get("user_id", ""))
                         if sender_id and sender_id == my_id:
+                            self._mark_seen(item_id)
                             # Owner Manual-Reply Continuity: record manual outgoing IG messages so AI continues naturally!
                             try:
                                 manual_txt = _extract_ig_item_context(msg_item)
@@ -468,17 +624,16 @@ class InstagramUserbot:
 
                         text_piece = _extract_ig_item_context(msg_item)
                         if not text_piece:
+                            self._mark_seen(item_id)
                             continue
 
-                        bucket = pending_by_sender.setdefault(sender_id, [])
-                        bucket.append(text_piece)
+                        bucket = pending_by_sender.setdefault(sender_id, {"pieces": [], "item_ids": []})
+                        bucket["pieces"].append(text_piece)
+                        bucket["item_ids"].append(item_id)
 
-                    for sender_id, pieces in pending_by_sender.items():
-                        if self._is_sender_flooded(sender_id):
-                            LOGGER.info(f"🛡️ [Instagram] Per-user flood shield triggered for sender {sender_id}; skipping burst.")
-                            continue
-                        pieces_capped = pieces[:4]
-                        user_text = "\n".join(pieces_capped) if len(pieces_capped) > 1 else pieces_capped[0]
+                    for sender_id, bucket_data in pending_by_sender.items():
+                        pieces = bucket_data["pieces"]
+                        item_ids = bucket_data["item_ids"]
 
                         # Determine sender name for friendly persona addressing
                         sender_name = "Friend"
@@ -487,6 +642,45 @@ class InstagramUserbot:
                                 sender_name = u.get("full_name") or u.get("username") or "Friend"
                                 break
 
+                        # W4-7 / V3-4: Screen ALL burst pieces (not pieces[:4]) BEFORE flood/seen/ignore/shield
+                        full_burst_text = "\n".join(pieces) if len(pieces) > 1 else pieces[0]
+                        try:
+                            from nexichat.ai.safety_guards import detect_self_harm_crisis
+                            _crisis_piece = next((p for p in pieces if detect_self_harm_crisis(p)), "")
+                            if _crisis_piece or detect_self_harm_crisis(full_burst_text):
+                                idle_polls = 0
+                                await self._deliver_crisis_reply(
+                                    thread_id=thread_id,
+                                    sender_id=sender_id,
+                                    sender_name=sender_name,
+                                    full_text=_crisis_piece or full_burst_text,
+                                    item_ids=item_ids,
+                                )
+                                continue
+                        except (
+                            ClientCookieExpiredError,
+                            ClientLoginRequiredError,
+                            ClientThrottledError,
+                            ClientSentryBlockError,
+                            ClientCheckpointRequiredError,
+                            ClientChallengeRequiredError,
+                        ):
+                            raise
+                        except Exception:
+                            pass
+
+                        # W4-7r: While shield-paused, ordinary (non-crisis) messages stay paused
+                        if _ig_paused:
+                            continue
+
+                        if self._is_sender_flooded(sender_id):
+                            for _iid in item_ids:
+                                self._mark_seen(_iid)
+                            LOGGER.info(f"🛡️ [Instagram] Per-user flood shield triggered for sender {sender_id}; skipping burst.")
+                            continue
+                        pieces_capped = pieces[:4]
+                        user_text = "\n".join(pieces_capped) if len(pieces_capped) > 1 else pieces_capped[0]
+
                         idle_polls = 0
                         # Respect persistent Ignore ACL + Anti-Ban Safety Shield on Instagram
                         try:
@@ -494,6 +688,8 @@ class InstagramUserbot:
                             from nexichat.database.cold_store import has_userbot_acl
                             _uid_int = int(sender_id) if sender_id.isdigit() else 0
                             if _uid_int and has_userbot_acl("instagram", _uid_int, "ignore"):
+                                for _iid in item_ids:
+                                    self._mark_seen(_iid)
                                 continue
                             _is_vip = bool(_uid_int and has_userbot_acl("instagram", _uid_int, "vip"))
                             _ok_send, _ = userbot_shield.allow_reply("instagram", is_vip=_is_vip)
@@ -508,7 +704,7 @@ class InstagramUserbot:
                                 evaluate_user_reaction_feedback(int(sender_id), user_text)
                         except Exception:
                             pass
-                        LOGGER.info(f"📩 [Instagram DM] New message from {sender_name}: '{user_text}'")
+                        LOGGER.info(f"📩 [Instagram DM] New message from {sender_name} (len={len(user_text)})")
 
                         # Generate AI response via Anshika sweet girl brain (isolated Instagram memory scope + Telegram Cloud #1)
                         tg_cli = None
@@ -602,6 +798,8 @@ class InstagramUserbot:
                                     pass
 
                         bubbles = split_human_bubbles(reply_text) or [reply_text]
+                        for _iid in item_ids:
+                            self._mark_seen(_iid)
                         for b_idx, raw_bubble in enumerate(bubbles):
                             bubble = raw_bubble
                             # Natural human delay before sending reply
@@ -649,6 +847,7 @@ class InstagramUserbot:
                                                 user_text,
                                                 bubble,
                                                 user_name=sender_name,
+                                                bot_id="instagram",
                                             ),
                                             timeout=8.0,
                                         )

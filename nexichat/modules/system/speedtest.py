@@ -1,3 +1,4 @@
+import threading
 # ---------------------------------------------------------------------------------
 #  VIP REACTION & AI CHATBOT
 #  Copyright (c) 2026 Amrit Raj (@Villanns). All Rights Reserved.
@@ -47,6 +48,30 @@ server_result_template = (
 )
 
 
+_SPEEDTEST_RUNNING_LOCK = threading.Lock()
+_SPEEDTEST_RUNNING = False
+
+
+def try_acquire_speedtest_guard() -> bool:
+    """Process-wide single-flight speedtest guard shared across main + mplugin (N2-20)."""
+    global _SPEEDTEST_RUNNING
+    with _SPEEDTEST_RUNNING_LOCK:
+        if _SPEEDTEST_RUNNING:
+            return False
+        _SPEEDTEST_RUNNING = True
+        return True
+
+
+def release_speedtest_guard() -> None:
+    global _SPEEDTEST_RUNNING
+    with _SPEEDTEST_RUNNING_LOCK:
+        _SPEEDTEST_RUNNING = False
+
+
+def _run_speedtest_tracked():
+    return run_speedtest()
+
+
 def run_speedtest():
     try:
         import speedtest
@@ -68,13 +93,11 @@ def run_speedtest():
 
 @nexichat.on_message(filters.command(["speedtest", "spt"], prefixes=["/"]) & (SUDOERS | filters.user(int(OWNER_ID))))
 async def speedtest_function(client, message: Message):
-    if _speedtest_locks.get_lock("speedtest").locked():
-        return await safe_reply_text(message, "⏳ **Ek speedtest pehle se chal raha hai ji, thoda wait karein!**")
-
+    if not try_acquire_speedtest_guard():
+        return await safe_reply_text(message, "⏳ **A speedtest is already running. Please wait.**")
     m = await safe_reply_text(message, "ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅᴛᴇsᴛ...")
     try:
-        async with _speedtest_locks.get_lock("speedtest"):
-            result = await asyncio.wait_for(asyncio.to_thread(run_speedtest), timeout=45.0)
+        result = await asyncio.wait_for(asyncio.to_thread(_run_speedtest_tracked), timeout=45.0)
 
         dl_mbps = round(float(result.get("download", 0) or 0) / 1_000_000, 2)
         ul_mbps = round(float(result.get("upload", 0) or 0) / 1_000_000, 2)
@@ -82,12 +105,12 @@ async def speedtest_function(client, message: Message):
         server_info = result.get("server") or {}
 
         output = server_result_template.format(
-            isp=escape_md(client_info.get("isp", "Unknown")),
-            country=escape_md(client_info.get("country", "Unknown")),
-            server_name=escape_md(server_info.get("name", "Unknown")),
-            server_country=escape_md(server_info.get("country", "Unknown")),
-            server_cc=escape_md(server_info.get("cc", "")),
-            sponsor=escape_md(server_info.get("sponsor", "Unknown")),
+            isp=escape_md((client_info.get("isp") or "Unknown")),
+            country=escape_md((client_info.get("country") or "Unknown")),
+            server_name=escape_md((server_info.get("name") or "Unknown")),
+            server_country=escape_md((server_info.get("country") or "Unknown")),
+            server_cc=escape_md((server_info.get("cc") or "")),
+            sponsor=escape_md((server_info.get("sponsor") or "Unknown")),
             latency=server_info.get("latency", 0),
             ping=result.get("ping", 0),
             download_mbps=dl_mbps,
@@ -114,3 +137,5 @@ async def speedtest_function(client, message: Message):
             pass
     except Exception as e:
         await safe_edit_text(m, f"❌ Speedtest error: `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
+    finally:
+        release_speedtest_guard()

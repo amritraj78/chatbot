@@ -15,7 +15,6 @@ Is file ka kya kaam hai?
 Isme kaun-kaun se commands hain?
   - /truth - Spicy aur sachai wale questions poochti hai.
   - /dare - Mazedaar challenges aur tasks deti hai.
-  - /flirt - Sweet romantic flirts bolti hai.
   - /roast - Cute aur friendly roasts karti hai.
   - /toss - Sikka uchaal kar Heads/Tails batati hai.
   - /roll - Ludo dice roll karti hai (1 se 6).
@@ -26,9 +25,7 @@ Isme kaun-kaun se commands hain?
 import logging
 import random
 import asyncio
-from datetime import datetime, timezone, timedelta
 
-_IST = timezone(timedelta(hours=5, minutes=30))
 
 def _dice_max(emoji: str) -> int:
     if emoji == "🎰":
@@ -38,9 +35,9 @@ def _dice_max(emoji: str) -> int:
     return 6
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from pyrogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
 from nexichat import nexichat
-from nexichat.utils.tg_compat import safe_answer_callback, escape_md, is_group_chat, safe_edit_text, safe_get_me, safe_reply_text
+from nexichat.utils.tg_compat import safe_answer_callback, escape_md, safe_edit_text, safe_get_me, safe_reply_text
 
 logger = logging.getLogger(__name__)
 from nexichat.ai.games_evolution import (
@@ -54,7 +51,7 @@ from nexichat.ai.games_evolution import (
     set_games_auto_evolve,
 )
 
-from nexichat.utils.game_prompts import DARES, FLIRTS, QUOTES, ROASTS, TRUTHS
+from nexichat.utils.game_prompts import DARES, QUOTES, ROASTS, TRUTHS
 
 
 
@@ -63,7 +60,6 @@ def _game_replay_kb(kind: str) -> InlineKeyboardMarkup:
     labels = {
         "truth": "🔁 Next Truth",
         "dare": "🔁 Next Dare",
-        "flirt": "💘 Next Flirt",
         "roast": "🔥 Next Roast",
         "toss": "🪙 Flip Again",
         "quote": "✨ Next Quote",
@@ -91,6 +87,9 @@ async def _safe_game_kb(client: Client, kind: str):
 @nexichat.on_message(filters.command(["truth"]))
 async def truth_command(client: Client, message: Message):
     """Get a random truth question."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     try:
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
@@ -108,6 +107,9 @@ async def truth_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["dare"]))
 async def dare_command(client: Client, message: Message):
     """Get a random dare challenge."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     try:
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
@@ -122,26 +124,12 @@ async def dare_command(client: Client, message: Message):
     )
 
 
-@nexichat.on_message(filters.command(["flirt"]))
-async def flirt_command(client: Client, message: Message):
-    """Get a sweet flirt line."""
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-    flirt = pick_evolved_game_prompt(message.chat.id, "flirt", FLIRTS)
-    await safe_reply_text(
-        message,
-        f"💖 **sᴡᴇᴇᴛ ғʟɪʀᴛ**\n\n"
-        f"{flirt}\n\n"
-        f"🌸 __hehe sharmana mat batao kaisa laga__",
-        reply_markup=await _safe_game_kb(client, "flirt"),
-    )
-
-
 @nexichat.on_message(filters.command(["roast"]))
 async def roast_command(client: Client, message: Message):
     """Get a playful, friendly roast."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     try:
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
@@ -162,6 +150,9 @@ async def roast_command(client: Client, message: Message):
 @nexichat.on_message(filters.command(["toss", "coin"]))
 async def toss_command(client: Client, message: Message):
     """Flip a coin (Heads or Tails)."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     try:
         await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
     except Exception:
@@ -180,6 +171,9 @@ async def interactive_dice_match(client: Client, message: Message):
     - Supports direct Telegram animated emoji (🎲, 🎯, 🏀, ⚽, 🎰, 🎳)
     - Bot rolls back and plays against the user!
     """
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     if message.from_user and isinstance(getattr(message.from_user, "is_bot", None), bool) and message.from_user.is_bot:
         return
     via_bot = getattr(message, "via_bot", None)
@@ -189,9 +183,13 @@ async def interactive_dice_match(client: Client, message: Message):
     if me and message.from_user and message.from_user.id == me.id:
         return
 
+    if not getattr(message, "from_user", None) or not getattr(message, "chat", None):
+        return
+    if str(getattr(message.chat, "type", "")).lower().endswith("channel"):
+        return
     chat_id = message.chat.id
-    user_name = escape_md(message.from_user.first_name) if (message.from_user and message.from_user.first_name) else "Dost"
-    _uid = message.from_user.id if message.from_user else None
+    user_name = escape_md(message.from_user.first_name) if message.from_user.first_name else "Dost"
+    _uid = message.from_user.id
     if not check_game_cooldown(chat_id, _uid):
         return
 
@@ -220,21 +218,22 @@ async def interactive_dice_match(client: Client, message: Message):
         user_val = message.dice.value if message.dice else None
 
         # If user used a text command, roll user's dice first
-        max_val = _dice_max(emoji)
         if user_val is None:
-            user_dice_msg = await message.reply_dice(emoji=emoji)
-            await asyncio.sleep(2.0)
-            user_val = user_dice_msg.dice.value if (user_dice_msg and user_dice_msg.dice) else random.randint(1, max_val)
+            user_dice_msg = await asyncio.wait_for(message.reply_dice(emoji=emoji), timeout=10.0)
+            await asyncio.sleep(0.05)
+            user_val = user_dice_msg.dice.value if (user_dice_msg and getattr(user_dice_msg, "dice", None) and getattr(user_dice_msg.dice, "value", None) is not None) else None
+            if user_val is None:
+                return await safe_reply_text(message, "⚠️ **Dice roll couldn't complete right now. Please try again!**")
 
         # Now Anshika (bot) rolls her own dice to compete with user!
-        await asyncio.sleep(0.8)
         status = await safe_reply_text(message, f"🌸 **Meri baari! Dekhte hain mera kya aata hai...** {emoji}✨")
-        await asyncio.sleep(1.0)
 
-        bot_dice_msg = await client.send_dice(chat_id, emoji=emoji)
+        bot_dice_msg = await asyncio.wait_for(client.send_dice(chat_id, emoji=emoji), timeout=10.0)
         bot_rolled = True
-        await asyncio.sleep(2.2)
-        bot_val = bot_dice_msg.dice.value if (bot_dice_msg and bot_dice_msg.dice) else random.randint(1, max_val)
+        await asyncio.sleep(0.05)
+        bot_val = bot_dice_msg.dice.value if (bot_dice_msg and getattr(bot_dice_msg, "dice", None) and getattr(bot_dice_msg.dice, "value", None) is not None) else None
+        if bot_val is None:
+            return await safe_edit_text(status, "⚠️ **Dice roll couldn't complete right now. Please try again!**", fallback_message=message)
 
         # Declare the result
         if user_val > bot_val:
@@ -261,22 +260,15 @@ async def interactive_dice_match(client: Client, message: Message):
     except Exception as e:
         logger.debug(f"Dice interactive match fallback: {e}")
         if not bot_rolled:
-            max_val = _dice_max(emoji)
-            u_score = random.randint(1, max_val)
-            b_score = random.randint(1, max_val)
-            outcome = "Aap jeet gaye! 🎉" if u_score > b_score else ("Main jeet gayi! 🙈" if b_score > u_score else "Tie ho gaya! 🤝")
-            await safe_reply_text(
-                message,
-                f"🎲 **Dice Rolled!**\n\n"
-                f"• **Aapka :** `{u_score}`\n"
-                f"• **Mera :** `{b_score}`\n\n"
-                f"{outcome} ✨",
-            )
+            await safe_reply_text(message, "⚠️ **Dice roll couldn't complete right now. Please try again!**")
 
 
 @nexichat.on_message(filters.command(["quote", "motivation"]))
 async def quote_command(client: Client, message: Message):
     """Get an inspirational quote."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     quote = pick_evolved_game_prompt(message.chat.id, "quote", QUOTES)
     await safe_reply_text(
         message,
@@ -284,150 +276,6 @@ async def quote_command(client: Client, message: Message):
         f"{quote}",
         reply_markup=await _safe_game_kb(client, "quote"),
     )
-
-
-@nexichat.on_message(filters.command(["couples", "couple"]))
-async def couple_command(client: Client, message: Message):
-    """Find the couple of the day in group chats (seeded by today's date)."""
-    if not message.chat or not is_group_chat(message.chat):
-        return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
-
-    try:
-        await asyncio.wait_for(client.send_chat_action(message.chat.id, ChatAction.TYPING), timeout=4.0)
-    except Exception:
-        pass
-
-    today_str = datetime.now(_IST).strftime("%Y-%m-%d")
-    chat_id = message.chat.id
-
-    from nexichat.utils.tg_compat import _COUPLE_DAILY_CACHE, get_or_build_daily_couple_text
-    was_cached = (chat_id, today_str) in _COUPLE_DAILY_CACHE
-    status = None
-    if not was_cached:
-        status = await safe_reply_text(message, "🔮 **ᴅʜᴏᴏɴᴅʜ ʀᴀʜɪ ʜᴏᴏɴ ᴀᴀᴊ ᴋɪ ᴊᴏᴅɪ...** ✨")
-
-    text = await get_or_build_daily_couple_text(client, chat_id, today_str)
-    if not text:
-        msg = "🌸 Group mein couple banane ke liye kam se kam 2 active members hone chahiye ji! 🥰"
-        if status:
-            return await safe_edit_text(status, msg, fallback_message=message)
-        return await safe_reply_text(message, msg)
-
-    if status:
-        await asyncio.sleep(0.5)
-        await safe_edit_text(status, text, fallback_message=message)
-    else:
-        await safe_reply_text(message, text)
-
-
-@nexichat.on_message(filters.command(["propose", "proposal"]))
-async def propose_command(client: Client, message: Message):
-    """Propose to a user in group with Accept/Reject inline buttons."""
-    if not message.chat or not is_group_chat(message.chat):
-        return await safe_reply_text(message, "❌ **Ye command sirf groups mein kaam karta hai ji!** 🌸")
-
-    proposer = message.from_user
-    if not proposer:
-        return
-
-    target = None
-    if message.reply_to_message and message.reply_to_message.from_user:
-        target = message.reply_to_message.from_user
-    elif len(message.command) > 1:
-        from nexichat.utils.tg_compat import safe_get_user_cached
-        target_username = message.command[1].replace("@", "")
-        target = await safe_get_user_cached(client, target_username)
-
-    if not target:
-        return await safe_reply_text(
-            message,
-            "💍 **Usage:** Reply to someone's message with `/propose` or `/propose @username`\n\n"
-            "**Example:** `/propose @username`"
-        )
-
-    if target.id == proposer.id:
-        return await safe_reply_text(message, "Arey khud ko propose kaise karoge ji? Kisi aur ko propose karo na! 🙈😂")
-
-    if getattr(target, "is_bot", False):
-        bot_me = await safe_get_me(client)
-        bot_id = getattr(bot_me, "id", None)
-        if bot_id and target.id == bot_id:
-            return await safe_reply_text(
-                message,
-                f"Aww {proposer.mention}! 🙈 Main toh bohot sharma gayi! "
-                "Par main toh sabki pyari dost Anshika hoon ji! Chalo hum hamesha ke liye best friends ban jaate hain! 💖✨"
-            )
-        return await safe_reply_text(message, "Bot ko propose mat karo ji, wo reply nahi karega! 🤖😂")
-
-    buttons = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("💍 Accept", callback_data=f"prop_acc_{proposer.id}_{target.id}"),
-            InlineKeyboardButton("💔 Reject", callback_data=f"prop_rej_{proposer.id}_{target.id}"),
-        ]
-    ])
-
-    proposals = [
-        "Dil se chaha hai aapko jaan se zyada, will you be mine forever? 💕💍",
-        "Aapki ek smile pe dil fida ho gaya! Kya aap meri life partner banoge? 🌹✨",
-        "Meri har khushi aapke sath judi hai, will you hold my hand through life? 💖",
-    ]
-    chosen_line = random.choice(proposals)
-
-    text = (
-        f"💍 **ʟᴏᴠᴇ ᴘʀᴏᴘᴏsᴀʟ**\n\n"
-        f"• **ғʀᴏᴍ:** {proposer.mention}\n"
-        f"• **ᴛᴏ:** {target.mention}\n\n"
-        f"💬 __\"{escape_md(proposer.first_name or 'Dost')} says: {chosen_line}\"__\n\n"
-        f"🌸 __Anshika: Awww kitna romantic moment hai! {escape_md(target.first_name or 'Friend')}, jaldi reply do na!__ 🥰"
-    )
-    await safe_reply_text(message, text, reply_markup=buttons)
-
-
-@nexichat.on_callback_query(filters.regex(r"^prop_(acc|rej)_(\d+)_(\d+)$"))
-async def propose_callback_handler(client: Client, query: CallbackQuery):
-    """Handle accept/reject button clicks for proposals."""
-    data_parts = query.data.split("_")
-    action = data_parts[1]
-    proposer_id = int(data_parts[2])
-    target_id = int(data_parts[3])
-
-    if not query.message:
-        return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
-
-    user_id = query.from_user.id if query.from_user else 0
-    if user_id != target_id:
-        return await safe_answer_callback(query, "❌ Arey ye proposal aapke liye nahi hai ji! Beech mein mat aao! 🙈", show_alert=True)
-
-    from nexichat.utils.tg_compat import safe_get_user_cached
-    proposer = await safe_get_user_cached(client, proposer_id)
-    proposer_mention = getattr(proposer, "mention", None) or getattr(proposer, "first_name", None) or f"[User](tg://user?id={proposer_id})"
-
-    target_mention = (
-        getattr(query.from_user, "mention", None)
-        or getattr(query.from_user, "first_name", None)
-        or f"[User](tg://user?id={target_id})"
-    ) if query.from_user else f"[User](tg://user?id={target_id})"
-
-    if action == "acc":
-        text = (
-            f"🎉 **ᴘʀᴏᴘᴏsᴀʟ ᴀᴄᴄᴇᴘᴛᴇᴅ!**\n\n"
-            f"• **ʜᴀᴘᴘʏ ᴄᴏᴜᴘʟᴇ:** {proposer_mention} 💕 💍 💕 {target_mention}\n\n"
-            f"🥳 **SHE/HE SAID YES!**\n"
-            f"{target_mention} ne {proposer_mention} ka proposal ACCEPT kar liya hai!\n\n"
-            f"🌸 __Anshika: Mubarak ho dono ko! Ekdum Rab ne bana di jodi! Dher saara pyaar aur duayein!__ 🌹✨"
-        )
-    else:
-        text = (
-            f"💔 **ᴘʀᴏᴘᴏsᴀʟ ʀᴇᴊᴇᴄᴛᴇᴅ**\n\n"
-            f"• **ᴜɴғᴏʀᴛᴜɴᴀᴛᴇʟʏ:** {target_mention} ne {proposer_mention} ka proposal REJECT kar diya... 🥺\n\n"
-            f"🥀 __Anshika: Ouch! Dil ke armaan aansuon me beh gaye... Koi baat nahi {proposer_mention}, aap bohot achhe ho! Himmat rakho!__ 🌸"
-        )
-    try:
-        await safe_answer_callback(query, "🎉 Proposal accepted!" if action == "acc" else "💔 Proposal rejected...")
-    except Exception:
-        pass
-
-    await safe_edit_text(query.message, text)
 
 
 def _get_game_evolve_keyboard() -> InlineKeyboardMarkup:
@@ -448,6 +296,9 @@ def _get_game_evolve_keyboard() -> InlineKeyboardMarkup:
 @nexichat.on_message(filters.command(["gameevolve", "gameauto", "gamestats"]))
 async def game_evolve_command(client: Client, message: Message):
     """Live Games AUTO Self-Evolution, Anti-Repeat & Rivalry Leaderboard dashboard."""
+    from nexichat.ai.chat_flow import maybe_handle_game_crisis
+    if await maybe_handle_game_crisis(client, message):
+        return
     from nexichat.utils.tg_compat import is_userbot_me
 
     from config import OWNER_ID
@@ -476,6 +327,9 @@ async def game_evolve_command(client: Client, message: Message):
 
 @nexichat.on_callback_query(filters.regex(r"^sentinel_gameevo_"))
 async def game_evolve_callback(client: Client, query: CallbackQuery):
+    from nexichat.ai.chat_flow import maybe_handle_game_callback_crisis
+    if await maybe_handle_game_callback_crisis(client, query):
+        return
     from config import OWNER_ID
     from nexichat import SUDOERS
 
@@ -507,6 +361,9 @@ async def game_evolve_callback(client: Client, query: CallbackQuery):
 
 @nexichat.on_callback_query(filters.regex(r"^game_replay_"))
 async def game_replay_callback_handler(client: Client, query):
+    from nexichat.ai.chat_flow import maybe_handle_game_callback_crisis
+    if await maybe_handle_game_callback_crisis(client, query):
+        return
     from nexichat.utils.tg_compat import safe_answer_callback
 
     if not query.message:
@@ -520,9 +377,6 @@ async def game_replay_callback_handler(client: Client, query):
     elif kind == "dare":
         val = pick_evolved_game_prompt(chat_id, "dare", DARES)
         txt = f"🎯 **ᴅᴀʀᴇ ᴄʜᴀʟʟᴇɴɢᴇ**\n\n• **ᴄʜᴀʟʟᴇɴɢᴇ:** {val}\n\n🔥 __Darr ke bhaagna mana hai! Himmat hai toh pura karo!__"
-    elif kind == "flirt":
-        val = pick_evolved_game_prompt(chat_id, "flirt", FLIRTS)
-        txt = f"💖 **sᴡᴇᴇᴛ ғʟɪʀᴛ**\n\n{val}\n\n🌸 __hehe sharmana mat batao kaisa laga__"
     elif kind == "roast":
         who = escape_md(query.from_user.first_name) if query.from_user else "Dost"
         val = pick_evolved_game_prompt(chat_id, "roast", ROASTS)

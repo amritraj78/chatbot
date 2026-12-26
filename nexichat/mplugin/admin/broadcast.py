@@ -4,6 +4,7 @@ import re
 import time
 import json
 import logging
+from typing import Any, Dict
 from datetime import datetime, timedelta, timezone
 from pyrogram import Client, filters
 from pyrogram.types import Message
@@ -32,32 +33,34 @@ from nexichat.database.clonestats import (
 logger = logging.getLogger(__name__)
 
 ACTIVE_BROADCASTS = {}
+_EXPORT_DB_IN_FLIGHT = {}
 
 
 def _parse_broadcast_flags(raw_args: str):
-    """Parse exact whitespace-delimited broadcast flags without substring collisions."""
-    tokens = raw_args.split()
-    valid_flags = {"-pin", "-pinloud", "-nogroup", "-user"}
+    """Parse leading-only broadcast flags (supports `--` terminator) without eating mid-message words (T2-15)."""
+    valid_flags = {"-pin", "-pinloud", "-nogroup", "-user", "-group"}
     flags = dict.fromkeys(valid_flags, False)
-    remaining = []
-    for tok in tokens:
+    text = (raw_args or "").lstrip()
+    while text:
+        m = re.match(r"^(\S+)(\s*)", text)
+        if not m:
+            break
+        tok = m.group(1)
         low = tok.lower()
+        if low == "--":
+            text = text[m.end():]
+            break
         if low in valid_flags:
             flags[low] = True
-        else:
-            remaining.append(tok)
-    cleaned_text = raw_args
-    for flag, active in flags.items():
-        if active:
-            cleaned_text = re.sub(rf"(?<!\S){re.escape(flag)}(?!\S)", "", cleaned_text, flags=re.IGNORECASE)
-    cleaned_text = cleaned_text.strip()
-    if not cleaned_text and remaining:
-        cleaned_text = " ".join(remaining)
-    return flags, cleaned_text
+            text = text[m.end():]
+            continue
+        break
+    return flags, text.strip()
 
 
 def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
     out = []
+    seen = set()
     for doc in docs or []:
         if not isinstance(doc, dict):
             continue
@@ -70,6 +73,9 @@ def _extract_valid_ids(docs, field: str, *, exclude_id=None) -> list:
             continue
         if exclude_id is not None and val == exclude_id:
             continue
+        if val in seen:
+            continue
+        seen.add(val)
         out.append(val)
     return out
 
@@ -81,9 +87,12 @@ async def broadcast_message(client, message):
     bot_me = await safe_get_me(client)
     if not bot_me:
         return
+    from nexichat.utils.tg_compat import should_clone_handle_global_command
+    if not await should_clone_handle_global_command(client, message, "broadcast"):
+        return
     bot_id = bot_me.id
     user_id = message.from_user.id
-    if not await is_strict_clone_owner(bot_id, user_id):
+    if not await is_strict_clone_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         await safe_reply_text(message, "You don't have permission to use this command on this bot.")
@@ -117,13 +126,14 @@ async def broadcast_message(client, message):
                 return await safe_reply_text(
                     message,
                     "**Please provide text after the command or reply to a message for broadcasting.**\n\n"
-                    "Flags: `-pin`, `-pinloud`, `-nogroup`, `-user`",
+                    "Flags: `-pin`, `-pinloud`, `-nogroup`, `-user`, `-group`",
                 )
             broadcast_content = cleaned_text
             broadcast_type = "text"
 
         await safe_reply_text(message, "**Started broadcasting...**")
 
+        _is_ub = is_userbot_me(bot_me)
         async def _send_target(target_id: int):
             if broadcast_type == "reply":
                 m = await asyncio.wait_for(
@@ -132,26 +142,52 @@ async def broadcast_message(client, message):
                     ),
                     timeout=15.0,
                 )
-                return m[0] if isinstance(m, list) and m else m
+                sent_m = m[0] if isinstance(m, list) and m else m
+                # U2-7: Mark forwarded message as bot-sent so userbot clone doesn't trigger self-takeover
+                if sent_m is not None:
+                    try:
+                        from nexichat.ai.human_realism import mark_bot_sent_dm
+                        mark_bot_sent_dm(bot_id, target_id, getattr(sent_m, "id", None))
+                    except Exception:
+                        pass
+                return sent_m
+            if _is_ub:
+                try:
+                    return await asyncio.wait_for(
+                        safe_send_message(client, target_id, broadcast_content, propagate_floodwait=True),
+                        timeout=15.0,
+                    )
+                except TypeError:
+                    return await asyncio.wait_for(
+                        safe_send_message(client, target_id, broadcast_content),
+                        timeout=15.0,
+                    )
             return await asyncio.wait_for(
                 safe_send_message(client, target_id, broadcast_content),
                 timeout=15.0,
             )
-
-        if not flags.get("-nogroup", False):
+        # U2-15: Flag parity with main bot — `-user` alone skips group pass unless `-group` is also passed
+        if not flags.get("-nogroup", False) and (not flags.get("-user", False) or flags.get("-group", False)):
             chats = await get_served_cchats(bot_id)
             chat_ids = _extract_valid_ids(chats, "chat_id", exclude_id=message.chat.id)
+            _c_shield_stats: Dict[str, Any] = {}
             sent, pin_count, pruned_c = await execute_broadcast_pass(
                 chat_ids,
                 _send_target,
                 pin=flags.get("-pin", False),
                 pin_loud=flags.get("-pinloud", False),
                 prune_fn=lambda cid: remove_served_cchat(bot_id, cid),
+                sender_id=bot_id,
+                shield_bot_id=(bot_id if _is_ub else None),
+                shield_is_stranger=False,
+                shield_stats=_c_shield_stats,
             )
             prune_note = f" | Cleaned `{pruned_c}` dead chats." if pruned_c else ""
+            _c_skip = int(_c_shield_stats.get("skipped_by_shield", 0) or 0)
+            shield_cnote = f" | Skipped `{_c_skip}` by shield ({_c_shield_stats.get('abort_reason') or 'quota'})." if _c_skip else ""
             await safe_reply_text(
                 message,
-                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.{prune_note}**",
+                f"**Broadcasted to {sent} chats and pinned in {pin_count} chats.{prune_note}{shield_cnote}**",
             )
 
         if flags.get("-user", False):
@@ -160,13 +196,20 @@ async def broadcast_message(client, message):
             except TypeError:
                 users = await get_served_cusers(bot_id)
             user_ids = _extract_valid_ids(users, "user_id")
+            _u_shield_stats: Dict[str, Any] = {}
             susr, _, pruned_u = await execute_broadcast_pass(
                 user_ids,
                 _send_target,
                 prune_fn=lambda uid: remove_served_cuser(bot_id, uid),
+                sender_id=bot_id,
+                shield_bot_id=(bot_id if _is_ub else None),
+                shield_is_stranger=True,
+                shield_stats=_u_shield_stats,
             )
             prune_unote = f" | Cleaned `{pruned_u}` blocked/deactivated users." if pruned_u else ""
-            await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}**")
+            _u_skip = int(_u_shield_stats.get("skipped_by_shield", 0) or 0)
+            shield_unote = f" | Skipped `{_u_skip}` by shield ({_u_shield_stats.get('abort_reason') or 'quota'})." if _u_skip else ""
+            await safe_reply_text(message, f"**Broadcasted to {susr} users.{prune_unote}{shield_unote}**")
     finally:
         ACTIVE_BROADCASTS.pop(bot_id, None)
 
@@ -180,15 +223,26 @@ async def export_database(client, message):
         return
     bot_id = bot_me.id
     user_id = message.from_user.id
-    if not await is_strict_clone_owner(bot_id, user_id):
+    if not await is_strict_clone_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"):
         if is_userbot_me(bot_me):
             return
         await safe_reply_text(message, "You don't have permission to use this command.")
         return
 
-    status_msg = await safe_reply_text(message, "⏳ **Exporting clone database, please wait...**")
+    from nexichat.ai.chat_flow import is_private_chat
+    if not is_private_chat(message):
+        return await safe_reply_text(
+            message,
+            "🔒 **Security:** `/exportdb` can only be run in Private DM to prevent leaking database backups in groups.",
+            quote=True,
+        )
+    if _EXPORT_DB_IN_FLIGHT.get(bot_id):
+        return await safe_reply_text(message, "⏳ **A database export is already running on this clone. Please wait.**")
+    _EXPORT_DB_IN_FLIGHT[bot_id] = True
+    status_msg = None
     buf_name = f"clone_db_backup_{bot_id}_{int(time.time())}.json"
     try:
+        status_msg = await safe_reply_text(message, "⏳ **Exporting clone database, please wait...**")
         from nexichat.database import chatbot as cb_mod
         if not cb_mod._cache_loaded:
             await cb_mod.load_replies_cache()
@@ -248,6 +302,8 @@ async def export_database(client, message):
             await safe_edit_text(status_msg, f"❌ **Export failed:** `{safe_err}`", fallback_message=message)
         else:
             await safe_reply_text(message, f"❌ **Export failed:** `{safe_err}`")
+    finally:
+        _EXPORT_DB_IN_FLIGHT.pop(bot_id, None)
 
 
 @Client.on_message(filters.command(["bcevolve", "bcauto", "bcheal"]))
@@ -266,7 +322,7 @@ async def clone_broadcast_evolve_command(client: Client, message: Message):
     from nexichat import SUDOERS
     from nexichat.mplugin.helpers import is_owner
     is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
-    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid, kind="id" if is_userbot_me(bot_me) else "bot")))
     if not is_allowed:
         if is_userbot_me(bot_me):
             return
@@ -306,7 +362,7 @@ async def clone_broadcast_evolve_callback(client: Client, query):
     from nexichat import SUDOERS
     from nexichat.mplugin.helpers import is_owner
     is_host_admin = bool(uid and (uid == int(OWNER_ID) or uid in SUDOERS))
-    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid)))
+    is_allowed = is_host_admin or bool(bot_me and (uid == bot_me.id or await is_owner(bot_me.id, uid, kind="id" if is_userbot_me(bot_me) else "bot")))
     if not is_allowed:
         return await safe_answer_callback(query, "Bot/Clone Owner only!", show_alert=True)
 
