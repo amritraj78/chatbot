@@ -1,6 +1,7 @@
 """Synthetic Multi-Day Character Consistency & Quantitative Quality Benchmark Suite (Master V3 #13, #14)."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import time
 import unittest
@@ -46,9 +47,11 @@ class TestMasterV3CharacterAndPragmatics(unittest.TestCase):
         p2 = get_active_personality_profile()
         self.assertEqual(p1.character_name, p2.character_name)
         self.assertTrue(bool(p1.interests))
-        op = get_character_opinion("chai")
-        if op is not None:
-            self.assertIsInstance(op, dict)
+        op = get_character_opinion("communication")
+        self.assertIsNotNone(op)
+        self.assertIsInstance(op, dict)
+        self.assertIn("stance", op)
+        self.assertIsNone(get_character_opinion("chai"))
         sep = separate_persona_vs_user_facts(["user likes coding", "lives in Jaipur"])
         self.assertIsInstance(sep, dict)
 

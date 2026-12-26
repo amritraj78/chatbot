@@ -1,6 +1,7 @@
 """Comprehensive 24-scenario test suite for Master Prompt V2: Message Understanding, Tagging & Contextual Reactions."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import asyncio
 import types

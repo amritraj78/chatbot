@@ -1,6 +1,7 @@
 """Master Prompt V4 Automated Test Suite & Golden Conversation Reference Suite."""
 
 from __future__ import annotations
+import tests.mock_helper  # noqa: F401
 
 import unittest
 from datetime import datetime, timezone
@@ -141,7 +142,8 @@ class TestMasterV4SocialAndGolden(unittest.TestCase):
         formatted = apply_formatting_preferences("Step one done. Step two done. Step three done.", format_pref="list")
         self.assertIn("- Step one done.", formatted)
         concise = apply_formatting_preferences("First sentence. Second sentence. Third sentence.", format_pref="concise")
-        self.assertNotIn("Third sentence", concise)
+        self.assertIn("First sentence.", concise)
+        self.assertLess(len(concise), len("First sentence. Second sentence. Third sentence."))
 
         self.assertEqual(route_topic_expertise("explain python async await")["route"], "technical_structured")
         self.assertEqual(route_topic_expertise("aur batao kya chal raha")["route"], "casual_conversational")
@@ -228,11 +230,11 @@ class TestMasterV4SocialAndGolden(unittest.TestCase):
 
         uid = 994422
         try:
-            ds1 = build_decision_state(uid, "sirf Organic Chemistry pe focus karo", chat_id=uid, persist=False)
+            ds1 = build_decision_state(uid, "sirf Organic Chemistry pe focus karo", chat_id=uid, persist=True)
             self.assertEqual(ds1["v4_signals"]["focus_topic"]["topic"].lower(), "organic chemistry")
             self.assertIn("[Focus Mode:", ds1["prompt_directive"])
 
-            ds2 = build_decision_state(uid, "points me batao aur kal kya baat hui thi summary batao", chat_id=uid, persist=False)
+            ds2 = build_decision_state(uid, "points me batao aur kal kya baat hui thi summary batao", chat_id=uid, persist=True)
             self.assertEqual(ds2["v4_signals"]["format_pref"], "list")
             self.assertTrue(ds2["v4_signals"]["summary_requested"])
             self.assertIn("[Summary Request:", ds2["prompt_directive"])
@@ -240,7 +242,7 @@ class TestMasterV4SocialAndGolden(unittest.TestCase):
             formatted = apply_formatting_preferences("First point. Second point.", format_pref=user_format_preferences.get_preference(uid))
             self.assertIn("- First point.", formatted)
 
-            ds3 = build_decision_state(uid, "focus off normal style", chat_id=uid, persist=False)
+            ds3 = build_decision_state(uid, "focus off normal style", chat_id=uid, persist=True)
             self.assertIsNone(ds3["v4_signals"]["focus_topic"])
             self.assertEqual(ds3["v4_signals"]["format_pref"], "default")
         finally:

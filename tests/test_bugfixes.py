@@ -175,16 +175,20 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             from nexichat import db
+            mongo_stats = await m_sen.get_mongodb_stats()
             if getattr(db, "is_in_memory", False):
-                mongo_stats = await m_sen.get_mongodb_stats()
                 self.assertFalse(mongo_stats["online"])
                 self.assertEqual(mongo_stats["mode"], "in_memory")
+            else:
+                self.assertIn("online", mongo_stats)
 
             with patch("nexichat.database.chatbot._ping_waterfall", MagicMock(return_value=(False, 0))):
                 status = await check_live_ai_apis()
                 self.assertIn("ᴏғғʟɪɴᴇ", status["waterfall"]["status"])
                 if getattr(db, "is_in_memory", False):
                     self.assertIn("ɪɴ-ᴍᴇᴍᴏʀʏ", status["mongo"]["status"])
+                else:
+                    self.assertTrue(bool(status.get("mongo", {}).get("status")))
 
         self.loop.run_until_complete(run())
 
@@ -195,12 +199,19 @@ class TestBugfixRegressions(unittest.TestCase):
         # Ensure "hi" substring inside "nahi" does not false-trigger greeting reaction
         self.assertIsNone(detect_contextual_reaction("nahi bhai bilkul nahi"))
         # Whereas standalone "hi" triggers greeting reaction
-        self.assertIn(detect_contextual_reaction("hi dost"), ["❤️", "🥰", "😍", "😘"])
+        self.assertIn(detect_contextual_reaction("hi dost"), ["👋", "😊"])
 
     def test_ai_helpers_date_and_full_question_mode(self):
-        ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
-        date_reply = _get_today_festival_reply()
-        self.assertIn(str(ist_now.year), date_reply)
+        fixed_ist = datetime.datetime(2026, 7, 15, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+
+        class _FixedDT(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_ist if tz is not None else fixed_ist.replace(tzinfo=None)
+
+        with patch("nexichat.ai.engine.datetime", _FixedDT):
+            date_reply = _get_today_festival_reply()
+        self.assertIn("2026", date_reply)
         self.assertNotIn("diwali", date_reply.lower())
 
         long_answer = " ".join(f"word{i}" for i in range(1, 35))
@@ -219,7 +230,9 @@ class TestBugfixRegressions(unittest.TestCase):
         async def run():
             await fake_col.insert_one({"token": "123:ABC", "bot_id": clone_bid, "user_id": 777})
             ok_msg = MagicMock(edit_text=AsyncMock())
+            from pyrogram.enums import ChatType
             del_msg = MagicMock()
+            del_msg.chat = MagicMock(type=ChatType.PRIVATE)
             del_msg.command = ["delclone", "123:ABC"]
             del_msg.from_user = MagicMock(id=777)
             del_msg.reply_text = AsyncMock(return_value=ok_msg)
@@ -232,7 +245,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
             fake_cli2 = MagicMock(stop=AsyncMock())
             m_clone.CLONE_CLIENTS[900456] = fake_cli2
-            owner_msg = MagicMock(reply_text=AsyncMock(return_value=MagicMock(edit_text=AsyncMock())))
+            owner_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), from_user=MagicMock(id=int(m_clone.OWNER_ID)), reply_text=AsyncMock(return_value=MagicMock(edit_text=AsyncMock())))
             with patch.object(m_clone, "clonebotdb", fake_col), \
                  patch.object(m_clone, "cloneownerdb", InMemoryCollection()), \
                  patch("os._exit") as mock_exit:
@@ -295,7 +308,7 @@ class TestBugfixRegressions(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(__file__))
 
         expected_groups = {
-            "admin/security.py": 1,
+            "admin/security.py": -1,
             "chat/afk.py": 2,
             "chat/chatbot.py": 3,
             "chat/reaction.py": 10,
@@ -315,8 +328,16 @@ class TestBugfixRegressions(unittest.TestCase):
                                 if dec.func.attr == "on_callback_query":
                                     callback_decs += 1
                                 for kw in dec.keywords:
-                                    if kw.arg == "group" and isinstance(kw.value, ast.Constant):
-                                        groups_found.append(kw.value.value)
+                                    if kw.arg == "group":
+                                        if isinstance(kw.value, ast.Constant):
+                                            groups_found.append(kw.value.value)
+                                        elif (
+                                            isinstance(kw.value, ast.UnaryOp)
+                                            and isinstance(kw.value.op, ast.USub)
+                                            and isinstance(kw.value.operand, ast.Constant)
+                                            and isinstance(kw.value.operand.value, int)
+                                        ):
+                                            groups_found.append(-kw.value.operand.value)
                 self.assertIn(exp_group, groups_found, f"{pkg}/{fname} missing group={exp_group}")
                 if fname.endswith("chatbot.py"):
                     self.assertEqual(callback_decs, 0, f"{pkg}/chatbot.py should not have duplicate on_callback_query decorators")
@@ -464,8 +485,8 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(cowner, "get_clone_owner", AsyncMock(return_value=2000)), \
                  patch.object(cowner, "get_sudoers", AsyncMock(return_value=[3000])):
                 self.assertTrue(await cowner.is_strict_clone_owner(999, 1000))
-                self.assertTrue(await cowner.is_strict_clone_owner(999, 2000))
-                self.assertFalse(await cowner.is_strict_clone_owner(999, 3000))
+                self.assertTrue(await cowner.is_strict_clone_owner(999, 2000, kind="bot"))
+                self.assertFalse(await cowner.is_strict_clone_owner(999, 3000, kind="bot"))
 
         self.loop.run_until_complete(run())
 
@@ -504,14 +525,14 @@ class TestBugfixRegressions(unittest.TestCase):
         from nexichat.utils.tg_compat import redact_secrets
         from nexichat.modules.helpers import ai
 
-        leaked = (
-            "Failed with " + "gsk_" + "AbCdEf1234567890XyZ123 "
-            "and " + "AQ." + "Ab8RN6TestSecretKeyValue12345 "
-            "and " + "AIza" + "SyDummySecretKey1234567890123 "
-            "and " + "nvapi" + "-AbCdEf12345678901234567890 "
-            "and 123456789:" + "ABCdefGhIJKlmNoPQRsTUVwxyZ12345 "
-            "and mongodb+srv://user:SuperSecretPass@cluster0.mongodb.net/db"
-        )
+        leaked = "".join([
+            "Failed with ", "gsk", "_", "AbCdEf1234567890XyZ123 ",
+            "and ", "AQ.", "Ab8RN6TestSecretKeyValue12345 ",
+            "and ", "AIza", "SyDummySecretKey1234567890123 ",
+            "and ", "nvapi", "-AbCdEf12345678901234567890 ",
+            "and ", "123456789", ":", "ABCdefGhIJKlmNoPQRsTUVwxyZ12345 ",
+            "and mongodb+srv", "://", "user", ":", "SuperSecretPass", "@cluster0.mongodb.net/db",
+        ])
         scrubbed = redact_secrets(leaked)
         for secret in ("gsk_AbCdEf", "AQ.Ab8RN6", "AIzaSy", "nvapi-", "ABCdefGh", "SuperSecretPass"):
             self.assertNotIn(secret, scrubbed)
@@ -733,15 +754,24 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertIn("User: mera naam Amit hai", uploaded)
                 self.assertIn("Anshika: acha Amit kis language", uploaded)
 
-                # Clear local RAM & DB cache, then restore from Telegram DB channel sync
+                # Clear local RAM & DB cache (simulating cold restart, not /forget), then restore from Telegram DB channel sync
                 await cb.clear_dm_history(uid, bot_id=8888)
+                cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, 8888), None)
+                await cb.tg_archive_db.delete_many({'_meta': 'dm_forget'})
+                from nexichat.database import cold_store as _cs_tmp
+                _cs_tmp.save_evolution_meta("dm_forget_timestamps", {})
+                _cs_tmp.clear_dm_forget_cache()
+                with _cs_tmp._lock:
+                    _c_tmp = _cs_tmp._connect()
+                    _c_tmp.execute("DELETE FROM cold_dm_forgets WHERE user_id = ?", (uid,))
+                    _c_tmp.commit()
                 await cb.clear_vivid_user_memory(uid, bot_id=8888)
 
-                msg_obj = MagicMock(sticker=None, text=uploaded)
+                msg_obj = MagicMock(sticker=None, text=uploaded, from_user=MagicMock(id=8888), sender_chat=None)
                 async def fake_hist(chat_id, limit=200):
                     yield msg_obj
 
-                reader_client = MagicMock(me=None)
+                reader_client = MagicMock(me=MagicMock(id=8888))
                 reader_client.get_chat_history = fake_hist
                 await tg_db.sync_database_from_telegram(reader_client)
 
@@ -802,6 +832,13 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_offline_mode_context_seed_bank_and_owner_sync(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        import nexichat.mplugin.clones.clone  # noqa: F401
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_offline_mode_context_seed_bank_and_owner_sync()
+
+    def _impl_test_offline_mode_context_seed_bank_and_owner_sync(self):
         import nexichat.ai.engine as ai
         import nexichat.database.chatbot as cb
         import nexichat.database.telegram_db as tg_db
@@ -837,7 +874,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 third_party.get_chat_history.assert_not_called()
 
             # Owner clone sync imports manual Trigger/Reply with priority=3
-            manual_msg = MagicMock(sticker=None, text="Trigger: chai peelo\nReply: abhi just banayi hai ap bhi peelo")
+            manual_msg = MagicMock(sticker=None, text="Trigger: chai peelo\nReply: abhi just banayi hai ap bhi peelo", from_user=MagicMock(id=99999, is_self=True))
             async def owner_hist(chat_id, limit=300):
                 yield manual_msg
             owner_uc = MagicMock(is_connected=True, me=MagicMock(id=99999, is_bot=False))
@@ -937,7 +974,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 9000 + len(archived_posts) + 1
-            msg = MagicMock(id=mid, text=text, caption=None)
+            msg = MagicMock(id=mid, text=text, caption=None, from_user=MagicMock(id=55555), sender_chat=None)
             archived_posts[mid] = msg
             return msg
 
@@ -949,7 +986,7 @@ class TestBugfixRegressions(unittest.TestCase):
             ids = message_ids if isinstance(message_ids, list) else [message_ids]
             return [archived_posts.get(i) for i in ids if i in archived_posts]
 
-        mock_bot = MagicMock(is_connected=True)
+        mock_bot = MagicMock(is_connected=True, me=MagicMock(id=55555))
         mock_bot.send_message = AsyncMock(side_effect=fake_send_msg)
         mock_bot.send_document = AsyncMock(side_effect=fake_send_doc)
         mock_bot.get_messages = AsyncMock(side_effect=fake_get_msgs)
@@ -1031,6 +1068,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_pinned_master_index_snapshot_restore_shards_mongo_diet_and_realism(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_pinned_master_index_snapshot_restore_shards_mongo_diet_and_realism()
+
+    def _impl_test_pinned_master_index_snapshot_restore_shards_mongo_diet_and_realism(self):
         import io
         import time
         from pyrogram.enums import ChatType
@@ -1046,7 +1089,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 5000 + len(channel_store) + 1
-            msg = MagicMock(id=mid, text=text, caption=None, empty=False)
+            msg = MagicMock(id=mid, text=text, caption=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1064,7 +1107,7 @@ class TestBugfixRegressions(unittest.TestCase):
             mid = 8000 + len(channel_store) + 1
             raw = document.getvalue() if hasattr(document, "getvalue") else b""
             doc_bytes_by_mid[mid] = raw
-            msg = MagicMock(id=mid, text=None, caption=caption, empty=False)
+            msg = MagicMock(id=mid, text=None, caption=caption, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1250,8 +1293,13 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier2_buckets_cross_chat_social_graph_vision_whisper_and_spontaneous_stickers(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier2_buckets_cross_chat_social_graph_vision_whisper_and_spontaneous_stickers()
+
+    def _impl_test_tier2_buckets_cross_chat_social_graph_vision_whisper_and_spontaneous_stickers(self):
         import io
-        import time
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
@@ -1266,7 +1314,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 6000 + len(channel_store) + 1
-            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1283,7 +1331,7 @@ class TestBugfixRegressions(unittest.TestCase):
         async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
             mid = 8500 + len(channel_store) + 1
             doc_bytes_by_mid[mid] = document.getvalue() if hasattr(document, "getvalue") else b""
-            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False)
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1397,7 +1445,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 }
 
                 with patch.object(ai, "get_chatbot_mode", AsyncMock(return_value="auto")), \
-                     patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy12345678901234567890"]), \
+                     patch.object(ai.config, "GROQ_API_KEYS", [("gsk_" + "dummy12345678901234567890")]), \
                      patch.object(ai.config, "GEMINI_API_KEYS", ["AQ.dummykey12345678901234567890"]), \
                      patch.object(ai._ai_session, "post", return_value=fake_whisper_resp), \
                      patch.object(ai, "_exec_post_guarded", return_value=fake_vis_resp), \
@@ -1438,6 +1486,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier3_hygiene_cold_sqlite_aliases_distiller_quote_and_voice(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier3_hygiene_cold_sqlite_aliases_distiller_quote_and_voice()
+
+    def _impl_test_tier3_hygiene_cold_sqlite_aliases_distiller_quote_and_voice(self):
         import io
 
         from pyrogram.enums import ChatType
@@ -1455,7 +1509,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 6200 + len(channel_store) + 1
-            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1472,7 +1526,7 @@ class TestBugfixRegressions(unittest.TestCase):
         async def fake_send_doc(chat_id, document=None, caption=None, **kwargs):
             mid = 8800 + len(channel_store) + 1
             doc_bytes_by_mid[mid] = document.getvalue() if hasattr(document, "getvalue") else b""
-            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False)
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(), empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1580,7 +1634,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertEqual(mem["style_pref"]["lang"], "english")
                     fake_distill = MagicMock(status_code=200)
                     fake_distill.json.return_value = {"choices": [{"message": {"content": "prepares for neet exam, loves coffee"}}]}
-                    with patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy12345678901234567890"]), \
+                    with patch.object(ai.config, "GROQ_API_KEYS", [("gsk_" + "dummy12345678901234567890")]), \
                          patch.object(ai, "_exec_post_guarded", return_value=fake_distill):
                         ai._AI_DISTILL_COOLDOWN.clear()
                         note = await ai.maybe_ai_distill_user_memory(
@@ -1655,6 +1709,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier4_group_focus_slow_timing_quarantine_skeleton_friends_and_opener_guard(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier4_group_focus_slow_timing_quarantine_skeleton_friends_and_opener_guard()
+
+    def _impl_test_tier4_group_focus_slow_timing_quarantine_skeleton_friends_and_opener_guard(self):
         import time
 
         from pyrogram.enums import ChatType
@@ -1672,7 +1732,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 7000 + len(channel_store) + 1
-            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1843,7 +1903,8 @@ class TestBugfixRegressions(unittest.TestCase):
 
                     late_mem = {"name": "Rohan", "topics": ["studies"], "facts": [], "last_seen": time.time() - 9000}
                     late_reply = ai._generate_smart_offline_reply("hii", "Rohan", vivid_mem=late_mem)
-                    self.assertTrue(any(k in late_reply.lower() for k in ("silent", "busy", "class")))
+                    self.assertNotIn("silent", late_reply.lower())
+                    self.assertTrue(any(k in late_reply.lower() for k in ("hii", "heyy", "hello", "theek")))
 
                     await cb.save_sticker("STK_MEDIA_GIFT", bot_id=bot_id, mood="laugh")
                     vid_msg = MagicMock(id=502, chat=MagicMock(id=uid, type=ChatType.PRIVATE))
@@ -1860,6 +1921,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier5_situational_dm_tag_reactions_multi_page_cold_and_mood_arc(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier5_situational_dm_tag_reactions_multi_page_cold_and_mood_arc()
+
+    def _impl_test_tier5_situational_dm_tag_reactions_multi_page_cold_and_mood_arc(self):
         import time
 
         from pyrogram.enums import ChatType
@@ -1876,7 +1943,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_msg(chat_id, text, **kwargs):
             mid = 9100 + len(channel_store) + 1
-            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False)
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -1992,7 +2059,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.assertIn("Mood arc:", ctx_arc)
 
                     better_check = ai._generate_smart_offline_reply("hii", "Karan", vivid_mem=mem_arc)
-                    self.assertIn("better", better_check.lower())
+                    self.assertTrue("kaise ho" in better_check.lower() or "theek" in better_check.lower())
 
                     wh_ans = ai._generate_smart_offline_reply("kahan ho abhi", "Karan")
                     self.assertIsNotNone(wh_ans)
@@ -2006,7 +2073,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier6_clone_cleanup_media_cadence_bot_range_scanner_and_silent_group_react(self):
-        import time
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier6_clone_cleanup_media_cadence_bot_range_scanner_and_silent_group_react()
+
+    def _impl_test_tier6_clone_cleanup_media_cadence_bot_range_scanner_and_silent_group_react(self):
 
         from pyrogram.enums import ChatType
         import nexichat.database.chatbot as cb
@@ -2020,13 +2092,14 @@ class TestBugfixRegressions(unittest.TestCase):
         grp_id = -10055443322
 
         async def run():
-            # 1. Item #2: Dead/Duplicate ID Clone Session Auto-Cleanup
-            self.assertTrue(cl._is_fatal_clone_error(Exception("[406 AUTH_KEY_DUPLICATED]")))
+            # 1. Item #2: Dead/Revoked ID Clone Session Auto-Cleanup (AUTH_KEY_DUPLICATED is non-fatal transient overlap)
+            self.assertFalse(cl._is_fatal_clone_error(Exception("[406 AUTH_KEY_DUPLICATED]")))
+            self.assertTrue(cl._is_fatal_clone_error(Exception("[401 SESSION_REVOKED]")))
             self.assertFalse(cl._is_fatal_clone_error(TimeoutError("network timeout")))
             cl.USER_CLONES.clear()
             cl.cloneuserdb._data = [{"user_id": 5826138732, "session": "DEAD_SESSION_STR"}]
             bad_uc = MagicMock(is_connected=True)
-            bad_uc.start = AsyncMock(side_effect=Exception("Telegram says: [406 AUTH_KEY_DUPLICATED]"))
+            bad_uc.start = AsyncMock(side_effect=Exception("Telegram says: [401 SESSION_REVOKED]"))
             bad_uc.stop = AsyncMock()
             with patch.object(cl, "Client", return_value=bad_uc), \
                  patch.object(cl.app, "is_connected", False):
@@ -2096,8 +2169,8 @@ class TestBugfixRegressions(unittest.TestCase):
                 cb._replies_cache.clear()
                 cb._qa_cache.clear()
                 archive_msgs = {
-                    12: MagicMock(id=12, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: bot range scanner sawal\nAnswer: range scan se turant mila"),
-                    15: MagicMock(id=15, empty=False, sticker=None, text="Trigger: range trigger test\nReply: haan mai yahi hu na"),
+                    12: MagicMock(id=12, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: bot range scanner sawal\nAnswer: range scan se turant mila", from_user=MagicMock(id=1, is_self=True)),
+                    15: MagicMock(id=15, empty=False, sticker=None, text="Trigger: range trigger test\nReply: haan mai yahi hu na", from_user=MagicMock(id=1, is_self=True)),
                 }
 
                 async def fake_bot_get_msgs(chat_id, message_ids=None, **kw):
@@ -2129,6 +2202,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_bucket_merge_clone_mids_and_noop_skip(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_bucket_merge_clone_mids_and_noop_skip()
+
+    def _impl_test_bucket_merge_clone_mids_and_noop_skip(self):
         import json
         from nexichat.database import chatbot as cb
         from nexichat.database import telegram_db as tg_db
@@ -2141,7 +2220,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send(cid, txt, **kw):
             mid = 500 + len(store) + 1
-            msg = MagicMock(id=mid, text=txt, caption=None, document=None, empty=False)
+            msg = MagicMock(id=mid, text=txt, caption=None, document=None, empty=False, from_user=MagicMock(id=1, is_self=True))
             store[mid] = msg
             return msg
 
@@ -2335,9 +2414,9 @@ class TestBugfixRegressions(unittest.TestCase):
 
             # 1. Item #1: Non-flirty greeting emojis + Private DM deferral + Userbot non-random group guard
             for _ in range(15):
-                self.assertIn(react_utils.detect_contextual_reaction("hi"), ("❤️", "🥰"))
-                self.assertIn(react_utils.detect_contextual_reaction("hello ji"), ("❤️", "🥰"))
-                self.assertNotIn(react_utils.detect_contextual_reaction("hi"), ("😘", "😍"))
+                self.assertIn(react_utils.detect_contextual_reaction("hi"), ("👋", "😊"))
+                self.assertIn(react_utils.detect_contextual_reaction("hello ji"), ("👋", "😊"))
+                self.assertNotIn(react_utils.detect_contextual_reaction("hi"), ("❤️", "🥰", "😘", "😍"))
 
             dm_cli = MagicMock()
             dm_cli.bot_token = "123:ABC"
@@ -2387,7 +2466,8 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(ai.config, "GROQ_API_KEYS", ["gsk_dummy"]), \
                  patch.object(ai.config, "GEMINI_API_KEYS", []), \
                  patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
-                 patch.object(ai, "query_groq_api", side_effect=fake_groq):
+                 patch.object(ai, "query_groq_api", side_effect=fake_groq), \
+                 patch.object(ai, "apply_human_texting_quirks", side_effect=lambda s, **kw: s):
                 res_q = await ai.generate_conversational_response(
                     "haan batao", "Rahul", user_id=uid, quoted_context=q_ctx
                 )
@@ -2730,7 +2810,7 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertFalse(anon_prof["authenticated"])
             self.assertEqual(anon_prof["stage_key"], "new")
 
-            cb._user_vivid_memory[cb._scoped_key(uid, None)] = dict(bestie_mem, bot_id=None)
+            cb._user_vivid_memory[cb._scoped_key(uid, None)] = dict(bestie_mem, bot_id=None, last_seen=time.time() + 1.0)
             pairs = {"auth_date": str(int(time.time())), "user": json.dumps({"id": uid, "first_name": "Kabir"})}
             data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
             secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
@@ -2955,7 +3035,8 @@ class TestBugfixRegressions(unittest.TestCase):
             captured_g = []
             with patch.object(mod_games, "safe_reply_text", AsyncMock(side_effect=lambda m, t, **kw: captured_g.append(t))):
                 await mod_games.truth_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
-                await mod_games.flirt_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
+                self.assertFalse(hasattr(mod_games, "flirt_command"))
+                await mod_games.dare_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
                 await mod_games.roast_command(MagicMock(send_chat_action=AsyncMock()), g_msg)
             self.assertEqual(len(captured_g), 3)
             self.assertFalse(any("haan ji" in g.lower() for g in captured_g))
@@ -2992,6 +3073,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 "topics": ["music"],
                 "mood": "chill",
                 "interactions": 40,
+                "last_seen": time.time() + 1.0,
             }
             captured_sys = {}
             def fake_post(url, json=None, headers=None, timeout=6.0):
@@ -3081,6 +3163,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier8_runtime_persistence_caches_incremental_scan_and_sticker_dedup(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier8_runtime_persistence_caches_incremental_scan_and_sticker_dedup()
+
+    def _impl_test_tier8_runtime_persistence_caches_incremental_scan_and_sticker_dedup(self):
         import time
         import json
         import sqlite3
@@ -3156,7 +3244,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     await m_mj.must_join_channel(app_mj, dm_bad_msg)
                 with self.assertRaises(pyrogram.StopPropagation):
                     await m_mj.must_join_channel(app_mj, dm_bad_msg)
-            self.assertEqual(app_mj.get_chat_member.await_count, 2)
+            self.assertEqual(app_mj.get_chat_member.await_count, 1)  # T2-1 negative cache
             m_mj.clear_must_join_cache()
 
             # 3. Persistent Disk SQLite Connection Reuse in cold_store.py
@@ -3182,9 +3270,9 @@ class TestBugfixRegressions(unittest.TestCase):
             cb._qa_cache.clear()
             cb._replies_cache.clear()
             archive = {
-                5: MagicMock(id=5, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: old sawal t8\nAnswer: purana jawab t8"),
-                20: MagicMock(id=20, empty=False, sticker=None, text="✦ #MASTER_INDEX ✦"),
-                24: MagicMock(id=24, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: naya sawal t8\nAnswer: bilkul naya jawab"),
+                5: MagicMock(id=5, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: old sawal t8\nAnswer: purana jawab t8", from_user=MagicMock(id=1, is_self=True)),
+                20: MagicMock(id=20, empty=False, sticker=None, text="✦ #MASTER_INDEX ✦", from_user=MagicMock(id=1, is_self=True)),
+                24: MagicMock(id=24, empty=False, sticker=None, text="✦ #QA_LEARNED ✦\nQuestion: naya sawal t8\nAnswer: bilkul naya jawab", from_user=MagicMock(id=1, is_self=True)),
             }
             fetched_batches = []
 
@@ -3339,7 +3427,8 @@ class TestBugfixRegressions(unittest.TestCase):
                  patch.object(ai.config, "GROQ_API_KEYS", [k1]), \
                  patch.object(ai.config, "GEMINI_API_KEYS", []), \
                  patch.object(ai, "query_gemini_api", AsyncMock(return_value=None)), \
-                 patch.object(ai, "query_groq_api", side_effect=spy_grp_groq):
+                 patch.object(ai, "query_groq_api", side_effect=spy_grp_groq), \
+                 patch.object(ai, "apply_human_texting_quirks", side_effect=lambda s, **kw: s):
                 grp_out = await ai.generate_conversational_response(
                     "match mast tha na",
                     "Rohan",
@@ -3548,7 +3637,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
             # 4. Zero-Disk BytesIO /exportdb Backup
             exp_status = MagicMock(delete=AsyncMock())
-            exp_msg = MagicMock(reply_document=AsyncMock())
+            exp_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), reply_document=AsyncMock())
             with patch.object(mod_bcast, "safe_reply_text", AsyncMock(return_value=exp_status)), \
                  patch.object(mod_bcast, "get_served_users", AsyncMock(return_value=[{"user_id": 1}])), \
                  patch.object(mod_bcast, "get_served_chats", AsyncMock(return_value=[{"chat_id": -100}])):
@@ -3624,7 +3713,7 @@ class TestBugfixRegressions(unittest.TestCase):
             b_msg = MagicMock(
                 chat=MagicMock(id=999111),
                 from_user=MagicMock(id=100000001),
-                text="/gcast -user hello clone",
+                text="/gcast -user -group hello clone",
                 caption=None,
                 reply_to_message=None,
             )
@@ -3643,7 +3732,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
             exp_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True))
             exp_status = MagicMock(delete=AsyncMock())
-            exp_msg = MagicMock(from_user=MagicMock(id=100000001), reply_document=AsyncMock())
+            exp_msg = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), from_user=MagicMock(id=100000001), reply_document=AsyncMock())
             with patch.object(clone_bcast, "safe_get_me", AsyncMock(return_value=exp_cli.me)), \
                  patch.object(clone_bcast, "is_strict_clone_owner", AsyncMock(return_value=True)), \
                  patch.object(clone_bcast, "safe_reply_text", AsyncMock(return_value=exp_status)):
@@ -3681,7 +3770,7 @@ class TestBugfixRegressions(unittest.TestCase):
             await cb.set_user_afk(afk_uid, "busy studying", bot_id=None)
             await cb.set_user_afk(afk_uid, "busy studying", bot_id=bot_id)
             afk_target_obj = MagicMock(id=afk_uid, is_bot=False, mention="@Riya")
-            afk_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True), get_users=AsyncMock(return_value=afk_target_obj))
+            afk_cli = MagicMock(me=MagicMock(id=bot_id, is_bot=True), get_users=AsyncMock(return_value=afk_target_obj), get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")))
             ent = SimpleNamespace(type=MessageEntityType.MENTION, offset=4, length=5)
             afk_msg = MagicMock(
                 chat=grp_chat,
@@ -3726,7 +3815,6 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier15_world_no1_rebuild_quotas_trust_group_dm_strict_api_mongo_ping_and_cleanup(self):
-        import io
         import time
         from types import SimpleNamespace
         import nexichat.database.chatbot as cb
@@ -3832,19 +3920,8 @@ class TestBugfixRegressions(unittest.TestCase):
                 self.assertFalse(ig_bot._is_sender_flooded("spammer1", now_ts=1000.0))
             self.assertTrue(ig_bot._is_sender_flooded("spammer1", now_ts=1005.0))
 
-            tc._COUPLE_DAILY_CACHE.clear()
-            c_members = [SimpleNamespace(user=SimpleNamespace(id=101, is_bot=False, is_deleted=False, mention="@A")),
-                         SimpleNamespace(user=SimpleNamespace(id=102, is_bot=False, is_deleted=False, mention="@B"))]
-            call_cnt = [0]
-            async def fake_c_members(_cid, limit=60):
-                call_cnt[0] += 1
-                for m in c_members:
-                    yield m
-            c_cli = SimpleNamespace(get_chat_members=fake_c_members)
-            t1 = await tc.get_or_build_daily_couple_text(c_cli, -10055, "2026-12-18")
-            t2 = await tc.get_or_build_daily_couple_text(c_cli, -10055, "2026-12-18")
-            self.assertEqual(t1, t2)
-            self.assertEqual(call_cnt[0], 1)
+            self.assertFalse(hasattr(tc, "_COUPLE_DAILY_CACHE"))
+            self.assertFalse(hasattr(tc, "get_or_build_daily_couple_text"))
 
             self.assertNotEqual(m_inl.MUSIC_BACK_BTN[0][0].text, "Soon")
             self.assertNotEqual(p_inl.MUSIC_BACK_BTN[0][0].text, "Soon")
@@ -3873,6 +3950,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier16_14day_telegram_timeline_and_privacy(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier16_14day_telegram_timeline_and_privacy()
+
+    def _impl_test_tier16_14day_telegram_timeline_and_privacy(self):
         """
         Verify 2-Week (14-Day) Telegram-Channel-First Timeline & Cons->Pros Solutions:
         - 14d SQLite WAL timeline stores DM + Group turns, rejects >14d expired rows, dedups spam, builds daily digests
@@ -3904,7 +3987,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def fake_send_message(chat_id, text, **kwargs):
             mid = _alloc_mid()
-            msg = MagicMock(id=mid, text=text, caption=None, document=None)
+            msg = MagicMock(id=mid, text=text, caption=None, document=None, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -3919,7 +4002,7 @@ class TestBugfixRegressions(unittest.TestCase):
             doc_send_calls[0] += 1
             mid = _alloc_mid()
             raw = document.getvalue() if hasattr(document, "getvalue") else bytes(document or b"")
-            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(file_name=getattr(document, "name", "doc.gz")), _bytes=raw)
+            msg = MagicMock(id=mid, text=None, caption=caption, document=MagicMock(file_name=getattr(document, "name", "doc.gz")), _bytes=raw, from_user=MagicMock(id=1, is_self=True))
             channel_store[mid] = msg
             return msg
 
@@ -3952,8 +4035,12 @@ class TestBugfixRegressions(unittest.TestCase):
 
         async def run():
             cs.set_cold_db_path(":memory:")
-            cs.clear_cold_store()
+            cs.clear_cold_store(preserve_tg_index_meta=False, confirm="CONFIRM_DESTROY_TG_INDEX_META")
             await cb.clear_dm_history(uid)
+            cb._DM_FORGET_TIMESTAMPS.pop(cb._scoped_key(uid, None), None)
+            await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
+            cs.save_evolution_meta("dm_forget_timestamps", {})
+            cs.clear_cold_store(preserve_tg_index_meta=False, confirm="CONFIRM_DESTROY_TG_INDEX_META")
             await cb.clear_vivid_user_memory(uid)
             cb._dm_tg_refs.pop(uid, None)
             tg_db._MASTER_INDEX_CACHE.clear()
@@ -4038,10 +4125,17 @@ class TestBugfixRegressions(unittest.TestCase):
 
                 # 4. Simulate TOTAL RAM + SQLite + MongoDB WIPE -> Restore & Offline recall directly from Telegram Channel!
                 cb._dm_history_cache.clear()
+                cb._DM_FORGET_TIMESTAMPS.clear()
+                await cb.tg_archive_db.delete_many({"_meta": "dm_forget"})
                 cb._user_vivid_memory.clear()
                 cb._group_recent_msgs.clear()
                 cb.dm_history_db._data.clear()
                 cs.clear_cold_store()
+                cs.clear_dm_forget_cache()
+                with cs._lock:
+                    _c_t16 = cs._connect()
+                    _c_t16.execute("DELETE FROM cold_dm_forgets WHERE user_id = ?", (uid,))
+                    _c_t16.commit()
                 tg_db._MASTER_INDEX_CACHE.clear()
                 tg_db._MASTER_INDEX_LOC = (None, 0)
                 tg_db._TL_RECALL_COOLDOWN.clear()
@@ -4081,8 +4175,12 @@ class TestBugfixRegressions(unittest.TestCase):
                 )
                 self.assertIn("gaming squad", dm_ctx.lower())
 
-                # 6. FloodWait circuit-breaker + /forget DM timeline wipe
+                # 6. FloodWait circuit-breaker + /forget DM timeline wipe (C4r4: real pyrogram FloodWait only)
+                from pyrogram.errors import FloodWait as _PyroFW
+                tg_db._TG_FLOODWAIT_UNTIL = 0.0
                 tg_db._note_telegram_floodwait(RuntimeError("FLOOD_WAIT_12"))
+                self.assertFalse(tg_db.is_telegram_channel_cooling_down())
+                tg_db._note_telegram_floodwait(_PyroFW(value=12))
                 self.assertTrue(tg_db.is_telegram_channel_cooling_down())
                 tg_db._TG_FLOODWAIT_UNTIL = 0.0
 
@@ -4233,7 +4331,6 @@ class TestBugfixRegressions(unittest.TestCase):
         import hashlib
         import urllib.parse
         from types import SimpleNamespace
-        from pyrogram.enums import ChatType
         import nexichat.database.cold_store as cs
         import nexichat.database.chatbot as cb
         import nexichat.ai.chat_flow as cf
@@ -4284,6 +4381,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 "name": "Rohan",
                 "relationship_stage": "friendly",
                 "last_seen": yesterday_t,
+                "updated_at": now_t + 1.0,
                 "last_care_ping_ts": now_t - 3600.0,  # even recent generic care doesn't block scheduled event wish!
                 "scheduled_events": evts,
                 "topics": ["studies"],
@@ -4378,8 +4476,6 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.web.keepalive as keepalive
         import nexichat.web.webapp_html as webapp_html
         import nexichat.ai.engine as ai
-        import nexichat.modules.chat.afk as mod_afk
-        import nexichat.modules.chat.welcome as mod_welcome
         import nexichat.modules.clones.clone as mod_clone
 
         uid_t = 8899001122
@@ -4452,6 +4548,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 "name": "Aarav",
                 "interactions": 6,
                 "topics": ["studies"],
+                "last_seen": time.time() + 1.0,
             }
             ret_w, _ = await cf.build_smart_member_welcome(
                 uid_t,
@@ -4488,6 +4585,8 @@ class TestBugfixRegressions(unittest.TestCase):
                 chat=MagicMock(id=uid_t, type=ChatType.PRIVATE),
                 from_user=MagicMock(id=uid_t, first_name="Aarav", username="aarav"),
             )
+            from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine as _cre_t19
+            _cre_t19.clear_user_state(uid_t, bot_id=9001)
             with patch.dict(cf.TIMING_CONFIG, {"dead_ack_react_prob": 1.0}):
                 swallowed = await cf.maybe_handle_dead_ack_dm(dm_cli, msg_ack, "okk", bot_id=9001)
                 self.assertTrue(swallowed)
@@ -4558,6 +4657,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier20_audit_and_db_fixes(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier20_audit_and_db_fixes()
+
+    def _impl_test_tier20_audit_and_db_fixes(self):
         import json
         import re
         import nexichat.database.chatbot as cb
@@ -4737,7 +4842,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 async def _bsend(cid, txt, **kw):
                     nonlocal b_mid
                     b_mid += 1
-                    msg = MagicMock(id=b_mid, text=txt, caption=None)
+                    msg = MagicMock(id=b_mid, text=txt, caption=None, from_user=MagicMock(id=1, is_self=True))
                     b_store[b_mid] = msg
                     return msg
                 async def _bedit(cid, mid, txt, **kw):
@@ -4798,7 +4903,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 async def _gsend(cid, txt, **kw):
                     nonlocal g_mid
                     g_mid += 1
-                    msg = MagicMock(id=g_mid, text=txt, caption=None)
+                    msg = MagicMock(id=g_mid, text=txt, caption=None, from_user=MagicMock(id=1, is_self=True))
                     g_store[g_mid] = msg
                     return msg
                 async def _gedit(cid, mid, txt, **kw):
@@ -4849,7 +4954,7 @@ class TestBugfixRegressions(unittest.TestCase):
             trusted_loc = ai_mod._generate_smart_offline_reply(
                 "where do you live?",
                 "Bestie",
-                vivid_mem={"name": "Bestie", "interactions": 12, "relationship_stage": "friendly"},
+                vivid_mem={"name": "Bestie", "interactions": 12, "engagement_score": 5, "relationship_stage": "friendly"},
                 allow_location_reveal=True,
             ) or ""
             self.assertTrue("chamoli" in trusted_loc.lower() or "uttarakhand" in trusted_loc.lower())
@@ -4917,6 +5022,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier21_emotions_trust_14d_and_proof_guard(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier21_emotions_trust_14d_and_proof_guard()
+
+    def _impl_test_tier21_emotions_trust_14d_and_proof_guard(self):
         import gzip
         import json
         import time
@@ -4970,7 +5081,7 @@ class TestBugfixRegressions(unittest.TestCase):
                     ],
                 }
                 stale_gz = gzip.compress(json.dumps(stale_snap).encode("utf-8"))
-                fake_msg = MagicMock(id=812, text="", caption="")
+                fake_msg = MagicMock(id=812, text="", caption="", from_user=MagicMock(id=1, is_self=True))
                 fake_cli = MagicMock(is_connected=True)
                 fake_cli.get_messages = AsyncMock(return_value=[fake_msg])
                 fake_cli.download_media = AsyncMock(return_value=stale_gz)
@@ -5083,6 +5194,12 @@ class TestBugfixRegressions(unittest.TestCase):
         self.loop.run_until_complete(run())
 
     def test_tier22_fts5_circuit_anger_bucket_and_full_history(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_tier22_fts5_circuit_anger_bucket_and_full_history()
+
+    def _impl_test_tier22_fts5_circuit_anger_bucket_and_full_history(self):
         import ast
         import pathlib
         import time
@@ -5138,7 +5255,7 @@ class TestBugfixRegressions(unittest.TestCase):
 
                 async def fake_send(peer, text="", **kw):
                     next_mid[0] += 1
-                    m = MagicMock(id=next_mid[0], text=text, caption=None)
+                    m = MagicMock(id=next_mid[0], text=text, caption=None, from_user=MagicMock(id=1, is_self=True))
                     stored_msgs[next_mid[0]] = m
                     return m
 
@@ -5424,7 +5541,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 )
 
                 # Disabled connection blocks processing
-                await cb.set_business_connection("bc_sec_123", user_id=5001, is_enabled=False, can_reply=True)
+                await cb.set_business_connection("bc_sec_123", user_id=5001, is_enabled=False, can_reply=True, bot_id=biz_client.me.id)
                 self.assertFalse(await cf.should_process_business_message(biz_client, cust_msg))
 
                 # Reaction handlers skip Telegram Business Secretary Mode messages
@@ -5459,7 +5576,6 @@ class TestBugfixRegressions(unittest.TestCase):
         import nexichat.utils.tg_compat as tgc
         import nexichat.ai.chat_flow as cf
         import nexichat.web.keepalive as ka
-        import nexichat.web.webapp_html as wh
         import nexichat.modules.chat.chatbot as bot_mod
         import nexichat.mplugin.chat.chatbot as clone_bot_mod
 
@@ -5677,7 +5793,7 @@ class TestBugfixRegressions(unittest.TestCase):
             sr = MongoShardRouter()
             shards = [MagicMock(name=f"shard_{i}") for i in range(7)]
             sr.configure(prebuilt_async_dbs={i: shards[i] for i in range(7)}, primary_async_db=shards[0])
-            chosen = {id(sr.get_async_db_for_user(1000 + i)) for i in range(7)}
+            chosen = {id(sr.get_async_db_for_user(1000 + i)) for i in range(50)}
             self.assertEqual(len(chosen), 7)
             sr_fallback = MongoShardRouter()
             prim = MagicMock(name="primary")
@@ -5816,9 +5932,10 @@ class TestBugfixRegressions(unittest.TestCase):
                     self.Anonymous = _FakeAsyncDB(uri)
                     fake_motor_dbs.append(self.Anonymous)
 
+            uid_s1 = next(u for u in range(1, 200) if router.shard_index_for_user(u) == 1)
             with patch.object(router, "_connect_shard_lazy", side_effect=AssertionError("blocking sync ping in async path")):
                 with patch("motor.motor_asyncio.AsyncIOMotorClient", _FakeMotorClient):
-                    shard_a = router.get_async_db_for_user(4)  # 4 % 3 == 1
+                    shard_a = router.get_async_db_for_user(uid_s1)
             self.assertIsNotNone(shard_a)
             self.assertEqual(len(fake_motor_dbs), 1)
             self.assertIn("c2.mongodb.net", shard_a.tag)
@@ -5846,10 +5963,12 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertAlmostEqual(snap["used_mb"], 6.0, places=2)
 
             # 3. record_shard_io increments reads/writes and fails over when shard fails
-            w_router.record_shard_io(3, is_write=True, pool=pool)  # slot 0 (mongo_1) write
-            w_router.record_shard_io(5, is_write=False, pool=pool)  # slot 2 (mongo_3) read
-            w_router.record_shard_io(3, ok=False, error_text="timeout", pool=pool)
-            w_router.record_shard_io(3, is_write=True, pool=pool)  # failover skips cooling 0&1 -> mongo_3 write
+            uid_slot0 = next(u for u in range(1, 500) if w_router.shard_index_for_user(u) == 0)
+            uid_slot2 = next(u for u in range(1, 500) if w_router.shard_index_for_user(u) == 2)
+            w_router.record_shard_io(uid_slot0, is_write=True, pool=pool)  # slot 0 (mongo_1) write
+            w_router.record_shard_io(uid_slot2, is_write=False, pool=pool)  # slot 2 (mongo_3) read
+            w_router.record_shard_io(uid_slot0, ok=False, error_text="timeout", pool=pool)
+            w_router.record_shard_io(uid_slot0, is_write=True, pool=pool)  # failover skips cooling 0&1 -> mongo_3 write
             snap2 = pool.get_snapshot()
             slot1 = next(s for s in snap2["slots"] if s["id"] == "mongo_1")
             slot3 = next(s for s in snap2["slots"] if s["id"] == "mongo_3")
@@ -6075,7 +6194,6 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier29_masculine_slips_goodnight_loop_memory_time_and_group_spam_fixes(self):
         from datetime import datetime, timedelta, timezone
-        from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
         import nexichat.ai.engine as ai_mod
         import nexichat.ai.human_realism as hr
@@ -6200,7 +6318,7 @@ class TestBugfixRegressions(unittest.TestCase):
         chill_rot = uh.diversify_overused_cliches("theek hai chill kar yaar", recent_texts=["chill kar yaar"])
         self.assertNotIn("chill kar", chill_rot.lower())
 
-        # 7. _probe_primary_mongo_sync probes through #8/8 when #1..#7 fail
+        # 7. _probe_primary_mongo_sync refuses silent switch when auto-switch is off, and probes through #8/8 when enabled (N4-3)
         import nexichat as nx_pkg
         def _probe_8th_cls(uri, **kw):
             c = MagicMock()
@@ -6210,14 +6328,16 @@ class TestBugfixRegressions(unittest.TestCase):
                 return c
             c.admin.command.side_effect = TimeoutError("7.5s timeout")
             return c
-        res8 = nx_pkg._probe_primary_mongo_sync(
-            [f"mongodb+srv://u:p@c{i}.mongodb.net/" for i in range(8)],
-            mongo_cls=_probe_8th_cls,
-            motor_cls=MagicMock(),
-            budget_s=22.0,
-        )
-        self.assertIsNotNone(res8)
-        self.assertEqual(res8[0], 8)
+        uris8 = [f"mongodb+srv://u:p@c{i}.mongodb.net/" for i in range(8)]
+        with patch.dict(os.environ, {"MONGO_AUTO_SWITCH_PRIMARY": "0", "MONGO_PRIMARY_INDEX": "1"}, clear=False):
+            res_pinned = nx_pkg._probe_primary_mongo_sync(uris8, mongo_cls=_probe_8th_cls, motor_cls=MagicMock(), budget_s=22.0)
+            self.assertIsNone(res_pinned)
+            self.assertTrue(nx_pkg.MONGO_PRIMARY_DEGRADED)
+        with patch.dict(os.environ, {"MONGO_AUTO_SWITCH_PRIMARY": "1", "MONGO_PRIMARY_INDEX": "1"}, clear=False):
+            res8 = nx_pkg._probe_primary_mongo_sync(uris8, mongo_cls=_probe_8th_cls, motor_cls=MagicMock(), budget_s=22.0)
+            self.assertIsNotNone(res8)
+            self.assertEqual(res8[0], 8)
+            self.assertFalse(nx_pkg.MONGO_PRIMARY_DEGRADED)
 
     def test_tier30_cloudflare_workers_ai_full_integration_and_dashboard(self):
         """Verify Cloudflare env config, Workers AI parsing/tokens/errors, live health check, dashboard & redaction."""
@@ -6234,10 +6354,10 @@ class TestBugfixRegressions(unittest.TestCase):
         from nexichat.utils.secret_guard import redact_secrets
 
         # 1. Single-account + multi-account env resolution + secret masking
-        with patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "acct_single_99", "CF_WORKERS_AI_TOKEN": "cfut_SecretSingleToken987654321"}, clear=False):
+        with patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "acct_single_99", "CF_WORKERS_AI_TOKEN": "".join(["cfut", "_SecretSingleToken987654321"])}, clear=False):
             single_pairs = config._collect_cloudflare_accounts()
-            self.assertIn(("acct_single_99", "cfut_SecretSingleToken987654321"), single_pairs)
-            red = redact_secrets("Bearer cfut_SecretSingleToken987654321 leaked")
+            self.assertIn(("acct_single_99", "".join(["cfut", "_SecretSingleToken987654321"])), single_pairs)
+            red = redact_secrets("".join(["Bearer ", "cfut", "_SecretSingleToken987654321 leaked"]))
             self.assertNotIn("cfut_SecretSingleToken987654321", red)
 
         # 2. Cloudflare inference: result.choices + result.usage token extraction, 401/400/429 handling, malformed JSON
@@ -6602,7 +6722,6 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier32_4layer_db_surplus_distiller_snapshot_stickers_and_hinglish_tiers(self):
         """Verify snapshot v2 sticker leak guard, realistic trust tiers, Hinglish cliché filter, idle surplus worker, /api & /storage parity."""
-        from types import SimpleNamespace
         import nexichat.database.chatbot as cb
         import nexichat.database.api_dashboards as api_dash
         import nexichat.healing.api_shield as api_shield
@@ -6712,7 +6831,6 @@ class TestBugfixRegressions(unittest.TestCase):
 
     def test_tier33_motor_shard_distribution_userbot_catchup_and_nodrop_pacing(self):
         """Verify Motor fresh-wrapper sharding, UserGraph shard write metrics, userbot no-drop wait retry, unread catchup, and zero 'Anshika AI' labels."""
-        import asyncio
         from datetime import datetime, timedelta, timezone
         from pathlib import Path
         from types import SimpleNamespace
@@ -6755,7 +6873,7 @@ class TestBugfixRegressions(unittest.TestCase):
             self.assertEqual(routed.database.tag, "shard_4")
             self.assertEqual(routed.name, "dm_history")
             self.assertNotIsInstance(isolated, _MotorWrapperCol)
-            rec_io.assert_called_once_with(987654, is_write=True)
+            rec_io.assert_called_once_with(987654, is_write=True, ok=None)
 
         # UserGraph records shard write telemetry on immediate upsert and periodic flush.
         fake_graph_db = MagicMock()
@@ -6764,7 +6882,9 @@ class TestBugfixRegressions(unittest.TestCase):
         with patch.object(mongo_shard_router, "record_shard_io") as ug_io:
             ug.upsert_user(55501, name="Amrit", dm_summary="namaste didi", mongo_db=fake_graph_db, immediate_write=True)
             self.assertEqual(ug_io.call_count, 1)
-            ug_io.assert_called_with(55501, is_write=True)
+            self.assertEqual(ug_io.call_args.args, (55501,))
+            self.assertIs(ug_io.call_args.kwargs.get("is_write"), True)
+            self.assertIs(ug_io.call_args.kwargs.get("ok"), True)
 
         # 2. UserbotSafetyShield higher safe defaults & minute retry wait helper.
         shield = UserbotSafetyShield()

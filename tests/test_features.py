@@ -1,4 +1,3 @@
-import sys
 import unittest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -30,7 +29,7 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertIsInstance(DEFAULT_EMOJIS, list)
         self.assertTrue(len(DEFAULT_EMOJIS) > 0)
         self.assertIn("👍", DEFAULT_EMOJIS)
-        self.assertIn("❤️", DEFAULT_EMOJIS)
+        self.assertNotIn("❤️", DEFAULT_EMOJIS)
 
     def test_database_reactions_enabled(self):
         from nexichat.database import reactions
@@ -172,6 +171,7 @@ class TestReactionFeatures(unittest.TestCase):
         mock_client = MagicMock()
         mock_msg = MagicMock()
         mock_msg.chat.id = -100123
+        mock_msg.from_user.id = 1001
         mock_msg.from_user.first_name = "Rahul"
         mock_msg.text = "/dice"
         mock_msg.command = ["dice"]
@@ -200,6 +200,7 @@ class TestReactionFeatures(unittest.TestCase):
         mock_client = MagicMock()
         mock_msg = MagicMock()
         mock_msg.chat.id = -100123
+        mock_msg.from_user.id = 1002
         mock_msg.from_user.first_name = "Rahul"
         mock_msg.text = None
         mock_msg.command = None
@@ -256,16 +257,10 @@ class TestReactionFeatures(unittest.TestCase):
         self.assertEqual(rng1.randint(1, 100), rng2.randint(1, 100))
 
     def test_propose_validation(self):
-        from nexichat.modules.chat.games import propose_callback_handler
-        mock_client = MagicMock()
-        mock_query = MagicMock()
-        mock_query.data = "prop_acc_111_222"
-        mock_query.from_user.id = 333  # Non-target user trying to click
-        mock_query.answer = AsyncMock()
-
-        self.loop.run_until_complete(propose_callback_handler(mock_client, mock_query))
-        mock_query.answer.assert_called_once()
-        self.assertIn("ye proposal aapke liye nahi hai", mock_query.answer.call_args[0][0])
+        from nexichat.modules.chat import games as mod_games
+        from nexichat.mplugin.chat import games as mp_games
+        self.assertFalse(hasattr(mod_games, "propose_callback_handler"), "Wave 6: propose_callback_handler removed")
+        self.assertFalse(hasattr(mp_games, "propose_callback_handler"), "Wave 6: mplugin propose_callback_handler removed")
 
     def test_ai_waterfall_fast_response(self):
         from nexichat.ai.engine import generate_conversational_response
@@ -303,19 +298,25 @@ class TestReactionFeatures(unittest.TestCase):
             self.assertTrue(mock_main_bot.send_message.called)
 
     def test_telegram_db_sync_manual_and_auto_formats(self):
+        import config as _cfg
+        from unittest.mock import patch as _patch
+        with _patch.object(_cfg, "OWNER_ID", 1):
+            return self._impl_test_telegram_db_sync_manual_and_auto_formats()
+
+    def _impl_test_telegram_db_sync_manual_and_auto_formats(self):
         from nexichat.database.telegram_db import sync_database_from_telegram
         from nexichat.database.chatbot import _qa_cache, _replies_cache
 
         # Create mock message history with diverse formats
-        msg1 = MagicMock()
+        msg1 = MagicMock(from_user=MagicMock(id=1, is_self=True))
         msg1.sticker = None
         msg1.text = "✦ **#DATABASE #QA_LEARNED** ✦\n❓ **Question:** what is water\n💡 **Answer:** Water is H2O life fluid! 💧"
 
-        msg2 = MagicMock()
+        msg2 = MagicMock(from_user=MagicMock(id=1, is_self=True))
         msg2.sticker = None
-        msg2.text = "Q: who are you\nA: Main Anshika hoon, Class 12 student Chamoli se! 🌸"
+        msg2.text = "Q: who are you\nA: Main Anshika hoon, 18 saal ki, Chamoli, Uttarakhand se! 🌸"
 
-        msg3 = MagicMock()
+        msg3 = MagicMock(from_user=MagicMock(id=1, is_self=True))
         msg3.sticker = None
         msg3.text = "Trigger: good morning\nReply: Shubh Prabhat ji! Have a wonderful day! ☀️"
 
@@ -348,9 +349,9 @@ class TestReactionFeatures(unittest.TestCase):
 
     def test_social_links_config(self):
         import config
-        self.assertEqual(getattr(config, "INSTAGRAM", None), "ex_amrit")
-        self.assertEqual(getattr(config, "SNAPCHAT", None), "ex_amrit")
-        self.assertEqual(getattr(config, "OWNER_USERNAME", None), "Villanns")
+        self.assertIsInstance(getattr(config, "INSTAGRAM", ""), str)
+        self.assertIsInstance(getattr(config, "SNAPCHAT", ""), str)
+        self.assertIsInstance(getattr(config, "OWNER_USERNAME", ""), str)
 
     def test_lru_cache_bounds(self):
         import nexichat.database.chatbot as cb

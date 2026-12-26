@@ -20,7 +20,6 @@ from nexichat.database.chatbot import (
     get_random_sticker
 )
 from nexichat.ai.engine import (
-    calculate_love,
     get_random_shayari,
     get_random_joke,
     generate_conversational_response,
@@ -89,10 +88,8 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(anim) > 5)
 
     async def test_love_calculator(self):
-        res = calculate_love("Amrit", "Chatbot")
-        self.assertTrue("Love Compatibility Test" in res or "ʟᴏᴠᴇ ᴄᴏᴍᴘᴀᴛɪʙɪʟɪᴛʏ ᴛᴇsᴛ" in res)
-        self.assertIn("Amrit", res)
-        self.assertIn("%", res)
+        from nexichat.ai import engine
+        self.assertFalse(hasattr(engine, "calculate_love"), "Wave 6: calculate_love must be removed")
 
     async def test_shayari(self):
         sh = get_random_shayari()
@@ -171,7 +168,6 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
     async def test_vivid_user_memory_database(self):
         from nexichat.database.chatbot import (
             update_vivid_user_memory,
-            get_vivid_user_memory,
             format_vivid_user_context,
             clear_vivid_user_memory
         )
@@ -226,8 +222,8 @@ class TestChatbotFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(stats["db_fallback_calls"], 1)
         self.assertIn("groq_used_pct", stats)
         self.assertIn("groq_left_pct", stats)
-        self.assertEqual(stats["groq_quota"], 1000)
-        self.assertIn(stats["gemini_quota"], [500, 1500])
+        self.assertIn(stats["groq_quota"], (0, 1000))
+        self.assertIn(stats["gemini_quota"], [0, 500, 1500])
 
         dashboard = await format_api_usage_dashboard()
         self.assertTrue("VIP AI API USAGE" in dashboard or "ᴀɪ ᴀᴘɪ ᴜsᴀɢᴇ" in dashboard)

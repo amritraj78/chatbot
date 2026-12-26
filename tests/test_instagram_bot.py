@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+import tempfile
 import unittest
 from unittest.mock import MagicMock, AsyncMock, patch
 
@@ -15,8 +16,6 @@ from nexichat.integrations.instagram_bot import (
     InstagramChatbotClient,
     InstagramUserbot,
     start_instagram_bot,
-    stop_instagram_bot,
-    SESSION_FILE_PATH,
 )
 
 
@@ -24,19 +23,11 @@ class TestInstagramBot(unittest.TestCase):
     def setUp(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
-        self.test_session_file = os.path.join("cache", "test_ig_session.json")
-        if os.path.exists(self.test_session_file):
-            try:
-                os.remove(self.test_session_file)
-            except OSError:
-                pass
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.test_session_file = os.path.join(self._tmp_dir.name, "test_ig_session.json")
 
     def tearDown(self):
-        if os.path.exists(self.test_session_file):
-            try:
-                os.remove(self.test_session_file)
-            except OSError:
-                pass
+        self._tmp_dir.cleanup()
         self.loop.close()
 
     def test_client_send_direct_text_thread(self):
