@@ -945,9 +945,9 @@ def apply_realism_post_guards(
     turn_n = _TURN_COUNTER.get(key, 0) + 1
     _TURN_COUNTER[key] = turn_n
     cname = str(confirmed_name or "").strip()
-    if not cname:
+    if "goraj" not in cname.lower() and "goraj" not in ut.lower():
         rt = re.sub(r"\b(?:Goraj)\b", "yaar", rt, flags=re.I)
-    else:
+    if cname:
         if re.search(rf"\b{re.escape(cname)}\b", rt, re.I):
             last_used = _NAME_USED_TURN.get(key, -99)
             if (turn_n - last_used) < 3:

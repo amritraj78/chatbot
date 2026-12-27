@@ -349,6 +349,15 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
         stranger_out = rg.apply_realism_post_guards(1, 9931, "main Bihar se hu", "main Bihar se hu", rel_stage="new")
         self.assertNotIn("chamoli", stranger_out.lower())
 
+        goraj_out = rg.apply_realism_post_guards(
+            1,
+            9932,
+            "padh le",
+            "Bas kar Goraj, faltu baatein mat badha",
+            confirmed_name="👑 CHAUDHARI__19 👑",
+        )
+        self.assertNotIn("goraj", goraj_out.lower())
+
     def test_21_group_member_verbatim_echo_blocked(self):
         """Bug 4: Group member verbatim echo like '@itamrit: Busy ho kya' must be rejected."""
         from nexichat.ai.human_realism import is_group_member_echo
