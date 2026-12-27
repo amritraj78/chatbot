@@ -90,6 +90,9 @@ _DEV_CHAR_CHECK_RE = re.compile(r"[\u0900-\u097F]")
 _LAT_CHAR_CHECK_RE = re.compile(r"[A-Za-z]")
 _TUMHE_KYA_KAR_RE = re.compile(r"\btumhe\s+(kya\s+kar\s+rahe\s+ho)\b", re.IGNORECASE)
 
+_SLASH_PAIR_RE = re.compile(r"(?<![/:.])\b([A-Za-z]{3,16})/([A-Za-z]{3,16})\b(?!/)")
+_SKIP_SLASH_WORDS = frozenset({"http", "https", "com", "org", "net", "amp"})
+
 _FEMALE_SELF_VERB_RULES = (
     (re.compile(r"\bsamajh\s+g(?:aya|ya)\b", re.IGNORECASE), "samajh gayi"),
     (re.compile(r"\b([a-z]{2,18})\s+g(?:aya|ya)\s+h[ou]+n?\b", re.IGNORECASE), r"\1 gayi hu"),
@@ -239,5 +242,6 @@ def _sanitize_gender_and_script_slips(
             t = pat.sub(repl, t)
     t = _DOUBLE_NEG_RE.sub(r"hi \1", t)
     t = _DUP_NEG_WORD_RE.sub(r"\1", t)
+    t = _SLASH_PAIR_RE.sub(lambda m: m.group(0) if (m.group(1).lower() in _SKIP_SLASH_WORDS or m.group(2).lower() in _SKIP_SLASH_WORDS) else f"{m.group(1)} ya {m.group(2)}", t)
     t = _LLM_META_TAIL_RE.sub("", _WEIRD_MOON_EMOJI_RE.sub("", t)).strip()
     return t

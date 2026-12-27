@@ -97,6 +97,7 @@ from nexichat.ai.human_realism import (
     is_reply_time_appropriate,
     mark_bot_sent_dm,
     record_group_bot_sent,
+    resolve_user_gender,
 )
 import config
 from nexichat.utils.tg_compat import redact_secrets, track_task, safe_send_message
@@ -879,6 +880,7 @@ from nexichat.ai.safety_guards import (
     _HARASSMENT_OR_RUDE_RE,
     _RUDE_INSULT_RE,
     _STRANGER_FRIEND_ASK_RE,
+    block_media_false_promise,
     detect_bot_or_ai_accusation_reply,
     detect_bot_trap_deflection,
     detect_boy_accusation_reply,
@@ -890,6 +892,7 @@ from nexichat.ai.safety_guards import (
     get_abuse_refusal,
     get_apology_response,
     get_grudge_anger_reply,
+    guard_dm_verbatim_user_echo,
     get_proof_or_call_deflection,
     is_abusive,
 )
@@ -3646,7 +3649,7 @@ async def _generate_conversational_response_core(
     allow_multiline = should_allow_multiline(user_text, is_question_mode=is_question_mode)
     turn_emotion = _detect_turn_emotion(user_text)
 
-    _detected_user_gender = detect_user_gender(user_text, user_name=user_name or "")
+    _detected_user_gender = resolve_user_gender(bot_id, int(user_id or 0), user_text=user_text, user_name=user_name or "")
     recent_bot_replies: List[str] = []
 
     reply_word_cap = max(reply_word_cap, 1)
@@ -3681,7 +3684,7 @@ async def _generate_conversational_response_core(
         )
         if cleaned_reply == "":
             return ""
-        reply_str = cleaned_reply or "hii aur kya haal hai"
+        reply_str = block_media_false_promise(cleaned_reply or "hii aur kya haal hai", user_text=user_text)
         reply_str = fix_time_mismatched_meal_words(reply_str, user_text)
         reply_str = fix_user_gender_pronouns(reply_str, _detected_user_gender)
         try:
@@ -3747,6 +3750,9 @@ async def _generate_conversational_response_core(
             prefer_roman_hinglish=(not _user_wants_dev),
             replace_cliches=(not is_question_mode and lang != "english" and not _user_wants_dev),
         ) or reply_str
+        reply_str = fix_user_gender_pronouns(reply_str, _detected_user_gender)
+        if not is_question_mode and not is_group_turn and reply_str:
+            reply_str = guard_dm_verbatim_user_echo(reply_str, user_text, recent_bot_replies=recent_bot_replies)
         if user_id and reply_str:
             try:
                 from nexichat.brain import BrainTurnInput, nexi_brain_pipeline
@@ -4062,9 +4068,12 @@ async def _generate_conversational_response_core(
             f"{vivid_context}\n[Voice Note Disabled Rule: NEVER promise or send an audio/voice note; "
             f"casually say in short Hinglish text that you can't send voice notes right now and prefer texting.]"
         ).strip()
-    _detected_user_gender = detect_user_gender(
-        user_text,
+    _detected_user_gender = resolve_user_gender(
+        bot_id,
+        int(user_id or 0),
+        user_text=user_text,
         user_name=user_name or "",
+        history=_raw_dm_history,
         existing_gender=(vivid_mem.get("gender") if isinstance(vivid_mem, dict) else None),
     )
     _ist_hint = build_ist_time_reality_hint()

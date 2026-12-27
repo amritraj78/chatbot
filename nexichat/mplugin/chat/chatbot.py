@@ -2480,7 +2480,20 @@ async def catchup_userbot_unread_dms(
                     response_text = get_crisis_support_reply(detect_crisis_language(pre_crisis_text or full_merged_text or _top_txt_loop))
                 else:
                     sec_p = await resolve_business_secretary_prompt(top_msg, bot_id=bot_id)
-                    eff_sec = f"{sec_p}\n{resume_hint}".strip() if (sec_p and resume_hint) else (resume_hint or sec_p)
+                    _cu_delay_s = 0.0
+                    try:
+                        _top_dt = getattr(top_msg, "date", None)
+                        if isinstance(_top_dt, datetime):
+                            _top_utc = _top_dt if _top_dt.tzinfo else _top_dt.replace(tzinfo=timezone.utc)
+                            _cu_delay_s = max(0.0, (datetime.now(timezone.utc) - _top_utc).total_seconds())
+                    except Exception:
+                        _cu_delay_s = 0.0
+                    _late_note = (
+                        f"[Late Catchup: user texted {int(_cu_delay_s // 60)} min ago — begin warmly with a short real-life excuse like 'sorry abhi dekha msg', never reply dryly]"
+                        if _cu_delay_s >= 1800.0
+                        else ""
+                    )
+                    eff_sec = "\n".join(x for x in (sec_p, resume_hint, _late_note) if x).strip()
                     response_text = await generate_conversational_response(
                         merged_text,
                         u_name,
@@ -2491,6 +2504,11 @@ async def catchup_userbot_unread_dms(
                         chat_id=chat_id,
                         secretary_prompt=eff_sec,
                     )
+                    if response_text and _cu_delay_s >= 1800.0 and not re.search(r"\b(?:sorry|abhi\s+dekha|busy\s+thi|silent|missed|der\s+ho)\b", response_text, re.I):
+                        from nexichat.ai.realism_guard import build_catchup_ack_prefix
+                        _ack = build_catchup_ack_prefix(bot_id, int(chat_id or 0), _cu_delay_s, is_crisis=False)
+                        if _ack:
+                            response_text = f"{_ack}, {response_text}" if "||" not in response_text else f"{_ack} || {response_text}"
                 # N2-8: Empty/whitespace generation must NOT mark done/read (retryable) EXCEPT intentional explicit-abuse silence
                 if not response_text or not str(response_text).strip():
                     try:

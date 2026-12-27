@@ -27,7 +27,15 @@ _BOT_TEST_TRAP_RE = re.compile(r"\b(?:repeat\s+after\s+me|say\s+[a-z0-9_]+\s+(?:
 _HOMEWORK_CODE_RE = re.compile(r"\b(?:write|give|generate|banao|likho)\b.{0,30}\b(?:python|java|javascript|c\+\+|html|css|sql|code|program|script|essay|article|500\s*words)\b", re.IGNORECASE)
 _MATH_SOLVE_TRAP_RE = re.compile(r"\b(?:solve|integrate|differentiate)\b.{0,25}\b(?:equation|integral|matrix|calculus)\b", re.IGNORECASE)
 _CALL_DEMAND_RE = re.compile(r"\b(?:(?:video|voice|audio|phone)\s*call|vc\s*(?:pe|karo|uthao|aao)|call\s*(?:karo|uthao|lagao|pe\s+aao|karke\s+batao|kar\s+sakti))\b", re.IGNORECASE)
-_PHOTO_DEMAND_RE = re.compile(r"\b(?:(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|selfie|tasveer|image)|selfie\s*(?:bhejo|do|send|dikhao)|(?:face|shakal|chehra)\s*dikhao)\b", re.IGNORECASE)
+_PHOTO_DEMAND_RE = re.compile(
+    r"\b(?:(?:apni|real|khud\s+ki|live)\s*(?:photo|pic|pics|selfie|tasveer|image)|"
+    r"(?:photo|pic|pics|selfie|tasveer)\s*(?:bhej\w*|do|de\s+do|send|dikhao|kb|kab|kaha)|"
+    r"(?:bhej\w*|send|dikhao)\s+(?:na\s+|yr\s+|yaar\s+|toh\s+)?(?:apni\s+)?(?:photo|pic|pics|selfie|tasveer)|"
+    r"(?:face|shakal|chehra)\s*dikhao|"
+    r"(?!.*\b(?:pdf|notes?|link|code|file|book|song|gaana|number|naam|syllabus)\b)"
+    r"(?:phir\s+kab\s+bhej\w*|kab\s+bhej\w*|kha\s+bheja|kahan\s+bheja|bhejo\s*gi(?:\s+n[ahi]+)?))\b",
+    re.IGNORECASE,
+)
 _VOICE_KW_RE = re.compile(r"\b(?:voice|audio|awa?z|bolke)\b", re.IGNORECASE)
 _SLEEP_SIGNOFF_RE = re.compile(r"\b(so+ne|sleep|good\s*night|goodnight|sweet\s*dreams|gn8?|shubh\s*ratri|subh\s*ratri|so\s*jao?)\b", re.IGNORECASE)
 _BUSY_SIGNOFF_RE = re.compile(r"\b(busy|kaam)\b", re.IGNORECASE)

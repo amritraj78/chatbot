@@ -21,11 +21,15 @@ _IST_TZ = timezone(timedelta(hours=5, minutes=30))
 # ==============================================================================
 _MALE_SELF_RE = re.compile(
     r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladka|larka|boy|guy|mard|male)\b|"
-    r"\b(?:kar\s+raha\s+hu|ja\s+raha\s+hu|dekh\s+raha\s+hu|bol\s+raha\s+hu|so\s+raha\s+hu|"
-    r"soch\s+raha\s+hu|baith\s+raha\s+hu|likh\s+raha\s+hu|sun\s+raha\s+hu|bhej\s+raha\s+hu|"
-    r"samajh\s+raha\s+hu|padh\s+raha\s+hu|kha\s+raha\s+hu|aa\s+raha\s+hu|rehta\s+hu|karta\s+hu|"
-    r"padhta\s+hu|batata\s+hu|puchta\s+hu|gaya\s+hu|thak\s+gaya|"
-    r"ladki\s+nhi\s+hu|ladki\s+nahi\s+hu|manunga|karunga|bolunga|jaunga|dekhunga|bhejunga|likhunga|sochunga|aaunga)\b",
+    r"\b(?:kar\s+raha\s+h[ou]+n?|ja\s+raha\s+h[ou]+n?|dekh\s+raha\s+h[ou]+n?|bol\s+raha\s+h[ou]+n?|so\s+raha\s+h[ou]+n?|"
+    r"soch\s+raha\s+h[ou]+n?|baith\s+raha\s+h[ou]+n?|likh\s+raha\s+h[ou]+n?|sun\s+raha\s+h[ou]+n?|bhej\s+raha\s+h[ou]+n?|"
+    r"samajh\s+raha\s+h[ou]+n?|padh\s+raha\s+h[ou]+n?|kha\s+raha\s+h[ou]+n?|aa\s+raha\s+h[ou]+n?|khel\s+raha\s+h[ou]+n?|"
+    r"rehta\s+h(?:u+n?|oo+n?)|karta\s+h(?:u+n?|oo+n?)|padhta\s+h(?:u+n?|oo+n?)|batata\s+h(?:u+n?|oo+n?)|"
+    r"puchta\s+h(?:u+n?|oo+n?)|khelta\s+h(?:u+n?|oo+n?)|gaya\s+h[ou]+n?|thak\s+gaya|"
+    r"ladki\s+nhi\s+h[ou]+n?|ladki\s+nahi\s+h[ou]+n?|manunga|karunga|bolunga|jaunga|dekhunga|bhejunga|likhunga|sochunga|aaunga)\b|"
+    r"(?<!\bwoh\s)(?<!\bwo\s)(?<!\bhe\s)(?<!\bkoi\s)(?<!\bbhai\s)(?<!\bsir\s)(?<!\bpapa\s)(?<!\bdost\s)"
+    r"\b(?:khel|kar|padh|dekh|baith|aa|ja|soch|likh|kha|pi)\s+raha\s+(?:hai|hu|hoon)\b|"
+    r"^(?:abhi\s+toh\s+|bas\s+|mobile\s+|notes?\s+|read\s+)*[a-z\s]{0,24}(?:baithe|dekh\s+rahe|padh\s+rahe|khel\s+rahe|kar\s+rahe)\s+h(?:ai|ia)\b",
     re.IGNORECASE,
 )
 
@@ -37,7 +41,7 @@ _FEMALE_SELF_RE = re.compile(
 )
 
 _COMMON_MALE_NAMES = {
-    "pritam", "abhay", "arjun", "garv", "yash", "ankit", "rocky", "sahil", "mukesh",
+    "pritam", "abhay", "arjun", "garv", "yash", "ankit", "rocky", "sahil", "mukesh", "lavkush",
     "adidev", "shashwat", "rohit", "rahul", "aman", "raj", "amrit", "amit", "sumit",
     "ankur", "ayush", "harsh", "aryan", "kabir", "rohan", "vikas", "vivek", "deepak",
     "gaurav", "saurabh", "mayank", "nitin", "mohit", "sachin", "vishal", "akash",
@@ -53,6 +57,9 @@ _COMMON_FEMALE_NAMES = {
     "ishita", "mansi", "ritika", "sonali", "swati", "kajal", "payal", "jyoti", "radha",
     "meera", "sanya", "tanya", "vaishnavi", "nandini", "garima", "bhavna", "chahat",
 }
+
+
+_USER_GENDER_CACHE: Dict[tuple, str] = {}
 
 
 def detect_user_gender(
@@ -77,6 +84,33 @@ def detect_user_gender(
     return None
 
 
+def resolve_user_gender(
+    bot_id: Any,
+    user_id: int,
+    *,
+    user_text: str = "",
+    user_name: str = "",
+    history: Optional[List[Dict[str, Any]]] = None,
+    existing_gender: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve & cache user gender across current turn, DM history, and first name."""
+    key = (str(bot_id or "main"), int(user_id or 0))
+    cached = _USER_GENDER_CACHE.get(key) if user_id else None
+    g = detect_user_gender(user_text, user_name=user_name, existing_gender=existing_gender or cached)
+    if g is None and history:
+        for turn in reversed(history[-10:]):
+            if isinstance(turn, dict) and turn.get("role") == "user" and turn.get("text"):
+                gh = detect_user_gender(str(turn["text"]), user_name="")
+                if gh in ("male", "female"):
+                    g = gh
+                    break
+    if g in ("male", "female") and user_id:
+        if len(_USER_GENDER_CACHE) > 2000:
+            _USER_GENDER_CACHE.clear()
+        _USER_GENDER_CACHE[key] = g
+    return g
+
+
 def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
     """
     Prevent addressing a confirmed male or female user with mismatched Hindi verbs (R3-2).
@@ -94,15 +128,8 @@ def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
             (r"\bdekhogi\b", "dekhoge"),
             (r"\bkhaogi\b", "khaoge"),
             (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
-            (r"\bkar\s+rahi\s+ho\b", "kar rahe ho"),
-            (r"\bja\s+rahi\s+ho\b", "ja rahe ho"),
-            (r"\bbol\s+rahi\s+ho\b", "bol rahe ho"),
-            (r"\baa\s+rahi\s+ho\b", "aa rahe ho"),
-            (r"\bdekh\s+rahi\s+ho\b", "dekh rahe ho"),
-            (r"\bsoch\s+rahi\s+ho\b", "soch rahe ho"),
-            (r"\bkarti\s+ho\b", "karte ho"),
-            (r"\brehti\s+ho\b", "rehte ho"),
-            (r"\bpadhti\s+ho\b", "padhte ho"),
+            (r"(?<!\bmain\s)(?<!\bmai\s)(?<!\bme\s)\b([a-z]{2,18})\s+rahi\s+ho\b(?!\s*(?:main|mai|me)\b)", r"\1 rahe ho"),
+            (r"\b(kar|reh|padh|khel|dekh|bol|sun|soch|likh|ja|aa|kha|pi|samajh|bhej|puch|rakh)ti\s+ho\b", r"\1te ho"),
             (r"\bpagal\s+ladki\b", "pagal ladke"),
         )
     else:
@@ -115,15 +142,8 @@ def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
             (r"\bdekhoge\b", "dekhogi"),
             (r"\bkhaoge\b", "khaogi"),
             (r"\bso\s+gaye\s+ho\b", "so gayi ho"),
-            (r"\bkar\s+rahe\s+ho\b", "kar rahi ho"),
-            (r"\bja\s+rahe\s+ho\b", "ja rahi ho"),
-            (r"\bbol\s+rahe\s+ho\b", "bol rahi ho"),
-            (r"\baa\s+rahe\s+ho\b", "aa rahi ho"),
-            (r"\bdekh\s+rahe\s+ho\b", "dekh rahi ho"),
-            (r"\bsoch\s+rahe\s+ho\b", "soch rahi ho"),
-            (r"\bkarte\s+ho\b", "karti ho"),
-            (r"\brehte\s+ho\b", "rehti ho"),
-            (r"\bpadhte\s+ho\b", "padhti ho"),
+            (r"(?<!\bmain\s)(?<!\bmai\s)(?<!\bme\s)\b([a-z]{2,18})\s+rahe\s+ho\b(?!\s*(?:main|mai|me)\b)", r"\1 rahi ho"),
+            (r"\b(kar|reh|padh|khel|dekh|bol|sun|soch|likh|ja|aa|kha|pi|samajh|bhej|puch|rakh)te\s+ho\b", r"\1ti ho"),
             (r"\bpagal\s+ladke\b", "pagal ladki"),
         )
     for pat, rep in replacements:

@@ -127,6 +127,64 @@ def detect_girl_proof_or_call_request(text: str) -> Optional[str]:
     return None
 
 
+_MEDIA_PROMISE_EXPLICIT_RE = re.compile(
+    r"(?:\b(?:pic|pics|photo|photos|selfie|tasveer|voice\s*note|audio)\b.{0,45}\b(?:bhej\s+(?:dungi|rahi|rhi|du)|send\s+kar(?:ungi|ti)|kal\s+bhej|subah\s+(?:\d{1,2}\s*baje\s+)?(?:tak\s+)?bhej|baad\s+mein?\s+(?:pakka\s+)?bhej)\w*|"
+    r"\bnetwork\s+(?:thik|theek|sahi)\s+hote\s+hi.{0,30}bhej\w*|\bsubah\s+\d{1,2}\s*baje\s+(?:tak\s+)?bhej\s+dungi\b)",
+    re.IGNORECASE,
+)
+_MEDIA_CONTEXT_ASK_RE = re.compile(
+    r"\b(?:pic|pics|photo|photos|selfie|tasveer|voice\s*note|audio|bhejo|bhej\s*do|bhejogi|kab\s+bhej|kha\s+bheja|kahan\s+bheja)\b",
+    re.IGNORECASE,
+)
+_MEDIA_PROMISE_AMBIENT_RE = re.compile(
+    r"\b(?:abhi\s+(?:pakka\s+)?bhej\s+r[ae]?hi|pakka\s+(?:ab\s+)?bhej\s+r[ae]?hi|bas\s+(?:abhi\s+)?upload\s+ho\s+raha|"
+    r"bhej\s+di\s+maine|lo\s+bhej\s+diya|check\s+kar\s+lo.{0,20}(?:aa\s+gayi|bhej)|aa\s+gayi\s+hogi|"
+    r"(?:bas\s+)?2\s*min(?:ute)?\s+(?:de|ruk\w*).{0,20}bhej|bhej\s+dungi)\b",
+    re.IGNORECASE,
+)
+
+
+def block_media_false_promise(reply_text: str, user_text: str = "") -> str:
+    """Block AI hallucinations promising photos/selfies/voice notes later or lying that one was sent."""
+    rt = str(reply_text or "").strip()
+    if not rt:
+        return rt
+    ut = str(user_text or "").strip()
+    if _MEDIA_PROMISE_EXPLICIT_RE.search(rt) or (ut and _MEDIA_CONTEXT_ASK_RE.search(ut) and _MEDIA_PROMISE_AMBIENT_RE.search(rt)):
+        return random.choice([
+            "photo ya voice note bhejna mere liye possible nahi hai yaar, bas chat pe hi baat kar sakte hain",
+            "main apni photos online share nahi karti yaar, sirf text pe baat karo",
+            "pic abhi kya kabhi bhi nahi bhej paungi, yahin chat pe normal baat karte hain",
+        ])
+    return rt
+
+
+def guard_dm_verbatim_user_echo(
+    reply_text: str,
+    user_text: str,
+    *,
+    recent_bot_replies: Optional[List[str]] = None,
+) -> str:
+    """Prevent echoing back the user's own short DM message verbatim (e.g., 'Haan thanks' -> 'Haan thanks')."""
+    rt = str(reply_text or "").strip()
+    ut = str(user_text or "").strip()
+    if not rt or not ut:
+        return rt
+    u_norm = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", ut.lower()).strip()
+    r_norm = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", rt.lower()).strip()
+    if u_norm and r_norm == u_norm and len(r_norm) >= 4:
+        excl = {str(x or "").strip().lower() for x in (recent_bot_replies or []) if x}
+        if re.search(r"\b(?:thanks|thank\s*you|thnx|shukriya|welcome)\b", u_norm):
+            pool = ["koi baat nahi yaar", "arre mention not", "most welcome"]
+        else:
+            pool = ["aur batao kya chal raha hai", "achha, aur sab theek?", "haan bolo aur kya scene hai"]
+        for cand in pool:
+            if cand.lower() not in excl:
+                return cand
+        return pool[0]
+    return rt
+
+
 def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
     if kind == "call":
         pool = (

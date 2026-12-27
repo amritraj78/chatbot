@@ -893,10 +893,19 @@ def apply_realism_post_guards(
         rt = "aise topics par main baat nahi karti, chhodo ye sab"
 
     if re.search(r"(?i)\b(?:hotel|room|trip|milne|chamoli\s+aa)\b", ut) and re.search(
-        r"(?i)(?:room\s+alag\s+hi\s+rakhte|trip\s+ka\s+maza\s+hi\s+lete|hotel\s+book\s+kar|trip\s+pe\s+chalte)",
+        r"(?i)(?:room\s+alag(?:\s+alag|\s+hi)?\s+rakhte|trip\s+ka\s+maza\s+hi\s+lete|hotel\s+book\s+kar|trip\s+pe\s+chalte)",
         rt,
     ):
         rt = "nahi yaar, main online logo ke saath trip ya milne nahi jaati, bas chat tak hi theek hai"
+
+    from nexichat.ai.safety_guards import block_media_false_promise as _block_media_promise
+    rt = _block_media_promise(rt, ut)
+
+    if re.search(r"(?i)\b(?:physics|chemistry|maths?|calculus|formulas?|rajwant)\b", ut) and re.search(
+        r"(?i)\b(?:notes\s+padh\s+rahi|formulas?\s+revise\s+kar\s+rahi|study\s+material\s+revise)\b",
+        rt,
+    ):
+        rt = "bas phone chala rahi hu aur music sun rahi thi, tum padhai karo dhyan se"
 
     if re.search(r"(?i)\b(?:good\s*night|gn|sweet\s+dreams|subha\s+bat|so\s+ja|bye+|byy+)\b", ut):
         rt = re.sub(r"(?i)\s*how\s+are\s+you\s+today\??", "", rt).strip(" ,.-")

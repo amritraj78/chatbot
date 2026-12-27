@@ -592,6 +592,97 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
         self.assertIsNone(res2)
         self.assertTrue(any("ChatWriteForbidden" in line for line in cm.output))
 
+    def test_26_male_user_rahi_ho_fixed_and_slash_pair_removed(self):
+        """12:25-12:26 PM screenshots: male cues ('khel raha hai', 'padhta hun', 'dekh rahe hai') fix 'rahi ho' & slash pairs."""
+        from nexichat.ai.human_realism import fix_user_gender_pronouns, resolve_user_gender
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+
+        self.assertEqual(resolve_user_gender(0, 88101, user_text="Cricket khel raha hai", user_name="Anku"), "male")
+        self.assertEqual(resolve_user_gender(0, 88102, user_text="Mobile pdf dekh rahe hai", user_name="Lavkush"), "male")
+        self.assertEqual(
+            resolve_user_gender(
+                0,
+                88103,
+                user_text="Aap kya kar rahe ho",
+                user_name="User",
+                history=[{"role": "user", "text": "Nahi clear ho jate rajwant sir se padhta hun"}],
+            ),
+            "male",
+        )
+        # Subsequent turn with neutral text still remembers male via cache
+        self.assertEqual(resolve_user_gender(0, 88103, user_text="thik hai", user_name="User"), "male")
+
+        fixed = fix_user_gender_pronouns("Wah, mast, Kaunse format/teams ke saath khel rahi ho?", "male")
+        fixed = _sanitize_gender_and_script_slips(fixed, prefer_roman_hinglish=True, replace_cliches=True)
+        self.assertIn("khel rahe ho", fixed.lower())
+        self.assertNotIn("khel rahi ho", fixed.lower())
+        self.assertNotIn("format/teams", fixed.lower())
+        self.assertIn("format ya teams", fixed.lower())
+        # URLs must not be rewritten by slash-pair rule
+        url_keep = _sanitize_gender_and_script_slips("ye link https://t.me/amrit_feel dekh lo")
+        self.assertIn("https://t.me/amrit_feel", url_keep)
+
+    def test_27_false_photo_promise_and_kab_bhejogi_blocked(self):
+        """12:30 PM Mukesh screenshot: never promise 'subah 8 baje tak bhej dungi' / 'abhi bhej rahi hu'."""
+        from nexichat.ai.reply_cleaner import clean_modern_girl_reply
+        from nexichat.ai.safety_guards import block_media_false_promise, detect_girl_proof_or_call_request
+        from nexichat.ai import realism_guard as rg
+
+        self.assertEqual(detect_girl_proof_or_call_request("Phir kab bhejo gi"), "photo")
+        self.assertEqual(detect_girl_proof_or_call_request("Bhejo gi nhi photo"), "photo")
+        self.assertIsNone(detect_girl_proof_or_call_request("notes pdf bhejo"))
+
+        for bad in (
+            "Abhi network thik hote hi, subah 8 baje tak bhej dungi",
+            "Abhi bhej rahi hu, bas 2 minute de",
+            "ye le, bhej di maine, check kar lo aa gayi hogi",
+        ):
+            guarded = block_media_false_promise(bad, "Phir kab bhejo gi photo")
+            self.assertNotIn("bhej dungi", guarded.lower())
+            self.assertNotIn("bhej rahi hu", guarded.lower())
+            self.assertNotIn("bhej di", guarded.lower())
+
+        cleaned = clean_modern_girl_reply("Abhi network thik hote hi, subah 8 baje tak bhej dungi", max_words=24)
+        self.assertNotIn("bhej dungi", cleaned.lower())
+
+        rg.reset_realism_state()
+        post = rg.apply_realism_post_guards(0, 88104, "Phir kab bhejo gi", "Abhi bhej rahi hu, bas 2 minute de")
+        self.assertNotIn("bhej rahi", post.lower())
+
+    def test_28_off_persona_physics_mirror_and_trip_room_blocked(self):
+        """12:27 PM & Screenshot 3: never mirror 'physics formulas revise' or accept separate trip rooms."""
+        from nexichat.ai import realism_guard as rg
+
+        rg.reset_realism_state()
+        r_phys = rg.apply_realism_post_guards(
+            0,
+            88105,
+            "Physics formula",
+            "Bas notes padh rahi hoon, physics formulas revise kar rahi hoon",
+        )
+        self.assertNotIn("physics formulas revise", r_phys.lower())
+
+        r_room = rg.apply_realism_post_guards(
+            0,
+            88106,
+            "Ek hotel book karenge room me",
+            "Nahi yaar, room alag alag rakhte hain, trip ka maza hi lete hain",
+        )
+        self.assertNotIn("trip ka maza", r_room.lower())
+        self.assertNotIn("room alag", r_room.lower())
+
+    def test_29_dm_user_echo_and_catchup_late_delay_check(self):
+        """12:32 PM Lavkush & 12:33 PM Stranger: block verbatim user echo & add natural late ack."""
+        from nexichat.ai.safety_guards import guard_dm_verbatim_user_echo
+        from nexichat.ai.realism_guard import build_catchup_ack_prefix
+
+        non_echo = guard_dm_verbatim_user_echo("Haan thanks", "Haan thanks 😊")
+        self.assertNotEqual(non_echo.lower(), "haan thanks")
+        self.assertTrue(any(w in non_echo.lower() for w in ("koi baat", "mention", "welcome")))
+
+        ack = build_catchup_ack_prefix(0, 88107, 3.2 * 3600.0, is_crisis=False)
+        self.assertTrue(len(ack.strip()) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()
