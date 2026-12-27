@@ -389,13 +389,11 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
         from nexichat.database.reactions import reactionsdb, welcome_db, security_db
         from nexichat.database.chats import chatsdb
         from nexichat.database.users import usersdb
-
-        def _is_duplicate_key_error(exc: Exception) -> bool:
-            code = getattr(exc, "code", None)
-            if code == 11000:
-                return True
-            msg = f"{type(exc).__name__} {exc}".lower()
-            return ("duplicatekey" in msg) or ("duplicate key" in msg) or ("e11000" in msg)
+        from nexichat.database.mongo_concurrency_core import (
+            _invoke_create_index,
+            create_index_with_conflict_recovery,
+            is_mongo_duplicate_key_error as _is_duplicate_key_error,
+        )
 
         def _safe_ts_val(val) -> float:
             if val is None:
@@ -412,14 +410,20 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
             except Exception:
                 return 0.0
 
-        async def _dedupe_before_unique(col, key_spec, *, max_scan: int = 5000) -> int:
+        async def _dedupe_before_unique(
+            col,
+            key_spec,
+            *,
+            max_scan: int = 5000,
+            partial_filter: Optional[dict] = None,
+        ) -> int:
             """Lossless merge+quarantine deduplication before retrying unique index creation (T4-25/D4-R5/R4-Reg4)."""
             fields = [key_spec] if isinstance(key_spec, str) else [k for k, _ in key_spec]
             if not fields or not hasattr(col, "find"):
                 return 0
             try:
                 cur = col.find({})
-                docs = await asyncio.wait_for(cur.to_list(length=max_scan + 1), timeout=6.0) if hasattr(cur, "to_list") else list(cur)[: max_scan + 1]
+                docs = await asyncio.wait_for(cur.to_list(length=max_scan + 1), timeout=10.0) if hasattr(cur, "to_list") else list(cur)[: max_scan + 1]
             except Exception:
                 return 0
             scan_truncated = len(docs) > max_scan
@@ -428,10 +432,16 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
             seen: dict = {}
             losers_by_winner: dict = {}
             merged_winners: dict = {}
+            partial_required = [k for k, v in (partial_filter or {}).items() if isinstance(v, dict) and v.get("$exists") is True]
             for doc in docs:
                 if not isinstance(doc, dict) or "_id" not in doc:
                     continue
-                if any(f not in doc or doc.get(f) is None for f in fields):
+                if partial_required and any(pf not in doc or doc.get(pf) is None for pf in partial_required):
+                    continue
+                if len(fields) == 1:
+                    if fields[0] not in doc or doc.get(fields[0]) is None:
+                        continue
+                elif all(f not in doc or doc.get(f) is None for f in fields):
                     continue
                 kval = tuple(
                     (type(v).__name__, v) if isinstance(v, (str, int, float, bool)) else ("json", json.dumps(v, sort_keys=True, default=str))
@@ -537,23 +547,42 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
             except Exception:
                 return 0
 
-        async def _safe_index(col, key_spec, *, unique: bool = False):
-            try:
-                await asyncio.wait_for(col.create_index(key_spec, unique=unique, background=True), timeout=4.0)
-            except Exception as first_exc:
-                if unique:
+        _idx_sem = asyncio.Semaphore(4)
+
+        async def _safe_index(col, key_spec, *, unique: bool = False, partial_filter: Optional[dict] = None):
+            async with _idx_sem:
+                ok_idx, first_exc = await create_index_with_conflict_recovery(
+                    col,
+                    key_spec,
+                    unique=unique,
+                    partial_expr=partial_filter,
+                    timeout=10.0,
+                )
+                if ok_idx:
+                    return
+                if unique and first_exc is not None:
                     last_exc = first_exc
                     col_name = str(getattr(col, "name", col))
-                    deduped = await _dedupe_before_unique(col, key_spec) if _is_duplicate_key_error(first_exc) else 0
+                    deduped = (
+                        await _dedupe_before_unique(col, key_spec, partial_filter=partial_filter)
+                        if _is_duplicate_key_error(first_exc)
+                        else 0
+                    )
                     if deduped > 0:
                         logger.warning(
                             "Deduplicated %d conflicting doc(s) in %s (%s); retrying unique index (T4-25/D4-R5).",
                             deduped, col_name, key_spec,
                         )
-                        try:
-                            await asyncio.wait_for(col.create_index(key_spec, unique=True, background=True), timeout=4.0)
+                        ok_retry, exc2 = await create_index_with_conflict_recovery(
+                            col,
+                            key_spec,
+                            unique=True,
+                            partial_expr=partial_filter,
+                            timeout=10.0,
+                        )
+                        if ok_retry:
                             return
-                        except Exception as exc2:
+                        if exc2 is not None:
                             last_exc = exc2
                     _FAILED_UNIQUE_INDEXES.append(f"{col_name}:{key_spec}")
                     logger.error(
@@ -561,13 +590,13 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
                         col_name, key_spec, last_exc, col_name,
                     )
                     try:
-                        await asyncio.wait_for(col.create_index(key_spec, background=True), timeout=4.0)
+                        await _invoke_create_index(col, key_spec, unique=False, timeout=10.0)
                     except Exception:
                         pass
 
         index_tasks = [
             _safe_index(dm_history_db, [("user_id", 1), ("bot_id", 1)], unique=True),
-            _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)], unique=True),
+            _safe_index(tg_archive_db, [("user_id", 1), ("bot_id", 1)], unique=True, partial_filter={"user_id": {"$exists": True}}),
             _safe_index(user_vivid_memory_db, [("user_id", 1), ("bot_id", 1)], unique=True),
             _safe_index(db["user_graph"], [("user_id", 1), ("bot_id", 1)], unique=True),
             _safe_index(user_nicknames_db, [("user_id", 1), ("bot_id", 1)], unique=True),
@@ -591,7 +620,7 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
             _safe_index(db.cloneuserdb, "user_id", unique=True),
             _safe_index(db.sudoers, "sudo", unique=True),
         ]
-        await asyncio.wait_for(asyncio.gather(*index_tasks, return_exceptions=True), timeout=12.0)
+        await asyncio.wait_for(asyncio.gather(*index_tasks, return_exceptions=True), timeout=45.0)
         if _FAILED_UNIQUE_INDEXES:
             logger.warning(
                 "MongoDB indexes completed with %d failed unique index(es): %s",
@@ -621,7 +650,7 @@ async def ensure_database_indexes(*, enforce_leader_guard: Optional[bool] = None
     if getattr(db, "is_in_memory", None) is not True and not _is_env_true("TESTING"):
         try:
             from nexichat.storage_engine.shard_router import mongo_shard_router
-            warm_res = await mongo_shard_router.warmup_all_shards(ensure_indexes=True)
+            warm_res = await mongo_shard_router.warmup_all_shards(ensure_indexes=False)
             idx_stat = await mongo_shard_router.ensure_all_cluster_unique_indexes()
             failed_clusters = [f"c{k}:{v.get('failed')}" for k, v in idx_stat.items() if isinstance(v, dict) and not v.get("ok", True)]
             logger.info("MongoDB multi-shard warmup=%s per_cluster_index_status=%s", warm_res, idx_stat)

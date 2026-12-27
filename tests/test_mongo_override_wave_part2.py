@@ -858,5 +858,267 @@ class TestMongoOverrideWavePart2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db["pending_reply_queue"]._docs["1:9006:9106"]["status"], "done")
 
 
+class _LegacyIndexFakeCol:
+    """Async Motor-like collection simulating legacy non-unique index conflicts + E11000 duplicates."""
+
+    def __init__(self, name: str, docs: list[dict], indexes: dict[str, dict], database=None):
+        self.name = name
+        self.docs = list(docs)
+        self._indexes = dict(indexes)
+        self.database = database
+        self.dropped: list[str] = []
+
+    async def index_information(self):
+        return dict(self._indexes)
+
+    async def drop_index(self, name: str):
+        self.dropped.append(name)
+        self._indexes.pop(name, None)
+
+    def find(self, filt=None):
+        docs = [dict(d) for d in self.docs]
+
+        class _Cur:
+            async def to_list(self, length=5000):
+                return docs[:length]
+
+        return _Cur()
+
+    async def update_one(self, filt: dict, upd: dict, upsert: bool = False):
+        target_id = filt.get("_id")
+        for d in self.docs:
+            if d.get("_id") == target_id:
+                for k, v in (upd.get("$set") or {}).items():
+                    d[k] = v
+                return SimpleNamespace(matched_count=1, modified_count=1)
+        return SimpleNamespace(matched_count=0, modified_count=0)
+
+    async def delete_one(self, filt: dict):
+        target_id = filt.get("_id")
+        before = len(self.docs)
+        self.docs = [d for d in self.docs if d.get("_id") != target_id]
+        return SimpleNamespace(deleted_count=before - len(self.docs))
+
+    async def delete_many(self, filt: dict):
+        ids = set((filt.get("_id") or {}).get("$in") or [])
+        before = len(self.docs)
+        self.docs = [d for d in self.docs if d.get("_id") not in ids]
+        return SimpleNamespace(deleted_count=before - len(self.docs))
+
+    async def insert_one(self, doc: dict):
+        self.docs.append(dict(doc))
+        return SimpleNamespace(inserted_id=doc.get("_id"))
+
+    def _norm_spec(self, key_spec):
+        if isinstance(key_spec, str):
+            return [(key_spec, 1)]
+        return [(str(k), int(v)) for k, v in key_spec]
+
+    def _has_dups(self, fields: list[str], partial_expr: dict | None) -> bool:
+        seen = set()
+        req = [k for k, v in (partial_expr or {}).items() if isinstance(v, dict) and v.get("$exists") is True]
+        for d in self.docs:
+            if req and any(pf not in d or d.get(pf) is None for pf in req):
+                continue
+            key = tuple(d.get(f) for f in fields)
+            if key in seen:
+                return True
+            seen.add(key)
+        return False
+
+    async def create_index(self, key_spec, *, unique: bool = False, background: bool = True, partialFilterExpression=None):
+        norm = self._norm_spec(key_spec)
+        for iname, meta in self._indexes.items():
+            if iname == "_id_":
+                continue
+            if [(str(k), int(v)) for k, v in meta.get("key", [])] == norm:
+                has_u = bool(meta.get("unique", False))
+                pf_ok = meta.get("partialFilterExpression") == partialFilterExpression
+                if (unique and (not has_u or not pf_ok)):
+                    err = RuntimeError("IndexOptionsConflict: An equivalent index already exists with different options")
+                    err.code = 85
+                    raise err
+                return iname
+        if unique and self._has_dups([k for k, _ in norm], partialFilterExpression):
+            err = RuntimeError("E11000 duplicate key error collection")
+            err.code = 11000
+            raise err
+        name = "_".join(f"{k}_{d}" for k, d in norm)
+        meta = {"key": norm, "background": background}
+        if unique:
+            meta["unique"] = True
+        if partialFilterExpression is not None:
+            meta["partialFilterExpression"] = partialFilterExpression
+        self._indexes[name] = meta
+        return name
+
+
+class _LegacyFakeDB:
+    is_in_memory = False
+
+    def __init__(self, cols: dict[str, _LegacyIndexFakeCol]):
+        self._cols = dict(cols)
+        self._cols["_dedupe_quarantine"] = _LegacyIndexFakeCol("_dedupe_quarantine", [], {}, database=self)
+        for c in self._cols.values():
+            c.database = self
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return self._cols.setdefault(name, _LegacyIndexFakeCol(name, [], {}, database=self))
+
+    def __getitem__(self, name: str):
+        return self.__getattr__(name)
+
+
+class TestUniqueIndexConflictUpgrade(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_nonunique_index_auto_dropped_and_compound_partial_none_deduped(self):
+        import nexichat.database.chatbot as cb
+
+        reactions = _LegacyIndexFakeCol(
+            "reactions",
+            docs=[
+                {"_id": "r1", "chat_id": -1001, "emoji": "❤️", "updated_at": 10.0},
+                {"_id": "r2", "chat_id": -1001, "extra": "kept", "updated_at": 20.0},
+            ],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "bot_id_1_chat_id_1": {"key": [("bot_id", 1), ("chat_id", 1)], "background": True},
+            },
+        )
+        tg_arch = _LegacyIndexFakeCol(
+            "tg_archive",
+            docs=[
+                {"_id": "m1", "_meta": "master_index", "msg_id": 10},
+                {"_id": "m2", "_meta": "scan_cursor", "peer": "-100999", "cursor": 55},
+                {"_id": "m3", "_meta": "dm_forget", "user_id": None, "bot_id": 0},
+                {"_id": "u1", "user_id": 77, "updated_at": 5.0},
+                {"_id": "u2", "user_id": 77, "updated_at": 15.0, "msg_ids": [1, 2]},
+            ],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "user_id_1_bot_id_1": {"key": [("user_id", 1), ("bot_id", 1)], "unique": True, "background": True},
+            },
+        )
+        clone_owners = _LegacyIndexFakeCol(
+            "clone_owners",
+            docs=[
+                {"_id": "c1", "clone_id": 9001, "owner_id": 1, "updated_at": 1.0},
+                {"_id": "c2", "clone_id": 9001, "owner_id": 2, "updated_at": 2.0},
+                {"_id": "b1", "bot_id": 8001, "owner_id": 3, "updated_at": 3.0},
+                {"_id": "b2", "bot_id": 8001, "owner_id": 4, "updated_at": 4.0},
+            ],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "bot_id_1_clone_id_1": {"key": [("bot_id", 1), ("clone_id", 1)], "background": True},
+            },
+        )
+        fake_db = _LegacyFakeDB(
+            {
+                "reactions": reactions,
+                "tg_archive": tg_arch,
+                "clone_owners": clone_owners,
+            }
+        )
+        # Stub all other referenced collections to lightweight empty legacy cols
+        import nexichat.database.reactions as rx_mod
+        import nexichat.database.chats as ch_mod
+        import nexichat.database.users as us_mod
+
+        with (
+            patch.object(cb, "db", fake_db),
+            patch.object(cb, "dm_history_db", fake_db["dm_history"]),
+            patch.object(cb, "tg_archive_db", tg_arch),
+            patch.object(cb, "user_vivid_memory_db", fake_db["user_vivid_memory"]),
+            patch.object(cb, "user_nicknames_db", fake_db["user_nicknames"]),
+            patch.object(cb, "qa_cache_db", fake_db["qa_cache"]),
+            patch.object(cb, "chatai_db", fake_db["chatai"]),
+            patch.object(cb, "chatbot_status_db", fake_db["chatbot_status"]),
+            patch.object(cb, "afk_db", fake_db["afk"]),
+            patch.object(cb, "stickers_db", fake_db["stickers"]),
+            patch.object(cb, "api_usage_db", fake_db["api_usage"]),
+            patch.object(rx_mod, "reactionsdb", reactions),
+            patch.object(rx_mod, "welcome_db", fake_db["welcome_status"]),
+            patch.object(rx_mod, "security_db", fake_db["security_status"]),
+            patch.object(ch_mod, "chatsdb", fake_db["chats"]),
+            patch.object(us_mod, "usersdb", fake_db["users"]),
+            patch.dict(os.environ, {"TESTING": "1"}, clear=False),
+        ):
+            await cb.ensure_database_indexes()
+
+        self.assertEqual(cb._FAILED_UNIQUE_INDEXES, [])
+        self.assertEqual(reactions.dropped, ["bot_id_1_chat_id_1"])
+        self.assertTrue(reactions._indexes["bot_id_1_chat_id_1"]["unique"])
+        self.assertEqual([d["_id"] for d in reactions.docs], ["r2"])
+
+        self.assertEqual(tg_arch.dropped, ["user_id_1_bot_id_1"])
+        self.assertEqual(
+            tg_arch._indexes["user_id_1_bot_id_1"].get("partialFilterExpression"),
+            {"user_id": {"$exists": True}},
+        )
+        # All 3 _meta docs preserved untouched + winner u2 retained
+        tg_ids = {d["_id"] for d in tg_arch.docs}
+        self.assertEqual(tg_ids, {"m1", "m2", "m3", "u2"})
+
+        self.assertEqual(clone_owners.dropped, ["bot_id_1_clone_id_1"])
+        self.assertTrue(clone_owners._indexes["bot_id_1_clone_id_1"]["unique"])
+        self.assertEqual({d["_id"] for d in clone_owners.docs}, {"c2", "b2"})
+        self.assertGreaterEqual(len(fake_db["_dedupe_quarantine"].docs), 4)
+
+    async def test_ensure_unique_user_indexes_on_db_upgrades_legacy_nonunique_indexes(self):
+        from nexichat.database.mongo_concurrency_core import ensure_unique_user_indexes_on_db
+
+        dm_col = _LegacyIndexFakeCol(
+            "dm_history",
+            docs=[{"_id": "d1", "user_id": 11}, {"_id": "d2", "user_id": 11, "bot_id": 0}],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "user_id_1_bot_id_1": {"key": [("user_id", 1), ("bot_id", 1)], "background": True},
+            },
+        )
+        vivid_col = _LegacyIndexFakeCol(
+            "user_vivid_memory",
+            docs=[],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "user_id_1_bot_id_1": {"key": [("user_id", 1), ("bot_id", 1)], "background": True},
+            },
+        )
+        tg_col = _LegacyIndexFakeCol(
+            "tg_archive",
+            docs=[{"_id": "meta1", "_meta": "scan_cursor"}],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "user_id_1_bot_id_1": {"key": [("user_id", 1), ("bot_id", 1)], "background": True},
+            },
+        )
+        graph_col = _LegacyIndexFakeCol(
+            "user_graph",
+            docs=[],
+            indexes={
+                "_id_": {"key": [("_id", 1)]},
+                "user_id_1_bot_id_1": {"key": [("user_id", 1), ("bot_id", 1)], "background": True},
+            },
+        )
+        db = _LegacyFakeDB(
+            {
+                "dm_history": dm_col,
+                "user_vivid_memory": vivid_col,
+                "tg_archive": tg_col,
+                "user_graph": graph_col,
+            }
+        )
+        ok, failed = await ensure_unique_user_indexes_on_db(db)
+        self.assertTrue(ok)
+        self.assertEqual(failed, [])
+        self.assertEqual(dm_col.dropped, ["user_id_1_bot_id_1"])
+        self.assertEqual(tg_col.dropped, ["user_id_1_bot_id_1"])
+        self.assertTrue(dm_col._indexes["user_id_1_bot_id_1"]["unique"])
+        self.assertEqual(
+            tg_col._indexes["user_id_1_bot_id_1"].get("partialFilterExpression"),
+            {"user_id": {"$exists": True}},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

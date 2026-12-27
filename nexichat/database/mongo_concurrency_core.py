@@ -1256,6 +1256,184 @@ def on_leader_acquired_reset_caches(is_leader_now: bool) -> None:
     logger.info("Leader lease acquired: cleared stale RAM caches (vivid/dm/graph/checklist/master-index) before first write.")
 
 
+def is_mongo_duplicate_key_error(exc: Exception) -> bool:
+    """Return True when exc represents a MongoDB E11000 duplicate key failure."""
+    if getattr(exc, "code", None) == 11000:
+        return True
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return ("duplicatekey" in msg) or ("duplicate key" in msg) or ("e11000" in msg)
+
+
+def is_mongo_index_conflict_error(exc: Exception) -> bool:
+    """Return True when exc is MongoDB IndexOptionsConflict (85) or IndexKeySpecsConflict (86)."""
+    if getattr(exc, "code", None) in (85, 86):
+        return True
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return any(
+        tok in msg
+        for tok in (
+            "indexoptionsconflict",
+            "indexkeyspecsconflict",
+            "already exists with different options",
+            "already exists with different name",
+            "existing index has",
+        )
+    )
+
+
+def _normalize_index_key_spec(key_spec: Any) -> List[Tuple[str, Any]]:
+    """Normalize string / list / dict / SON index key specs into canonical [(field, dir), ...] list."""
+    if isinstance(key_spec, str):
+        return [(key_spec, 1)]
+    if isinstance(key_spec, dict):
+        items = list(key_spec.items())
+    elif hasattr(key_spec, "items"):
+        items = list(key_spec.items())
+    else:
+        try:
+            items = list(key_spec)
+        except Exception:
+            return []
+    out: List[Tuple[str, Any]] = []
+    for pair in items:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            continue
+        k, d = pair
+        if isinstance(d, (int, float)) and not isinstance(d, bool):
+            out.append((str(k), int(d)))
+        else:
+            out.append((str(k), d))
+    return out
+
+
+async def resolve_conflicting_index(
+    col: Any,
+    key_spec: Any,
+    *,
+    unique: bool = False,
+    partial_expr: Optional[Dict[str, Any]] = None,
+    conflict_exc: Optional[Exception] = None,
+    timeout: float = 8.0,
+) -> str:
+    """Inspect index_information and either accept matching index ('already_ok') or drop conflicting one ('dropped')."""
+    if not hasattr(col, "index_information") or not hasattr(col, "drop_index"):
+        return "unchanged"
+    try:
+        info = col.index_information()
+        if inspect.isawaitable(info):
+            info = await asyncio.wait_for(info, timeout=timeout)
+    except Exception:
+        return "unchanged"
+    if not isinstance(info, dict):
+        return "unchanged"
+
+    target_key = _normalize_index_key_spec(key_spec)
+    if not target_key:
+        return "unchanged"
+
+    for idx_name, meta in info.items():
+        if idx_name == "_id_" or not isinstance(meta, dict):
+            continue
+        if _normalize_index_key_spec(meta.get("key")) != target_key:
+            continue
+        if not unique:
+            return "already_ok"
+        has_unique = bool(meta.get("unique", False))
+        existing_pf = meta.get("partialFilterExpression")
+        pf_matches = (existing_pf == partial_expr) if partial_expr else (not existing_pf)
+        if has_unique and pf_matches:
+            return "already_ok"
+        try:
+            dres = col.drop_index(idx_name)
+            if inspect.isawaitable(dres):
+                await asyncio.wait_for(dres, timeout=timeout)
+            logger.warning(
+                "Dropped conflicting legacy index %s on %s before recreating %s (unique=%s, partial=%s).",
+                idx_name,
+                getattr(col, "name", col),
+                target_key,
+                unique,
+                partial_expr,
+            )
+            return "dropped"
+        except Exception as de:
+            logger.warning("Failed dropping conflicting index %s on %s: %s", idx_name, getattr(col, "name", col), de)
+            return "unchanged"
+
+    # Handle IndexKeySpecsConflict (code 86): same default generated name pointing to a stale spec
+    default_name = "_".join(f"{k}_{d}" for k, d in target_key)
+    code = getattr(conflict_exc, "code", None) if conflict_exc is not None else None
+    msg = f"{conflict_exc or ''}".lower()
+    if default_name in info and default_name != "_id_" and (code == 86 or "indexkeyspecsconflict" in msg or "already exists" in msg):
+        try:
+            dres = col.drop_index(default_name)
+            if inspect.isawaitable(dres):
+                await asyncio.wait_for(dres, timeout=timeout)
+            logger.warning("Dropped key-spec conflicting index %s on %s before recreating %s.", default_name, getattr(col, "name", col), target_key)
+            return "dropped"
+        except Exception as de:
+            logger.warning("Failed dropping key-spec conflicting index %s on %s: %s", default_name, getattr(col, "name", col), de)
+    return "unchanged"
+
+
+async def _invoke_create_index(
+    col: Any,
+    key_spec: Any,
+    *,
+    unique: bool = False,
+    partial_expr: Optional[Dict[str, Any]] = None,
+    timeout: float = 10.0,
+) -> Any:
+    """Invoke col.create_index with TypeError signature fallbacks for mock compatibility."""
+    kwargs: Dict[str, Any] = {"unique": unique, "background": True}
+    if partial_expr:
+        kwargs["partialFilterExpression"] = partial_expr
+    try:
+        res = col.create_index(key_spec, **kwargs)
+    except TypeError:
+        kwargs.pop("partialFilterExpression", None)
+        try:
+            res = col.create_index(key_spec, **kwargs)
+        except TypeError:
+            res = col.create_index(key_spec, background=True)
+    if inspect.isawaitable(res):
+        return await asyncio.wait_for(res, timeout=timeout)
+    return res
+
+
+async def create_index_with_conflict_recovery(
+    col: Any,
+    key_spec: Any,
+    *,
+    unique: bool = False,
+    partial_expr: Optional[Dict[str, Any]] = None,
+    timeout: float = 10.0,
+) -> Tuple[bool, Optional[Exception]]:
+    """Create index and auto-drop/upgrade legacy conflicting non-unique or mismatched indexes."""
+    try:
+        await _invoke_create_index(col, key_spec, unique=unique, partial_expr=partial_expr, timeout=timeout)
+        return True, None
+    except Exception as first_exc:
+        if is_mongo_index_conflict_error(first_exc):
+            status = await resolve_conflicting_index(
+                col,
+                key_spec,
+                unique=unique,
+                partial_expr=partial_expr,
+                conflict_exc=first_exc,
+                timeout=timeout,
+            )
+            if status == "already_ok":
+                return True, None
+            if status == "dropped":
+                try:
+                    await _invoke_create_index(col, key_spec, unique=unique, partial_expr=partial_expr, timeout=timeout)
+                    return True, None
+                except Exception as retry_exc:
+                    return False, retry_exc
+        return False, first_exc
+
+
 async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[str]]:
     """Dedupe-merge and create unique (user_id, bot_id) indexes on dm_history, user_vivid_memory, tg_archive, user_graph."""
     if async_db is None or getattr(async_db, "is_in_memory", False) or "inmemory" in type(async_db).__name__.lower():
@@ -1274,7 +1452,7 @@ async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[st
         try:
             if hasattr(col, "find"):
                 cur = col.find({})
-                docs = await asyncio.wait_for(cur.to_list(length=5000), timeout=6.0) if hasattr(cur, "to_list") else list(cur)[:5000]
+                docs = await asyncio.wait_for(cur.to_list(length=5000), timeout=10.0) if hasattr(cur, "to_list") else list(cur)[:5000]
                 seen: Dict[Tuple[int, Any], Dict[str, Any]] = {}
                 for doc in docs:
                     if not isinstance(doc, dict) or "_id" not in doc or doc.get("user_id") is None:
@@ -1317,21 +1495,15 @@ async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[st
                         seen[key] = doc
         except Exception:
             pass
-        try:
-            kwargs: Dict[str, Any] = {"unique": True, "background": True}
-            if partial_expr:
-                kwargs["partialFilterExpression"] = partial_expr
-            try:
-                res = col.create_index(key_spec, **kwargs)
-            except TypeError:
-                try:
-                    res = col.create_index(key_spec, unique=True, background=True)
-                except TypeError:
-                    res = col.create_index(key_spec, background=True)
-            if inspect.isawaitable(res):
-                await asyncio.wait_for(res, timeout=6.0)
-        except Exception as exc:
-            failed.append(f"{col_name}:{type(exc).__name__}")
+        ok_idx, exc_idx = await create_index_with_conflict_recovery(
+            col,
+            key_spec,
+            unique=True,
+            partial_expr=partial_expr,
+            timeout=12.0,
+        )
+        if not ok_idx:
+            failed.append(f"{col_name}:{type(exc_idx).__name__ if exc_idx is not None else 'IndexError'}")
     return len(failed) == 0, failed
 
 
