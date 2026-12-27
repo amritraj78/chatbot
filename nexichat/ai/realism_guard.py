@@ -673,7 +673,7 @@ def handle_explicit_media_turn(
 _INVENTED_BACKSTORY_RE = re.compile(
     r"\b(?:mere\s+ghar\s+mein\s+maa,?\s*bhai|chhoti\s+behen\s+hai|12th\s+class|11th\s+class|"
     r"main\s+12th\s+mein|graduation\s+kar\s+rahi|college\s+ja\s+rahi|boards?\s+ki\s+padhai|board\s+exams?|"
-    r"anshika\s+(?:sharma|verma|bisht|rawat|negi|singh|patel))\b",
+    r"coding\s+(?:kar\s+rahi|me(?:in)?\s+busy|karti)|anshika\s+(?:sharma|verma|bisht|rawat|negi|singh|patel))\b",
     re.I,
 )
 _SURNAME_ASK_RE = re.compile(r"\b(?:surname|poora\s+naam|pura\s+naam|full\s+name|last\s+name)\b", re.I)
@@ -701,6 +701,7 @@ def guard_backstory_and_surname(
             return "arre naam me kya rakha hai, tum apne baare me batao"
         return "chhodo na ye sab, aaj din kaisa gaya tumhara?"
 
+    rt = re.sub(r"\bcoding\s+(?:aur|and)\s+", "", rt, flags=re.I)
     if _INVENTED_BACKSTORY_RE.search(rt):
         if _BACKSTORY_ASK_RE.search(ut):
             return "ye sab personal details chhodo na, tum batao kya chal raha hai"

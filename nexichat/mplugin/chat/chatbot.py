@@ -1305,14 +1305,14 @@ async def auto_chatbot_listener(client: Client, message: Message):
         if is_userbot:
             from nexichat.healing.userbot_shield import userbot_shield
             _is_vip = has_userbot_acl(bot_id, user_id, "vip")
-            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id)
+            _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id, is_explicit_group_tag=is_tagged_group)
             if not _allowed and _reason == "minute_rate_limit":
                 for _ in range(2):
                     _wait_s = min(15.0, userbot_shield.get_minute_retry_wait_s(bot_id, is_vip=_is_vip))
                     if _wait_s <= 0.0:
                         break
                     await asyncio.sleep(_wait_s)
-                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id)
+                    _allowed, _reason = userbot_shield.allow_reply(bot_id, is_vip=_is_vip, is_stranger=False, user_id=user_id, is_explicit_group_tag=is_tagged_group)
                     if _allowed or _reason != "minute_rate_limit":
                         break
             if not _allowed:

@@ -879,6 +879,7 @@ from nexichat.ai.safety_guards import (
     _HARASSMENT_OR_RUDE_RE,
     _RUDE_INSULT_RE,
     _STRANGER_FRIEND_ASK_RE,
+    detect_bot_or_ai_accusation_reply,
     detect_bot_trap_deflection,
     detect_boy_accusation_reply,
     detect_disinterest_or_signoff,
@@ -3998,7 +3999,7 @@ async def _generate_conversational_response_core(
                 apply_quirks=False,
                 max_words=max(reply_word_cap, 36),
             )
-        boy_acc_reply = detect_boy_accusation_reply(user_text)
+        boy_acc_reply = detect_boy_accusation_reply(user_text) or detect_bot_or_ai_accusation_reply(user_text)
         if boy_acc_reply:
             return await _finalize(boy_acc_reply, apply_quirks=False, update_vivid=False, max_words=max(reply_word_cap, 30))
         if not is_group_turn and should_stay_silent_after_goodbye(user_text, user_context, user_id=user_id, bot_id=bot_id):

@@ -365,6 +365,7 @@ class UserbotSafetyShield:
         is_stranger: bool = False,
         user_id: Optional[Any] = None,
         now: Optional[float] = None,
+        is_explicit_group_tag: bool = False,
     ) -> Tuple[bool, str]:
         """Check pause state + sliding per-minute, per-hour, and per-user fair-share caps."""
         ts = time.time() if now is None else float(now)
@@ -385,14 +386,14 @@ class UserbotSafetyShield:
         in_warmup = warmup_start > 0.0 and (ts - warmup_start) < 600.0
         base_min = max(3, self.max_per_min // 2) if in_warmup else self.max_per_min
         base_hour = max(20, self.max_per_hour // 2) if in_warmup else self.max_per_hour
-        min_cap = base_min + (4 if is_vip else 0)
-        hour_cap = base_hour + (40 if is_vip else 0)
+        min_cap = base_min + (4 if is_vip else 0) + (base_min if is_explicit_group_tag else 0)
+        hour_cap = base_hour + (40 if is_vip else 0) + (60 if is_explicit_group_tag else 0)
         if len(mw) >= min_cap:
             return (False, "minute_rate_limit")
         if len(hw) >= hour_cap:
             return (False, "hour_rate_limit")
 
-        ukey = (cid, str(user_id)) if (user_id is not None and not is_vip) else None
+        ukey = (cid, str(user_id)) if (user_id is not None and not is_vip and not is_explicit_group_tag) else None
         uw: Optional[List[float]] = None
         if ukey is not None:
             raw_uw = self._user_hour_windows.get(ukey) or []

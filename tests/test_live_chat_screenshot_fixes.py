@@ -384,6 +384,46 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
         self.assertFalse(is_group_member_echo("bas ghar pe hu", grp_ctx, bot_names=("Anshika",)))
         self.assertFalse(is_group_member_echo("nhi yaar abhi free hu", grp_ctx, bot_names=("Anshika",)))
 
+    def test_22_userbot_shield_explicit_group_tag_priority(self):
+        """Explicit group @mention must not be dropped by DM-shared minute_rate_limit / fair-share cap."""
+        from nexichat.healing.userbot_shield import UserbotSafetyShield
+
+        sh = UserbotSafetyShield(max_per_min=4, max_per_hour=20, max_stranger_per_hour=10)
+        t0 = 1798353000.0
+        for i in range(4):
+            ok, _ = sh.allow_reply("ub_tag_test", user_id=5423666218, now=t0 + i * 0.5)
+            self.assertTrue(ok)
+        ok_dm, rsn_dm = sh.allow_reply("ub_tag_test", user_id=5423666218, now=t0 + 2.5)
+        self.assertFalse(ok_dm)
+        self.assertEqual(rsn_dm, "minute_rate_limit")
+        ok_grp, _ = sh.allow_reply("ub_tag_test", user_id=5423666218, now=t0 + 3.0, is_explicit_group_tag=True)
+        self.assertTrue(ok_grp)
+        sh.pause_clone("ub_tag_test", "FloodWait", duration_s=120.0, now=t0 + 4.0, persist=False)
+        ok_paused, _ = sh.allow_reply("ub_tag_test", user_id=5423666218, now=t0 + 5.0, is_explicit_group_tag=True)
+        self.assertFalse(ok_paused)
+
+    def test_23_tum_ai_ho_nah_and_no_coding_backstory_leak(self):
+        """12:07-12:08 PM screenshot: answer 'Tum ai ho nah' naturally and strip hallucinated 'coding' claim."""
+        from nexichat.ai import realism_guard as rg
+        from nexichat.ai.safety_guards import detect_bot_or_ai_accusation_reply
+
+        a1 = detect_bot_or_ai_accusation_reply("Tum ai ho nah")
+        a2 = detect_bot_or_ai_accusation_reply("fake bot ho kya")
+        self.assertIsNotNone(a1)
+        self.assertIsNotNone(a2)
+        self.assertTrue(any(w in a1.lower() for w in ("ladki", "real")))
+        self.assertNotIn("fictional ai", a2.lower())
+
+        rg.reset_realism_state()
+        c_out = rg.apply_realism_post_guards(
+            1,
+            9941,
+            "kya kar rahi ho",
+            "Main theek hu, bas coding aur ghar ke kaam mein busy thi",
+        )
+        self.assertNotIn("coding", c_out.lower())
+        self.assertIn("ghar ke kaam", c_out.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

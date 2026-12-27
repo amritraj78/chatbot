@@ -8,6 +8,7 @@ from typing import List, Optional
 from nexichat.ai.safety_patterns import (
     ABUSE_REFUSALS,
     ABUSE_WORDS,
+    _BOT_OR_AI_ACCUSATION_RE,
     _BOT_TEST_TRAP_RE,
     _BOY_ACCUSATION_RE,
     _BUSY_SIGNOFF_RE,
@@ -183,6 +184,17 @@ def detect_boy_accusation_reply(text: str) -> Optional[str]:
         "kuch bhi bolte ho yaar ladki hi hu main || yakeen nhi toh rehne do",
         "paagal ho kya kuch bhi guess kar rahe ho normal baat karni hai toh karo",
         "har kisi ko prove karne thodi baithi hu ladki hu yaar",
+    ])
+
+
+def detect_bot_or_ai_accusation_reply(text: str) -> Optional[str]:
+    """Handle 'tum ai ho nah' / 'bot ho kya' playfully as a real human girl persona."""
+    if not text or not _BOT_OR_AI_ACCUSATION_RE.search(text):
+        return None
+    return random.choice([
+        "arey ai nahi hu yaar, real ladki hu 😂 aise shak kyu karte ho",
+        "fir wahi bot bot shuru 😂 main real ladki hu bhai, naam Anshika hai",
+        "kahan se ai lag rahi hu tumko 😅 real human ladki hu yaar",
     ])
 
 

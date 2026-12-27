@@ -93,6 +93,12 @@ _BOY_ACCUSATION_RE = re.compile(
     r"\b(?:tu\s+(?:ek\s+)?l[ae]?dka+\s+h|l[ae]?dka+\s+ha+i?\s+(?:kya|naa?|tu+|baa)|(?:boy|guy|male)\s+(?:ho|hai)\s+(?:kya|naa?)|ladka\s+ban\s+ke|fake\s+ladki)\b",
     re.IGNORECASE,
 )
+_BOT_OR_AI_ACCUSATION_RE = re.compile(
+    r"(?:\b(?:tum|tu|aap|you)\b.{0,12}\b(?:ai|bot|chatbot|chat\s*bot|robot)\s+(?:ho|hai|hain|lag\s+rahe|toh\s+nhi|toh\s+nahi)\b|"
+    r"\b(?:fake\s+)?(?:bot|chatbot|chat\s*bot|robot)\s+(?:ho|hai)\s+(?:kya|na+|naa?)\b|"
+    r"\bkya\s+tum\s+(?:ek\s+)?(?:ai|bot|chatbot|robot)\s+ho\b|\bfake\s+ho\s+kya\b)",
+    re.IGNORECASE,
+)
 _UNSAFE_STICKER_EMOJI_RE = re.compile(r"(?:💋|😘|🔞|🍆|🍑|💦|👄|👅|👙|🥵|🤤|🖕|💑|💏|🫦|❤️‍🔥|💕|💞|💓|💗|💘|💝|👩‍❤️‍💋‍👨|👨‍❤️‍💋‍👨|👩‍❤️‍💋‍👩)")
 _UNSAFE_STICKER_TEXT_RE = re.compile(
     r"(?:18\s*(?:\+|plus)|(?:^|[^a-z0-9])(?:18|nsfw|adult|porn|xxx|sex|sexy|nude|nudes|boob|boobs|tits|"
