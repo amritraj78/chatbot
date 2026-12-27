@@ -424,6 +424,174 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
         self.assertNotIn("coding", c_out.lower())
         self.assertIn("ghar ke kaam", c_out.lower())
 
+    def test_24_pymongo_getattr_collection_bool_never_crashes(self):
+        """12:20 PM screenshot: Database.__getattr__ returning Collection must never hit Collection.__bool__()."""
+        from nexichat.brain import BrainTurnInput, nexi_brain_pipeline
+        from nexichat.database.mongo_concurrency_core import (
+            ensure_unique_user_indexes_on_db,
+            is_async_mongo_collection,
+            is_in_memory_db,
+        )
+        from nexichat.storage_engine.shard_router import MongoShardRouter
+        from nexichat.storage_engine.user_graph import UnifiedUserGraphStore
+        import nexichat.storage_engine.user_graph as ug_mod
+
+        class _PyMongoCol:
+            def __init__(self, name, *, is_async=False):
+                self.name = name
+                self._is_async = is_async
+
+            def __getattr__(self, item):
+                return _PyMongoCol(f"{self.name}.{item}", is_async=self._is_async)
+
+            def __bool__(self):
+                raise NotImplementedError(
+                    "Collection objects do not implement truth value testing or bool(). "
+                    "Please compare with None instead: collection is not None"
+                )
+
+            def find_one(self, *a, **kw):
+                return None
+
+            def find(self, *a, **kw):
+                return []
+
+            def create_index(self, *a, **kw):
+                return "idx_ok"
+
+            def update_one(self, *a, **kw):
+                return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+
+        class _PyMongoAsyncCol(_PyMongoCol):
+            async def find_one(self, *a, **kw):
+                return None
+
+            def find(self, *a, **kw):
+                class _Cur:
+                    async def to_list(self, length=100):
+                        return []
+                return _Cur()
+
+            async def create_index(self, *a, **kw):
+                return "idx_ok"
+
+        class _PyMongoDB:
+            def __init__(self, *, is_async=False):
+                self._is_async = is_async
+
+            def __getattr__(self, item):
+                return _PyMongoAsyncCol(item, is_async=True) if self._is_async else _PyMongoCol(item, is_async=False)
+
+            def __bool__(self):
+                raise NotImplementedError(
+                    "Database objects do not implement truth value testing or bool(). "
+                    "Please compare with None instead: database is not None"
+                )
+
+            def __getitem__(self, name):
+                return _PyMongoAsyncCol(name, is_async=True) if self._is_async else _PyMongoCol(name, is_async=False)
+
+        sdb = _PyMongoDB(is_async=False)
+        adb = _PyMongoDB(is_async=True)
+        self.assertFalse(is_in_memory_db(sdb))
+        self.assertFalse(is_in_memory_db(adb))
+        self.assertFalse(is_async_mongo_collection(sdb, "user_graph"))
+        self.assertTrue(is_async_mongo_collection(adb, "user_graph"))
+
+        router = MongoShardRouter()
+        router.configure(
+            ["mongodb://u:p@c0.example.net/db0"],
+            prebuilt_dbs={0: sdb},
+            prebuilt_async_dbs={0: adb},
+            primary_db=sdb,
+            primary_async_db=adb,
+        )
+        store = UnifiedUserGraphStore()
+        orig_router = ug_mod.mongo_shard_router
+        try:
+            ug_mod.mongo_shard_router = router
+            locked = store.record_bot_reply_topics(771122, "khana kha liya kya?", bot_id=0)
+            self.assertIn("meal", locked)
+            # Also verify real pymongo Database/Collection never hit Collection.__bool__
+            try:
+                import pymongo as _pm
+                if hasattr(_pm, "MongoClient"):
+                    _pmc = _pm.MongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
+                    _pmdb = _pmc["test_bool_db"]
+                    self.assertFalse(is_in_memory_db(_pmdb))
+                    self.assertFalse(is_async_mongo_collection(_pmdb, "user_graph"))
+                if hasattr(_pm, "AsyncMongoClient"):
+                    _apmc = _pm.AsyncMongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
+                    _apmdb = _apmc["test_bool_db"]
+                    self.assertFalse(is_in_memory_db(_apmdb))
+                    self.assertTrue(is_async_mongo_collection(_apmdb, "user_graph"))
+            except ImportError:
+                pass
+            # Also verify post_reply pipeline stage cooldown_topic_locker stays healthy (no quarantine/alert)
+            with patch("nexichat.database.nextgen_storage.user_graph_store", store):
+                turn = BrainTurnInput(user_id=771123, user_text="hi")
+                nexi_brain_pipeline.run_post_reply(turn, "chai pee li?", is_online_ai=False)
+            spec = nexi_brain_pipeline._stages["cooldown_topic_locker"]
+            self.assertFalse(spec.quarantined, msg=spec.last_error)
+            # Also verify sync flush and async index verification never trigger Collection/Database.__bool__
+            flushed = store.flush_dirty_sync(max_batch=10)
+            self.assertGreaterEqual(flushed, 0)
+            ok_idx, failed_idx = asyncio.run(ensure_unique_user_indexes_on_db(adb))
+            self.assertTrue(ok_idx, msg=str(failed_idx))
+        finally:
+            ug_mod.mongo_shard_router = orig_router
+
+    def test_25_coordination_db_and_safe_reply_quote_fallback_and_warn(self):
+        """MongoShardRouter exposes get_coordination_db and safe_reply_text falls back unquoted on invalid reply target."""
+        from nexichat.storage_engine.shard_router import MongoShardRouter
+        from nexichat.utils.tg_compat import safe_reply_text
+
+        sentinel_async_db = object()
+        router = MongoShardRouter()
+        router.configure(
+            ["mongodb://u:p@c0.example.net/db0"],
+            prebuilt_async_dbs={0: sentinel_async_db},
+            primary_async_db=sentinel_async_db,
+        )
+        self.assertIs(router.get_coordination_db(), sentinel_async_db)
+
+        calls = []
+
+        async def _fake_reply_text(text, **kwargs):
+            calls.append((text, dict(kwargs)))
+            if kwargs.get("quote"):
+                raise RuntimeError("BadRequest: [400 MESSAGE_ID_INVALID]")
+            return SimpleNamespace(id=555)
+
+        msg = SimpleNamespace(
+            id=123,
+            chat=SimpleNamespace(id=-100999),
+            from_user=SimpleNamespace(id=5423666218),
+            reply_text=_fake_reply_text,
+        )
+        with patch("nexichat.utils.tg_compat.is_instance_leader_for_reply", return_value=True):
+            res = asyncio.run(safe_reply_text(msg, "haan bolo", quote=True, silent_errors=True))
+        self.assertIsNotNone(res)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1].get("quote"))
+        self.assertNotIn("quote", calls[1][1])
+
+        async def _fail_forbidden(text, **kwargs):
+            raise RuntimeError("ChatWriteForbidden")
+
+        msg_err = SimpleNamespace(
+            id=124,
+            chat=SimpleNamespace(id=-100999),
+            from_user=SimpleNamespace(id=5423666218),
+            reply_text=_fail_forbidden,
+        )
+        with patch("nexichat.utils.tg_compat.is_instance_leader_for_reply", return_value=True), self.assertLogs(
+            "nexichat.utils.tg_compat", level="WARNING"
+        ) as cm:
+            res2 = asyncio.run(safe_reply_text(msg_err, "haan bolo", quote=True, silent_errors=True))
+        self.assertIsNone(res2)
+        self.assertTrue(any("ChatWriteForbidden" in line for line in cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()

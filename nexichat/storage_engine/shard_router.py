@@ -99,6 +99,9 @@ class MongoShardRouter:
             return None
         db = self._connect_async_shard_lazy(self.get_coordination_cluster_index())
         return db if db is not None else self._primary_async_db
+    def get_coordination_db(self) -> Any:
+        """Return async coordination DB for pending queue and /perf metrics callers."""
+        return self.get_coordination_async_db()
     def get_config_fingerprint(self, *, auto_switch: Optional[bool] = None) -> str:
         from nexichat.storage_engine.mongo_concurrency import compute_cluster_config_fingerprint
         with self._connect_lock:

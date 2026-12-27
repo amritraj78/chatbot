@@ -845,6 +845,23 @@ def _is_non_retryable_telegram_send_error(ex: Exception) -> bool:
     return any(tok in err_txt for tok in _NON_RETRYABLE_TG_SEND_ERRORS)
 
 
+def _is_quote_reply_target_error(ex: Exception) -> bool:
+    """Return True if quoting failed because the target message ID was deleted/invalid."""
+    err_txt = f"{type(ex).__name__} {ex}".upper()
+    return any(tok in err_txt for tok in ("MESSAGE_ID_INVALID", "REPLY_MESSAGE_NOT_FOUND", "REPLY_TO_MESSAGE_NOT_FOUND", "MESSAGE_TO_REPLY_NOT_FOUND"))
+
+
+def _log_suppressed_tg_send_error(op_name: str, ex: Exception, *, chat_id: Any = 0, user_id: Any = 0) -> None:
+    """Log suppressed Telegram send failures visibly with hashed IDs so group/DM drops are traceable."""
+    logger.warning(
+        "%s suppressed (%s %s): %s",
+        op_name,
+        hash_log_id(chat_id or 0, prefix="c"),
+        hash_log_id(user_id or 0, prefix="u"),
+        redact_secrets(f"{type(ex).__name__}: {ex}")[:140],
+    )
+
+
 def _mark_userbot_outgoing(client_or_msg: Any, chat_id: Any, text: str, sent_msg: Any = None) -> None:
     """Fast no-API fingerprint registration so outgoing automation never triggers fake Owner takeover."""
     if not isinstance(chat_id, int) or chat_id <= 0 or not text:
@@ -898,8 +915,16 @@ async def safe_reply_text(
         kwargs["quote"] = quote
 
     chat_id_hint = getattr(getattr(message, "chat", None), "id", None)
+    user_id_hint = getattr(getattr(message, "from_user", None), "id", None)
     _mark_userbot_outgoing(message, chat_id_hint, text)
     call_kwargs = _filter_supported_kwargs(fn, kwargs)
+
+    async def _suppress_or_raise(ex: Exception) -> None:
+        if _is_non_retryable_telegram_send_error(ex) or silent_errors:
+            _log_suppressed_tg_send_error("safe_reply_text", ex, chat_id=chat_id_hint, user_id=user_id_hint)
+            return None
+        raise ex
+
     try:
         sent_r = await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
         _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
@@ -909,37 +934,32 @@ async def safe_reply_text(
         kwargs.pop("link_preview_options", None)
         kwargs.pop("disable_web_page_preview", None)
         try:
-            return await asyncio.wait_for(fn(text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
+            sent_r = await asyncio.wait_for(fn(text, **_filter_supported_kwargs(fn, kwargs)), timeout=15.0)
+            _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
+            return sent_r
         except Exception as ex:
-            if _is_non_retryable_telegram_send_error(ex):
-                logger.debug("safe_reply_text suppressed non-retryable Telegram error: %s", ex)
-                return None
-            if not silent_errors:
-                raise
-            return None
+            return await _suppress_or_raise(ex)
     except FloodWait as fw:
         wait_s = max(1, int(getattr(fw, "value", 1) or 1))
         if wait_s <= 60:
             await asyncio.sleep(wait_s + 1)
             try:
-                return await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
+                sent_r = await asyncio.wait_for(fn(text, **call_kwargs), timeout=15.0)
+                _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
+                return sent_r
             except Exception as ex:
-                if _is_non_retryable_telegram_send_error(ex):
-                    logger.debug("safe_reply_text suppressed non-retryable Telegram error after FloodWait: %s", ex)
-                    return None
-                if not silent_errors:
-                    raise
-                return None
-        if not silent_errors:
-            raise
-        return None
+                return await _suppress_or_raise(ex)
+        return await _suppress_or_raise(fw)
     except Exception as ex:
-        if _is_non_retryable_telegram_send_error(ex):
-            logger.debug("safe_reply_text suppressed non-retryable Telegram error: %s", ex)
-            return None
-        if not silent_errors:
-            raise
-        return None
+        if call_kwargs.get("quote") and _is_quote_reply_target_error(ex):
+            try:
+                unquoted_kw = {k: v for k, v in call_kwargs.items() if k != "quote"}
+                sent_r = await asyncio.wait_for(fn(text, **unquoted_kw), timeout=15.0)
+                _mark_userbot_outgoing(message, chat_id_hint, text, sent_r)
+                return sent_r
+            except Exception as retry_ex:
+                return await _suppress_or_raise(retry_ex)
+        return await _suppress_or_raise(ex)
 
 
 async def safe_edit_text(

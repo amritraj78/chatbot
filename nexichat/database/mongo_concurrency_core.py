@@ -65,6 +65,27 @@ def is_main_bot_id(bot_id: Any) -> bool:
     return normalize_bot_id(bot_id) == CANONICAL_MAIN_BOT_ID
 
 
+def is_in_memory_db(db_obj: Any) -> bool:
+    """Return True for None or InMemory mocks without triggering PyMongo bool() checks."""
+    if db_obj is None:
+        return True
+    if getattr(db_obj, "is_in_memory", None) is True:
+        return True
+    return "inmemory" in type(db_obj).__name__.lower()
+
+
+def is_async_mongo_collection(db_obj: Any, coll_name: str = "user_graph") -> bool:
+    """Return True when db_obj[coll_name] is an async Motor/PyMongo collection."""
+    if is_in_memory_db(db_obj):
+        return False
+    col = db_obj[coll_name]
+    if col is None:
+        return False
+    find_fn = getattr(col, "find_one", None)
+    mod_name = type(col).__module__.lower()
+    return bool(inspect.iscoroutinefunction(find_fn) or "motor" in mod_name or "asynchronous" in mod_name)
+
+
 def build_user_scope_filter(user_id: int, bot_id: Any = 0) -> Dict[str, Any]:
     """Canonical (user_id, bot_id) filter using single normalized bot_id."""
     return {"user_id": int(user_id), "bot_id": normalize_bot_id(bot_id)}
@@ -1445,7 +1466,7 @@ async def create_index_with_conflict_recovery(
 
 async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[str]]:
     """Dedupe-merge and create unique (user_id, bot_id) indexes on dm_history, user_vivid_memory, tg_archive, user_graph."""
-    if async_db is None or getattr(async_db, "is_in_memory", False) or "inmemory" in type(async_db).__name__.lower():
+    if is_in_memory_db(async_db):
         return True, []
     failed: List[str] = []
     specs = (

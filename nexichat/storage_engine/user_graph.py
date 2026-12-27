@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from nexichat.brain.memory.pyramid import rebuild_master_profile
 from nexichat.storage_engine.graph_cooldowns import get_active_locked_topics, is_candidate_repeating_locked_topic, lock_reply_topics
-from nexichat.storage_engine.graph_merge import clear_user_everywhere, fetch_user_sync, flush_dirty_batch_sync, run_upsert_user
+from nexichat.storage_engine.graph_merge import clear_user_everywhere, fetch_user_sync, flush_dirty_batch_sync, is_async_mongo_collection, run_upsert_user
 from nexichat.storage_engine.graph_models import OrderedIdSet, UserGraphRecord, compute_stage_from_trust as compute_stage_from_trust
 from nexichat.storage_engine.graph_recall import build_user_context_hint, pick_trusted_followup, recall_pyramid_reply
 from nexichat.storage_engine.graph_signals import apply_interaction_signals, detect_mood_and_family
@@ -196,10 +196,7 @@ class UnifiedUserGraphStore:
         ephemeral = False
         if rec is None:
             _, tdb = mongo_shard_router.get_db_with_index(uid)
-            is_async = tdb is not None and not getattr(tdb, "is_in_memory", False) and (
-                inspect.iscoroutinefunction(getattr(tdb["user_graph"], "find_one", None))
-                or "motor" in type(tdb["user_graph"]).__module__.lower()
-            )
+            is_async = is_async_mongo_collection(tdb, "user_graph")
             if is_async:
                 rec, ephemeral = self._ephemeral_topic_locks.setdefault(uid, UserGraphRecord(user_id=uid)), True
             else:

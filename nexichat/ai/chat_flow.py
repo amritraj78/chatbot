@@ -27,6 +27,7 @@ from nexichat.utils.tg_compat import (
     get_business_connection_id,
     get_msg_arg,
     is_userbot_me,
+    log_gate_reject,
     safe_edit_message_by_id,
     safe_edit_text,
     safe_get_me,
@@ -2727,7 +2728,20 @@ class ChatTurnCoordinator:
                     break
                 if reply_text and _staged_read_msg is not None:
                     read_ok = await mark_as_read(client, _staged_read_msg, max_id=_staged_read_max_id) or read_ok
+            def _log_grp_drop(reason: str) -> None:
+                if not private_dm:
+                    log_gate_reject(
+                        logger,
+                        "group_turn_drop",
+                        bot_id=bot_id or 0,
+                        chat_id=chat_id,
+                        user_id=getattr(getattr(latest_msg, "from_user", None), "id", 0) or 0,
+                        reason=reason,
+                        always_log=True,
+                    )
+
             if not reply_text:
+                _log_grp_drop("empty_reply")
                 return None
 
             from nexichat.ai.safety_guards import is_canonical_crisis_reply as _is_crisis_turn_reply
@@ -2812,9 +2826,11 @@ class ChatTurnCoordinator:
                         get_recent_group_bot_replies(bot_id or "main", chat_id, limit=8),
                     )
                     if not _ded:
+                        _log_grp_drop("recent_bot_dedup")
                         return None
                     _bot_disp = getattr(getattr(client, "me", None), "first_name", None) or "Anshika"
                     if is_group_member_echo(_ded, get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=12), bot_names=(_bot_disp,)):
+                        _log_grp_drop("member_echo_blocked")
                         return None
                     reply_text = _ded
                 except Exception:
@@ -2869,9 +2885,11 @@ class ChatTurnCoordinator:
                     log_ctx={"bot_id": bot_id, "chat_id": chat_id, "user_id": _turn_uid},
                 )
                 if not _typed_ok or _is_turn_cancelled(_is_crisis_reply):
+                    _log_grp_drop("typing_cancelled" if not _typed_ok else "turn_cancelled_after_typing")
                     return None
             async with _acquire_global_send_lock(bscope):
                 if _is_turn_cancelled(_is_crisis_reply):
+                    _log_grp_drop("turn_cancelled_pre_lock")
                     return None
                 if private_dm:
                     pending_b = self._batches.get(key)
@@ -2964,6 +2982,7 @@ class ChatTurnCoordinator:
                     except Exception:
                         pass
                 if _is_turn_cancelled(_is_crisis_reply):
+                    _log_grp_drop("turn_cancelled_pre_send")
                     return None
                 sent_obj = await deliver_chat_reply(
                     client,
@@ -2974,7 +2993,9 @@ class ChatTurnCoordinator:
                     allow_single_bubble_quote=allow_single_q,
                     cancel_check=lambda: _is_turn_cancelled(_is_crisis_reply),
                 )
-                if sent_obj is not None:
+                if sent_obj is None:
+                    _log_grp_drop("deliver_returned_none")
+                else:
                     try:
                         _uid_post = int(getattr(getattr(latest_msg, "from_user", None), "id", 0) or chat_id or 0)
                         if _is_crisis_reply:

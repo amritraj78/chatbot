@@ -10,7 +10,7 @@ from nexichat.storage_engine.graph_models import UserGraphRecord, compute_stage_
 from nexichat.storage_engine.graph_snapshots import prepare_flush_doc
 from nexichat.storage_engine.mongo_concurrency import (
     CANONICAL_MAIN_BOT_ID, build_graph_delta_doc, build_legacy_main_bot_or, build_user_scope_filter,
-    get_forget_tombstone_ts_sync, merge_user_graph_docs, normalize_bot_id,
+    get_forget_tombstone_ts_sync, is_async_mongo_collection, merge_user_graph_docs, normalize_bot_id,
     occ_update_doc_async, occ_update_doc_sync, shard_write_queue,
     user_write_lock, write_forget_tombstone_sync,
 )
@@ -126,7 +126,7 @@ def flush_dirty_batch_sync(store: Any, mongo_shard_router: Any, dispatch_fn: Any
             continue
         try:
             col = target_db["user_graph"]
-            is_async_col = bool(not getattr(target_db, "is_in_memory", False) and (inspect.iscoroutinefunction(getattr(col, "find_one", None)) or "motor" in type(col).__module__.lower()))
+            is_async_col = is_async_mongo_collection(target_db, "user_graph")
             if not hasattr(col, "find_one"):
                 dispatch_fn(col.update_one(scope_f, {"$set": local_doc, "$inc": {"_v": 1}}, upsert=True), on_complete=_make_write_done_cb(store, mongo_shard_router, uid, shard_idx))
                 flushed += 1
@@ -232,7 +232,7 @@ def run_upsert_user(store: Any, user_id: int, fields: Dict[str, Any], mongo_shar
     uid = int(user_id)
     shard_idx, target_db = (0, mongo_db) if mongo_db is not None else mongo_shard_router.get_db_with_index(uid, for_write=True)
     was_cached = uid in store._cache
-    is_async_db = bool(target_db is not None and not getattr(target_db, "is_in_memory", False) and (inspect.iscoroutinefunction(getattr(target_db["user_graph"], "find_one", None)) or "motor" in type(target_db["user_graph"]).__module__.lower()))
+    is_async_db = is_async_mongo_collection(target_db, "user_graph")
     if is_async_db and not was_cached:
         coro = async_load_merge_and_write(target_db, uid, cache=store._cache, lock=store._lock, kwargs=fields, on_done=_make_write_done_cb(store, mongo_shard_router, uid, shard_idx), shard_idx=shard_idx)
         try:
