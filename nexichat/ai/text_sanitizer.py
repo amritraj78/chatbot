@@ -110,6 +110,7 @@ _FEMALE_SELF_VERB_RULES = (
     (re.compile(r"\bsaktai\b", re.IGNORECASE), "sakte"),
     (re.compile(r"\b(arey|arre|oye)\s+beta\b", re.IGNORECASE), r"\1"),
     (re.compile(r"\b(arey|arre|oye)\s+pagli\b", re.IGNORECASE), r"\1 pagal"),
+    (re.compile(r"\bthodi\s+sa\b", re.IGNORECASE), "thoda sa"),
     (re.compile(r"\bchalna[- ]firna\s+ho\s+gayi\s+thi\b", re.IGNORECASE), "chalna-firna ho gaya tha"),
     (re.compile(r"\bAashika\b"), "Anshika"),
     (re.compile(r"\bAnshika\s+(?:Sharma|Bisht|Verma|Singh)\b", re.IGNORECASE), "Anshika"),

@@ -3922,7 +3922,12 @@ async def handle_incoming_media_message(
                     if chat_id is not None:
                         _last_sent_sticker_by_chat[ckey] = (reply_stk, time.monotonic())
                     return
-            await send_natural_chat_reply(client, message, "haha acha sticker hai", skip_read_wait=True)
+            _stk_acks = ("haha sahi sticker tha", "hehe cute sticker hai", "mast bheja ye", "acha sticker bheja")
+            _prev_ack = _last_sent_sticker_by_chat.get((ckey, "ack"), ("", 0.0))[0]
+            _ack_choices = [a for a in _stk_acks if a != _prev_ack] or list(_stk_acks)
+            _picked_ack = random.choice(_ack_choices)
+            _last_sent_sticker_by_chat[(ckey, "ack")] = (_picked_ack, time.monotonic())
+            await send_natural_chat_reply(client, message, _picked_ack, skip_read_wait=True)
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_sticker, bot_id=bot_id)
         return True

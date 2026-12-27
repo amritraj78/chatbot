@@ -753,13 +753,13 @@ _FORMAL_OFFICE_RE = re.compile(
 )
 _PIC_ASK_RE = re.compile(r"\b(?:pic|photo|selfie|tasveer)\s*(?:bhejo|do|send|dikhao)?\b", re.I)
 _MEET_REFUSAL_RE = re.compile(r"\b(?:milna\s+possible|mil\s+nahi\s+sakti)\b", re.I)
-_NON_SEQUITUR_WATER_RE = re.compile(r"\b(?:paani\s+zyada\s+pi\s+lo|pani\s+zyada\s+piyo)\b", re.I)
+_NON_SEQUITUR_WATER_RE = re.compile(r"\b(?:thoda\s+)?(?:paani|pani)\s+(?:zyada\s+)?pi(?:\s*lo|yo)\b", re.I)
 _BYE_RE = re.compile(r"^\s*(?:ok+\s+)?(?:bye+|byee+|good\s*night|gn|ja\s+raha\s+hu|chalta\s+hu)[\s👋👌!.]*$", re.I)
 _FILLER_RE = re.compile(r"^(?:haan\s+)?(?:samajh\s+gayi|koi\s+baat\s+nahi|aage\s+batao|thik\s+hai,?\s*kuch\s+aur\??)[?!.\s]*$", re.I)
 _GIBBERISH_TOKEN_RE = re.compile(r"^[a-z]{4,}$", re.I)
 _VOWELS_RE = re.compile(r"[aeiou]", re.I)
 _STRANGER_INTIMATE_RE = re.compile(
-    r"\b(?:best\s*friend\s+ban\s+jaate|bestie\s+ban\s+jao|tumhari\s+udasi\s+dekh\s+ke\s+mujhe\s+bhi)\b",
+    r"\b(?:best\s*friend\s+ban\s+(?:jaate|jayenge)|bestie\s+ban\s+jao|dheere\s+dheere\s+(?:best\s*friend|bestie)\s+ban|tumhari\s+udasi\s+dekh\s+ke\s+mujhe\s+bhi)\b",
     re.I,
 )
 _BROKEN_FRAGMENT_RE = re.compile(r"\b(?:hum\s+dono\s+aaram|aaram\s+maar|haan,?\s*padhos)\b", re.I)
