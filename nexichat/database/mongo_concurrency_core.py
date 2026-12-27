@@ -23,6 +23,15 @@ CANONICAL_MAIN_BOT_ID: int = 0
 _USER_LOCK_TTL_S: float = 30.0
 _OCC_MAX_RETRIES: int = 3
 
+
+def _after_return_document() -> Any:
+    """Return pymongo.ReturnDocument.AFTER when available (with bool True fallback)."""
+    try:
+        from pymongo import ReturnDocument
+        return ReturnDocument.AFTER
+    except Exception:
+        return True
+
 # Local mirror of Mongo forget tombstones (exempt from cache trim)
 _FORGET_TOMBSTONE_RAM: Dict[Tuple[Any, int], float] = BoundedDict(max_size=5000)
 _CONFIG_GUARD_STATE: Dict[str, Any] = {
@@ -545,7 +554,7 @@ class _UserWriteLockCM:
                     {"_id": self._lock_id, "$or": [{"owner": self._token}, {"expires_at": {"$lte": now}}]},
                     {"$set": {"owner": self._token, "expires_at": now + ttl, "updated_at": now, "user_id": uid, "bot_id": nbid}},
                     upsert=True,
-                    return_document=True,
+                    return_document=_after_return_document(),
                 )
                 doc = await asyncio.wait_for(res, timeout=2.0) if inspect.isawaitable(res) else res
                 if isinstance(doc, dict) and doc.get("owner") == self._token:
@@ -1056,7 +1065,7 @@ async def occ_update_doc_async(
                     v_filter,
                     upd_doc,
                     upsert=(remote is None),
-                    return_document=True,
+                    return_document=_after_return_document(),
                 )
                 updated = await asyncio.wait_for(ures, timeout=timeout_s) if inspect.isawaitable(ures) else ures
                 if isinstance(updated, dict):
@@ -1148,7 +1157,7 @@ def occ_update_doc_sync(
                     v_filter,
                     upd_doc,
                     upsert=(remote is None),
-                    return_document=True,
+                    return_document=_after_return_document(),
                 )
                 if inspect.isawaitable(updated):
                     if hasattr(updated, "close"):
@@ -1199,7 +1208,7 @@ async def next_bucket_generation_async(bucket_key: str, *, coord_db: Any = None,
             {"_id": f"bucket_gen:{bucket_key}"},
             {"$inc": {"gen": 1}, "$set": {"updated_at": time.time(), "writer_id": _current_writer_id()}},
             upsert=True,
-            return_document=True,
+            return_document=_after_return_document(),
         )
         doc = await asyncio.wait_for(res, timeout=timeout_s) if inspect.isawaitable(res) else res
         if isinstance(doc, dict) and doc.get("gen"):
@@ -1547,39 +1556,102 @@ async def router_ensure_all_cluster_unique_indexes(router: Any) -> Dict[int, Dic
     return report
 
 
+def _inspect_lease_dup_doc(lease: Any, cur_doc: Any, now: float) -> Tuple[str, Any, Any]:
+    """Inspect conflicting lease doc; request CAS repair for malformed expires_at or record standby holder."""
+    if not isinstance(cur_doc, dict):
+        return "none", None, None
+    cur_owner = str(cur_doc.get("owner") or "")
+    cur_exp = cur_doc.get("expires_at")
+    cur_upd = cur_doc.get("updated_at")
+    cur_tok = int(cur_doc.get("fencing_token") or 0)
+    if isinstance(cur_exp, bool) or not isinstance(cur_exp, (int, float)):
+        _, upd_doc = lease._acquire_args(now)
+        cas_filt = {"_id": lease.lease_name, "owner": cur_doc.get("owner"), "expires_at": cur_exp}
+        return "cas_malformed", cas_filt, upd_doc
+    rem_s = float(cur_exp) - now
+    if hasattr(lease, "_record_standby_holder"):
+        lease._record_standby_holder(owner=cur_owner, rem_s=rem_s, exp=cur_exp, upd=cur_upd, tok=cur_tok)
+        return "recorded", cur_owner, cur_exp
+    return "unrecorded", cur_owner, cur_exp
+
+
 async def lease_try_acquire_mongo_async(lease: Any, mongo_db: Any, now: float, timeout_s: float) -> bool:
+    ret_after = _after_return_document()
+    coll = None
     try:
         coll = mongo_db["instance_leases"]
         if lease._is_leader:
-            r_res = coll.find_one_and_update(*lease._renewal_args(now), upsert=False, return_document=True)
+            r_res = coll.find_one_and_update(*lease._renewal_args(now), upsert=False, return_document=ret_after)
             r_doc = await asyncio.wait_for(r_res, timeout=timeout_s) if inspect.isawaitable(r_res) else r_res
             if isinstance(r_doc, dict) and str(r_doc.get("owner") or "") == lease.instance_id:
                 return lease._apply_doc_result(r_doc, now)
-        res = coll.find_one_and_update(*lease._acquire_args(now), upsert=True, return_document=True)
+        res = coll.find_one_and_update(*lease._acquire_args(now), upsert=True, return_document=ret_after)
         doc = await asyncio.wait_for(res, timeout=timeout_s) if inspect.isawaitable(res) else res
-        return lease._apply_doc_result(doc, now)
+        won = lease._apply_doc_result(doc, now)
+        if not won and isinstance(doc, dict):
+            _inspect_lease_dup_doc(lease, doc, now)
+        return won
     except Exception as exc:
+        if coll is not None and _is_dup_key_exc(exc) and hasattr(coll, "find_one"):
+            try:
+                cur_res = coll.find_one({"_id": lease.lease_name})
+                cur_doc = await asyncio.wait_for(cur_res, timeout=min(2.5, timeout_s)) if inspect.isawaitable(cur_res) else cur_res
+                kind, p1, p2 = _inspect_lease_dup_doc(lease, cur_doc, now)
+                if kind == "cas_malformed":
+                    cas_res = coll.find_one_and_update(p1, p2, upsert=False, return_document=ret_after)
+                    cas_doc = await asyncio.wait_for(cas_res, timeout=min(2.5, timeout_s)) if inspect.isawaitable(cas_res) else cas_res
+                    if isinstance(cas_doc, dict) and str(cas_doc.get("owner") or "") == lease.instance_id:
+                        logger.warning("InstanceLeaderLease reclaimed malformed expires_at (%r).", p1.get("expires_at"))
+                        return lease._apply_doc_result(cas_doc, now)
+                if kind == "recorded":
+                    return False
+            except Exception:
+                pass
         return lease._handle_db_error(exc)
 
 
 def lease_try_acquire_mongo_sync(lease: Any, mongo_db: Any, now: float) -> bool:
+    ret_after = _after_return_document()
+    coll = None
     try:
         coll = mongo_db["instance_leases"]
         if lease._is_leader:
-            r_res = coll.find_one_and_update(*lease._renewal_args(now), upsert=False, return_document=True)
+            r_res = coll.find_one_and_update(*lease._renewal_args(now), upsert=False, return_document=ret_after)
             if inspect.isawaitable(r_res):
                 if hasattr(r_res, "close"):
                     r_res.close()
                 raise TypeError("Async Motor DB passed to sync try_acquire_or_renew()")
             if isinstance(r_res, dict) and str(r_res.get("owner") or "") == lease.instance_id:
                 return lease._apply_doc_result(r_res, now)
-        res = coll.find_one_and_update(*lease._acquire_args(now), upsert=True, return_document=True)
+        res = coll.find_one_and_update(*lease._acquire_args(now), upsert=True, return_document=ret_after)
         if inspect.isawaitable(res):
             if hasattr(res, "close"):
                 res.close()
             raise TypeError("Async Motor DB passed to sync try_acquire_or_renew()")
-        return lease._apply_doc_result(res, now)
+        won = lease._apply_doc_result(res, now)
+        if not won and isinstance(res, dict):
+            _inspect_lease_dup_doc(lease, res, now)
+        return won
     except Exception as exc:
+        if coll is not None and _is_dup_key_exc(exc) and hasattr(coll, "find_one"):
+            try:
+                cur_doc = coll.find_one({"_id": lease.lease_name})
+                if inspect.isawaitable(cur_doc):
+                    if hasattr(cur_doc, "close"):
+                        cur_doc.close()
+                    cur_doc = None
+                kind, p1, p2 = _inspect_lease_dup_doc(lease, cur_doc, now)
+                if kind == "cas_malformed":
+                    cas_doc = coll.find_one_and_update(p1, p2, upsert=False, return_document=ret_after)
+                    if inspect.isawaitable(cas_doc) and hasattr(cas_doc, "close"):
+                        cas_doc.close()
+                        cas_doc = None
+                    if isinstance(cas_doc, dict) and str(cas_doc.get("owner") or "") == lease.instance_id:
+                        return lease._apply_doc_result(cas_doc, now)
+                if kind == "recorded":
+                    return False
+            except Exception:
+                pass
         return lease._handle_db_error(exc)
 
 

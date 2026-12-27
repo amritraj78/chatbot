@@ -34,6 +34,8 @@ class InstanceLeaderLease:
         self._remote_config_fingerprint: str = ""
         self._index_guard_failed: bool = False
         self._index_guard_reason: str = ""
+        self._last_standby_diag_ts: float = 0.0
+        self._last_standby_diag_sig: str = ""
     def set_config_mismatch(self, mismatch: bool, *, local_fp: str = "", remote_fp: str = "") -> None:
         with self._lock:
             self._config_mismatch = bool(mismatch)
@@ -164,10 +166,53 @@ class InstanceLeaderLease:
     @staticmethod
     def _allow_in_memory_self_elect(mongo_db: Any) -> bool:
         return lease_allow_in_memory_self_elect(mongo_db, banner_flag=_SINGLE_INSTANCE_BANNER_FLAG, log=logger)
+    def _log_standby_diag_throttled(self, sig: str, msg: str, *args: Any, min_interval_s: float = 300.0) -> None:
+        now_m = time.monotonic()
+        with self._lock:
+            if sig == self._last_standby_diag_sig and (now_m - self._last_standby_diag_ts) < max(30.0, min_interval_s):
+                return
+            self._last_standby_diag_sig = sig
+            self._last_standby_diag_ts = now_m
+        logger.warning(msg, *args)
+    def _record_standby_holder(
+        self,
+        *,
+        owner: str,
+        rem_s: float,
+        exp: Any = None,
+        upd: Any = None,
+        tok: int = 0,
+        reason: str = "",
+    ) -> None:
+        reason_str = reason or f"held_by={owner[:36]}(rem={rem_s:.0f}s,tok={int(tok or 0)})"
+        self._step_down_local(reason_str)
+        with self._lock:
+            if owner:
+                self._holder_id = owner
+            if tok:
+                self._fencing_token = max(self._fencing_token, int(tok))
+        self._log_standby_diag_throttled(
+            f"holder:{owner}:{int(tok or 0)}",
+            "InstanceLeaderLease STANDBY: holder=%s rem=%.1fs tok=%d exp=%s upd=%s self=%s",
+            owner or "<none>",
+            rem_s,
+            int(tok or 0),
+            exp,
+            upd,
+            self.instance_id,
+        )
     def _acquire_in_memory(self, mongo_db: Any, now: float) -> bool:
         blocked = self._is_leadership_blocked()
         if blocked or not self._allow_in_memory_self_elect(mongo_db):
-            self._step_down_local(blocked or "in-memory fallback fail-closed (MONGO_URL configured)")
+            reason = blocked or "in-memory fallback fail-closed (MONGO_URL configured)"
+            self._step_down_local(reason)
+            self._log_standby_diag_throttled(
+                f"inmem:{reason}",
+                "InstanceLeaderLease STANDBY (in-memory fail-closed): db=%s reason=%s self=%s",
+                type(mongo_db).__name__ if mongo_db is not None else "None",
+                reason,
+                self.instance_id,
+            )
             return False
         with self._lock:
             changed = not self._is_leader
@@ -177,10 +222,28 @@ class InstanceLeaderLease:
         if changed:
             self._notify_state_listeners(True)
         return True
+    def _max_valid_lease_skew(self) -> float:
+        return max(300.0, self.ttl_s * 4.0)
     def _renewal_args(self, now: float) -> tuple[dict, dict]:
         return {"_id": self.lease_name, "owner": self.instance_id, "expires_at": {"$gt": now}}, {"$set": {"expires_at": now + self.ttl_s, "updated_at": now}}
     def _acquire_args(self, now: float) -> tuple[dict, dict]:
-        return {"_id": self.lease_name, "$or": [{"owner": ""}, {"owner": {"$exists": False}}, {"expires_at": {"$lte": now}}, {"owner": self.instance_id}]}, {"$set": {"owner": self.instance_id, "expires_at": now + self.ttl_s, "updated_at": now}, "$inc": {"fencing_token": 1}}
+        max_future_exp = now + self._max_valid_lease_skew()
+        stale_upd_cutoff = now - max(self.ttl_s * 2.0, 180.0)
+        return (
+            {
+                "_id": self.lease_name,
+                "$or": [
+                    {"owner": ""},
+                    {"owner": {"$exists": False}},
+                    {"expires_at": {"$exists": False}},
+                    {"expires_at": {"$lte": now}},
+                    {"expires_at": {"$gt": max_future_exp}},
+                    {"updated_at": {"$lt": stale_upd_cutoff}},
+                    {"owner": self.instance_id},
+                ],
+            },
+            {"$set": {"owner": self.instance_id, "expires_at": now + self.ttl_s, "updated_at": now}, "$inc": {"fencing_token": 1}},
+        )
     def _apply_doc_result(self, doc: Any, now: float) -> bool:
         owner = str((doc or {}).get("owner") or "") if isinstance(doc, dict) else ""
         won, token = owner == self.instance_id, int((doc or {}).get("fencing_token") or 0) if isinstance(doc, dict) else 0
@@ -203,12 +266,14 @@ class InstanceLeaderLease:
         now, blocked = time.time() if now_ts is None else float(now_ts), self._is_leadership_blocked()
         if blocked:
             self._step_down_local(blocked)
+            self._log_standby_diag_throttled(f"blocked:{blocked}", "InstanceLeaderLease STANDBY (blocked): %s self=%s", blocked, self.instance_id)
             return False
         return self._acquire_in_memory(mongo_db, now) if self._is_in_memory_db(mongo_db) else await lease_try_acquire_mongo_async(self, mongo_db, now, timeout_s)
     def try_acquire_or_renew(self, mongo_db: Any = None, *, now_ts: Optional[float] = None) -> bool:
         now, blocked = time.time() if now_ts is None else float(now_ts), self._is_leadership_blocked()
         if blocked:
             self._step_down_local(blocked)
+            self._log_standby_diag_throttled(f"blocked:{blocked}", "InstanceLeaderLease STANDBY (blocked): %s self=%s", blocked, self.instance_id)
             return False
         return self._acquire_in_memory(mongo_db, now) if self._is_in_memory_db(mongo_db) else lease_try_acquire_mongo_sync(self, mongo_db, now)
     async def release_async(self, mongo_db: Any = None, *, timeout_s: float = 4.0) -> bool:

@@ -1119,6 +1119,99 @@ class TestUniqueIndexConflictUpgrade(unittest.IsolatedAsyncioTestCase):
             {"user_id": {"$exists": True}},
         )
 
+    async def test_lease_reclaims_poisoned_future_stale_updated_or_malformed_expires_and_logs_valid_holder(self):
+        from nexichat.storage_engine.instance_lease import InstanceLeaderLease
+
+        class _CasLeaseCol(_LegacyIndexFakeCol):
+            def _matches(self, doc: dict, flt: dict) -> bool:
+                for k, v in (flt or {}).items():
+                    if k == "$or":
+                        if not any(self._matches(doc, sub) for sub in v):
+                            return False
+                    elif isinstance(v, dict):
+                        val = doc.get(k)
+                        for op, tv in v.items():
+                            if op == "$exists":
+                                if bool(k in doc) != bool(tv):
+                                    return False
+                            elif op == "$lte":
+                                if not isinstance(val, (int, float)) or isinstance(val, bool) or not (val <= tv):
+                                    return False
+                            elif op == "$gt":
+                                if not isinstance(val, (int, float)) or isinstance(val, bool) or not (val > tv):
+                                    return False
+                            elif op == "$lt":
+                                if not isinstance(val, (int, float)) or isinstance(val, bool) or not (val < tv):
+                                    return False
+                            else:
+                                return False
+                    elif doc.get(k) != v:
+                        return False
+                return True
+
+            async def find_one(self, filt: dict):
+                for d in self.docs:
+                    if self._matches(d, filt):
+                        return dict(d)
+                return None
+
+            async def find_one_and_update(self, filt: dict, upd: dict, *, upsert: bool = False, return_document=None):
+                for d in self.docs:
+                    if self._matches(d, filt):
+                        for k, v in (upd.get("$set") or {}).items():
+                            d[k] = v
+                        for k, delta in (upd.get("$inc") or {}).items():
+                            d[k] = int(d.get(k) or 0) + delta
+                        return dict(d)
+                if upsert:
+                    if any(d.get("_id") == filt.get("_id") for d in self.docs):
+                        err = RuntimeError("E11000 duplicate key error collection: instance_leases")
+                        err.code = 11000
+                        raise err
+                    new_doc = {"_id": filt["_id"]}
+                    for k, v in (upd.get("$set") or {}).items():
+                        new_doc[k] = v
+                    for k, delta in (upd.get("$inc") or {}).items():
+                        new_doc[k] = delta
+                    self.docs.append(new_doc)
+                    return dict(new_doc)
+                return None
+
+        class _LeaseDB:
+            is_in_memory = False
+            def __init__(self, col):
+                self._col = col
+            def __getitem__(self, name):
+                return self._col
+
+        now = time.time()
+        # 1. Poisoned millisecond expires_at (> now + 360s) -> automatically reclaimed
+        col_ms = _CasLeaseCol("instance_leases", [{"_id": "l1", "owner": "dead-ms", "expires_at": now * 1000.0, "updated_at": now, "fencing_token": 3}], {})
+        lease_ms = InstanceLeaderLease(lease_name="l1", instance_id="live-1", ttl_s=90.0)
+        self.assertTrue(await lease_ms.try_acquire_or_renew_async(_LeaseDB(col_ms), now_ts=now))
+        self.assertEqual(col_ms.docs[0]["owner"], "live-1")
+        self.assertEqual(col_ms.docs[0]["fencing_token"], 4)
+
+        # 2. Future expires_at with stale updated_at -> automatically reclaimed
+        col_stale = _CasLeaseCol("instance_leases", [{"_id": "l2", "owner": "dead-upd", "expires_at": now + 120.0, "updated_at": now - 400.0, "fencing_token": 5}], {})
+        lease_stale = InstanceLeaderLease(lease_name="l2", instance_id="live-2", ttl_s=90.0)
+        self.assertTrue(await lease_stale.try_acquire_or_renew_async(_LeaseDB(col_stale), now_ts=now))
+        self.assertEqual(col_stale.docs[0]["owner"], "live-2")
+
+        # 3. Malformed non-numeric expires_at string -> CAS repaired cleanly
+        col_str = _CasLeaseCol("instance_leases", [{"_id": "l3", "owner": "dead-str", "expires_at": "9999-12-31", "updated_at": now, "fencing_token": 7}], {})
+        lease_str = InstanceLeaderLease(lease_name="l3", instance_id="live-3", ttl_s=90.0)
+        self.assertTrue(await lease_str.try_acquire_or_renew_async(_LeaseDB(col_str), now_ts=now))
+        self.assertEqual(col_str.docs[0]["owner"], "live-3")
+
+        # 4. Valid live active holder -> STANDBY fences cleanly, inspects holder, and logs throttled diagnostic
+        col_live = _CasLeaseCol("instance_leases", [{"_id": "l4", "owner": "real-active-leader", "expires_at": now + 55.0, "updated_at": now - 5.0, "fencing_token": 9}], {})
+        lease_sb = InstanceLeaderLease(lease_name="l4", instance_id="standby-4", ttl_s=90.0)
+        with self.assertLogs("nexichat.storage_engine.instance_lease", level="WARNING") as cm:
+            self.assertFalse(await lease_sb.try_acquire_or_renew_async(_LeaseDB(col_live), now_ts=now))
+        self.assertEqual(lease_sb.snapshot()["holder_id"], "real-active-leader")
+        self.assertTrue(any("holder=real-active-leader" in m for m in cm.output))
+
 
 if __name__ == "__main__":
     unittest.main()
