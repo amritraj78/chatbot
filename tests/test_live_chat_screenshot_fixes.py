@@ -268,6 +268,96 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
 
         self.assertEqual(float(TIMING_CONFIG.get("typo_edit_prob", -1.0)), 0.0)
 
+    def test_18_sticker_and_gif_explicit_and_abuse_cooldown_blocks_haha(self):
+        """Bug 1: NSFW/kissing GIF or active abuse boundary blocks 'haha acha sticker hai' and escalates cleanly."""
+        from nexichat.ai import chat_flow as cf
+        from nexichat.ai import realism_guard as rg
+
+        async def _run():
+            sent = []
+            rg.reset_realism_state()
+
+            async def _fake_send(_c, _m, txt, **_kw):
+                sent.append(txt)
+                return SimpleNamespace(id=len(sent))
+
+            fake_msg = SimpleNamespace(chat=SimpleNamespace(id=9911, type="private"), from_user=SimpleNamespace(id=9911))
+            with patch.object(cf, "send_natural_chat_reply", _fake_send):
+                # Strike 1: NSFW/kissing GIF metadata
+                kiss_gif = SimpleNamespace(file_name="lord_aizen_kiss.gif", title="")
+                h1 = await cf.check_media_abuse_and_safety(
+                    None, fake_msg, db_bot_id=1, user_id=9911, caption_text="", media_obj=kiss_gif
+                )
+                # Strike 2: second NSFW GIF -> silent True with no new text
+                h2 = await cf.check_media_abuse_and_safety(
+                    None, fake_msg, db_bot_id=1, user_id=9911, caption_text="", media_obj=kiss_gif
+                )
+                # Safe sticker from same abuser in cooldown -> still blocked silently
+                safe_stk = SimpleNamespace(emoji="😊", set_name="cute_cat", file_name="")
+                h3 = await cf.check_media_abuse_and_safety(
+                    None, fake_msg, db_bot_id=1, user_id=9911, caption_text="", media_obj=safe_stk, emoji="😊", set_name="cute_cat"
+                )
+                # User in text abuse boundary (strike 1) sending benign sticker -> blocked with firm warning
+                rg.record_abuse_boundary(1, 9912, kind="abuse")
+                h4 = await cf.check_media_abuse_and_safety(
+                    None, fake_msg, db_bot_id=1, user_id=9912, caption_text="", media_obj=safe_stk, emoji="😊", set_name="cute_cat"
+                )
+            self.assertTrue(h1 and h2 and h3 and h4)
+            self.assertEqual(len(sent), 2)
+            self.assertIn("gandi cheezein", sent[0].lower())
+            self.assertIn("tameez se raho", sent[1].lower())
+            self.assertTrue(cf._REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE.search("nhi yaar photo mat maango"))
+            self.assertTrue(cf._REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE.search("sorry, milna possible nhi"))
+
+        asyncio.run(_run())
+
+    def test_19_hindi_explicit_obfuscated_harassment_and_empty_silence(self):
+        """Bug 2: Hindi/obfuscated explicit variants ('hila ti', 'condo', 'lund', 'chut') escalate to '' silence."""
+        from nexichat.ai import realism_guard as rg
+        from nexichat.ai.safety_guards import detect_harassment_or_anger, is_abusive
+
+        rg.reset_realism_state()
+        self.assertTrue(is_abusive("lund chus"))
+        self.assertTrue(is_abusive("chut de"))
+        self.assertIsNotNone(detect_harassment_or_anger("bohot aache se hila ti he"))
+        self.assertIsNotNone(detect_harassment_or_anger("Aur kuch condo."))
+
+        r1 = rg.handle_abuse_explicit_and_minor_turn(1, 9921, "bohot aache se hila ti he", "hmm")
+        r2 = rg.handle_abuse_explicit_and_minor_turn(1, 9921, "Aur kuch condo.", "hmm")
+        self.assertTrue(bool(r1))
+        self.assertEqual(r2, "")
+
+    def test_20_question_pronoun_slips_masculine_verbs_and_stranger_chamoli(self):
+        """Bug 3: Fix 'kahan ja rahi hu?' / 'kyun dekh rahi hu?' / 'aa rahi hu kya?' + 'rehta hoon' + 'rude tha' + Chamoli leak."""
+        from nexichat.ai import realism_guard as rg
+        from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
+
+        q1 = _sanitize_gender_and_script_slips("Pahado mein kahan ja rahi hu fir?")
+        q2 = _sanitize_gender_and_script_slips("achha, toh phir kyun dekh rahi hu?")
+        q3 = _sanitize_gender_and_script_slips("Chamoli aa rahi hu kya?")
+        keep1 = _sanitize_gender_and_script_slips("main kahan ja rahi hu")
+        m1 = _sanitize_gender_and_script_slips("main akeli rehta hoon aur thoda rude tha")
+
+        self.assertIn("kahan ja rahe ho", q1.lower())
+        self.assertIn("kyun dekh rahe ho", q2.lower())
+        self.assertIn("aa rahe ho kya", q3.lower())
+        self.assertIn("ja rahi hu", keep1.lower())
+        self.assertIn("rehti hu", m1.lower())
+        self.assertIn("rude thi", m1.lower())
+
+        rg.reset_realism_state()
+        stranger_out = rg.apply_realism_post_guards(1, 9931, "main Bihar se hu", "main Bihar se hu", rel_stage="new")
+        self.assertNotIn("chamoli", stranger_out.lower())
+
+    def test_21_group_member_verbatim_echo_blocked(self):
+        """Bug 4: Group member verbatim echo like '@itamrit: Busy ho kya' must be rejected."""
+        from nexichat.ai.human_realism import is_group_member_echo
+
+        grp_ctx = "[Recent Group Chat:\n@itamrit (to Fool): Busy ho kya\nAnshika: bas ghar pe hu\n]"
+        self.assertTrue(is_group_member_echo("Busy ho kya", grp_ctx, bot_names=("Anshika",)))
+        self.assertFalse(is_group_member_echo("bas ghar pe hu", grp_ctx, bot_names=("Anshika",)))
+        self.assertFalse(is_group_member_echo("nhi yaar abhi free hu", grp_ctx, bot_names=("Anshika",)))
+
 
 if __name__ == "__main__":
     unittest.main()

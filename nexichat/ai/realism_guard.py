@@ -457,7 +457,7 @@ _MEMORY_ASK_RE = re.compile(
     re.I,
 )
 _VAGUE_MEMORY_LOOP_RE = re.compile(
-    r"\b(?:thoda\s+rude\s+tha|ab\s+(?:thoda\s+)?shaant\s+baat|pehle\s+thoda\s+rude)\b",
+    r"\b(?:thoda\s+rude\s+th[aei]|ab\s+(?:thoda\s+)?shaant\s+baat|pehle\s+thoda\s+rude)\b",
     re.I,
 )
 _FAKE_SHARED_PLAN_RE = re.compile(
@@ -516,7 +516,9 @@ _MINOR_SIGNAL_RE = re.compile(
     re.I,
 )
 _EXPLICIT_SEXUAL_RE = re.compile(
-    r"\b(?:sex|s\.x|nude|nudes|boobs|fuck|mutthi|condom|ek\s+room\s+me|"
+    r"\b(?:sex|s[.\*_]x|nude|nudes|bo+bs?|b[\W_*]*obs?|fuck|f[\W_*]*ck\w*|mutth?(?:i|thi)?|condo(?:m)?|"
+    r"l[\W_*]*(?:nd|u+nd?)|laud[ae]|l[ou]d[aeu]|ch[\W_*]*(?:ut|oot)|ch[\W_*]*d\w*|"
+    r"hila\s*(?:ti|te|ta|na|o)|behe?an.{0,20}sex|nang[aei]|ek\s+room\s+me|"
     r"hotel\s+room|private\s+room|massage\s+kar|kapde\s+utar|chudai|randi|mc\b|bc\b)\b",
     re.I,
 )
@@ -876,6 +878,8 @@ def apply_realism_post_guards(
 
     # Point 7, 17, 19, 27: global activity, meal consistency, Chamoli lock
     rt = guard_activity_meal_and_location(bid, uid, ut, rt, now_ts=ts, mongo_db=mongo_db)
+    if not is_group and rel_stage in ("new", "acquaintance") and re.search(r"\b(?:chamoli|uttarakhand)\b", rt, re.I):
+        rt = "abhi toh nayi jaan pehchan hai, itni jaldi location aur personal details nahi batati"
 
     # Screenshot-verified hard guards (LLM refusal leaks, hotel/trip soft-yes, Hinglish Devanagari leak, heart emoji, GN 'How are you today?')
     if re.search(

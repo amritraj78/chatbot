@@ -97,6 +97,7 @@ def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
             (r"\bkar\s+rahi\s+ho\b", "kar rahe ho"),
             (r"\bja\s+rahi\s+ho\b", "ja rahe ho"),
             (r"\bbol\s+rahi\s+ho\b", "bol rahe ho"),
+            (r"\baa\s+rahi\s+ho\b", "aa rahe ho"),
             (r"\bdekh\s+rahi\s+ho\b", "dekh rahe ho"),
             (r"\bsoch\s+rahi\s+ho\b", "soch rahe ho"),
             (r"\bkarti\s+ho\b", "karte ho"),
@@ -117,6 +118,7 @@ def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
             (r"\bkar\s+rahe\s+ho\b", "kar rahi ho"),
             (r"\bja\s+rahe\s+ho\b", "ja rahi ho"),
             (r"\bbol\s+rahe\s+ho\b", "bol rahi ho"),
+            (r"\baa\s+rahe\s+ho\b", "aa rahi ho"),
             (r"\bdekh\s+rahe\s+ho\b", "dekh rahi ho"),
             (r"\bsoch\s+rahe\s+ho\b", "soch rahi ho"),
             (r"\bkarte\s+ho\b", "karti ho"),
@@ -613,3 +615,35 @@ def get_recent_group_bot_replies(
             _GROUP_BOT_SENT.pop(key, None)
             return []
     return [t for t, _ in fresh[-max(1, int(limit)):]]
+
+
+def is_group_member_echo(
+    reply_text: str,
+    recent_group_context: str,
+    *,
+    bot_names: Tuple[str, ...] = ("anshika",),
+) -> bool:
+    """Return True if candidate group reply copies another member's recent group line verbatim/near-verbatim."""
+    cand = " ".join(str(reply_text or "").split()).strip()
+    if not cand or not recent_group_context:
+        return False
+    c_tokens = re.findall(r"[a-z0-9\u0900-\u097f]+", cand.lower())
+    c_norm = " ".join(c_tokens)
+    if len(c_tokens) < 2 and len("".join(c_tokens)) < 6:
+        return False
+    bot_tags = {b.strip().lower() for b in bot_names if b and b.strip()} | {"anshika"}
+    for line in str(recent_group_context).splitlines():
+        s = line.strip()
+        if not s or s.startswith("[") or ":" not in s:
+            continue
+        speaker, msg = s.split(":", 1)
+        sp_clean = re.sub(r"\(to\s+[^)]*\)", "", speaker, flags=re.IGNORECASE).strip().lower()
+        if any(bt in sp_clean for bt in bot_tags):
+            continue
+        m_clean = " ".join(msg.split()).strip()
+        m_tokens = re.findall(r"[a-z0-9\u0900-\u097f]+", m_clean.lower())
+        if not m_tokens:
+            continue
+        if " ".join(m_tokens) == c_norm or _reply_token_similarity(cand, m_clean) >= 0.88:
+            return True
+    return False

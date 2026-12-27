@@ -3705,6 +3705,8 @@ async def _generate_conversational_response_core(
                     is_crisis=False,
                     is_ask=bool(is_question_mode),
                 )
+                if not reply_str:
+                    return ""
         except Exception:
             pass
         try:
@@ -3883,14 +3885,30 @@ async def _generate_conversational_response_core(
 
     # 1. Anti-abuse check, Creepy/Anger boundary & persistent anger strike tracking
     if is_abusive(cleaned):
+        base_refusal = get_abuse_refusal()
         if user_id:
             st = await record_user_anger_strike(user_id, bot_id=bot_id, reason="abusive", severity=2, user_name=user_name)
             _st_cnt = int(st.get("anger_strikes", 0) or 0)
+            try:
+                from nexichat.ai.realism_guard import (
+                    _EXPLICIT_SEXUAL_RE as _RG_EXP_RE,
+                    handle_abuse_explicit_and_minor_turn as _rg_abuse_turn,
+                    record_abuse_boundary as _rg_rec_abuse,
+                )
+                if _RG_EXP_RE.search(user_text or cleaned):
+                    _rg_out = _rg_abuse_turn(bot_id, int(user_id), user_text, base_refusal, is_crisis=False)
+                    if not _rg_out:
+                        return ""
+                    base_refusal = _rg_out
+                else:
+                    _rg_rec_abuse(bot_id, int(user_id), kind="abuse")
+            except Exception:
+                pass
             if _st_cnt >= 5:
                 return ""
             if _st_cnt >= 3:
                 return "ek baar tameez se samjhaya samajh nhi aaya kya || ab bilkul baat nhi karungi block kar rahi hu"
-        return get_abuse_refusal()
+        return base_refusal
     anger_reply = detect_harassment_or_anger(user_text)
     if anger_reply:
         if user_id:

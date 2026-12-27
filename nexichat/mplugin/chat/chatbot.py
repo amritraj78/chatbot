@@ -1265,6 +1265,17 @@ async def auto_chatbot_listener(client: Client, message: Message):
         log_gate_reject(logger, "other_bot", bot_id=bot_id, chat_id=chat_id, user_id=user_id, reason="directed_to_other_bot", always_log=is_tagged_group)
         return
 
+    if not is_private and raw_text.strip() and not raw_text.lstrip().startswith(("/", "!", ".")):
+        _ru = getattr(getattr(message, "reply_to_message", None), "from_user", None)
+        _r_name = (getattr(_ru, "first_name", "") or "") if (_ru and getattr(_ru, "id", None) != user_id) else ""
+        record_recent_group_message(
+            chat_id,
+            message.from_user.first_name or "Friend",
+            raw_text.strip(),
+            bot_id=bot_id,
+            reply_to_user_name=_r_name,
+        )
+
     # Userbot ID Clones: In groups, ONLY reply when directly replied to or tagged/mentioned by a real member!
     # Check BEFORE userbot_shield.allow_reply so random unmentioned group chatter never burns reply quota.
     if is_userbot and not is_private and not is_reply_to_bot and not is_mentioned:
@@ -1498,8 +1509,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
         from nexichat.ai.safety_guards import detect_self_harm_crisis, get_crisis_support_reply, detect_crisis_language
         if detect_self_harm_crisis(merged_text):
             return get_crisis_support_reply(detect_crisis_language(merged_text))
-        if is_abusive(merged_text):
-            return get_abuse_refusal()
 
         clone_kind = "id" if is_userbot else "bot"
         _cb_scope = f"chat:{chat_id}" if chat_id is not None else ""
@@ -2469,8 +2478,6 @@ async def catchup_userbot_unread_dms(
 
                 if _cu_crisis:
                     response_text = get_crisis_support_reply(detect_crisis_language(pre_crisis_text or full_merged_text or _top_txt_loop))
-                elif is_abusive(merged_text):
-                    response_text = get_abuse_refusal()
                 else:
                     sec_p = await resolve_business_secretary_prompt(top_msg, bot_id=bot_id)
                     eff_sec = f"{sec_p}\n{resume_hint}".strip() if (sec_p and resume_hint) else (resume_hint or sec_p)
@@ -2484,8 +2491,14 @@ async def catchup_userbot_unread_dms(
                         chat_id=chat_id,
                         secretary_prompt=eff_sec,
                     )
-                # N2-8: Empty/whitespace generation must NOT mark done/read or owner-resume handled (retryable)
+                # N2-8: Empty/whitespace generation must NOT mark done/read (retryable) EXCEPT intentional explicit-abuse silence
                 if not response_text or not str(response_text).strip():
+                    try:
+                        from nexichat.ai.realism_guard import get_abuse_state as _cu_get_abuse
+                        if response_text == "" and int(_cu_get_abuse(bot_id, chat_id).get("explicit_strikes", 0) or 0) >= 2 and top_id is not None:
+                            _CATCHUP_DONE_CHATS[(bot_id, chat_id)] = top_id
+                    except Exception:
+                        pass
                     skipped["empty"] = skipped.get("empty", 0) + 1
                     continue
 

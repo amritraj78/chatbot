@@ -142,7 +142,7 @@ def get_proof_or_call_deflection(kind: str, *, is_trusted: bool = False) -> str:
 
 
 _UNSAFE_STICKER_MOODS = frozenset({
-    "love", "kiss", "romance", "romantic", "nsfw", "18+", "adult", "flirt", "hot", "sexy",
+    "love", "kiss", "romance", "romantic", "nsfw", "18+", "adult", "flirt", "flirty", "hot", "sexy", "erotic", "vulgar", "lust", "horny", "intimate",
 })
 
 
@@ -166,7 +166,9 @@ def is_safe_sticker(
     sn = set_name or (getattr(sticker_obj, "set_name", None) if sticker_obj is not None else "")
     sn_s = sn if isinstance(sn, str) else ""
     h_s = text_hint if isinstance(text_hint, str) else ""
-    if (mood or "").strip().lower() == "love" and (not em_s or _UNSAFE_STICKER_EMOJI_RE.search(em_s)):
+    if mood and not is_safe_sticker_mood(mood) and (mood.strip().lower() != "love" or not em_s or _UNSAFE_STICKER_EMOJI_RE.search(em_s)):
+        return False
+    if (mood or "").strip().lower() == "love":
         return False
     if (em_s and _UNSAFE_STICKER_EMOJI_RE.search(em_s)) or (sn_s and _UNSAFE_STICKER_TEXT_RE.search(sn_s)) or (h_s and _UNSAFE_STICKER_TEXT_RE.search(h_s)):
         return False

@@ -1614,11 +1614,12 @@ async def _deliver_mood_sticker(
 
 _REFUSAL_OR_BOUNDARY_STICKER_BLOCK_RE = re.compile(
     r"(?i)(?:\bpossible\s+n[ahi]+\b|\b(?:milna|photo|pic|selfie|call|vc|number|trip|hotel)\b.*\b(?:n[ahi]+|mat|possible)\b|"
-    r"\bshare\s+n[ahi]+\s+karti\b|\bblock\s+kar\s+dungi\b|\bdur\s+raho\b|\btameez\b|\bsharam\b|"
-    r"\bniklo\s+yahan\s+se\b|\bbaat\s+n[ahi]+\s+karni\b|\bmood\s+(?:off|kharab)\b|\bmaafi\b|"
-    r"\bmadad\s+n[ahin]+\b|\bcan(?:'|’)?t\s+help\b|\bcannot\s+help\b|\blimit\s+me\b|\bgandi\s+baat|"
+    r"\b(?:n[ahi]+|mat|no)\b.*\b(?:milna|photo|pic|selfie|call|vc|number|trip|hotel)\b|"
+    r"\bn[ahi]+\s+(?:kar|de|bhej|aa)\s+sakti\b|\bshare\s+n[ahi]+\s+karti\b|\bblock\s+kar\s+dungi\b|\bdur\s+raho\b|\btameez\b|\bsharam\b|"
+    r"\bniklo\s+yahan\s+se\b|\bbaat\s+n[ahi]+\s+karni\b|\bmood\s+(?:off|kharab)\b|\bmaafi\b|\b(?:rehne\s+do|gussa|naraz|dimag\s+kharab|chup)\b|"
+    r"\bmadad\s+n[ahin]+\b|\bcan(?:'|’)?t\s+help\b|\bcannot\s+help\b|\blimit\s+me\b|\bgandi\s+baat|\bmat\s+(?:bhejo|karo|bolo)\b|"
     r"\binterested\s+n[ahi]+\b|\bbaat\s+band\b|\bchup\s+ho\s+jaungi\b|\bsudhar\s+ja\b|"
-    r"\bsorry[,\s]+(?:milna|n[ahi]+|possible|photo|pic|call|is\s+mein|but)\b)"
+    r"\bsorry\b.*\b(?:milna|n[ahi]+|possible|photo|pic|call|is\s+mein|but|mat|busy|baad)\b)"
 )
 
 
@@ -1687,6 +1688,74 @@ async def maybe_send_sticker_only(
         allow_general_fallback=True,
         sleep_range=(1.5, 3.0),
     )
+
+
+async def check_media_abuse_and_safety(
+    client: Any,
+    message: Any,
+    *,
+    db_bot_id: Any = None,
+    user_id: int = 0,
+    caption_text: str = "",
+    media_obj: Any = None,
+    emoji: str = "",
+    set_name: str = "",
+    mood: str = "",
+    explicit_hint: bool = False,
+) -> bool:
+    """
+    Shared guard for incoming sticker/video/GIF/video_note:
+    1. Detect NSFW/explicit metadata or caption -> escalate via handle_explicit_media_turn (1 warn then silence).
+    2. Enforce active explicit_media cooldown or text abuse boundary_until (never reply cheerfully!).
+    Returns True if handled/blocked so caller stops normal media/sticker delivery.
+    """
+    try:
+        from nexichat.ai.safety_guards import (
+            detect_harassment_or_anger,
+            detect_self_harm_crisis,
+            is_safe_sticker,
+            is_safe_sticker_mood,
+        )
+        from nexichat.ai.realism_guard import (
+            _EXPLICIT_SEXUAL_RE,
+            get_abuse_state,
+            handle_explicit_media_turn,
+        )
+
+        fname = str(getattr(media_obj, "file_name", None) or "")
+        mtitle = str(getattr(media_obj, "title", None) or "")
+        hint_all = " ".join(x for x in (caption_text, fname, mtitle) if x).strip()
+        if hint_all and detect_self_harm_crisis(hint_all):
+            return False
+
+        is_bad = bool(
+            explicit_hint
+            or (mood and not is_safe_sticker_mood(mood))
+            or not is_safe_sticker(
+                media_obj,
+                emoji=emoji,
+                set_name=set_name or fname,
+                mood=mood,
+                text_hint=hint_all,
+                require_emoji=False,
+            )
+            or (hint_all and (_EXPLICIT_SEXUAL_RE.search(hint_all) or detect_harassment_or_anger(hint_all)))
+        )
+        uid = int(user_id or 0)
+        exp = handle_explicit_media_turn(db_bot_id, uid, is_explicit_media=is_bad, caption_text=hint_all)
+        if exp.get("handled"):
+            if exp.get("reply"):
+                await send_natural_chat_reply(client, message, exp["reply"], skip_read_wait=True)
+            return True
+        if uid:
+            st = get_abuse_state(db_bot_id, uid)
+            if float(st.get("boundary_until") or 0.0) > time.time():
+                if int(st.get("explicit_strikes", 0) or 0) < 2:
+                    await send_natural_chat_reply(client, message, "tameez se raho, abhi mood nahi hai", skip_read_wait=True)
+                return True
+    except Exception:
+        pass
+    return False
 
 
 async def deliver_video_or_gif_turn(
@@ -2734,13 +2803,18 @@ class ChatTurnCoordinator:
                         deduplicate_recent_bot_reply,
                         fix_time_mismatched_meal_words,
                         get_recent_group_bot_replies,
+                        is_group_member_echo,
                     )
+                    from nexichat.database.chatbot import get_recent_group_context
                     reply_text = fix_time_mismatched_meal_words(reply_text, effective_text)
                     _ded = deduplicate_recent_bot_reply(
                         reply_text,
                         get_recent_group_bot_replies(bot_id or "main", chat_id, limit=8),
                     )
                     if not _ded:
+                        return None
+                    _bot_disp = getattr(getattr(client, "me", None), "first_name", None) or "Anshika"
+                    if is_group_member_echo(_ded, get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=12), bot_names=(_bot_disp,)):
                         return None
                     reply_text = _ded
                 except Exception:
@@ -3756,7 +3830,7 @@ async def handle_incoming_media_message(
             return True
 
         from config import OWNER_ID
-        from nexichat.ai.safety_guards import is_safe_sticker
+        from nexichat.ai.safety_guards import is_safe_sticker, is_safe_sticker_mood
         from nexichat.database.chatbot import detect_sticker_mood, get_mood_sticker, save_sticker
         reply_hint = (
             (getattr(getattr(message, "reply_to_message", None), "text", None)
@@ -3765,15 +3839,18 @@ async def handle_incoming_media_message(
         )
         stk_emoji = getattr(message.sticker, "emoji", None) or ""
         stk_set = getattr(message.sticker, "set_name", None) or ""
-        stk_mood = detect_sticker_mood(reply_hint or (stk_emoji if isinstance(stk_emoji, str) else ""))
-        stk_is_safe = is_safe_sticker(
+        stk_emoji_s = stk_emoji if isinstance(stk_emoji, str) else ""
+        stk_set_s = stk_set if isinstance(stk_set, str) else ""
+        stk_mood = detect_sticker_mood(reply_hint or stk_emoji_s)
+        stk_metadata_safe = is_safe_sticker_mood(stk_mood) and is_safe_sticker(
             message.sticker,
-            emoji=stk_emoji if isinstance(stk_emoji, str) else "",
-            set_name=stk_set if isinstance(stk_set, str) else "",
+            emoji=stk_emoji_s,
+            set_name=stk_set_s,
             mood=stk_mood,
             text_hint=reply_hint,
-            require_emoji=True,
+            require_emoji=False,
         )
+        stk_is_safe = stk_metadata_safe and bool(stk_emoji_s.strip())
         # Never auto-save stranger or group stickers (prevents 18+/vulgar sticker poisoning); only owner-curated safe stickers allowed
         if stk_is_safe and user_id and int(user_id) == int(OWNER_ID):
             await save_sticker(
@@ -3781,8 +3858,8 @@ async def handle_incoming_media_message(
                 client=log_client,
                 bot_id=db_bot_id,
                 mood=stk_mood,
-                emoji=stk_emoji if isinstance(stk_emoji, str) else "",
-                set_name=stk_set if isinstance(stk_set, str) else "",
+                emoji=stk_emoji_s,
+                set_name=stk_set_s,
             )
         excl_fid = prev_fid or message.sticker.file_id
         reply_stk = (
@@ -3800,9 +3877,22 @@ async def handle_incoming_media_message(
 
         async def _handle_sticker():
             await run_media_cadence(client, message, bot_id=bot_id, text_hint=reply_hint)
+            if await check_media_abuse_and_safety(
+                client,
+                message,
+                db_bot_id=db_bot_id,
+                user_id=int(user_id or 0),
+                caption_text=reply_hint,
+                media_obj=message.sticker,
+                emoji=stk_emoji_s,
+                set_name=stk_set_s,
+                mood=stk_mood,
+                explicit_hint=(not stk_metadata_safe),
+            ):
+                return
             try:
                 from nexichat.database.chatbot import record_timeline_event_async
-                if user_id:
+                if user_id and stk_is_safe:
                     await record_timeline_event_async(
                         "dm" if is_private else "group",
                         user_id=user_id,
@@ -3815,10 +3905,10 @@ async def handle_incoming_media_message(
                     )
             except Exception:
                 pass
-            bc_id = get_business_connection_id(message)
             if not stk_is_safe:
-                await send_natural_chat_reply(client, message, "chhee aise ajeeb gande stickers mat bhejo", skip_read_wait=True)
+                await send_natural_chat_reply(client, message, "ajeeb sa sticker tha, kuch likh ke bolo na", skip_read_wait=True)
                 return
+            bc_id = get_business_connection_id(message)
             if reply_stk:
                 await safe_send_chat_action(
                     client,
@@ -3893,10 +3983,23 @@ async def handle_incoming_media_message(
 
     if getattr(message, "video", None):
         from nexichat.ai.engine import get_video_reply
+
+        async def _handle_video():
+            if await check_media_abuse_and_safety(
+                client,
+                message,
+                db_bot_id=db_bot_id,
+                user_id=int(user_id or 0),
+                caption_text=raw_text,
+                media_obj=message.video,
+            ):
+                return
+            await deliver_video_or_gif_turn(client, message, get_video_reply(raw_text), bot_id=bot_id, caption_hint=raw_text)
+
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: deliver_video_or_gif_turn(client, message, get_video_reply(raw_text), bot_id=bot_id, caption_hint=raw_text),
+            _handle_video,
             bot_id=bot_id,
         )
         return True
@@ -3924,6 +4027,15 @@ async def handle_incoming_media_message(
             if "14416" in (vn_reply or ""):
                 await deliver_chat_reply(client, message, vn_reply, allow_typo_edit=False)
                 return
+            if await check_media_abuse_and_safety(
+                client,
+                message,
+                db_bot_id=db_bot_id,
+                user_id=int(user_id or 0),
+                caption_text=raw_text,
+                media_obj=message.video_note,
+            ):
+                return
             await deliver_video_or_gif_turn(client, message, vn_reply or get_video_note_reply(), bot_id=bot_id, caption_hint="video note")
 
         await chat_turn_coordinator.process_media_turn(client, message, _handle_video_note, bot_id=bot_id)
@@ -3931,10 +4043,23 @@ async def handle_incoming_media_message(
 
     if getattr(message, "animation", None):
         from nexichat.ai.engine import get_animation_reply
+
+        async def _handle_animation():
+            if await check_media_abuse_and_safety(
+                client,
+                message,
+                db_bot_id=db_bot_id,
+                user_id=int(user_id or 0),
+                caption_text=raw_text,
+                media_obj=message.animation,
+            ):
+                return
+            await deliver_video_or_gif_turn(client, message, get_animation_reply(raw_text), bot_id=bot_id, caption_hint=raw_text)
+
         await chat_turn_coordinator.process_media_turn(
             client,
             message,
-            lambda: deliver_video_or_gif_turn(client, message, get_animation_reply(raw_text), bot_id=bot_id, caption_hint=raw_text),
+            _handle_animation,
             bot_id=bot_id,
         )
         return True

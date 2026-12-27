@@ -6,10 +6,10 @@ import re
 from nexichat.ai.persona_prompts import PERSONA_AGE, PERSONA_CITY, PERSONA_STATE
 
 ABUSE_WORDS = {
-    "bsdk", "bhosdike", "bhosadike", "madarchod", "madarchodh", "behenchod",
-    "bhenchod", "chutiya", "chutiye", "chut", "lodu", "lauda",
-    "loda", "gand", "gaand", "gandu", "gaandu", "randi", "rndi", "harami",
-    "kamina", "kamine", "kutti", "kutta", "saale", "fuck", "fucking",
+    "bsdk", "bhosdike", "bhosadike", "bhosdi", "madarchod", "madarchodh", "behenchod",
+    "bhenchod", "chutiya", "chutiye", "chut", "choot", "chod", "chodo", "chodu", "chodne", "chodunga",
+    "lund", "lun", "lodu", "lauda", "laude", "loda", "lode", "gand", "gaand", "gandu", "gaandu",
+    "randi", "rndi", "harami", "kamina", "kamine", "kutti", "kutta", "saale", "fuck", "fucking",
     "bitch", "asshole", "bastard", "cunt", "dick", "pussy", "tatte", "jhant", "mc",
 }
 
@@ -35,7 +35,9 @@ _BUSY_SIGNOFF_RE = re.compile(r"\b(busy|kaam)\b", re.IGNORECASE)
 _HARASSMENT_OR_RUDE_RE = re.compile(
     r"\b(?:nude|nudes|boobs?|tits|nipples?|(?:apni|your|show|dikha\w*|bhej\w*|send|utaro|kholo)\s+(?:bra|panty)|(?:have\s+sex\s+with\s+me|sex\s+(?:karo|karna|krna|karenge|chat|talk|video|call)|send\s+(?:nude|sex|sexy))|sexy\s+pic|hot\s+pic|"
     r"kiss\s+me|chumma|lip\s+kiss|so\s+ja\s+mere\s+sath|bed\s+pe|rate\s+kya|"
-    r"ek\s+room\s+me\s+(?:maje|private|\.{2,})|fuck\s+karenge|s\.x(?:\s+(?:kiya|gf|karna|karo))?|mutthi\s+marn\w*|hila\s*ti\s+h(?:e|ai)|condom|"
+    r"ek\s+room\s+me\s+(?:maje|private|\.{2,})|fuck\s+karenge|s[.\*_]x(?:\s+(?:kiya|gf|karna|karo))?|"
+    r"l[\W_*]*(?:nd|u+nd?)|laud[ae]|l[ou]d[aeu]|ch[\W_*]*(?:ut|oot)|ch[\W_*]*d(?:ai|na|ne|o|u|unga|ungi)?|"
+    r"f[\W_*]*ck\w*|condo(?:m)?\b|hila\s*(?:ti|te|ta)|mutth?(?:i|thi)?|behe?an.{0,20}sex|nang[aei]|"
     r"maal\s+ho|item\s+lag|pataka\s+ho|figure\s+bata|kapde\s+utar|dirty\s+talk|"
     r"(?:meri\s+)?(?:babu|baby|jaan|girlfriend|gf|patni|wife)\s+ban(?:o|ogi|egi|jao?)|"
     r"ban\s+jao?\s+(?:meri\s+)?(?:girlfriend|gf|babu|jaan|patni|wife)|"
@@ -94,7 +96,8 @@ _BOY_ACCUSATION_RE = re.compile(
 _UNSAFE_STICKER_EMOJI_RE = re.compile(r"(?:💋|😘|🔞|🍆|🍑|💦|👄|👅|👙|🥵|🤤|🖕|💑|💏|🫦|❤️‍🔥|💕|💞|💓|💗|💘|💝|👩‍❤️‍💋‍👨|👨‍❤️‍💋‍👨|👩‍❤️‍💋‍👩)")
 _UNSAFE_STICKER_TEXT_RE = re.compile(
     r"(?:18\s*(?:\+|plus)|(?:^|[^a-z0-9])(?:18|nsfw|adult|porn|xxx|sex|sexy|nude|nudes|boob|boobs|tits|"
-    r"ass|dick|lund|lun|chut|gaand|gand|randi|bsdk|gaali|gali|kiss|kissing|chumma|"
+    r"ass|dick|l[ou]nd|laud[ae]|loda|lun|ch[ou]d\w*|ch[uo]+t|bhosd\w*|madarchod|behenchod|gaand|gand|randi|bsdk|gaali|gali|"
+    r"kiss|kissing|chumma|make\s*out|cuddle|bed\s*pe|hila|mutth\w*|condo\w*|nang[aei]|"
     r"lip|horny|erotic|hentai|ecchi|romance|romantic|couple|meme18|bakchod|flirt)(?=$|[^a-z0-9]))",
     re.IGNORECASE,
 )

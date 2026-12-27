@@ -933,6 +933,15 @@ async def auto_chatbot_listener(client: Client, message: Message):
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:
+        if raw_text.strip() and not raw_text.lstrip().startswith(("/", "!", ".")):
+            _r_name = (getattr(replied_u, "first_name", "") or "") if (replied_u and getattr(replied_u, "id", None) != user_id) else ""
+            record_recent_group_message(
+                chat_id,
+                user_name,
+                raw_text.strip(),
+                bot_id=bot_id,
+                reply_to_user_name=_r_name,
+            )
         if raw_text.strip():
             track_task(
                 record_group_observation(
@@ -1026,8 +1035,6 @@ async def auto_chatbot_listener(client: Client, message: Message):
         from nexichat.ai.safety_guards import detect_self_harm_crisis, get_crisis_support_reply, detect_crisis_language
         if detect_self_harm_crisis(merged_text):
             return get_crisis_support_reply(detect_crisis_language(merged_text))
-        if is_abusive(merged_text):
-            return get_abuse_refusal()
 
         try:
             quoted_ctx = extract_ephemeral_message_context(latest_msg)
