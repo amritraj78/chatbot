@@ -179,6 +179,22 @@ def normalize_hinglish_chat_input(text: str, *, addressee_gender: str = "") -> s
         (r"(?i)^\s*hyd\??\s*$", "kaise ho"),
         (r"(?i)(?<![@._-])\bbta(?:o)?\b(?![._-])", "batao"),
         (r"(?i)\bthk\b", "theek"),
+        (r"(?i)\b(?:tbyt|tabyt)\b", "tabiyat"),
+        (r"(?i)\b(?:bkhr|bukhr)\b", "bukhar"),
+        (r"(?i)\bkhrb\b", "kharab"),
+        (r"(?i)\b(?:gmrng|gmng)\b", "good morning"),
+        (r"(?i)\b(?:gn8|gnt)\b", "good night"),
+        (r"(?i)\bsmjh\b", "samajh"),
+        (r"(?i)\bmtlb\b", "matlab"),
+        (r"(?i)\b(?:bht|bhut)\b", "bahut"),
+        (r"(?i)\bkch\b", "kuch"),
+        (r"(?i)\bphr\b", "phir"),
+        (r"(?i)\b(?:tmrw|tmr)\b", "kal"),
+        (r"(?i)\bbday\b", "birthday"),
+        (r"(?i)\b(?:bcz|coz|cuz)\b", "kyunki"),
+        (r"(?i)\b(?:plz+|pls+)\b", "please"),
+        (r"(?i)\b(?:thnx|thnk)\b", "thanks"),
+        (r"(?i)\bfyn\b", "fine"),
         (r"(?i)\bhm+\b", "hmm"),
         (r"(?i)\bnh\b", "nhi"),
         (r"(?i)\bt\.?c\.?(?!\s+(?:ka|ki|ke|matlab|meaning|full\s+form|means))\b", "take care"),
@@ -362,13 +378,14 @@ def humanize_dm_reply(
     *,
     bot_id: Any = 0,
     chat_id: Any = 0,
+    user_id: int = 0,
     user_text: str = "",
     is_private: bool = True,
     is_angry: bool = False,
     commit_history: bool = True,
     now_ts: Optional[float] = None,
 ) -> str:
-    """Post-process private DM reply: strip AI lists, condense essay walls, rotate clichés, block duplicate & angry loops."""
+    """Post-process private DM reply: strip AI lists, condense essay walls, rotate clichés, preserve meal/gender, and block duplicate & angry loops."""
     if not reply_text or not isinstance(reply_text, str) or not is_private:
         return reply_text or ""
 
@@ -394,12 +411,21 @@ def humanize_dm_reply(
         recent_list = list(hist)
 
     if not is_angry_now:
+        _meals = ()
+        try:
+            from nexichat.ai.persona_prompts import get_daily_life_state
+            _m = str((get_daily_life_state() or {}).get("meal") or "").strip()
+            if _m:
+                _meals = (_m,)
+        except Exception:
+            _meals = ()
         try:
             text = diversify_overused_cliches(
                 text,
                 recent_texts=[p[1] for p in recent_list],
                 bot_id=bot_id,
                 chat_id=chat_id,
+                daily_life_meals=_meals,
             )
         except TypeError:
             text = diversify_overused_cliches(text, recent_texts=[p[1] for p in recent_list])
@@ -419,7 +445,9 @@ def humanize_dm_reply(
         "?" in _u_low
         or re.search(
             r"\b(?:kya|kab|kaha|kahan|kaun|kitna|kyu|kyun|kaise|mtlb|matlab|what|when|where|who|why|how|"
-            r"capital|formula|full\s+form|naam|name|age|umar|malum|batao|ladka|khana|khaya|class|"
+            r"capital|formula|full\s+form|naam|name|age|umar|malum|batao|ladka|larka|ladki|larki|khana|khaya|class|"
+            r"bukhar|fever|tabiyat|bimar|dawai|school|college|office|exam|cricket|football|match|game|khel|"
+            r"movie|song|gaana|good\s*morning|good\s*night|gm|gn|sorry|thanks|thank|yaad|bhool|bestie|dost|"
             r"sex|s\.x|nude|nudes|boobs|mutthi|fuck|condom)\b",
             _u_low,
             re.I,
@@ -444,7 +472,16 @@ def humanize_dm_reply(
 
     try:
         from nexichat.ai.text_sanitizer import _sanitize_gender_and_script_slips
-        text = _sanitize_gender_and_script_slips(text)
+        _user_wants_dev = bool(re.search(r"[\u0900-\u097F]", user_text or ""))
+        text = _sanitize_gender_and_script_slips(text, prefer_roman_hinglish=(not _user_wants_dev))
+    except Exception:
+        pass
+
+    try:
+        from nexichat.ai.human_realism import fix_user_gender_pronouns, resolve_user_gender
+        _uid_eff = int(user_id or (chat_id if isinstance(chat_id, int) and chat_id > 0 else 0) or 0)
+        _ug = resolve_user_gender(bot_id, _uid_eff, user_text=user_text)
+        text = fix_user_gender_pronouns(text, _ug)
     except Exception:
         pass
 

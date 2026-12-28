@@ -1981,6 +1981,12 @@ async def sync_telegram_private_dm_history(
             else:
                 ts_val = now_t
             role = "anshika" if getattr(hm, "outgoing", False) else "user"
+            _rep_m = getattr(hm, "reply_to_message", None)
+            if _rep_m is not None and not getattr(_rep_m, "service", None):
+                _rep_txt = (get_msg_text(_rep_m) or "").strip()
+                if _rep_txt:
+                    _rep_snip = " ".join(_rep_txt.split())[:60]
+                    htxt = f"[re: {_rep_snip}] {htxt}"
             turns.append({"role": role, "text": htxt, "time": ts_val})
 
         added = await hydrate_telegram_dm_turns(chat_id, bot_id, turns, user_name=user_name)

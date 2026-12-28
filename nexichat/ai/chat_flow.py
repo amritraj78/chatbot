@@ -2825,6 +2825,7 @@ class ChatTurnCoordinator:
                         reply_text,
                         bot_id=bot_id,
                         chat_id=chat_id,
+                        user_id=_turn_uid,
                         user_text=effective_text,
                         is_private=True,
                         is_angry=is_angry_dm,
@@ -2845,6 +2846,7 @@ class ChatTurnCoordinator:
                     _ded = deduplicate_recent_bot_reply(
                         reply_text,
                         get_recent_group_bot_replies(bot_id or "main", chat_id, limit=8),
+                        allow_silence_on_dup=False,
                     )
                     if not _ded:
                         _log_grp_drop("recent_bot_dedup")
