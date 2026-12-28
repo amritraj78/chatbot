@@ -50,11 +50,14 @@ def _apply_security_headers_impl(response, req_path: str = "", *, csp_nonce: str
     """Apply baseline HTTP security headers + strict CSP on every route (B1)."""
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    path_s = str(req_path or "")
+    if path_s in ("", "/", "/webapp"):
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
+    else:
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     response.headers.setdefault("X-XSS-Protection", "0")
-    path_s = str(req_path or "")
     if path_s in ("", "/", "/webapp"):
         nonce_tok = f"'nonce-{csp_nonce}' " if csp_nonce else ""
         response.headers.setdefault(

@@ -169,7 +169,8 @@ async def anony_boot():
             _cfg_mismatch_alert = (
                 "⚠️ **Cluster Config Identity Mismatch Detected**\n"
                 "Instance forced to **STANDBY** (fail-closed).\n"
-                f"• Local FP: `{_cfg_fp}`\n• Remote FP: `{_remote_fp or 'unknown'}`"
+                f"• Local FP: `{_cfg_fp}`\n• Remote FP: `{_remote_fp or 'unknown'}`\n"
+                "• Fix: Ensure old server is stopped, then delete `instance_config/cluster_config_identity` in MongoDB Atlas OR set `MONGO_RESET_CONFIG_IDENTITY=1` on Koyeb and redeploy (remove it after ACTIVE)."
             )
         else:
             instance_leader_lease.set_config_mismatch(False, local_fp=_cfg_fp, remote_fp=_remote_fp)

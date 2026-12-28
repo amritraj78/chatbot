@@ -7,77 +7,126 @@ WEBAPP_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Anshika • Mini App</title>
-  <!-- Telegram WebApp JS SDK -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="description" content="Chat naturally with Anshika in Hinglish inside Telegram Mini App.">
+  <meta name="theme-color" content="#12100f">
+  <title>Anshika • Friendly Hinglish Chat</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
-      --bg-color: #0b0f19;
-      --card-bg: rgba(23, 32, 51, 0.75);
-      --card-border: rgba(244, 114, 182, 0.18);
-      --text-color: #f3f4f6;
-      --text-muted: #9ca3af;
-      --primary-color: #ec4899;
-      --primary-gradient: linear-gradient(135deg, #f43f5e 0%, #ec4899 50%, #8b5cf6 100%);
-      --bubble-anshika: rgba(30, 41, 59, 0.9);
-      --bubble-user: linear-gradient(135deg, #ec4899, #8b5cf6);
+      --bg: #12100f;
+      --bg-elev: #191615;
+      --surface: rgba(25, 22, 21, 0.88);
+      --surface-solid: #1e1a18;
+      --surface-soft: #26211f;
+      --hairline: rgba(245, 238, 230, 0.08);
+      --hairline-strong: rgba(245, 238, 230, 0.14);
+      --ink: #f5eee6;
+      --ink-muted: #a69b91;
+      --ink-faint: #7d736a;
+      --accent: #d97b6d;
+      --accent-soft: rgba(217, 123, 109, 0.13);
+      --accent-hover: rgba(217, 123, 109, 0.22);
+      --bubble-user-a: #c8695b;
+      --bubble-user-b: #a54e45;
+      --bubble-anshika: #231f1d;
+      --ok: #6bbf8a;
+      --ok-soft: rgba(107, 191, 138, 0.14);
+      --warn: #e0a96d;
+      --warn-soft: rgba(224, 169, 109, 0.16);
+      --danger: #e07b7b;
+      --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+      --font-sans: "Inter", "SF Pro Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-pill: 999px;
+      --shadow-shell: 0 24px 64px rgba(0, 0, 0, 0.52);
     }
 
-    * {
+    *, *::before, *::after {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
       -webkit-tap-highlight-color: transparent;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
 
     body {
-      background-color: var(--bg-color);
-      color: var(--text-color);
-      min-height: 100vh;
       display: flex;
-      flex-direction: column;
-      overflow-x: hidden;
-      background-image: 
-        radial-gradient(circle at 10% 10%, rgba(236, 72, 153, 0.12) 0%, transparent 40%),
-        radial-gradient(circle at 90% 90%, rgba(139, 92, 246, 0.12) 0%, transparent 40%);
+      justify-content: center;
+      overflow: hidden;
+      background-image:
+        radial-gradient(640px 420px at 14% 8%, rgba(217, 123, 109, 0.10), transparent 65%),
+        radial-gradient(560px 420px at 88% 92%, rgba(196, 152, 114, 0.08), transparent 68%);
+    }
+
+    button, input {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button:focus-visible, input:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
 
     .app-container {
-      max-width: 520px;
-      margin: 0 auto;
       width: 100%;
-      display: flex;
-      flex-direction: column;
+      max-width: 540px;
       height: 100vh;
       height: 100dvh;
-      position: relative;
-    }
-
-    /* Header Profile Card */
-    .profile-card {
-      background: var(--card-bg);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border-bottom: 1px solid var(--card-border);
-      padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      background: linear-gradient(180deg, rgba(24, 21, 20, 0.96) 0%, rgba(18, 16, 15, 0.98) 100%);
+      position: relative;
+      overflow: hidden;
+    }
+
+    @media (min-width: 600px) {
+      body {
+        padding: 16px;
+        align-items: center;
+      }
+      .app-container {
+        height: min(860px, calc(100dvh - 32px));
+        border: 1px solid var(--hairline-strong);
+        border-radius: 26px;
+        box-shadow: var(--shadow-shell);
+      }
+    }
+
+    /* Header */
+    .profile-card {
+      background: var(--surface);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--hairline);
+      padding: calc(14px + env(safe-area-inset-top, 0px)) 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
       flex-shrink: 0;
+      z-index: 10;
     }
 
     .profile-header {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 12px;
     }
 
     .avatar-wrapper {
       position: relative;
-      width: 58px;
-      height: 58px;
+      width: 50px;
+      height: 50px;
       flex-shrink: 0;
     }
 
@@ -85,116 +134,169 @@ WEBAPP_HTML = """<!DOCTYPE html>
       width: 100%;
       height: 100%;
       border-radius: 50%;
-      background: var(--primary-gradient);
-      padding: 2.5px;
-      box-shadow: 0 4px 14px rgba(236, 72, 153, 0.35);
+      overflow: hidden;
+      background: var(--surface-soft);
+      border: 1px solid var(--hairline-strong);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
     }
 
     .avatar img {
       width: 100%;
       height: 100%;
-      border-radius: 50%;
       object-fit: cover;
-      background: #1e293b;
+      display: block;
     }
 
     .online-badge {
       position: absolute;
-      bottom: 2px;
-      right: 2px;
-      width: 13px;
-      height: 13px;
-      background: #10b981;
-      border: 2px solid var(--bg-color);
+      bottom: 1px;
+      right: 1px;
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
-      animation: pulse 2s infinite;
-    }
-
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.7; transform: scale(1.15); }
+      background: var(--ok);
+      border: 2px solid var(--bg-elev);
     }
 
     .profile-info {
       flex: 1;
+      min-width: 0;
     }
 
     .profile-name-row {
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
     }
 
     .profile-name {
-      font-size: 19px;
-      font-weight: 700;
-      letter-spacing: -0.3px;
-    }
-
-    .flower-badge {
-      font-size: 16px;
-    }
-
-    .reset-btn {
-      margin-left: auto;
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      color: var(--text-muted);
-      font-size: 11px;
+      font-family: var(--font-display);
+      font-size: 21px;
       font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 12px;
-      cursor: pointer;
-      transition: all 0.2s ease;
+      letter-spacing: -0.02em;
+      line-height: 1.1;
+      color: var(--ink);
     }
 
-    .reset-btn:hover, .reset-btn.confirming {
-      background: rgba(236, 72, 153, 0.22);
-      border-color: rgba(236, 72, 153, 0.55);
-      color: #f9a8d4;
-    }
-
-    .voice-call-btn, .mic-btn {
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      color: var(--text-color);
-      font-size: 11px;
-      font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 12px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }
-
-    .voice-call-btn.active, .mic-btn.active {
-      background: linear-gradient(135deg, #10b981, #059669);
-      border-color: rgba(16, 185, 129, 0.7);
-      color: #ffffff;
-      box-shadow: 0 0 12px rgba(16, 185, 129, 0.45);
-    }
-
-    .mic-btn {
-      width: 40px;
-      height: 40px;
-      border-radius: 50%;
-      padding: 0;
+    .profile-subline {
       display: flex;
       align-items: center;
-      justify-content: center;
-      font-size: 16px;
+      gap: 7px;
+      margin-top: 3px;
+      min-width: 0;
+    }
+
+    .profile-tagline {
+      font-size: 12px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .profile-status {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ok);
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       flex-shrink: 0;
     }
 
+    .profile-status::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .icon-pill-btn {
+      background: rgba(245, 238, 230, 0.06);
+      border: 1px solid var(--hairline-strong);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .icon-pill-btn:hover {
+      background: rgba(245, 238, 230, 0.11);
+      border-color: rgba(245, 238, 230, 0.22);
+    }
+
+    .icon-pill-btn:active {
+      transform: scale(0.95);
+    }
+
+    .icon-pill-btn.confirming {
+      background: var(--warn-soft);
+      border-color: rgba(224, 169, 109, 0.45);
+      color: var(--warn);
+    }
+
+    .icon-pill-btn.active {
+      background: var(--ok-soft);
+      border-color: rgba(107, 191, 138, 0.45);
+      color: var(--ok);
+    }
+
+    .icon-pill-btn.square {
+      width: 30px;
+      padding: 0;
+    }
+
+    .chips-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 1px;
+    }
+    .chips-row::-webkit-scrollbar { display: none; }
+
+    .chip {
+      font-size: 11px;
+      font-weight: 500;
+      background: rgba(245, 238, 230, 0.04);
+      border: 1px solid var(--hairline);
+      color: var(--ink-muted);
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Call / Voice status bar */
     .call-status-bar {
       display: none;
-      padding: 6px 14px;
-      background: rgba(16, 185, 129, 0.14);
-      border-bottom: 1px solid rgba(16, 185, 129, 0.25);
-      color: #a7f3d0;
+      padding: 8px 16px;
+      background: var(--ok-soft);
+      border-bottom: 1px solid rgba(107, 191, 138, 0.22);
+      color: #bce5ca;
       font-size: 12px;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
       flex-shrink: 0;
     }
 
@@ -202,99 +304,46 @@ WEBAPP_HTML = """<!DOCTYPE html>
       display: flex;
     }
 
-    .retry-btn {
-      display: inline-block;
-      margin-top: 6px;
-      background: rgba(236, 72, 153, 0.22);
-      border: 1px solid rgba(236, 72, 153, 0.45);
-      color: #f9a8d4;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 3px 9px;
-      border-radius: 10px;
-      cursor: pointer;
-    }
-
-    .profile-tagline {
-      font-size: 12.5px;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    .profile-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 11px;
-      font-weight: 600;
-      color: #10b981;
-      background: rgba(16, 185, 129, 0.12);
-      padding: 2px 8px;
-      border-radius: 12px;
-      margin-top: 4px;
-    }
-
-    .chips-row {
-      display: flex;
-      gap: 6px;
-      overflow-x: auto;
-      padding-bottom: 2px;
-      scrollbar-width: none;
-    }
-    .chips-row::-webkit-scrollbar { display: none; }
-
-    .chip {
-      font-size: 11px;
-      font-weight: 500;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      color: var(--text-muted);
-      padding: 3px 9px;
-      border-radius: 10px;
-      white-space: nowrap;
-    }
-
-    /* Chat Area */
+    /* Message Feed */
     .chat-container {
       flex: 1;
       overflow-y: auto;
-      padding: 16px 14px;
+      padding: 18px 14px 14px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
+      scroll-behavior: smooth;
     }
 
     .chat-container::-webkit-scrollbar { width: 4px; }
-    .chat-container::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 4px; }
+    .chat-container::-webkit-scrollbar-thumb {
+      background: rgba(245, 238, 230, 0.14);
+      border-radius: 4px;
+    }
 
     .msg-row {
       display: flex;
       align-items: flex-end;
       gap: 8px;
-      max-width: 86%;
-      animation: fadeIn 0.25s ease-out;
+      max-width: 84%;
+      animation: msgIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     }
 
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(6px); }
-      to { opacity: 1; transform: translateY(0); }
+    @keyframes msgIn {
+      from { opacity: 0; transform: translateY(8px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
     }
 
-    .msg-row.anshika {
-      align-self: flex-start;
-    }
-
-    .msg-row.user {
-      align-self: flex-end;
-      flex-direction: row-reverse;
-    }
+    .msg-row.anshika { align-self: flex-start; }
+    .msg-row.user { align-self: flex-end; flex-direction: row-reverse; }
 
     .msg-avatar {
-      width: 28px;
-      height: 28px;
+      width: 26px;
+      height: 26px;
       border-radius: 50%;
-      background: var(--primary-gradient);
-      padding: 1.5px;
+      overflow: hidden;
+      background: var(--surface-soft);
+      border: 1px solid var(--hairline-strong);
       flex-shrink: 0;
       margin-bottom: 2px;
     }
@@ -302,76 +351,98 @@ WEBAPP_HTML = """<!DOCTYPE html>
     .msg-avatar img {
       width: 100%;
       height: 100%;
-      border-radius: 50%;
       object-fit: cover;
+      display: block;
     }
 
     .msg-bubble {
-      padding: 10px 14px;
+      padding: 10px 14px 8px;
       border-radius: 18px;
-      font-size: 14px;
-      line-height: 1.45;
+      font-size: 14.5px;
+      line-height: 1.48;
       word-break: break-word;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+      position: relative;
     }
 
     .msg-row.anshika .msg-bubble {
       background: var(--bubble-anshika);
-      color: var(--text-color);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-bottom-left-radius: 4px;
+      color: var(--ink);
+      border: 1px solid var(--hairline);
+      border-bottom-left-radius: 6px;
     }
 
     .msg-row.user .msg-bubble {
-      background: var(--bubble-user);
-      color: #ffffff;
-      border-bottom-right-radius: 4px;
+      background: linear-gradient(145deg, var(--bubble-user-a), var(--bubble-user-b));
+      color: #fffaf7;
+      border-bottom-right-radius: 6px;
     }
 
     .msg-time {
       font-size: 10px;
-      color: rgba(255, 255, 255, 0.55);
+      font-variant-numeric: tabular-nums;
+      color: rgba(245, 238, 230, 0.46);
       margin-top: 4px;
       text-align: right;
     }
 
-    /* Typing Indicator */
+    .msg-row.user .msg-time {
+      color: rgba(255, 250, 247, 0.68);
+    }
+
+    .retry-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 7px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(217, 123, 109, 0.36);
+      color: #f4b7ad;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      transition: background 0.18s ease;
+    }
+
+    .retry-btn:hover { background: var(--accent-hover); }
+
+    /* Typing indicator */
     .typing-indicator {
       display: none;
       align-self: flex-start;
       background: var(--bubble-anshika);
-      padding: 10px 16px;
+      border: 1px solid var(--hairline);
+      padding: 12px 15px;
       border-radius: 18px;
-      border-bottom-left-radius: 4px;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      gap: 4px;
+      border-bottom-left-radius: 6px;
+      gap: 5px;
       align-items: center;
-      margin-left: 36px;
+      margin-left: 34px;
     }
 
-    .typing-indicator.active {
-      display: flex;
-    }
+    .typing-indicator.active { display: flex; }
 
     .typing-dot {
       width: 6px;
       height: 6px;
-      background: var(--primary-color);
+      background: var(--accent);
       border-radius: 50%;
-      animation: typingBounce 1.4s infinite ease-in-out both;
+      animation: typingPulse 1.3s infinite ease-in-out both;
     }
 
-    .typing-dot:nth-child(1) { animation-delay: -0.32s; }
-    .typing-dot:nth-child(2) { animation-delay: -0.16s; }
+    .typing-dot:nth-child(1) { animation-delay: -0.28s; }
+    .typing-dot:nth-child(2) { animation-delay: -0.14s; }
 
-    @keyframes typingBounce {
-      0%, 80%, 100% { transform: scale(0); opacity: 0.4; }
+    @keyframes typingPulse {
+      0%, 80%, 100% { transform: scale(0.65); opacity: 0.35; }
       40% { transform: scale(1); opacity: 1; }
     }
 
-    /* Quick Suggestions */
+    /* Prompt chips */
     .suggestions-container {
-      padding: 0 14px 10px 14px;
+      padding: 4px 14px 10px;
       display: flex;
       gap: 7px;
       overflow-x: auto;
@@ -381,125 +452,256 @@ WEBAPP_HTML = """<!DOCTYPE html>
     .suggestions-container::-webkit-scrollbar { display: none; }
 
     .sugg-pill {
-      background: rgba(236, 72, 153, 0.12);
-      border: 1px solid rgba(236, 72, 153, 0.3);
-      color: #fbcfe8;
+      background: rgba(245, 238, 230, 0.045);
+      border: 1px solid var(--hairline-strong);
+      color: var(--ink);
       font-size: 12px;
-      padding: 6px 12px;
-      border-radius: 14px;
+      font-weight: 500;
+      padding: 7px 13px;
+      border-radius: var(--radius-pill);
       cursor: pointer;
       white-space: nowrap;
-      transition: all 0.2s ease;
+      flex-shrink: 0;
+      transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
     }
 
-    .sugg-pill:active {
-      transform: scale(0.95);
-      background: rgba(236, 72, 153, 0.25);
+    .sugg-pill:hover {
+      background: var(--accent-soft);
+      border-color: rgba(217, 123, 109, 0.35);
     }
 
-    /* Input Bar */
+    .sugg-pill:active { transform: scale(0.95); }
+
+    /* Composer */
     .input-bar {
-      padding: 10px 14px 14px 14px;
-      background: var(--card-bg);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border-top: 1px solid var(--card-border);
+      padding: 10px 12px 10px;
+      background: var(--surface);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-top: 1px solid var(--hairline);
       display: flex;
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
     }
 
-    .chat-input {
-      flex: 1;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 22px;
-      padding: 11px 16px;
-      color: #ffffff;
-      font-size: 14px;
-      outline: none;
-      transition: border 0.2s ease;
+    .mic-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: rgba(245, 238, 230, 0.06);
+      border: 1px solid var(--hairline-strong);
+      color: var(--ink-muted);
+      font-size: 15px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
     }
 
+    .mic-btn:hover { color: var(--ink); background: rgba(245, 238, 230, 0.11); }
+    .mic-btn.active {
+      background: var(--ok-soft);
+      border-color: rgba(107, 191, 138, 0.55);
+      color: var(--ok);
+    }
+
+    .chat-input {
+      flex: 1;
+      min-width: 0;
+      background: #141211;
+      border: 1px solid var(--hairline-strong);
+      border-radius: var(--radius-pill);
+      padding: 11px 16px;
+      color: var(--ink);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.18s ease, background 0.18s ease;
+    }
+
+    .chat-input::placeholder { color: var(--ink-faint); }
     .chat-input:focus {
-      border-color: var(--primary-color);
+      border-color: rgba(217, 123, 109, 0.55);
+      background: #171413;
     }
 
     .send-btn {
       width: 42px;
       height: 42px;
       border-radius: 50%;
-      background: var(--primary-gradient);
+      background: linear-gradient(145deg, var(--bubble-user-a), var(--bubble-user-b));
       border: none;
-      color: white;
+      color: #fffaf7;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 4px 12px rgba(236, 72, 153, 0.4);
-      transition: transform 0.15s ease;
       flex-shrink: 0;
+      box-shadow: 0 6px 16px rgba(165, 78, 69, 0.34);
+      transition: transform 0.14s ease, opacity 0.18s ease;
     }
 
-    .send-btn:active {
-      transform: scale(0.92);
-    }
+    .send-btn:hover:not(:disabled) { transform: scale(1.04); }
+    .send-btn:active:not(:disabled) { transform: scale(0.94); }
+    .send-btn:disabled { opacity: 0.52; cursor: default; }
 
     .send-btn svg {
-      width: 18px;
-      height: 18px;
+      width: 17px;
+      height: 17px;
       fill: currentColor;
       margin-left: 2px;
     }
 
-    /* Bottom Quick Action Bar */
+    /* Footer Links */
     .quick-actions {
       display: flex;
       justify-content: space-around;
-      padding: 8px 12px;
-      background: rgba(11, 15, 25, 0.95);
-      border-top: 1px solid rgba(255, 255, 255, 0.05);
-      font-size: 11px;
+      align-items: center;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+      background: rgba(16, 14, 13, 0.96);
+      border-top: 1px solid var(--hairline);
+      flex-shrink: 0;
     }
 
     .qa-btn {
-      color: var(--text-muted);
+      color: var(--ink-faint);
       text-decoration: none;
-      display: flex;
-      align-items: center;
-      gap: 4px;
+      font-size: 11px;
+      font-weight: 500;
       padding: 4px 8px;
       border-radius: 8px;
-      transition: color 0.2s;
+      transition: color 0.18s ease, background 0.18s ease;
+      white-space: nowrap;
     }
 
     .qa-btn:hover, .qa-btn:active {
-      color: #f472b6;
+      color: var(--ink);
+      background: rgba(245, 238, 230, 0.05);
+    }
+
+    /* Owner Control Center Modal */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 8, 7, 0.78);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      z-index: 99;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal-sheet {
+      width: 100%;
+      max-width: 390px;
+      background: var(--surface-solid);
+      border: 1px solid var(--hairline-strong);
+      border-radius: var(--radius-lg);
+      padding: 18px;
+      color: var(--ink);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .modal-title {
+      font-family: var(--font-display);
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .stat-tile {
+      background: var(--surface-soft);
+      border: 1px solid var(--hairline);
+      border-radius: 12px;
+      padding: 9px 11px;
+    }
+
+    .stat-tile.span-2 {
+      grid-column: span 2;
+    }
+
+    .stat-label {
+      font-size: 10.5px;
+      color: var(--ink-faint);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 3px;
+    }
+
+    .stat-value {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
+    .stat-value.ok { color: var(--ok); }
+    .stat-value.warn { color: var(--warn); }
+
+    .ctrl-section-label {
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
+      font-weight: 500;
+    }
+
+    .ctrl-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 390px) {
+      .profile-tagline { display: none; }
+      .icon-pill-btn { padding: 0 8px; font-size: 11px; }
     }
   </style>
 </head>
 <body>
-  <div class="app-container">
-    <!-- Profile Card Header -->
-    <div class="profile-card">
+  <main class="app-container">
+    <header class="profile-card">
       <div class="profile-header">
         <div class="avatar-wrapper">
           <div class="avatar">
-            <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+            <img class="anshika-avatar" src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika">
           </div>
-          <div class="online-badge" title="Active"></div>
+          <div class="online-badge" aria-hidden="true"></div>
         </div>
         <div class="profile-info">
           <div class="profile-name-row">
             <h1 class="profile-name">Anshika</h1>
-            <span class="flower-badge">🌸</span>
-            <button type="button" class="voice-call-btn" id="voiceCallBtn" data-action="toggleVoiceCall">📞 Call</button>
-            <button type="button" class="reset-btn" id="resetChatBtn" data-action="resetWebAppChat">🧹 Reset</button>
-            <button type="button" class="reset-btn" id="ownerAdminBtn" style="display:none" data-action="openOwnerAdmin">⚙️</button>
+            <span aria-hidden="true">🌸</span>
           </div>
-          <div class="profile-tagline">__PERSONA_TAGLINE__</div>
-          <div class="profile-status">● Active & Ready to Chat</div>
+          <div class="profile-subline">
+            <span class="profile-status">Active</span>
+            <span class="profile-tagline">__PERSONA_TAGLINE__</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="icon-pill-btn" id="voiceCallBtn" data-action="toggleVoiceCall" title="Voice input mode">Voice</button>
+          <button type="button" class="icon-pill-btn" id="resetChatBtn" data-action="resetWebAppChat" title="Reset chat memory">Reset</button>
+          <button type="button" class="icon-pill-btn square" id="ownerAdminBtn" style="display:none" data-action="openOwnerAdmin" aria-label="Owner settings">⚙️</button>
         </div>
       </div>
       <div class="chips-row">
@@ -508,84 +710,103 @@ WEBAPP_HTML = """<!DOCTYPE html>
         <span class="chip" id="topicChip">💬 general chat</span>
         <span class="chip">🏔️ Mountains</span>
       </div>
+    </header>
+
+    <div class="call-status-bar" id="callStatusBar" role="status">
+      <span id="callStatusText">Voice-to-Text active — speak into your mic to send messages.</span>
+      <button type="button" class="icon-pill-btn" data-action="toggleVoiceCall">End</button>
     </div>
 
-    <div class="call-status-bar" id="callStatusBar">
-      <span id="callStatusText">📞 Live Audio Mode active — speak or type cleanly!</span>
-      <button type="button" class="reset-btn" data-action="toggleVoiceCall">End</button>
-    </div>
-
-    <!-- Live Chat Messages -->
-    <div class="chat-container" id="chatContainer">
+    <section class="chat-container" id="chatContainer" aria-live="polite" aria-label="Conversation with Anshika">
       <div class="msg-row anshika">
         <div class="msg-avatar">
-          <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
+          <img class="anshika-avatar" src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika">
         </div>
         <div class="msg-bubble">
-          Hii! Main Anshika hoon... Abhi phone chala rahi thi. Aap batao kaun ho aur kaise ho? 😊🌸
+          Hii! Main Anshika hoon, abhi phone chala rahi thi. Aap batao kaun ho aur kaise ho?
           <div class="msg-time" id="initTime">Just now</div>
         </div>
       </div>
 
-      <div class="typing-indicator" id="typingIndicator">
+      <div class="typing-indicator" id="typingIndicator" aria-label="Anshika is typing">
         <div class="typing-dot"></div>
         <div class="typing-dot"></div>
         <div class="typing-dot"></div>
       </div>
+    </section>
+
+    <div class="suggestions-container" aria-label="Quick prompts">
+      <button type="button" class="sugg-pill" data-action="sendSuggestion" data-arg="Kaise ho aap?">Kaise ho?</button>
+      <button type="button" class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj kya kar rahi ho?">Aaj kya kar rahi ho?</button>
+      <button type="button" class="sugg-pill" data-action="sendSuggestion" data-arg="Ek pyari si shayari sunao">Shayari sunao</button>
+      <button type="button" class="sugg-pill" data-action="sendSuggestion" data-arg="Ek funny joke sunao">Joke sunao</button>
+      <button type="button" class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj mausam kaisa hai wahan?">Mausam kaisa hai?</button>
     </div>
 
-    <!-- Quick Suggestion Chips -->
-    <div class="suggestions-container">
-      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Kaise ho aap? 😊">Kaise ho? 😊</div>
-      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj kya kar rahi ho? 🌸">Aaj kya kar rahi ho? 🌸</div>
-      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Ek pyari si shayari sunao 🌙">Shayari sunao 🌙</div>
-      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Ek funny joke sunao 😂">Joke sunao 😂</div>
-      <div class="sugg-pill" data-action="sendSuggestion" data-arg="Aaj mausam kaisa hai wahan? ☁️">Mausam kaisa hai? ☁️</div>
-    </div>
-
-    <!-- Input Bar -->
     <div class="input-bar">
-      <button type="button" class="mic-btn" id="micBtn" title="Speak message" data-action="toggleMicInput">🎙️</button>
-      <input type="text" id="chatInput" class="chat-input" placeholder="Type or tap mic to talk..." autocomplete="off">
-      <button class="send-btn" id="sendBtn" data-action="sendMessage">
-        <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+      <button type="button" class="mic-btn" id="micBtn" title="Speak message" aria-label="Speak message" data-action="toggleMicInput">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+          <line x1="12" x2="12" y1="19" y2="22"></line>
+        </svg>
+      </button>
+      <input type="text" id="chatInput" class="chat-input" placeholder="Message Anshika..." autocomplete="off" enterkeyhint="send">
+      <button type="button" class="send-btn" id="sendBtn" aria-label="Send message" data-action="sendMessage">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
     </div>
 
-    <!-- Quick Actions Footer -->
-    <div class="quick-actions">
-      <a href="https://t.me/amrit_feel" target="_blank" class="qa-btn">💬 Support Group</a>
-      <a href="https://t.me/privatethink" target="_blank" class="qa-btn">📢 Updates Channel</a>
-      <a href="https://t.me/Villanns" target="_blank" class="qa-btn">👑 Creator</a>
-      <a href="https://t.me/anishikabot?startgroup=true" target="_blank" class="qa-btn">➕ Add Bot</a>
-    </div>
+    <nav class="quick-actions" aria-label="Links">
+      <a href="https://t.me/amrit_feel" target="_blank" rel="noopener noreferrer" class="qa-btn">Support</a>
+      <a href="https://t.me/privatethink" target="_blank" rel="noopener noreferrer" class="qa-btn">Updates</a>
+      <a href="https://t.me/Villanns" target="_blank" rel="noopener noreferrer" class="qa-btn">Creator</a>
+      <a href="https://t.me/anishikabot?startgroup=true" target="_blank" rel="noopener noreferrer" class="qa-btn">Add to Group</a>
+    </nav>
 
-    <!-- Owner Admin Modal (Verified via Telegram initData HMAC on backend) -->
-    <div id="ownerAdminModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,0.82);backdrop-filter:blur(8px);z-index:99;align-items:center;justify-content:center;padding:16px;">
-      <div style="width:100%;max-width:360px;background:#0f172a;border:1px solid rgba(236,72,153,0.35);border-radius:18px;padding:16px;color:#f8fafc;box-shadow:0 18px 40px rgba(0,0,0,0.5);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <strong style="font-size:15px;">👑 Owner Control Center</strong>
-          <button type="button" class="reset-btn" data-action="closeOwnerAdmin">✕</button>
+    <!-- Owner Control Center (Verified via Telegram initData HMAC on backend) -->
+    <div id="ownerAdminModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ownerAdminTitle">
+      <div class="modal-sheet">
+        <div class="modal-head">
+          <h2 class="modal-title" id="ownerAdminTitle">Owner Control Center</h2>
+          <button type="button" class="icon-pill-btn square" data-action="closeOwnerAdmin" aria-label="Close">✕</button>
         </div>
-        <div id="ownerAdminStats" style="font-size:12px;color:#cbd5e1;line-height:1.5;margin-bottom:12px;">Loading live telemetry...</div>
-        <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Reply Source Mode:</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="auto">🤖 Auto</button>
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="database">🗄️ DB Only</button>
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="api">⚡ Strict API</button>
+        <div id="ownerAdminStats" class="telemetry-grid">
+          <div class="stat-tile span-2"><div class="stat-value">Loading live telemetry...</div></div>
         </div>
-        <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Business Secretary Mode:</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="anshika">🌸 Anshika</button>
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="assistant">💼 Assistant</button>
-          <button type="button" class="reset-btn" data-action="applyOwnerControl" data-arg="resume_secretary" data-val="">▶️ Resume</button>
+        <div>
+          <div class="ctrl-section-label">Reply Source Mode</div>
+          <div class="ctrl-row">
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="auto">Auto</button>
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="database">DB Only</button>
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="set_mode" data-val="api">Strict API</button>
+          </div>
+        </div>
+        <div>
+          <div class="ctrl-section-label">Business Secretary Mode</div>
+          <div class="ctrl-row">
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="anshika">Anshika</button>
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="set_secretary" data-val="assistant">Assistant</button>
+            <button type="button" class="icon-pill-btn" data-action="applyOwnerControl" data-arg="resume_secretary" data-val="">Resume</button>
+          </div>
         </div>
       </div>
     </div>
-  </div>
+  </main>
 
   <script nonce="__CSP_NONCE__">
-    // Initialize Telegram WebApp
+    const AVATAR_URL = 'https://graph.org/file/210751796ff48991b86a3.jpg';
+    const AVATAR_FALLBACK = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'%3E%3Crect width='80' height='80' rx='40' fill='%23c8695b'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' dominant-baseline='middle' font-family='Georgia,serif' font-size='36' fill='%23fffaf7'%3EA%3C/text%3E%3C/svg%3E";
+
+    function bindAvatarFallback(imgEl) {
+      if (!imgEl || imgEl.dataset.fallbackBound) return;
+      imgEl.dataset.fallbackBound = '1';
+      imgEl.addEventListener('error', () => {
+        if (imgEl.src !== AVATAR_FALLBACK) imgEl.src = AVATAR_FALLBACK;
+      });
+    }
+    document.querySelectorAll('.anshika-avatar').forEach(bindAvatarFallback);
+
     const tg = window.Telegram?.WebApp;
     let userName = "Friend";
     let userId = null;
@@ -594,6 +815,8 @@ WEBAPP_HTML = """<!DOCTYPE html>
       try {
         tg.ready();
         tg.expand();
+        if (tg.setHeaderColor) tg.setHeaderColor('#12100f');
+        if (tg.setBackgroundColor) tg.setBackgroundColor('#12100f');
         if (tg.enableClosingConfirmation) tg.enableClosingConfirmation();
         if (tg.initDataUnsafe?.user) {
           userName = tg.initDataUnsafe.user.first_name || "Friend";
@@ -618,6 +841,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
     const BOT_SCOPE_ID = '__BOT_SCOPE_ID__';
     const CHAT_STORE_KEY = 'anshika_webapp_chat_v1_' + BOT_SCOPE_ID + '_' + String(userId || 'guest');
 
+    function escapeHtml(value) {
+      const div = document.createElement('div');
+      div.innerText = value === null || value === undefined ? '' : String(value);
+      return div.innerHTML;
+    }
+
     async function loadWebAppProfile() {
       try {
         const res = await fetch('/api/profile', {
@@ -636,7 +865,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
           topicEl.textContent = '💬 ' + prof.topics.slice(0, 2).join(', ');
         }
         const adminBtn = document.getElementById('ownerAdminBtn');
-        if (adminBtn && prof.is_owner) adminBtn.style.display = 'inline-block';
+        if (adminBtn && prof.is_owner) adminBtn.style.display = 'inline-flex';
       } catch (_) {}
     }
 
@@ -651,29 +880,34 @@ WEBAPP_HTML = """<!DOCTYPE html>
         });
         const d = await res.json();
         if (!res.ok || !d.authorized) {
-          statsEl.textContent = 'Access denied (Owner/Sudo required).';
+          statsEl.innerHTML = '<div class="stat-tile span-2"><div class="stat-value warn">Access denied (Owner/Sudo required).</div></div>';
           return;
         }
+        const leaseActive = Boolean(d.leader_lease && d.leader_lease.is_leader);
+        const leaseClass = leaseActive ? 'ok' : 'warn';
+        const shieldTracked = (d.userbot_shield && d.userbot_shield.tracked_clones) || 0;
+        const shieldPaused = (d.userbot_shield && d.userbot_shield.paused_count) || 0;
         statsEl.innerHTML =
-          `• <b>Mode:</b> ${escapeHtml(d.chatbot_mode)}<br>` +
-          `• <b>Secretary:</b> ${escapeHtml(d.secretary_mode)} (${escapeHtml(d.business_connections || 0)} conn)<br>` +
-          `• <b>DB Priority:</b> ${escapeHtml(d.db_priority)}<br>` +
-          `• <b>RAM:</b> ${escapeHtml(d.ram_mb || 0)} MB | FTS5: ${d.fts5_enabled ? 'ON' : 'OFF'}<br>` +
-                    `• <b>Leader Lease:</b> ${d.leader_lease && d.leader_lease.is_leader ? 'ACTIVE' : 'STANDBY'} | ``<b>Shield:</b> ${escapeHtml((d.userbot_shield && d.userbot_shield.tracked_clones) || 0)} tracked / ${escapeHtml((d.userbot_shield && d.userbot_shield.paused_count) || 0)} paused`;
+          `<div class="stat-tile"><div class="stat-label">Mode</div><div class="stat-value">${escapeHtml(d.chatbot_mode)}</div></div>` +
+          `<div class="stat-tile"><div class="stat-label">Leader Lease:</div><div class="stat-value ${leaseClass}">${leaseActive ? 'ACTIVE' : 'STANDBY'}</div></div>` +
+          `<div class="stat-tile"><div class="stat-label">Secretary</div><div class="stat-value">${escapeHtml(d.secretary_mode)} (${escapeHtml(d.business_connections || 0)} conn)</div></div>` +
+          `<div class="stat-tile"><div class="stat-label">RAM / FTS5</div><div class="stat-value">${escapeHtml(d.ram_mb || 0)} MB · ${d.fts5_enabled ? 'FTS5 ON' : 'FTS5 OFF'}</div></div>` +
+          `<div class="stat-tile span-2"><div class="stat-label">Shield</div><div class="stat-value">${escapeHtml(shieldTracked)} tracked / ${escapeHtml(shieldPaused)} paused</div></div>` +
+          `<div class="stat-tile span-2"><div class="stat-label">DB Priority</div><div class="stat-value">${escapeHtml(d.db_priority)}</div></div>`;
       } catch (_) {
-        statsEl.textContent = 'Could not load owner status.';
+        statsEl.innerHTML = '<div class="stat-tile span-2"><div class="stat-value warn">Could not load owner status.</div></div>';
       }
     }
 
     function openOwnerAdmin() {
       const modal = document.getElementById('ownerAdminModal');
-      if (modal) modal.style.display = 'flex';
+      if (modal) modal.classList.add('open');
       refreshOwnerAdmin();
     }
 
     function closeOwnerAdmin() {
       const modal = document.getElementById('ownerAdminModal');
-      if (modal) modal.style.display = 'none';
+      if (modal) modal.classList.remove('open');
     }
 
     async function applyOwnerControl(action, value) {
@@ -690,12 +924,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
             const d = await res.json();
             if (d && d.error) errText = String(d.error);
           } catch (_) {}
-          if (statsEl) statsEl.textContent = errText;
+          if (statsEl) statsEl.innerHTML = `<div class="stat-tile span-2"><div class="stat-value warn">${escapeHtml(errText)}</div></div>`;
           return;
         }
         await refreshOwnerAdmin();
       } catch (_) {
-        if (statsEl) statsEl.textContent = 'Network error while applying control.';
+        if (statsEl) statsEl.innerHTML = '<div class="stat-tile span-2"><div class="stat-value warn">Network error while applying control.</div></div>';
       }
     }
 
@@ -735,7 +969,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
           if (hist.messages.length === 0) {
             if (Array.isArray(existingSaved) && existingSaved.length > 0) {
               sessionStorage.removeItem(CHAT_STORE_KEY);
-              resetChatRowsToGreeting('Hii! Main Anshika hoon! Nayi shuruat karte hain. Aap batao kaise ho? 😊🌸');
+              resetChatRowsToGreeting('Hii! Main Anshika hoon! Nayi shuruat karte hain. Aap batao kaise ho?');
             }
             return;
           }
@@ -763,7 +997,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
     function scrollToBottom() {
       setTimeout(() => {
         chatContainer.scrollTop = chatContainer.scrollHeight;
-      }, 50);
+      }, 45);
     }
 
     function appendMessage(text, sender, persist = true) {
@@ -771,22 +1005,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
       row.className = `msg-row ${sender}`;
 
       if (sender === 'anshika') {
-        row.innerHTML = `
-          <div class="msg-avatar">
-            <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
-          </div>
-          <div class="msg-bubble">
-            ${escapeHtml(text)}
-            <div class="msg-time">${getCurrentTime()}</div>
-          </div>
-        `;
+        row.innerHTML =
+          '<div class="msg-avatar"><img class="anshika-avatar" src="' + AVATAR_URL + '" alt="Anshika"></div>' +
+          '<div class="msg-bubble">' + escapeHtml(text) + '<div class="msg-time">' + getCurrentTime() + '</div></div>';
+        bindAvatarFallback(row.querySelector('.anshika-avatar'));
       } else {
-        row.innerHTML = `
-          <div class="msg-bubble">
-            ${escapeHtml(text)}
-            <div class="msg-time">${getCurrentTime()}</div>
-          </div>
-        `;
+        row.innerHTML =
+          '<div class="msg-bubble">' + escapeHtml(text) + '<div class="msg-time">' + getCurrentTime() + '</div></div>';
       }
 
       chatContainer.insertBefore(row, typingIndicator);
@@ -838,38 +1063,12 @@ WEBAPP_HTML = """<!DOCTYPE html>
       pushNext();
     }
 
-    function escapeHtml(string) {
-      const div = document.createElement('div');
-      div.innerText = string;
-      return div.innerHTML;
-    }
-
     let isSending = false;
     let lastFailedText = '';
     let resetConfirmTimer = null;
     let liveCallActive = false;
     let speechRec = null;
     let micListening = false;
-    let activeTtsAudio = null;
-
-    function _fallbackBrowserSpeak(spoken) {
-      if (!liveCallActive || !('speechSynthesis' in window)) return;
-      try {
-        window.speechSynthesis.cancel();
-        const utt = new SpeechSynthesisUtterance(spoken);
-        utt.lang = 'en-IN';
-        utt.pitch = 1.15;
-        utt.rate = 1.02;
-        const voices = window.speechSynthesis.getVoices() || [];
-        const preferred = voices.find(v => /hi-in|en-in/i.test(v.lang) && /female|aditi|heera|kalpana|google/i.test(v.name))
-          || voices.find(v => /hi-in|en-in/i.test(v.lang));
-        if (preferred) utt.voice = preferred;
-        utt.onend = () => {
-          if (liveCallActive && !micListening && !isSending) startMicOnce(true);
-        };
-        window.speechSynthesis.speak(utt);
-      } catch (_) {}
-    }
 
     async function speakAnshikaReply(rawText) {
       // Strictly text-only mode: no /api/tts or robotic browser speech synthesis.
@@ -882,15 +1081,13 @@ WEBAPP_HTML = """<!DOCTYPE html>
       const bar = document.getElementById('callStatusBar');
       const statusText = document.getElementById('callStatusText');
       if (btn) btn.classList.toggle('active', liveCallActive);
-      if (btn) btn.textContent = liveCallActive ? '🔊 Live' : '📞 Call';
+      if (btn) btn.textContent = liveCallActive ? 'Listening' : 'Voice';
       if (bar) bar.classList.toggle('active', liveCallActive);
       if (liveCallActive) {
-        if (statusText) statusText.textContent = '📞 Live Girl Voice Call active — Anshika (Aditi voice) speaks aloud!';
+        if (statusText) statusText.textContent = 'Voice-to-Text active — speak into your mic to send messages.';
         startMicOnce(true);
       } else {
         stopMicInput();
-        try { if (activeTtsAudio) { activeTtsAudio.pause(); activeTtsAudio = null; } } catch (_) {}
-        try { window.speechSynthesis?.cancel(); } catch (_) {}
       }
     }
 
@@ -916,7 +1113,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (!RecCls) {
         if (!silentIfMissing && statusBar && statusText) {
           statusBar.classList.add('active');
-          statusText.textContent = 'ℹ️ Voice mic not supported in this browser; type cleanly & use Call mode for audio!';
+          statusText.textContent = 'Voice mic is not supported in this browser — please type below.';
         }
         return;
       }
@@ -959,17 +1156,17 @@ WEBAPP_HTML = """<!DOCTYPE html>
         clearTimeout(resetConfirmTimer);
         resetConfirmTimer = setTimeout(() => {
           btn.classList.remove('confirming');
-          btn.textContent = '🧹 Reset';
+          btn.textContent = 'Reset';
         }, 3000);
         return;
       }
       clearTimeout(resetConfirmTimer);
       btn.classList.remove('confirming');
-      btn.textContent = '⏳...';
+      btn.textContent = '...';
       try {
         sessionStorage.removeItem(CHAT_STORE_KEY);
       } catch (_) {}
-      let freshMsg = 'theek hai sab purani baatein bhool gayi nayi shuruat karte hain 🌸';
+      let freshMsg = 'theek hai sab purani baatein bhool gayi, nayi shuruat karte hain';
       if (tg?.initData) {
         try {
           const res = await fetch('/api/forget', {
@@ -985,23 +1182,19 @@ WEBAPP_HTML = """<!DOCTYPE html>
       }
       resetChatRowsToGreeting(freshMsg);
       loadWebAppProfile();
-      btn.textContent = '🧹 Reset';
+      btn.textContent = 'Reset';
     }
 
     function appendRetryBubble(errMsg, failedText) {
       lastFailedText = failedText || '';
       const row = document.createElement('div');
       row.className = 'msg-row anshika retry-error-row';
-      row.innerHTML = `
-        <div class="msg-avatar">
-          <img src="https://graph.org/file/210751796ff48991b86a3.jpg" alt="Anshika" onerror="this.src='https://api.dicebear.com/7.x/bottts/svg?seed=Anshika&backgroundColor=ec4899';">
-        </div>
-        <div class="msg-bubble">
-          ${escapeHtml(errMsg)}
-          <div><button type="button" class="retry-btn" data-action="retryLastMessage">🔄 Retry</button></div>
-          <div class="msg-time">${getCurrentTime()}</div>
-        </div>
-      `;
+      row.innerHTML =
+        '<div class="msg-avatar"><img class="anshika-avatar" src="' + AVATAR_URL + '" alt="Anshika"></div>' +
+        '<div class="msg-bubble">' + escapeHtml(errMsg) +
+        '<div><button type="button" class="retry-btn" data-action="retryLastMessage">Retry</button></div>' +
+        '<div class="msg-time">' + getCurrentTime() + '</div></div>';
+      bindAvatarFallback(row.querySelector('.anshika-avatar'));
       chatContainer.insertBefore(row, typingIndicator);
       scrollToBottom();
     }
@@ -1027,9 +1220,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
       if (!text) return;
 
       isSending = true;
-      const sendBtn = document.getElementById('sendBtn');
       if (sendBtn) sendBtn.disabled = true;
-
       if (tg?.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
 
       if (!isRetry) {
@@ -1062,7 +1253,7 @@ WEBAPP_HTML = """<!DOCTYPE html>
         typingIndicator.classList.remove('active');
 
         if (!response.ok) {
-          const errMsg = (data && (data.reply || data.error)) || "thoda ruk jao yaar network busy lag raha 🌸";
+          const errMsg = (data && (data.reply || data.error)) || 'thoda ruk jao yaar, network busy lag raha hai';
           appendRetryBubble(errMsg, text);
         } else if (data && data.reply) {
           lastFailedText = '';
@@ -1070,11 +1261,11 @@ WEBAPP_HTML = """<!DOCTYPE html>
           speakAnshikaReply(data.reply);
           if (tg?.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
         } else {
-          appendAnshikaReply("main ekdum mast hu yrr ap sunao");
+          appendAnshikaReply('main theek hu yrr, aap sunao');
         }
-      } catch (err) {
+      } catch (_) {
         typingIndicator.classList.remove('active');
-        appendRetryBubble("arey lagta hai connection slow hai thoda fir se bolo na", text);
+        appendRetryBubble('lagta hai connection slow hai, ek baar fir se bolo na', text);
       } finally {
         isSending = false;
         if (sendBtn) sendBtn.disabled = false;
@@ -1088,7 +1279,17 @@ WEBAPP_HTML = """<!DOCTYPE html>
       }
     });
 
-    // B1: Delegated click handler (zero inline onclick attributes)
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeOwnerAdmin();
+    });
+
+    const ownerModalEl = document.getElementById('ownerAdminModal');
+    if (ownerModalEl) {
+      ownerModalEl.addEventListener('click', (ev) => {
+        if (ev.target === ownerModalEl) closeOwnerAdmin();
+      });
+    }
+
     document.addEventListener('click', function(ev) {
       const el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
       if (!el) return;

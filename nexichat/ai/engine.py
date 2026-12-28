@@ -735,7 +735,7 @@ def _attach_delimited_vivid_context(
     prompt: str,
     vivid_context: Optional[str],
     *,
-    max_chars: int = 3800,
+    max_chars: int = 3200,
     first_party_directives: Optional[Any] = None,
     max_directive_chars: int = 800,
 ) -> str:

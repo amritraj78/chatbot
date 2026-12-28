@@ -198,6 +198,54 @@ async def verify_or_register_cluster_config_async(
             _CONFIG_GUARD_STATE["matched"] = matched
             _CONFIG_GUARD_STATE["remote_fingerprint"] = remote_fp
             if not matched:
+                _allow_reset = os.getenv("MONGO_RESET_CONFIG_IDENTITY", "").strip().lower() in ("1", "true", "yes")
+                if _allow_reset:
+                    _other_active = False
+                    try:
+                        _lcoll = coord_db["instance_leases"]
+                        _lres = _lcoll.find_one({"_id": "nexichat_primary_worker"})
+                        _ldoc = await asyncio.wait_for(_lres, timeout=timeout_s) if inspect.isawaitable(_lres) else _lres
+                        if isinstance(_ldoc, dict):
+                            _lowner = str(_ldoc.get("owner") or "")
+                            _lexp = float(_ldoc.get("expires_at") or 0.0)
+                            if _lowner and _lowner != str(instance_id) and _lexp > now:
+                                _other_active = True
+                    except Exception:
+                        _other_active = True
+                    if not _other_active:
+                        ures = coll.update_one(
+                            {"_id": "cluster_config_identity", "fingerprint": remote_fp},
+                            {
+                                "$set": {
+                                    "fingerprint": fingerprint,
+                                    "cluster_count": int(cluster_count),
+                                    "writer_id": str(instance_id)[:64],
+                                    "updated_at": now,
+                                }
+                            },
+                        )
+                        if inspect.isawaitable(ures):
+                            await asyncio.wait_for(ures, timeout=timeout_s)
+                        _rchk = coll.find_one({"_id": "cluster_config_identity"})
+                        _dchk = await asyncio.wait_for(_rchk, timeout=timeout_s) if inspect.isawaitable(_rchk) else _rchk
+                        _new_remote = str((_dchk or {}).get("fingerprint") or "")
+                        if _new_remote == fingerprint:
+                            _CONFIG_GUARD_STATE["checked"] = True
+                            _CONFIG_GUARD_STATE["matched"] = True
+                            _CONFIG_GUARD_STATE["remote_fingerprint"] = fingerprint
+                            logger.warning(
+                                "MONGO_RESET_CONFIG_IDENTITY rebound cluster_config_identity %s -> %s (old owner=%s, lease inactive). Remove MONGO_RESET_CONFIG_IDENTITY after confirming ACTIVE.",
+                                remote_fp,
+                                fingerprint,
+                                str(doc.get("writer_id") or "")[:32],
+                            )
+                            return True, fingerprint
+                    else:
+                        logger.error(
+                            "MONGO_RESET_CONFIG_IDENTITY refused: another leader lease is still active (local=%s remote=%s). Stop the old instance first.",
+                            fingerprint,
+                            remote_fp,
+                        )
                 logger.error(
                     "CLUSTER CONFIG FINGERPRINT MISMATCH: local=%s remote=%s (owner=%s). Refusing leadership (STANDBY).",
                     fingerprint,
