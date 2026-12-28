@@ -20,7 +20,7 @@ _IST_TZ = timezone(timedelta(hours=5, minutes=30))
 # 1. USER GENDER DETECTION & PRONOUN GUARD
 # ==============================================================================
 _MALE_SELF_RE = re.compile(
-    r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladka|larka|boy|guy|mard|male)\b|"
+    r"\b(?:mai|main|me|i\s*am|im)\s+(?:(?:toh?|bhi|ek|hi)\s+){0,2}(?:ladka|larka|boy|guy|mard|male)\b|"
     r"\b(?:kar\s+raha\s+h[ou]+n?|ja\s+raha\s+h[ou]+n?|dekh\s+raha\s+h[ou]+n?|bol\s+raha\s+h[ou]+n?|so\s+raha\s+h[ou]+n?|"
     r"soch\s+raha\s+h[ou]+n?|baith\s+raha\s+h[ou]+n?|likh\s+raha\s+h[ou]+n?|sun\s+raha\s+h[ou]+n?|bhej\s+raha\s+h[ou]+n?|"
     r"samajh\s+raha\s+h[ou]+n?|padh\s+raha\s+h[ou]+n?|kha\s+raha\s+h[ou]+n?|aa\s+raha\s+h[ou]+n?|khel\s+raha\s+h[ou]+n?|"
@@ -34,11 +34,14 @@ _MALE_SELF_RE = re.compile(
 )
 
 _FEMALE_SELF_RE = re.compile(
-    r"\b(?:mai|main|me|i\s*am|im)\s+(?:ek\s+)?(?:ladki|larki|girl|female)\b|"
+    r"\b(?:mai|main|me|i\s*am|im)\s+(?:(?:toh?|bhi|ek|hi)\s+){0,2}(?:ladki|larki|girl|female)\b|"
     r"\b(?:kar\s+rahi\s+hu|ja\s+rahi\s+hu|dekh\s+rahi\s+hu|bol\s+rahi\s+hu|so\s+rahi\s+hu|"
     r"padh\s+rahi\s+hu|kha\s+rahi\s+hu|rehti\s+hu|karti\s+hu|gayi\s+hu|manungi|karungi)\b",
     re.IGNORECASE,
 )
+
+_MALE_TITLE_RE = re.compile(r"\b(?:mr|shri|bhai|bro|boy|prince|king)\.?\b", re.IGNORECASE)
+_FEMALE_TITLE_RE = re.compile(r"\b(?:mrs|ms|miss|didi|girl|queen|princess)\.?\b", re.IGNORECASE)
 
 _COMMON_MALE_NAMES = {
     "pritam", "abhay", "arjun", "garv", "yash", "ankit", "rocky", "sahil", "mukesh", "lavkush",
@@ -48,6 +51,8 @@ _COMMON_MALE_NAMES = {
     "abhishek", "aditya", "pranav", "krishna", "shiva", "shivam", "kunal", "varun",
     "tarun", "nikhil", "manish", "pankaj", "suraj", "ravi", "sunny", "prince", "dev",
     "kartik", "piyush", "tushar", "utkarsh", "arpit", "anurag", "himanshu", "siddharth",
+    "rishab", "rishabh", "aarav", "arav", "vikram", "ajay", "vijay", "sanjay", "manoj",
+    "pratik", "prateek", "keshav", "rudra", "lakshya",
 }
 
 _COMMON_FEMALE_NAMES = {
@@ -67,7 +72,7 @@ def detect_user_gender(
     user_name: str = "",
     existing_gender: Optional[str] = None,
 ) -> Optional[str]:
-    """Detect user gender ('male' | 'female' | None) from explicit self-statements or first name."""
+    """Detect user gender ('male' | 'female' | None) from explicit self-statements, title hints, or first name."""
     txt = (user_text or "").strip()
     if txt:
         if _MALE_SELF_RE.search(txt):
@@ -76,11 +81,18 @@ def detect_user_gender(
             return "female"
     if existing_gender in ("male", "female"):
         return existing_gender
-    first_tok = re.sub(r"[^a-z]", "", ((user_name or "").strip().split()[:1] or [""])[0].lower())
-    if first_tok in _COMMON_MALE_NAMES:
-        return "male"
-    if first_tok in _COMMON_FEMALE_NAMES:
-        return "female"
+    uname_clean = re.sub(r"[^a-zA-Z\s.]", " ", (user_name or "").strip()).strip()
+    if uname_clean:
+        # Check female titles first so 'Mrs'/'Ms' never match 'Mr'
+        if _FEMALE_TITLE_RE.search(uname_clean):
+            return "female"
+        if _MALE_TITLE_RE.search(uname_clean):
+            return "male"
+        first_tok = re.sub(r"[^a-z]", "", (uname_clean.split()[:1] or [""])[0].lower())
+        if first_tok in _COMMON_MALE_NAMES:
+            return "male"
+        if first_tok in _COMMON_FEMALE_NAMES:
+            return "female"
     return None
 
 
@@ -113,26 +125,14 @@ def resolve_user_gender(
 
 def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
     """
-    Prevent addressing a confirmed male or female user with mismatched Hindi verbs (R3-2).
+    Prevent addressing a male, unknown-gender, or female user with mismatched Hindi verbs (R3-2).
+    When user_gender is unknown (None), default second-person verbs to neutral 'rahe ho'/'oge' form
+    so strangers are never misgendered with 'bol rahi ho' / 'soch rahi ho'.
     """
-    if not reply or user_gender not in ("male", "female"):
+    if not reply:
         return reply
     t = reply
-    if user_gender == "male":
-        replacements = (
-            (r"\bchahegi\b", "chahoge"),
-            (r"\bkarogi\b", "karoge"),
-            (r"\bbologi\b", "bologe"),
-            (r"\bjaogi\b", "jaoge"),
-            (r"\bsunogi\b", "sunoge"),
-            (r"\bdekhogi\b", "dekhoge"),
-            (r"\bkhaogi\b", "khaoge"),
-            (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
-            (r"(?<!\bmain\s)(?<!\bmai\s)(?<!\bme\s)\b([a-z]{2,18})\s+rahi\s+ho\b(?!\s*(?:main|mai|me)\b)", r"\1 rahe ho"),
-            (r"\b(kar|reh|padh|khel|dekh|bol|sun|soch|likh|ja|aa|kha|pi|samajh|bhej|puch|rakh)ti\s+ho\b", r"\1te ho"),
-            (r"\bpagal\s+ladki\b", "pagal ladke"),
-        )
-    else:
+    if user_gender == "female":
         replacements = (
             (r"\bchahoge\b", "chahegi"),
             (r"\bkaroge\b", "karogi"),
@@ -145,6 +145,20 @@ def fix_user_gender_pronouns(reply: str, user_gender: Optional[str]) -> str:
             (r"(?<!\bmain\s)(?<!\bmai\s)(?<!\bme\s)\b([a-z]{2,18})\s+rahe\s+ho\b(?!\s*(?:main|mai|me)\b)", r"\1 rahi ho"),
             (r"\b(kar|reh|padh|khel|dekh|bol|sun|soch|likh|ja|aa|kha|pi|samajh|bhej|puch|rakh)te\s+ho\b", r"\1ti ho"),
             (r"\bpagal\s+ladke\b", "pagal ladki"),
+        )
+    else:
+        replacements = (
+            (r"\bchahegi\b", "chahoge"),
+            (r"\bkarogi\b", "karoge"),
+            (r"\bbologi\b", "bologe"),
+            (r"\bjaogi\b", "jaoge"),
+            (r"\bsunogi\b", "sunoge"),
+            (r"\bdekhogi\b", "dekhoge"),
+            (r"\bkhaogi\b", "khaoge"),
+            (r"\bso\s+gayi\s+ho\b", "so gaye ho"),
+            (r"(?<!\bmain\s)(?<!\bmai\s)(?<!\bme\s)\b([a-z]{2,18})\s+rahi\s+ho\b(?!\s*(?:main|mai|me)\b)", r"\1 rahe ho"),
+            (r"\b(kar|reh|padh|khel|dekh|bol|sun|soch|likh|ja|aa|kha|pi|samajh|bhej|puch|rakh)ti\s+ho\b", r"\1te ho"),
+            (r"\bpagal\s+ladki\b", "pagal ladke"),
         )
     for pat, rep in replacements:
         t = re.sub(pat, rep, t, flags=re.IGNORECASE)

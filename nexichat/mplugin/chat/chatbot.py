@@ -2503,7 +2503,7 @@ async def catchup_userbot_unread_dms(
                         client=client,
                         user_id=chat_id,
                         bot_id=bot_id,
-                        chat_id=chat_id,
+                        chat_id=None,
                         secretary_prompt=eff_sec,
                     )
                     if response_text and _cu_delay_s >= 1800.0 and not re.search(r"\b(?:sorry|abhi\s+dekha|busy\s+thi|silent|missed|der\s+ho)\b", response_text, re.I):

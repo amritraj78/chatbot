@@ -84,7 +84,21 @@ _ALLOWED_ONE_WORD = {
     "ok", "okii", "theek", "thk", "sahi", "chalo", "nhi", "ohhh", "waah", "uff", "arey",
 }
 _DANGLING_WORDS = {"the", "a", "an", "to", "for", "of", "and", "but", "or", "with", "in", "on", "at", "from", "my", "your", "our", "is", "are", "was", "very", "really", "just", "ki", "ka", "ke", "se", "ko", "me", "mein", "par", "aur", "toh", "wahi", "jo", "jab", "tab", "bhi", "wo", "ye", "ek", "bahut"}
-_NATURAL_END_WORDS = {"hai", "hu", "hoon", "ho", "tha", "thi", "na", "yaar", "yrr", "kya", "kyu", "kyun", "ab", "fir", "batao", "karo", "raha", "rahi", "rahe", "gaya", "gayi", "dekh", "baat", "ji", "sahi", "nhi", "nahi", "haan", "achha", "theek"}
+_NATURAL_END_WORDS = {"hai", "hu", "hoon", "ho", "tha", "thi", "na", "yaar", "yrr", "kya", "kyu", "kyun", "ab", "fir", "batao", "karo", "dekh", "baat", "ji", "sahi", "nhi", "nahi", "haan", "achha", "theek"}
+_KEEP_CAP_AFTER_COMMA = frozenset({
+    "I", "I'm", "I'll", "I've", "I'd", "Anshika", "Chamoli", "Uttarakhand",
+    "India", "Indian", "Hindi", "English", "Hinglish", "Telegram", "WhatsApp",
+    "Google", "YouTube", "Diwali", "Holi", "Eid", "Christmas", "IST", "OK",
+})
+
+
+def _lower_after_comma(match: re.Match[str]) -> str:
+    word = match.group(1)
+    if word in _KEEP_CAP_AFTER_COMMA or (word.isupper() and len(word) >= 2):
+        return f", {word}"
+    if word[0].isupper() and (len(word) == 1 or word[1:].islower()):
+        return f", {word[0].lower()}{word[1:]}"
+    return f", {word}"
 _CASUAL_TEXT_QUIRKS: List[Tuple[str, str]] = [("kya", "kyaa"), ("haan", "haann"), ("acha", "achaa"), ("nahi", "nhi"), ("yaar", "yrr"), ("theek", "thk"), ("batao", "btao"), ("thoda", "thda"), ("mujhe", "mjhe"), ("kyu", "kyuu"), ("sachi", "sachii")]
 
 
@@ -206,14 +220,21 @@ def clean_modern_girl_reply(
                     trimmed = trimmed[:best_cut]
                     while len(trimmed) > 2 and trimmed[-1].lower().strip(".,!?") in _DANGLING_WORDS:
                         trimmed.pop()
+                    if (
+                        trimmed
+                        and trimmed[-1].lower().strip(".,!?") in ("rahi", "raha", "rahe")
+                        and len(trimmed) < len(words)
+                        and words[len(trimmed)].lower().strip(".,!?") in ("hu", "hoon", "hai", "hain", "ho", "thi", "tha", "the")
+                    ):
+                        trimmed.append(words[len(trimmed)])
                     t = " ".join(trimmed)
         else:
             t = _truncate_preserving_paragraphs(t, max_words)
 
     def _strip_casual_punct(chunk: str) -> str:
         c = _AI_EMDASH_RE.sub(", ", chunk)
-        c = _MID_SENT_DOT_RE.sub(", ", c)
-        c = _MID_SENT_EXCL_RE.sub(", ", c)
+        c = re.sub(r"(?<=[A-Za-z0-9])\.+(?!\d)\s+([A-Za-z][A-Za-z']*)", _lower_after_comma, c)
+        c = re.sub(r"(?<=[A-Za-z0-9])[!।]+\s+([A-Za-z][A-Za-z']*)", _lower_after_comma, c)
         c = _CASUAL_COMMA_RE.sub("", _CASUAL_DOT_RE.sub("", _CASUAL_EXCL_RE.sub("", c).strip()).strip()).strip()
         return _MULTI_SPACE_RE.sub(" ", c).strip()
 

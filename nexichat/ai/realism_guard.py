@@ -50,7 +50,7 @@ def reset_realism_state() -> None:
         _ACTIVITY_MENTIONS, _RECENT_OPENINGS, _SURNAME_ASKS, _PRONOUN_PREF,
         _LABEL_PREF, _NAME_USED_TURN, _TURN_COUNTER, _FILLER_COUNTS,
         _BYE_SENT, _GIBBERISH_STREAK, _QUOTE_WINDOW, _CATCHUP_ACK_IDX,
-        _EXPLICIT_MEDIA_STATE, _GLOBAL_ACTIVITY_OVERRIDE,
+        _EXPLICIT_MEDIA_STATE, _GLOBAL_ACTIVITY_OVERRIDE, _LAST_WELLWISH,
     ):
         d.clear()
 
@@ -766,7 +766,28 @@ _STRANGER_INTIMATE_RE = re.compile(
     r"\b(?:best\s*friend\s+ban\s+(?:jaate|jayenge)|bestie\s+ban\s+jao|dheere\s+dheere\s+(?:best\s*friend|bestie)\s+ban|tumhari\s+udasi\s+dekh\s+ke\s+mujhe\s+bhi)\b",
     re.I,
 )
+_STRANGER_BESTIE_RE = re.compile(
+    r"\b(?:best\s*friend\s+ban\s+(?:jaate|jayenge)|bestie\s+ban\s+jao|dheere\s+dheere\s+(?:best\s*friend|bestie)\s+ban|(?:mera|mere|apna)\s+bestie|bestie\s+ho\s+toh|haq\s+se)\b",
+    re.I,
+)
+_OFFLINE_FOOD_PROMISE_RE = re.compile(
+    r"\b(?:(?:jaldi\s+hi\s+)?kuch\s+khila\s+(?:denge|dungi|ungi|unga)|haq\s+se\s+khila(?:ungi|denge)(?:\s+na)?)\b",
+    re.I,
+)
+_OFFLINE_COOK_FOR_USER_RE = re.compile(
+    r"\b(?:aaj\s+nahi,?\s*(?:par|lekin)\s+)?(?:jaldi\s+(?:se|hi)\s+)?(?:koi\s+(?:acha|achha|badiya)\s+)?"
+    r"(?:soup|khichdi|khana|chai|coffee|maggi|nashta|shake)\s+(?:bana|bhej|laa?)\s+(?:dungi|denge|ungi|unga)"
+    r"(?:\s*,?\s*(?:theek\s+hai|ok)\??)?",
+    re.I,
+)
+_OFFLINE_SNACK_MEET_RE = re.compile(r"\b(?:kuch\s+)?snacks?\s+lete\s+hain\b", re.I)
+_BROKEN_BESTIE_GRAMMAR_RE = re.compile(r"\bmera\s+bestie\s+hai\b", re.I)
+_DANGLING_RAHI_RE = re.compile(
+    r"\b((?:kar|bol|soch|dekh|bata|sun|padh|kha|pi|aa|ja)\s+rahi)\s*$",
+    re.I,
+)
 _BROKEN_FRAGMENT_RE = re.compile(r"\b(?:hum\s+dono\s+aaram|aaram\s+maar|haan,?\s*padhos)\b", re.I)
+_LAST_WELLWISH: Dict[Tuple[str, int], float] = {}
 
 
 _COMMON_SHORT_SLANG = frozenset({
@@ -861,6 +882,8 @@ def apply_realism_post_guards(
         if (ts - prev_bye) < 600.0:
             return ""
         _BYE_SENT[key] = ts
+        if re.search(r"\b(?:good\s*night|gn)\b", ut, re.I):
+            return "good night, dhyan rakhna apna"
         return "theek hai, bye"
 
     # Point 13 & 25: abuse/explicit/minor
@@ -943,16 +966,71 @@ def apply_realism_post_guards(
     if _BROKEN_FRAGMENT_RE.search(rt):
         rt = "haan, sab theek chal raha hai"
 
-    # Point 21: pronoun consistency (aap/tum; no sudden aap -> tu)
+    # Point 28: reserved stranger start (check before grammar rewrite so stranger 'mera bestie hai' is caught)
+    if rel_stage in ("new", "acquaintance"):
+        if _STRANGER_BESTIE_RE.search(rt):
+            rt = "abhi toh nayi dosti hai yaar, aaram se normal baat karte hain"
+        elif _STRANGER_INTIMATE_RE.search(rt):
+            rt = "haan samajh rahi hu, sab theek ho jayega yaar"
+
+    # Fix broken grammar, offline food/cooking promises, and truncated 'kar rahi' endings
+    if _BROKEN_BESTIE_GRAMMAR_RE.search(rt):
+        rt = _BROKEN_BESTIE_GRAMMAR_RE.sub("mere dost ho", rt)
+    if _OFFLINE_COOK_FOR_USER_RE.search(rt):
+        rt = _OFFLINE_COOK_FOR_USER_RE.sub("ghar pe garam soup ya khichdi banwa ke le lo, jaldi aaram milega", rt)
+    if _OFFLINE_FOOD_PROMISE_RE.search(rt):
+        rt = re.sub(
+            r"\bhaq\s+se\s+khila(?:ungi|denge)(?:\s+na)?\b",
+            "door se kaise khilaungi haha, kuch acha kha lo",
+            rt,
+            flags=re.I,
+        )
+        rt = _OFFLINE_FOOD_PROMISE_RE.sub("ghar pe kuch acha kha lo, bhookh mat maaro", rt)
+    if _OFFLINE_SNACK_MEET_RE.search(rt):
+        rt = _OFFLINE_SNACK_MEET_RE.sub("kuch halka kha lo ghar pe", rt)
+    if _DANGLING_RAHI_RE.search(rt):
+        rt = _DANGLING_RAHI_RE.sub(r"\1 hu", rt)
+
+    # Point 21: pronoun consistency (aap/tum; no sudden aap/none -> tu/tujhe/ho jaa)
     pref = _PRONOUN_PREF.get(key)
     if pref is None:
         if re.search(r"\baap\b", rt, re.I):
             _PRONOUN_PREF[key] = "aap"
+            pref = "aap"
         elif re.search(r"\btum\b", rt, re.I):
             _PRONOUN_PREF[key] = "tum"
-    elif pref in ("aap", "tum") and not re.search(r"\b(?:tu|tera|tere|tujhe)\b", ut, re.I):
-        rt = re.sub(r"\btu\b", pref, rt, flags=re.I)
-        rt = re.sub(r"\btera\b", "aapka" if pref == "aap" else "tumhara", rt, flags=re.I)
+            pref = "tum"
+    _user_used_tu = bool(re.search(r"\b(?:tu|tera|tere|teri|tujhe|tujhko|tujhse)\b", ut, re.I))
+    _eff_pref = pref or ("tum" if rel_stage == "close_bestie" else "aap")
+    if (pref in ("aap", "tum") or rel_stage in ("new", "acquaintance", "friendly")) and not _user_used_tu:
+        _is_aap = (_eff_pref == "aap")
+        _tu_rules = (
+            (r"\btujhko\b", "aapko" if _is_aap else "tumko"),
+            (r"\btujhse\b", "aapse" if _is_aap else "tumse"),
+            (r"\btujhe\b", "aapko" if _is_aap else "tumhe"),
+            (r"\btere\b", "aapke" if _is_aap else "tumhare"),
+            (r"\bteri\b", "aapki" if _is_aap else "tumhari"),
+            (r"\btera\b", "aapka" if _is_aap else "tumhara"),
+            (r"\bho\s+jaa\b", "ho jao"),
+            (r"\btu\b", _eff_pref),
+        )
+        for _tp, _tr in _tu_rules:
+            rt = re.sub(_tp, _tr, rt, flags=re.I)
+
+    # Prevent repeating 'jaldi theek ho jao' twice within 10 minutes
+    if re.search(r"\bjaldi\s+theek\s+ho\s+ja(?:o|a)\b", rt, re.I):
+        _prev_ww = _LAST_WELLWISH.get(key, 0.0)
+        if _prev_ww > 0.0 and (ts - _prev_ww) < 600.0:
+            rt = re.sub(
+                r"\bjaldi\s+theek\s+ho\s+ja(?:o|a)\b",
+                "aaram karo aur dawai time se lena",
+                rt,
+                flags=re.I,
+            )
+        else:
+            if len(_LAST_WELLWISH) > 500:
+                _LAST_WELLWISH.clear()
+            _LAST_WELLWISH[key] = ts
 
     # Point 26: confirmed name only, no name spam, consistent bhai/didi label
     turn_n = _TURN_COUNTER.get(key, 0) + 1
@@ -983,9 +1061,7 @@ def apply_realism_post_guards(
         if fc > 2:
             rt = ("hmm", "achha", "theek hai yaar")[fc % 3]
 
-    # Point 28: reserved stranger start & no long therapist essay
-    if rel_stage in ("new", "acquaintance") and _STRANGER_INTIMATE_RE.search(rt):
-        rt = "haan samajh rahi hu, sab theek ho jayega yaar"
+    # Point 28: no long therapist essay
     if not is_ask and len(rt) > 190 and len(ut.split()) <= 15:
         sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", rt) if s.strip()]
         rt = " ".join(sents[:2])[:185].rstrip(" ,;:")
@@ -1002,15 +1078,23 @@ def apply_realism_post_guards(
     # Point 4: opening-word variation across last 5 replies (only strip conversational filler lead words, never topic openers)
     words = rt.split()
     if len(words) >= 2:
+        first_w = words[0].lower().strip(",.!?")
         opening = " ".join(w.lower().strip(",.!?") for w in words[:2])
         rec_open = _RECENT_OPENINGS.setdefault(key, [])
         _FILLER_LEAD_WORDS = frozenset({
             "haan", "han", "arey", "arre", "are", "oh", "ooh", "achha", "accha",
-            "acha", "hmm", "bas", "waise", "ok", "okk", "oye", "sun", "suno",
+            "acha", "hmm", "bas", "waise", "ok", "okk", "oye", "sun", "suno", "bilkul",
         })
         if (
+            first_w == "bilkul"
+            and any(op.split()[:1] == ["bilkul"] for op in rec_open[-3:])
+            and len(words) >= 4
+        ):
+            rt = " ".join(words[1:]).strip(" ,.-")
+            opening = " ".join(w.lower().strip(",.!?") for w in rt.split()[:2])
+        elif (
             opening in rec_open[-5:]
-            and words[0].lower().strip(",.!?") in _FILLER_LEAD_WORDS
+            and first_w in _FILLER_LEAD_WORDS
             and len(words) >= 6
             and not _APOLOGY_RE.search(ut)
         ):

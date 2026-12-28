@@ -72,7 +72,7 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
             apply_emoji_moderation=False,
         )
         self.assertNotIn("thi Ab", r1)
-        self.assertIn("thi, Ab", r1)
+        self.assertIn("thi, ab", r1)
 
         r2 = clean_modern_girl_reply(
             "Haan, yaad hai—thoda rude tha, ab shaant baat karein",

@@ -3072,6 +3072,7 @@ TOPIC_KEYWORDS = {
     "sports": ["cricket", "football", "badminton", "volleyball", "chess", "tennis", "match", "ipl", "kohli", "rohit", "dhoni", "batting", "bowling", "gym", "workout", "running"],
     "movies": ["movie", "film", "series", "anime", "netflix", "show", "reels", "instagram", "youtube"],
     "work": ["office", "job", "kaam", "work", "busy", "meeting", "project"],
+    "health": ["bukhar", "fever", "tabiyat", "tbyt", "bimar", "beemar", "sardi", "zukham", "khasi", "khansi", "headache", "dard", "hospital", "doctor", "dawai", "medicine", "khichdi", "soup", "chot"],
     "family": ["mummy", "papa", "maa", "bhai", "behen", "sister", "brother", "ghar", "family", "dost"],
     "hobbies": ["drawing", "sketch", "painting", "shopping", "outfit", "kapde", "ghoomna", "photography", "dream"],
 }
@@ -3091,7 +3092,8 @@ _FACT_PATTERNS = [
     re.compile(r"\b(?:kal mera|mera)\s+([A-Za-z0-9\s]{3,28}?\b(?:exam|paper|interview|birthday|trip))\b", re.IGNORECASE),
     re.compile(r"\b(?:mai|main|abhi|me)?\s*(cricket|football|badminton|volleyball|chess|tennis|bgmi|pubg|freefire|valorant|ludo|carrom|kabaddi)\s+(?:khel|dekh)\s*(?:rah[aei]|rha|rhi|ke\s+aaya|ke\s+aya)\b", re.IGNORECASE),
     re.compile(r"\b(?:playing|watching)\s+(cricket|football|badminton|volleyball|chess|tennis|bgmi|pubg|freefire|valorant|match|movie|anime|series)\b", re.IGNORECASE),
-    re.compile(r"\b(?:gym|workout|running|coaching|tuition|office|duty|shop|dukan)\s+(?:ja|jaa|mein|me|se)\s*(?:rah[aei]|rha|rhi|hu|hoon|aaya|aya)\b", re.IGNORECASE),
+    re.compile(r"\b(?:gym|workout|running|coaching|tuition|office|duty|shop|dukan|school|college)\s+(?:ja|jaa|mein|me|se)\s*(?:rah[aei]|rha|rhi|hu|hoon|aaya|aya)\b", re.IGNORECASE),
+    re.compile(r"\b(bukhar|fever|sardi|zukham|khasi|khansi|sir\s+dard|pet\s+dard|tabiyat\s+kharab)\s*(?:hai|ho\s+gaya|aa\s+gaya|lag\s+gaya)?\b", re.IGNORECASE),
 ]
 
 _FACT_NOISE_RE = re.compile(

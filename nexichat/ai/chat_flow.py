@@ -1029,8 +1029,12 @@ def pick_dm_reaction_emoji(
         pool = ["😂", "🤣", "😭"] if is_userbot else ["😂", "😁"]
         picked = random.choice(pool)
         prob = 0.65
-    # 5. Sleep / Good Night / Morning Wish
-    elif re.search(r"\b(good\s+night|gn|so\s+jao|sone\s+ja|good\s+morning|gm|sweet\s+dreams)\b", low):
+    # 5. Morning Wish vs Sleep / Good Night
+    elif re.search(r"\b(good\s+morning|gm)\b", low):
+        pool = ["☀️", "😊", "✨"] if is_userbot else ["👍", "🤩"]
+        picked = random.choice(pool)
+        prob = 0.55
+    elif re.search(r"\b(good\s+night|gn|so\s+jao|sone\s+ja|sweet\s+dreams)\b", low):
         pool = ["🌙", "😴", "✨"] if is_userbot else ["👍", "🤩"]
         picked = random.choice(pool)
         prob = 0.65
@@ -2963,7 +2967,17 @@ class ChatTurnCoordinator:
                         _rg_q_ok = True
                         try:
                             from nexichat.ai.realism_guard import should_quote_dm_reply as _rg_should_quote
-                            _rg_q_ok = _rg_should_quote(bot_id, int(getattr(getattr(latest_msg, "from_user", None), "id", 0) or 0), is_catchup=False, has_multi_question=(len(items) >= 2), is_group=False)
+                            _real_q_cnt = sum(
+                                1 for _, _it_t, _ in items
+                                if "?" in str(_it_t or "") or re.search(r"\b(?:kya|kab|kaha|kahan|kaise|kyu|kyun|kaun|batao)\b", str(_it_t or "").lower())
+                            )
+                            _rg_q_ok = _rg_should_quote(
+                                bot_id,
+                                int(getattr(getattr(latest_msg, "from_user", None), "id", 0) or 0),
+                                is_catchup=False,
+                                has_multi_question=(_real_q_cnt >= 2),
+                                is_group=False,
+                            )
                         except Exception:
                             _rg_q_ok = True
                         if _rg_q_ok and (not _single_trivial_ack) and dm_q_rate > 0.0 and random.random() < dm_q_rate:
@@ -3028,14 +3042,24 @@ class ChatTurnCoordinator:
                         record_curiosity_followup_delivered(_uid_post, reply_text=reply_text, bot_id=bot_id, chat_id=chat_id)
                     except Exception:
                         pass
-                if private_dm and _persist_pending and sent_obj is not None:
-                    try:
-                        from nexichat.database.pending_message_store import pending_message_store
-                        handled_ids = [mid for mid, _, _ in items if isinstance(mid, int) and mid > 0]
-                        if handled_ids:
-                            await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key_str, handled_ids), timeout=5.0)
-                    except Exception:
-                        pass
+                if private_dm and sent_obj is not None:
+                    handled_ids = [mid for mid, _, _ in items if isinstance(mid, int) and mid > 0]
+                    if handled_ids:
+                        if _persist_pending:
+                            try:
+                                from nexichat.database.pending_message_store import pending_message_store
+                                await asyncio.wait_for(asyncio.to_thread(pending_message_store.mark_processed, conv_key_str, handled_ids), timeout=5.0)
+                            except Exception:
+                                pass
+                        try:
+                            from nexichat.storage_engine.shard_router import mongo_shard_router as _msr_done
+                            _p_db = _msr_done.get_coordination_db()
+                            if _p_db is not None:
+                                from nexichat.database.missed_reply_catchup import mark_pending_done_async
+                                for _hid in handled_ids:
+                                    await mark_pending_done_async(_p_db, bot_id=bot_id, chat_id=chat_id, message_id=_hid)
+                        except Exception:
+                            pass
                 sent_mid = getattr(sent_obj, "id", None)
                 if isinstance(sent_mid, int) and sent_mid > 0 and isinstance(chat_id, int):
                     try:

@@ -3723,7 +3723,7 @@ async def _generate_conversational_response_core(
                     rel_stage=rel_stage,
                     stored_memories=_stored_mems or None,
                     confirmed_name=str(user_name or ""),
-                    is_group=bool(chat_id is not None),
+                    is_group=is_group_turn,
                     is_crisis=False,
                     is_ask=bool(is_question_mode),
                 )
@@ -3890,7 +3890,7 @@ async def _generate_conversational_response_core(
         )
         _sf_intent = detect_stop_forget_intent(
             user_text or cleaned,
-            is_group=bool(chat_id),
+            is_group=is_group_turn,
             is_addressed=True,
         )
         if _sf_intent["forget"] or _sf_intent["stop"]:

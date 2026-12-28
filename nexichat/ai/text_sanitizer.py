@@ -101,6 +101,8 @@ _FEMALE_SELF_VERB_RULES = (
     (re.compile(r"\bra?ha\s+h(?:u+n?|oo+n?)\b", re.IGNORECASE), "rahi hu"),
     (re.compile(r"\b(kar|padh|reh|soch|samajh|jaan|jan|dekh|bol|sun|likh|bhej|chah|sak|paa|bat|puch|maan|man|kha|pi|rakh)ta\s+h(?:[ou]+n?)?\b", re.IGNORECASE), r"\1ti hu"),
     (re.compile(r"\b(kar|bol|ja|dekh|bhej|soch|likh|aa|kha|pi|rakh|padh|sun|mil|d|l|samjh|bata)unga\b", re.IGNORECASE), r"\1ungi"),
+    (re.compile(r"\b(main|mai|maine|tabhi\s+toh?|isliye)\s+bola\b", re.IGNORECASE), r"\1 boli"),
+    (re.compile(r"\bkhila\s+denge\b", re.IGNORECASE), "khila dungi"),
     (re.compile(r"\b(busy|free|online|offline|bimar|tired|pareshan|ready|khush|udaas|late|rude|mean|quiet|moody|angry|sad|upset|akela|bored)\s+tha\b", re.IGNORECASE), r"\1 thi"),
     (re.compile(r"(?<!\bphone\s)(?<!\bmobile\s)(?<!\bfone\s)\b(silent)\s+tha\b", re.IGNORECASE), r"\1 thi"),
     (re.compile(r"\b(aay|gay|baith|soy|uth|thak)a\s+tha\b", re.IGNORECASE), r"\1i thi"),
@@ -210,6 +212,8 @@ _HINGLISH_NATURAL_RULES = (
     (re.compile(r"\bbreakfast\b", re.IGNORECASE), "nashta"),
     (re.compile(r"\bvibe(?:s)?\b", re.IGNORECASE), "mahaul"),
     (re.compile(r"\bawesome\b", re.IGNORECASE), "zabardast"),
+    (re.compile(r"\bcomforting\b", re.IGNORECASE), "halki aur achi"),
+    (re.compile(r"\bzyada\s+stress\s+mat\s+lena\b", re.IGNORECASE), "zyada tension mat lena"),
 )
 
 
