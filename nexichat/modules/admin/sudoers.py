@@ -129,7 +129,7 @@ async def userdel(client, message: Message):
 async def sudoers_list(client, message: Message):
     uid = message.from_user.id if getattr(message, "from_user", None) else 0
     cid = message.chat.id if getattr(message, "chat", None) else 0
-    if uid != int(OWNER_ID):
+    if not (int(OWNER_ID) > 0 and uid > 0 and uid == int(OWNER_ID)):
         now = time.monotonic()
         ckey = (cid, uid)
         last = _SUDOLIST_COOLDOWN.get(ckey, 0.0)
@@ -142,14 +142,14 @@ async def sudoers_list(client, message: Message):
 
     text = "🔥 **ᴏᴡɴᴇʀ:**\n"
     count = 0
-    owner_user = await safe_get_user(client or app, int(OWNER_ID))
+    owner_user = await safe_get_user(client or app, int(OWNER_ID)) if int(OWNER_ID) > 0 else None
     if owner_user:
         user_name = getattr(owner_user, "mention", None) or escape_md(owner_user.first_name or "Owner")
         count += 1
         text += f"{count}➤ {user_name}\n"
 
     smex = 0
-    other_sudos = [u for u in list(SUDOERS) if u != int(OWNER_ID)]
+    other_sudos = [u for u in list(SUDOERS) if not (int(OWNER_ID) > 0 and u == int(OWNER_ID))]
     for user_id in other_sudos[:_SUDOLIST_DISPLAY_CAP]:
         user = await safe_get_user(client or app, user_id)
         if not user:

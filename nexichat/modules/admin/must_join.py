@@ -137,7 +137,7 @@ async def must_join_channel(app: Client, msg: Message):
 
     # Don't restrict the bot owner or sudoers
     user_id = int(msg.from_user.id)
-    if user_id == int(OWNER_ID) or user_id in SUDOERS:
+    if (int(OWNER_ID or 0) > 0 and user_id == int(OWNER_ID)) or user_id in SUDOERS:
         return
 
     channel_peer = normalize_peer(MUST_JOIN)
@@ -239,16 +239,17 @@ async def must_join_channel(app: Client, msg: Message):
             handle_disp = clean_handle(MUST_JOIN, str(MUST_JOIN))
             logger.warning(f"Bot needs to be promoted as Admin in channel @{handle_disp} for Force Subscribe to verify members.")
             try:
-                bot_uname = app.me.username if app.me else (getattr(app, "username", None) or "the bot")
-                await asyncio.wait_for(
-                    app.send_message(
-                        int(OWNER_ID),
-                        f"⚠️ **[MUST JOIN NOTICE]**\n\n"
-                        f"Please promote @{bot_uname} as an **Admin** in your Updates Channel (`{handle_disp}`) "
-                        f"so the bot can check if users have joined before chatting! ✨"
-                    ),
-                    timeout=10.0,
-                )
+                if int(OWNER_ID) > 0:
+                    bot_uname = app.me.username if app.me else (getattr(app, "username", None) or "the bot")
+                    await asyncio.wait_for(
+                        app.send_message(
+                            int(OWNER_ID),
+                            f"⚠️ **[MUST JOIN NOTICE]**\n\n"
+                            f"Please promote @{bot_uname} as an **Admin** in your Updates Channel (`{handle_disp}`) "
+                            f"so the bot can check if users have joined before chatting! ✨"
+                        ),
+                        timeout=10.0,
+                    )
             except Exception:
                 pass
     except Exception as e:

@@ -61,6 +61,7 @@ class OllamaProvider(AIProvider):
             f"{self.base_url}/api/chat",
             json={"model": self.model, "messages": messages, "stream": False},
             timeout=self.timeout_s,
+            allow_redirects=False,
         )
         if resp.status_code >= 400:
             raise ProviderNormalizedError(self.name, f"http_{resp.status_code}", "Ollama endpoint error")

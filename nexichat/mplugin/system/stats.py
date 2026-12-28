@@ -62,7 +62,7 @@ async def stats(cli: Client, message: Message):
 
     api_info = ""
     user_id = message.from_user.id if message.from_user else 0
-    if user_id == int(OWNER_ID) or user_id in SUDOERS:
+    if user_id and ((int(OWNER_ID or 0) > 0 and user_id == int(OWNER_ID)) or user_id in SUDOERS):
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             st = await get_api_usage_stats()
@@ -108,6 +108,11 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     _chat_id = getattr(getattr(query, "message", None), "chat", None)
     _chat_key = getattr(_chat_id, "id", 0) or 0
     _uid = getattr(getattr(query, "from_user", None), "id", 0) or 0
+    _existing_txt = str(getattr(getattr(query, "message", None), "text", "") or "")
+    _is_priv = bool(_uid and ((int(OWNER_ID or 0) > 0 and _uid == int(OWNER_ID)) or _uid in SUDOERS))
+    _has_api_block = any(tok in _existing_txt for tok in ("API", "Quota", "🔑", "ᴀᴘɪ", "ǫᴜᴏᴛᴀ", "ᴠɪᴘ ᴀɪ"))
+    if _has_api_block and not _is_priv:
+        return await safe_answer_callback(query, "🔒 Only bot admins can refresh this stats panel.", show_alert=True)
     _now = time.monotonic()
     _ckey = (bot_id, _chat_key, _uid)
     _last = _STATS_REFRESH_COOLDOWN.get(_ckey, 0.0)
@@ -118,8 +123,7 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     _STATS_REFRESH_COOLDOWN[_ckey] = _now
     users, chats = await _get_clone_stats_counts(bot_id)
     api_info = ""
-    user_id = query.from_user.id if query.from_user else 0
-    if user_id == int(OWNER_ID) or user_id in SUDOERS:
+    if _is_priv:
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             st = await get_api_usage_stats()

@@ -4231,7 +4231,7 @@ class TestDeepAuditFixes(unittest.TestCase):
             out = prov.resolve(OfflineContext(user_text="hi", user_name="Amrit", vivid_context="Loves cricket"))
         self.assertEqual(out, "ok offline reply")
         self.assertIsInstance(captured["user_context"], list)
-        self.assertIn("Loves cricket", captured["user_context"][0]["content"])
+        self.assertIn("Loves cricket", captured["user_context"][0]["text"])
 
 
 

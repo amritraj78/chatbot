@@ -5900,7 +5900,7 @@ def _ping_cloudflare_account(account_id: str, token: str) -> tuple:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Authorization": f"Bearer {token}",
     }
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search?per_page=1"
+    url = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(str(account_id), safe='')}/ai/models/search?per_page=1"
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:

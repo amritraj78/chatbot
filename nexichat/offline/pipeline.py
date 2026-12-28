@@ -57,9 +57,9 @@ class OfflineReplyPipeline:
         t0 = time.perf_counter()
         # Stage 0 (U3-16): Crisis check outranks secretary/fact/vault and bypasses word-cap truncation
         try:
-            from nexichat.ai.safety_guards import detect_self_harm_crisis, get_crisis_support_reply
+            from nexichat.ai.safety_guards import detect_crisis_language, detect_self_harm_crisis, get_crisis_support_reply
             if detect_self_harm_crisis(ctx.user_text):
-                _c_lang = getattr(ctx, "lang", None) or getattr(ctx, "language", None) or "hinglish"
+                _c_lang = getattr(ctx, "lang", None) or getattr(ctx, "language", None) or detect_crisis_language(ctx.user_text)
                 _c_reply = get_crisis_support_reply(_c_lang)
                 _lat = round((time.perf_counter() - t0) * 1000.0, 2)
                 return OfflineResult(

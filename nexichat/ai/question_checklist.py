@@ -317,15 +317,12 @@ def transfer_important_facts_to_long_term_memory(
     saved_count = 0
     uk = _user_key(bot_id, user_id)
     with _lock:
-        seen = _transferred_facts.setdefault(uk, [])
+        seen = _transferred_facts.get(uk, [])
         new_facts = [f for f in facts if f and f not in seen]
-        if not new_facts:
-            return 0
-        seen.extend(new_facts)
-        if len(seen) > 40:
-            del seen[:-40]
-        _evict_if_over_cap()
+    if not new_facts:
+        return 0
 
+    persisted_facts = []
     for fact in new_facts:
         try:
             from nexichat.database.cold_store import store_semantic_memory_row
@@ -338,10 +335,20 @@ def transfer_important_facts_to_long_term_memory(
                 ts=now,
                 bot_id=bot_id,
             )
+            persisted_facts.append(fact)
             saved_count += 1
         except Exception:
-            # Keep memory transfer resilient even if cold_store is mocked/unavailable
-            saved_count += 1
+            # Do not mark failed writes as transferred so future turns can retry
+            continue
+    if persisted_facts:
+        with _lock:
+            seen = _transferred_facts.setdefault(uk, [])
+            for fact in persisted_facts:
+                if fact not in seen:
+                    seen.append(fact)
+            if len(seen) > 40:
+                del seen[:-40]
+            _evict_if_over_cap()
     return saved_count
 
 

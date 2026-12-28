@@ -49,10 +49,11 @@ def _safe_download_bytes(
     max_bytes: int = 5_000_000,
     allow_redirects: bool = True,
     reject_text_types: bool = False,
+    resolve_dns: bool = False,
 ) -> Optional[bytes]:
     """Stream-download HTTP response with SSRF validation, strict RAM cap, and optional redirect blocking (N4-21)."""
     from nexichat.utils.http_safety import validate_outbound_url
-    validate_outbound_url(url)
+    validate_outbound_url(url, resolve_dns=resolve_dns)
     resp = _media_session.get(
         url,
         headers=headers or {},
@@ -192,37 +193,43 @@ def generate_voice_file(text: str, lang: str = "hi", voice: str = "Aditi") -> Op
         for payload_text in [ssml_text, cleaned]:
             try:
                 r = _media_session.post(polly_url, headers=polly_headers, data={"text": payload_text, "voice": polly_voice}, timeout=6)
-                if r.status_code == 200:
-                    data = r.json()
-                    if isinstance(data, dict) and data.get("speak_url") and data.get("success") is not False:
-                        speak_url = str(data.get("speak_url") or "").strip()
-                        parsed_speak = urllib.parse.urlparse(speak_url)
-                        host_l = (parsed_speak.hostname or "").lower()
-                        if parsed_speak.scheme != "https" or not host_l or host_l == "localhost" or host_l.endswith(".local"):
-                            continue
-                        try:
-                            ip_obj = ipaddress.ip_address(host_l)
-                            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                try:
+                    if r.status_code == 200:
+                        data = r.json()
+                        if isinstance(data, dict) and data.get("speak_url") and data.get("success") is not False:
+                            speak_url = str(data.get("speak_url") or "").strip()
+                            parsed_speak = urllib.parse.urlparse(speak_url)
+                            host_l = (parsed_speak.hostname or "").lower()
+                            if parsed_speak.scheme != "https" or not host_l or host_l == "localhost" or host_l.endswith(".local"):
                                 continue
-                        except ValueError:
-                            pass
-                        audio_bytes = _safe_download_bytes(
-                            speak_url,
-                            headers={
-                                "User-Agent": polly_headers["User-Agent"],
-                                "Referer": "https://streamlabs.com",
-                            },
-                            timeout=10,
-                            min_bytes=500,
-                            max_bytes=5_000_000,
-                            allow_redirects=False,
-                        )
-                        if audio_bytes and 500 < len(audio_bytes) <= 5_000_000:
-                            file_name = f"voice_{uuid.uuid4().hex[:16]}.mp3"
-                            file_path = os.path.join(CACHE_DIR, file_name)
-                            with open(file_path, "wb") as f:
-                                f.write(audio_bytes)
-                            return file_path
+                            try:
+                                ip_obj = ipaddress.ip_address(host_l)
+                                if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                                    continue
+                            except ValueError:
+                                pass
+                            audio_bytes = _safe_download_bytes(
+                                speak_url,
+                                headers={
+                                    "User-Agent": polly_headers["User-Agent"],
+                                    "Referer": "https://streamlabs.com",
+                                },
+                                timeout=10,
+                                min_bytes=500,
+                                max_bytes=5_000_000,
+                                allow_redirects=False,
+                                resolve_dns=True,
+                            )
+                            if audio_bytes and 500 < len(audio_bytes) <= 5_000_000:
+                                file_name = f"voice_{uuid.uuid4().hex[:16]}.mp3"
+                                file_path = os.path.join(CACHE_DIR, file_name)
+                                with open(file_path, "wb") as f:
+                                    f.write(audio_bytes)
+                                return file_path
+                finally:
+                    close_fn = getattr(r, "close", None)
+                    if callable(close_fn):
+                        close_fn()
             except Exception as pe:
                 logger.debug(f"Polly voice ({polly_voice}) attempt: {pe}")
 

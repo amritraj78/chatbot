@@ -152,7 +152,7 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     chat_id = msg.chat.id
     uid = getattr(query.from_user, "id", 0)
     from nexichat.utils.tg_compat import is_callback_admin_cached
-    is_priv = uid in SUDOERS or uid == int(OWNER_ID)
+    is_priv = bool(uid and (uid in SUDOERS or (int(OWNER_ID or 0) > 0 and uid == int(OWNER_ID))))
     if not is_priv:
         is_priv = await is_callback_admin_cached(
             client, query, owner_id=int(OWNER_ID), sudoers=SUDOERS, ttl_s=120.0

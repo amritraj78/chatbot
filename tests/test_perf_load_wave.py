@@ -169,7 +169,10 @@ class TestLoadAndPerfWave(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.CancelledError()
 
         orig_dirty = set(ug.user_graph_store._dirty_ids)
+        orig_pending_del = set(getattr(ug.user_graph_store, "_pending_degraded_deletes", ()))
         ug.user_graph_store._dirty_ids.clear()
+        if hasattr(ug.user_graph_store, "_pending_degraded_deletes"):
+            ug.user_graph_store._pending_degraded_deletes.clear()
         try:
             with (
                 patch.object(ug.asyncio, "sleep", side_effect=_fake_sleep),
@@ -181,6 +184,9 @@ class TestLoadAndPerfWave(unittest.IsolatedAsyncioTestCase):
         finally:
             for _u in orig_dirty:
                 ug.user_graph_store._dirty_ids.add(_u)
+            if hasattr(ug.user_graph_store, "_pending_degraded_deletes"):
+                for _d in orig_pending_del:
+                    ug.user_graph_store._pending_degraded_deletes.add(_d)
 
         flush_mock.assert_not_awaited()
         self.assertGreater(sleep_calls[1], sleep_calls[0])

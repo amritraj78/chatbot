@@ -278,14 +278,15 @@ class InstagramUserbot:
             settings = client.settings
             tmp_path = f"{self.session_file}.tmp.{os.getpid()}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            raw_json = json.dumps(settings, default=str)
+            try:
+                from nexichat.utils.crypto_vault import encrypt_secret
+                payload_to_write = json.dumps({"enc": encrypt_secret(raw_json)}, default=str)
+            except Exception as enc_err:
+                LOGGER.warning("⚠️ [Instagram] Session encryption unavailable (%s); storing with 0600 permissions.", type(enc_err).__name__)
+                payload_to_write = raw_json
             fd = os.open(tmp_path, flags, 0o600)
             try:
-                raw_json = json.dumps(settings, default=str)
-                try:
-                    from nexichat.utils.crypto_vault import encrypt_secret
-                    payload_to_write = json.dumps({"enc": encrypt_secret(raw_json)}, default=str)
-                except Exception:
-                    payload_to_write = raw_json
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(payload_to_write)
                 try:

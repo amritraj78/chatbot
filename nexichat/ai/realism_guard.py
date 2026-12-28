@@ -20,24 +20,27 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # ---------------------------------------------------------------------------
 # In-memory caches (backed by Mongo when mongo_db is provided/available)
 # ---------------------------------------------------------------------------
-_TOPIC_COOLDOWNS: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
-_GREETING_STATE: Dict[Tuple[str, int], float] = {}
-_ABUSE_STATE: Dict[Tuple[str, int], Dict[str, Any]] = {}
-_BOT_MEAL_STATE: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
-_ACTIVITY_MENTIONS: Dict[Tuple[str, int, str], int] = {}
-_RECENT_OPENINGS: Dict[Tuple[str, int], List[str]] = {}
-_SURNAME_ASKS: Dict[Tuple[str, int], int] = {}
-_PRONOUN_PREF: Dict[Tuple[str, int], str] = {}
-_LABEL_PREF: Dict[Tuple[str, int], str] = {}
-_NAME_USED_TURN: Dict[Tuple[str, int], int] = {}
-_TURN_COUNTER: Dict[Tuple[str, int], int] = {}
-_FILLER_COUNTS: Dict[Tuple[str, int], int] = {}
-_BYE_SENT: Dict[Tuple[str, int], float] = {}
-_GIBBERISH_STREAK: Dict[Tuple[str, int], int] = {}
-_QUOTE_WINDOW: Dict[Tuple[str, int], List[bool]] = {}
-_CATCHUP_ACK_IDX: Dict[Tuple[str, int], int] = {}
-_EXPLICIT_MEDIA_STATE: Dict[Tuple[str, int], Dict[str, Any]] = {}
-_GLOBAL_ACTIVITY_OVERRIDE: Dict[str, Dict[str, Any]] = {}
+from nexichat.healing.watchdog import register_bounded_cache as _reg_rg_cache
+from nexichat.utils.cache_utils import BoundedDict as _RgBoundedDict
+
+_TOPIC_COOLDOWNS: Dict[Tuple[str, int, str], Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_topic_cd")
+_GREETING_STATE: Dict[Tuple[str, int], float] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_greeting")
+_ABUSE_STATE: Dict[Tuple[str, int], Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_abuse")
+_BOT_MEAL_STATE: Dict[Tuple[str, int, str], Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=512), "rg_meal")
+_ACTIVITY_MENTIONS: Dict[Tuple[str, int, str], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_activity")
+_RECENT_OPENINGS: Dict[Tuple[str, int], List[str]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_openings")
+_SURNAME_ASKS: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_surname")
+_PRONOUN_PREF: Dict[Tuple[str, int], str] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_pronoun")
+_LABEL_PREF: Dict[Tuple[str, int], str] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_label")
+_NAME_USED_TURN: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_name_turn")
+_TURN_COUNTER: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_turn_cnt")
+_FILLER_COUNTS: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_fillers")
+_BYE_SENT: Dict[Tuple[str, int], float] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_bye")
+_GIBBERISH_STREAK: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_gibberish")
+_QUOTE_WINDOW: Dict[Tuple[str, int], List[bool]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_quote_win")
+_CATCHUP_ACK_IDX: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_catchup_ack")
+_EXPLICIT_MEDIA_STATE: Dict[Tuple[str, int], Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_explicit_media")
+_GLOBAL_ACTIVITY_OVERRIDE: Dict[str, Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=128), "rg_global_activity")
 
 
 def reset_realism_state() -> None:

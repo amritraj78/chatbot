@@ -43,12 +43,14 @@ async def get_served_chats(*, max_items: Optional[int] = 10000) -> list:
             return []
         if hasattr(chats, "to_list"):
             return list(await asyncio.wait_for(chats.to_list(length=max_items), timeout=15.0))
-        out = []
-        async for doc in chats:
-            out.append(doc)
-            if max_items is not None and len(out) >= max_items:
-                break
-        return out
+        async def _drain():
+            out = []
+            async for doc in chats:
+                out.append(doc)
+                if max_items is not None and len(out) >= max_items:
+                    break
+            return out
+        return await asyncio.wait_for(_drain(), timeout=15.0)
     except Exception:
         return []
 
@@ -106,8 +108,9 @@ async def add_served_chat(chat_id: int, client=None, chat=None):
 
 
 async def remove_served_chat(chat_id: int):
-    _SEEN_SERVED_CHATS.pop((_chats_tok(), chat_id), None)
     try:
         return await asyncio.wait_for(chatsdb.delete_many({"chat_id": chat_id}), timeout=6.0)
     except Exception:
         return None
+    finally:
+        _SEEN_SERVED_CHATS.pop((_chats_tok(), chat_id), None)

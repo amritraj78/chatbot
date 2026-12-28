@@ -564,7 +564,7 @@ async def delete_cloned_bot(client, message):
             if not message.from_user:
                 return await safe_edit_text(ok, "❌ **Anonymous admins cannot delete clones. Run this from your user account.**", fallback_message=message)
             requester_id = message.from_user.id
-            if requester_id != int(OWNER_ID) and requester_id != cloned_bot.get("user_id"):
+            if (int(OWNER_ID or 0) <= 0 or requester_id != int(OWNER_ID)) and requester_id != normalize_clone_owner_id(cloned_bot.get("user_id")):
                 return await safe_edit_text(ok, "❌ **No matching clone found that you are authorized to delete.**", fallback_message=message)
 
             bid = cloned_bot.get("bot_id")
@@ -761,7 +761,7 @@ async def id_clone_txt(client, message):
             from nexichat.utils.tg_compat import log_clone_identity_once
             log_clone_identity_once(logging.getLogger(__name__), me, stage="boot")
         except Exception:
-            pass
+            logger.debug("suppressed clone identity log error", exc_info=True)
         registered_uid = me.id
         mark_clone_online("id", me.id)
         try:
@@ -880,7 +880,7 @@ async def del_id_clone_txt(client, message):
         if not clone_doc:
             return await safe_reply_text(message, "❌ **No matching clone found that you are authorized to delete.**")
 
-        if user_id != int(OWNER_ID) and user_id != clone_doc.get("cloned_by") and user_id != clone_doc.get("user_id"):
+        if (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID)) and user_id != normalize_clone_owner_id(clone_doc.get("cloned_by")) and user_id != normalize_clone_owner_id(clone_doc.get("user_id")):
             return await safe_reply_text(message, "❌ **No matching clone found that you are authorized to delete.**")
 
         uid = clone_doc["user_id"]
@@ -1714,7 +1714,7 @@ async def stop_all_clones_on_lease_loss(kind: Optional[str] = None) -> Dict[str,
             from nexichat.utils.tg_compat import invalidate_safe_get_me_cache
             invalidate_safe_get_me_cache(cli)
         except Exception:
-            pass
+            logger.debug("suppressed safe_get_me cache invalidation error", exc_info=True)
         try:
             await asyncio.wait_for(cli.stop(), timeout=3.0)
             return (k, cid, True)
@@ -1810,7 +1810,18 @@ async def restart_user_clones():
         return
     try:
         logging.info("Restarting all cloned user IDs...")
-        raw_users = [u async for u in cloneuserdb.find()]
+        _uc_cur = cloneuserdb.find()
+        if hasattr(_uc_cur, "to_list"):
+            raw_users = await asyncio.wait_for(_uc_cur.to_list(length=1000), timeout=15.0)
+        else:
+            async def _drain_uc():
+                _out = []
+                async for _u in _uc_cur:
+                    _out.append(_u)
+                    if len(_out) >= 1000:
+                        break
+                return _out
+            raw_users = await asyncio.wait_for(_drain_uc(), timeout=15.0)
         if not raw_users:
             logging.info("No ID clones found to restart.")
             return
@@ -1857,11 +1868,13 @@ async def restart_user_clones():
                 if not session_str:
                     return
                 if old_uc is not None:
-                    USER_CLONES.pop(uid, None)
                     try:
                         await asyncio.wait_for(old_uc.stop(), timeout=5.0)
                     except Exception:
-                        logger.debug("suppressed error in %s", __name__, exc_info=True)
+                        _STOPPING_CLONES.add(("id", uid))
+                        logger.debug("Skipping ID clone %s restart: old client stop failed (W1-1).", uid, exc_info=True)
+                        return
+                    USER_CLONES.pop(uid, None)
                 uc = Client(
                     name=f"user_{uid}",
                     api_id=API_ID,
@@ -1928,7 +1941,18 @@ async def restart_bots():
         return
     try:
         logging.info("Restarting all cloned bots...")
-        raw_bots = [bot async for bot in clonebotdb.find()]
+        _bc_cur = clonebotdb.find()
+        if hasattr(_bc_cur, "to_list"):
+            raw_bots = await asyncio.wait_for(_bc_cur.to_list(length=1000), timeout=15.0)
+        else:
+            async def _drain_bc():
+                _out = []
+                async for _b in _bc_cur:
+                    _out.append(_b)
+                    if len(_out) >= 1000:
+                        break
+                return _out
+            raw_bots = await asyncio.wait_for(_drain_bc(), timeout=15.0)
         # S1-6: Deduplicate by bot_id (or token_hash) so duplicate DB rows never spawn concurrent sessions
         dedup_bots: Dict[Any, Dict[str, Any]] = {}
         for _b in raw_bots:
@@ -2111,12 +2135,18 @@ async def heal_disconnected_clones(
             token = await reveal_and_migrate_clone_secret(clonebotdb, bot, field="token", hash_field="token_hash", id_field="bot_id")
             if not token:
                 continue
+            from nexichat.storage_engine.instance_lease import instance_leader_lease
+            if not instance_leader_lease.check_fencing_token(expected_token=instance_leader_lease.fencing_token):
+                logger.warning("Skipping bot clone heal start for %s: leader lease fenced (N4-4).", bid)
+                continue
             reconn_budget -= 1
             if existing_cli:
                 try:
                     await asyncio.wait_for(existing_cli.stop(), timeout=5.0)
                 except Exception:
-                    logger.debug("suppressed error in %s", __name__, exc_info=True)
+                    _STOPPING_CLONES.add(("bot", bid))
+                    logger.debug("Skipping bot clone heal for %s: existing client stop failed (W1-1).", bid, exc_info=True)
+                    continue
                 CLONE_CLIENTS.pop(bid, None)
 
             ai = Client(
@@ -2128,10 +2158,6 @@ async def heal_disconnected_clones(
                 workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                 in_memory=True,
             )
-            from nexichat.storage_engine.instance_lease import instance_leader_lease
-            if not instance_leader_lease.check_fencing_token(expected_token=instance_leader_lease.fencing_token):
-                logger.warning("Skipping bot clone heal start for %s: leader lease fenced (N4-4).", bid)
-                continue
             try:
                 await asyncio.wait_for(ai.start(), timeout=25.0)
                 me = await asyncio.wait_for(ai.get_me(), timeout=15.0)
@@ -2221,12 +2247,18 @@ async def heal_disconnected_clones(
             session_str = await reveal_and_migrate_clone_secret(cloneuserdb, udoc, field="session", hash_field="session_hash", id_field="user_id")
             if not session_str:
                 continue
+            from nexichat.storage_engine.instance_lease import instance_leader_lease
+            if not instance_leader_lease.check_fencing_token(expected_token=instance_leader_lease.fencing_token):
+                logger.warning("Skipping userbot clone heal start for %s: leader lease fenced (N4-4).", uid)
+                continue
             id_reconn_budget -= 1
             if existing_uc:
                 try:
                     await asyncio.wait_for(existing_uc.stop(), timeout=5.0)
                 except Exception:
-                    logger.debug("suppressed error in %s", __name__, exc_info=True)
+                    _STOPPING_CLONES.add(("id", uid))
+                    logger.debug("Skipping userbot clone heal for %s: existing client stop failed (W1-1).", uid, exc_info=True)
+                    continue
                 USER_CLONES.pop(uid, None)
 
             uc = Client(
@@ -2238,10 +2270,6 @@ async def heal_disconnected_clones(
                 workers=safe_env_int("CLONE_PYROGRAM_WORKERS", 2, low=1, high=12),
                 in_memory=True,
             )
-            from nexichat.storage_engine.instance_lease import instance_leader_lease
-            if not instance_leader_lease.check_fencing_token(expected_token=instance_leader_lease.fencing_token):
-                logger.warning("Skipping userbot clone heal start for %s: leader lease fenced (N4-4).", uid)
-                continue
             try:
                 await asyncio.wait_for(uc.start(), timeout=25.0)
                 USER_CLONES[uid] = uc
@@ -2394,7 +2422,7 @@ async def clone_fleet_evolve_cb(client, query):
     from nexichat.utils.tg_compat import safe_answer_callback, safe_edit_text
 
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID):
+    if not uid or int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID):
         return await safe_answer_callback(query, "Owner only!", show_alert=True)
 
     act = query.data

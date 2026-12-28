@@ -324,12 +324,14 @@ async def run_preventive_optimization(
                 prune_mongo=True,
                 cache_cap=600,
             ))
-            evicted_users = int(off_res.get("evicted_users", 0))
-            record_backup_result(True)
+            if off_res is not None:
+                evicted_users = int(off_res.get("evicted_users", 0))
+                record_backup_result(True)
         except Exception as exc:
             backup_ok = False
             await notify_owner_backup_failure(client, f"Preventive optimization backup failed: {exc}")
-    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
+    if deleted_files == 0:
+        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     return {
         "reason": reason,
         "deleted_files": deleted_files,
@@ -457,7 +459,7 @@ async def check_and_alert_storage(client: Client):
         try:
             from nexichat.database.chatbot import purge_low_quality_db_entries, offload_ram_to_telegram
             await purge_low_quality_db_entries()
-            await _run_guarded_offload(lambda: offload_ram_to_telegram(
+            off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=120,
                 shrink_caches=True,
@@ -472,8 +474,11 @@ async def check_and_alert_storage(client: Client):
                 cleanup_expired_checklist_entries(max_age_hours=72.0)
             except Exception:
                 pass
-            record_backup_result(True)
-            logger.info("Nightly 3 AM IST maintenance complete: Telegram shards, buckets, and compact snapshot synced.")
+            if off_res is None:
+                _last_nightly_clean_date = ""
+            else:
+                record_backup_result(True)
+                logger.info("Nightly 3 AM IST maintenance complete: Telegram shards, buckets, and compact snapshot synced.")
         except Exception as e:
             logger.debug(f"Nightly maintenance notice: {e}")
             await notify_owner_backup_failure(client, f"Nightly 3 AM IST backup error: {e}")
@@ -525,7 +530,7 @@ async def check_and_alert_storage(client: Client):
                 prune_mongo=True,
                 cache_cap=400 if high_ram else 1000,
             ))
-            if offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned"):
+            if offload_res and (offload_res.get("evicted_users") or offload_res.get("snapshot_uploaded") or offload_res.get("mongo_pruned")):
                 logger.info(
                     f"Koyeb RAM Watchdog ({ram['used_mb']}MB / 400MB budget): offloaded {offload_res.get('evicted_users', 0)} idle users, "
                     f"pruned {offload_res.get('mongo_pruned', 0)} archived Mongo docs, saved {offload_res.get('buckets_saved', 0)} buckets to Telegram DB."
@@ -619,10 +624,9 @@ async def check_and_alert_storage(client: Client):
                 prune_mongo=True,
                 cache_cap=150,
             ))
-            evicted_n = int(off_res.get("evicted_users", 0))
+            evicted_n = int((off_res or {}).get("evicted_users", 0))
         except Exception:
             pass
-        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
         if deleted > 0 or freed > 0 or evicted_n > 0:
             logger.info(f"High Resource Sentinel (>{crit_threshold}%): Auto-cleaned {deleted} files ({freed} MB).")
             # Debounce alert: At most once per 2 hours to prevent alert spamming
@@ -756,7 +760,6 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     from datetime import datetime, timezone, timedelta
     from nexichat import _boot_, get_readable_time
 
-    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     cpu = get_cpu_stats()
     disk = get_disk_stats()
     ram = get_ram_stats()
@@ -1033,7 +1036,7 @@ async def dbstats_refresh_callback(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     await safe_answer_callback(query, "DB Stats refreshed! 🔄", show_alert=False)
     text = await format_dbstats_text(client)
@@ -1059,7 +1062,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id != int(OWNER_ID) and user_id not in SUDOERS:
+    if not user_id or ((int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID)) and user_id not in SUDOERS):
         return await safe_answer_callback(query, "Only the bot owner or sudoers can perform this action.", show_alert=True)
 
     action_text = ""
@@ -1079,8 +1082,8 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
             ))
         except Exception:
             pass
-        evicted_n = int(off_res.get("evicted_users", 0))
-        pruned_n = int(off_res.get("mongo_pruned", 0))
+        evicted_n = int((off_res or {}).get("evicted_users", 0))
+        pruned_n = int((off_res or {}).get("mongo_pruned", 0))
         action_text = (
             f"🧹 Cleaned {deleted} cache files ({freed} MB freed), offloaded {evicted_n} RAM sessions, pruned {pruned_n} archived Mongo docs!\n"
             f"🛡️ All learned data & DM transcripts safe in Telegram DB!"
@@ -1205,7 +1208,7 @@ async def execute_panel_action(client: Client, action: str) -> Tuple[str, str]:
             ))
         except Exception:
             pass
-        ev_n = int(off_res.get("evicted_users", 0))
+        ev_n = int((off_res or {}).get("evicted_users", 0))
         return (
             f"Snapshot & RAM Offload Done! ({ev_n} idle sessions offloaded to Telegram Cloud)",
             "Cloud Snapshot Complete! ☁️",
@@ -1225,7 +1228,7 @@ async def panel_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id != int(OWNER_ID) and user_id not in SUDOERS:
+    if not user_id or ((int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID)) and user_id not in SUDOERS):
         return await safe_answer_callback(query, "Only the bot owner or sudoers can use /panel!", show_alert=True)
 
     notice, toast = await execute_panel_action(client, query.data)
@@ -1278,7 +1281,7 @@ def get_dbhealth_keyboard() -> InlineKeyboardMarkup:
 async def dbhealth_command(client: Client, message: Message):
     """Owner/Sudo live diagnostic for Telegram DB, SQLite integrity, and Realism Guardrails."""
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can run /dbhealth.**")
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
     text = await format_dbhealth_text()
@@ -1291,7 +1294,7 @@ async def dbhealth_refresh_cb(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     await safe_answer_callback(query, "Health refreshed! 🩺", show_alert=False)
     await safe_edit_text(
@@ -1377,7 +1380,7 @@ async def evolve_command(client: Client, message: Message):
     """Owner/Sudo live Self-Improvement, Self-Learning & Self-Healing dashboard."""
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /evolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1396,7 +1399,7 @@ async def evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1456,7 +1459,7 @@ async def offline_evolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /offlineevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1482,7 +1485,7 @@ async def offline_evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_offline_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1604,7 +1607,7 @@ async def master_autoevolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /autoevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1625,7 +1628,7 @@ async def master_autoevolve_callback_handler(client: Client, query: CallbackQuer
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_master_autoevolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1680,7 +1683,7 @@ async def db_evolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /dbevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1705,7 +1708,7 @@ async def db_evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_db_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1760,7 +1763,7 @@ async def memory_evolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /memevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1785,7 +1788,7 @@ async def memory_evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_memory_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1827,7 +1830,7 @@ async def execute_command_evolve_action(act: str):
         lbl = "AUTO (ON)" if st else "MANUAL (OFF)"
         return f"Command & UX AUTO Self-Evolution switched to {lbl}.", f"Command Mode: {lbl} ⚙️"
     if act == "sentinel_cmdevo_heal":
-        res = run_command_autonomous_self_heal()
+        res = await asyncio.wait_for(asyncio.to_thread(run_command_autonomous_self_heal), timeout=15.0)
         return (
             f"Command Self-Heal done (cleared={res['cleared_cooldowns']}, decayed={res['decayed_errors']}, Gen {res['generation']}).",
             "Command Engine Self-Healed! 🩺",
@@ -1846,7 +1849,7 @@ async def command_evolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /cmdevolve.**")
     t0 = time.perf_counter()
     notice = ""
@@ -1873,7 +1876,7 @@ async def command_evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_command_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -1933,7 +1936,7 @@ async def persona_evolve_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /personaevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -1959,7 +1962,7 @@ async def persona_evolve_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_persona_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2023,7 +2026,7 @@ async def framework_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /framework.**")
     bootstrap_framework()
     notice = ""
@@ -2044,7 +2047,7 @@ async def framework_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2097,7 +2100,7 @@ async def db_framework_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /dbframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -2117,7 +2120,7 @@ async def db_framework_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_db_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2173,7 +2176,7 @@ async def clone_framework_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /cloneframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -2193,7 +2196,7 @@ async def clone_framework_callback_handler(client: Client, query: CallbackQuery)
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_clone_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2249,7 +2252,7 @@ async def userbot_framework_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /userbotframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -2269,7 +2272,7 @@ async def userbot_framework_callback_handler(client: Client, query: CallbackQuer
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_userbot_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2325,7 +2328,7 @@ async def offline_framework_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import is_userbot_me, safe_get_me
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /offlineframework.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -2345,7 +2348,7 @@ async def offline_framework_callback_handler(client: Client, query: CallbackQuer
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_offline_framework_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
@@ -2366,7 +2369,7 @@ async def owner_userbot_pending_command(client: Client, message: Message):
     from nexichat.utils.tg_compat import track_task
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can run /pending or /catchup.**")
 
     cmd = (message.command[0] if getattr(message, "command", None) else "pending").lower()

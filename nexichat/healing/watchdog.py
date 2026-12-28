@@ -265,17 +265,38 @@ def heal_ram_pressure(threshold_mb: float = 380.0, force: bool = False) -> Dict[
 # 2. Stale Session-Journal Lock Cleaner
 def heal_corrupted_session_journals(work_dir: str = ".") -> List[str]:
     """Remove stale Telegram SQLite .session-journal lock files that cause database-is-locked crashes."""
+    import shutil
+    import subprocess
+
     removed: List[str] = []
+    fuser_bin = shutil.which("fuser")
     try:
         for entry in os.listdir(work_dir):
             if entry.endswith(".session-journal"):
                 full_path = os.path.join(work_dir, entry)
-                if os.path.isfile(full_path):
+                if not os.path.isfile(full_path):
+                    continue
+                base_session = full_path[: -len("-journal")]
+                if os.path.exists(f"{base_session}.lock"):
+                    continue
+                if fuser_bin and os.path.exists(base_session):
                     try:
-                        os.remove(full_path)
-                        removed.append(entry)
-                    except OSError:
+                        res = subprocess.run(
+                            [fuser_bin, base_session],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2,
+                            check=False,
+                        )
+                        if res.returncode == 0:
+                            continue
+                    except Exception:
                         pass
+                try:
+                    os.remove(full_path)
+                    removed.append(entry)
+                except OSError:
+                    pass
     except OSError:
         pass
     if removed:
@@ -307,11 +328,25 @@ def heal_ai_provider_circuits(now_ts: Optional[float] = None) -> Dict[str, int]:
                 km_cd.pop(k, None)
                 recovered_models += 1
 
-        if getattr(ai, "_auto_api_circuit_open_until", 0.0) and now >= float(ai._auto_api_circuit_open_until):
+        mono_now = time.monotonic()
+
+        def _is_expired_mixed(val: Any) -> bool:
+            fv = float(val)
+            if fv <= 0.0:
+                return False
+            # Monotonic timestamps are process uptime seconds (<< 1e9), epoch timestamps are >> 1e9
+            return (mono_now >= fv) if fv < 1_000_000_000.0 else (now >= fv)
+
+        auto_until = getattr(ai, "_auto_api_circuit_until", 0.0)
+        legacy_auto_until = getattr(ai, "_auto_api_circuit_open_until", 0.0)
+        if (auto_until and _is_expired_mixed(auto_until)) or (legacy_auto_until and _is_expired_mixed(legacy_auto_until)):
             ai.reset_auto_api_circuit()
+            if legacy_auto_until and _is_expired_mixed(legacy_auto_until):
+                ai._auto_api_circuit_open_until = 0.0
             circuits_reset += 1
 
-        if getattr(ai, "_pollinations_cooldown_until", 0.0) and now >= float(ai._pollinations_cooldown_until):
+        poll_until = getattr(ai, "_pollinations_cooldown_until", 0.0)
+        if poll_until and _is_expired_mixed(poll_until):
             ai._pollinations_cooldown_until = 0.0
             circuits_reset += 1
     except Exception as ex:
@@ -624,7 +659,14 @@ def heal_floodwait_and_dead_models(reset_interval_s: float = 21600.0, now_ts: Op
         fw_until = float(getattr(ru, "_REACTION_FLOODWAIT_UNTIL", 0.0) or 0.0)
         if fw_until > 0.0 and now >= fw_until:
             ru._REACTION_FLOODWAIT_UNTIL = 0.0
-            fw_cleared = 1
+            fw_cleared += 1
+        chat_cds = getattr(ru, "_reaction_chat_cooldowns", None)
+        if isinstance(chat_cds, dict) and chat_cds:
+            mono_now = time.monotonic()
+            expired_cds = [k for k, exp in list(chat_cds.items()) if isinstance(exp, (int, float)) and mono_now >= exp]
+            for k in expired_cds:
+                chat_cds.pop(k, None)
+                fw_cleared += 1
     except Exception:
         pass
 

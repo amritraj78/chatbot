@@ -202,13 +202,16 @@ async def run_due_proactive_checkins(
     now = float(now_ts if now_ts is not None else time.time())
     if respect_quiet_hours and is_ist_checkin_quiet_hours(now):
         return 0
+    eff_limit = max(1, int(max_per_tick))
     due_rows = await asyncio.wait_for(
-        asyncio.to_thread(fetch_due_proactive_checkins, now_ts=now, bot_id=int(bot_id or 0), limit=max_per_tick),
+        asyncio.to_thread(fetch_due_proactive_checkins, now_ts=now, bot_id=int(bot_id or 0), limit=max(eff_limit * 5, 25)),
         timeout=8.0,
     )
     sent_count = 0
 
     for row in due_rows:
+        if sent_count >= eff_limit:
+            break
         row_id = int(row["id"])
         uid = int(row["user_id"])
         try:
@@ -221,7 +224,10 @@ async def run_due_proactive_checkins(
             pass
         pref = await asyncio.wait_for(asyncio.to_thread(get_checkin_pref, uid, bot_id=int(bot_id or 0)), timeout=6.0)
         if not pref.get("enabled", True):
-            await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
+            try:
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0, bot_id=int(bot_id or 0)), timeout=6.0)
+            except Exception:
+                pass
             continue
         last_sent = float(pref.get("last_sent_ts") or 0.0)
         if last_sent > 0 and (now - last_sent) < CHECKIN_COOLDOWN_SECONDS:
@@ -238,10 +244,15 @@ async def run_due_proactive_checkins(
                 sent_count += 1
             else:
                 # Avoid retrying unreachable/blocked DM forever
-                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0, bot_id=int(bot_id or 0)), timeout=6.0)
+        except asyncio.TimeoutError:
+            logger.debug(f"Proactive check-in timed out for {uid}; leaving queued for retry.")
         except Exception as e:
             logger.debug(f"Proactive check-in delivery notice for {uid}: {e}")
-            await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0), timeout=6.0)
+            try:
+                await asyncio.wait_for(asyncio.to_thread(mark_proactive_checkin_sent, row_id, uid, sent_ts=0.0, bot_id=int(bot_id or 0)), timeout=6.0)
+            except Exception:
+                pass
 
     return sent_count
 

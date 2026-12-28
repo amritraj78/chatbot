@@ -173,14 +173,15 @@ async def forget_user_everywhere_async(
         bid_int = 0
         scoped_bot_arg = 0
         dm_bot_arg = None
-    elif str(bot_id).lstrip("-").isdigit():
-        bid_int = int(bot_id)
-        scoped_bot_arg = bid_int
-        dm_bot_arg = bid_int
     else:
-        bid_int = 0
-        scoped_bot_arg = bot_id
-        dm_bot_arg = bot_id
+        try:
+            _parsed_bid = int(str(bot_id).strip(), 10)
+        except (TypeError, ValueError):
+            logger.warning("Refusing main-bot fallback for unrecognized non-numeric bot_id=%r in forget flow", bot_id)
+            return {"error": f"invalid_bot_id:{bot_id}"}
+        bid_int = _parsed_bid
+        scoped_bot_arg = _parsed_bid
+        dm_bot_arg = _parsed_bid
 
     try:
         from nexichat.ai.chat_flow import chat_turn_coordinator

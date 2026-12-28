@@ -183,84 +183,85 @@ def _connect() -> sqlite3.Connection:
                     raise
                 _mem_conn = _tmp_mem
             return _mem_conn
-    if _disk_conn is not None and _disk_conn_path == path:
-        return _disk_conn
-    if _disk_conn is not None:
+    with _lock:
+        if _disk_conn is not None and _disk_conn_path == path:
+            return _disk_conn
+        if _disk_conn is not None:
+            try:
+                _disk_conn.close()
+            except Exception:
+                pass
+            _disk_conn = None
+            _disk_conn_path = None
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        conn = None
         try:
-            _disk_conn.close()
-        except Exception:
-            pass
-        _disk_conn = None
-        _disk_conn_path = None
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    conn = None
-    try:
-        conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-4000")
-        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-        chk = conn.execute("PRAGMA quick_check").fetchone()
-        if not chk or str(chk[0]).lower() != "ok":
-            raise sqlite3.DatabaseError(f"PROVEN_CORRUPTION: quick_check failed: {chk}")
-        _init_schema(conn)
-    except sqlite3.DatabaseError as exc:
-        err_msg = str(exc or "").lower()
-        is_proven_corrupt = (
-            "proven_corruption" in err_msg
-            or "malformed" in err_msg
-            or "not a database" in err_msg
-            or "file is encrypted" in err_msg
-        )
-        if not is_proven_corrupt:
-            # S4-12 / N4-7: Never destroy DB on transient OperationalError AND never cache a half-init connection
-            if conn is not None:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                try:
+            conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-4000")
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            chk = conn.execute("PRAGMA quick_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise sqlite3.DatabaseError(f"PROVEN_CORRUPTION: quick_check failed: {chk}")
+            _init_schema(conn)
+        except sqlite3.DatabaseError as exc:
+            err_msg = str(exc or "").lower()
+            is_proven_corrupt = (
+                "proven_corruption" in err_msg
+                or "malformed" in err_msg
+                or "not a database" in err_msg
+                or "file is encrypted" in err_msg
+            )
+            if not is_proven_corrupt:
+                # S4-12 / N4-7: Never destroy DB on transient OperationalError AND never cache a half-init connection
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise
+            try:
+                if conn is not None:
                     conn.close()
-                except Exception:
-                    pass
-            raise
+            except Exception:
+                pass
+            ts_tag = int(time.time())
+            corrupt_path = f"{path}.corrupt" if not os.path.exists(f"{path}.corrupt") else f"{path}.corrupt.{ts_tag}"
+            try:
+                if os.path.exists(path):
+                    os.replace(path, corrupt_path)
+                for suffix in ("-wal", "-shm"):
+                    if os.path.exists(path + suffix):
+                        os.replace(path + suffix, f"{corrupt_path}{suffix}")
+            except Exception:
+                pass
+            conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-4000")
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            _init_schema(conn)
         try:
-            if conn is not None:
-                conn.close()
-        except Exception:
+            os.chmod(path, 0o600)
+            for _sfx in ("-wal", "-shm"):
+                if os.path.exists(path + _sfx):
+                    os.chmod(path + _sfx, 0o600)
+        except OSError:
             pass
-        ts_tag = int(time.time())
-        corrupt_path = f"{path}.corrupt" if not os.path.exists(f"{path}.corrupt") else f"{path}.corrupt.{ts_tag}"
-        try:
-            if os.path.exists(path):
-                os.replace(path, corrupt_path)
-            for suffix in ("-wal", "-shm"):
-                if os.path.exists(path + suffix):
-                    os.replace(path + suffix, f"{corrupt_path}{suffix}")
-        except Exception:
-            pass
-        conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-4000")
-        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-        _init_schema(conn)
-    try:
-        os.chmod(path, 0o600)
-        for _sfx in ("-wal", "-shm"):
-            if os.path.exists(path + _sfx):
-                os.chmod(path + _sfx, 0o600)
-    except OSError:
-        pass
-    _disk_conn = conn
-    _disk_conn_path = path
-    return conn
+        _disk_conn = conn
+        _disk_conn_path = path
+        return conn
 
 
 def checkpoint_and_verify_cold_store() -> bool:

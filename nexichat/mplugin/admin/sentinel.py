@@ -17,7 +17,6 @@ Is file ka kya kaam hai?
 """
 
 import os
-import gc
 import shutil
 import time
 import asyncio
@@ -211,7 +210,6 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
     from datetime import datetime, timezone, timedelta
     from nexichat import _boot_, get_readable_time
 
-    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     from nexichat.modules.admin.sentinel import get_backup_status, get_cpu_stats
     cpu = get_cpu_stats()
     backup_st = get_backup_status()
@@ -288,7 +286,7 @@ async def storage_command(client: Client, message: Message):
     if not await should_clone_handle_global_command(client, message, "storage"):
         return
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await _deny_panel_access(client, message, "❌ **Only the host Owner/Sudoers can inspect container storage.**")
 
     status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ sᴇʀᴠᴇʀ sᴛᴏʀᴀɢᴇ & ʀᴀᴍ ᴄʜᴇᴄᴋ...**")
@@ -310,7 +308,7 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only the host Owner/Sudoers can perform this action.", show_alert=True)
 
     action_text = ""
@@ -324,7 +322,6 @@ async def sentinel_callback_handler(client: Client, query: CallbackQuery):
             off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(_main_app, idle_seconds=120, shrink_caches=True, upload_snapshot=True, save_shards=True, save_buckets=True, prune_mongo=False)) or {}
         except Exception:
             pass
-        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
         evicted_n = int(off_res.get("evicted_users", 0))
         action_text = f"🧹 Cleaned {deleted} cache files ({freed} MB freed) & offloaded {evicted_n} idle RAM sessions!\n🛡️ All learned data safe in Telegram DB!"
         await safe_answer_callback(query, f"Cleaned {deleted} files ({freed} MB freed)! Memory released.", show_alert=True)

@@ -514,17 +514,19 @@ class TestLiveChatScreenshotFixes(unittest.TestCase):
             self.assertIn("meal", locked)
             # Also verify real pymongo Database/Collection never hit Collection.__bool__
             try:
+                import types as _types
                 import pymongo as _pm
-                if hasattr(_pm, "MongoClient"):
-                    _pmc = _pm.MongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
-                    _pmdb = _pmc["test_bool_db"]
-                    self.assertFalse(is_in_memory_db(_pmdb))
-                    self.assertFalse(is_async_mongo_collection(_pmdb, "user_graph"))
-                if hasattr(_pm, "AsyncMongoClient"):
-                    _apmc = _pm.AsyncMongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
-                    _apmdb = _apmc["test_bool_db"]
-                    self.assertFalse(is_in_memory_db(_apmdb))
-                    self.assertTrue(is_async_mongo_collection(_apmdb, "user_graph"))
+                if isinstance(_pm, _types.ModuleType):
+                    if hasattr(_pm, "MongoClient"):
+                        _pmc = _pm.MongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
+                        _pmdb = _pmc["test_bool_db"]
+                        self.assertFalse(is_in_memory_db(_pmdb))
+                        self.assertFalse(is_async_mongo_collection(_pmdb, "user_graph"))
+                    if hasattr(_pm, "AsyncMongoClient"):
+                        _apmc = _pm.AsyncMongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=10)
+                        _apmdb = _apmc["test_bool_db"]
+                        self.assertFalse(is_in_memory_db(_apmdb))
+                        self.assertTrue(is_async_mongo_collection(_apmdb, "user_graph"))
             except ImportError:
                 pass
             # Also verify post_reply pipeline stage cooldown_topic_locker stays healthy (no quarantine/alert)

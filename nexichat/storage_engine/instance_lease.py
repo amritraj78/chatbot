@@ -46,11 +46,11 @@ class InstanceLeaderLease:
         if mismatch:
             self.force_step_down(f"config_mismatch(local={local_fp},remote={remote_fp})")
     def set_index_guard_failed(self, failed: bool, reason: str = "") -> None:
+        reason_s = str(reason or "")[:120]
         with self._lock:
-            self._index_guard_failed = bool(failed)
-            self._index_guard_reason = str(reason or "")[:120]
+            self._index_guard_failed, self._index_guard_reason = bool(failed), reason_s
         if failed:
-            self.force_step_down(f"unique_index_failed:{self._index_guard_reason}")
+            self.force_step_down(f"unique_index_failed:{reason_s}")
     def _is_leadership_blocked(self) -> Optional[str]:
         with self._lock:
             if self._config_mismatch:
@@ -167,52 +167,17 @@ class InstanceLeaderLease:
     def _allow_in_memory_self_elect(mongo_db: Any) -> bool:
         return lease_allow_in_memory_self_elect(mongo_db, banner_flag=_SINGLE_INSTANCE_BANNER_FLAG, log=logger)
     def _log_standby_diag_throttled(self, sig: str, msg: str, *args: Any, min_interval_s: float = 300.0) -> None:
-        now_m = time.monotonic()
-        with self._lock:
-            if sig == self._last_standby_diag_sig and (now_m - self._last_standby_diag_ts) < max(30.0, min_interval_s):
-                return
-            self._last_standby_diag_sig = sig
-            self._last_standby_diag_ts = now_m
-        logger.warning(msg, *args)
-    def _record_standby_holder(
-        self,
-        *,
-        owner: str,
-        rem_s: float,
-        exp: Any = None,
-        upd: Any = None,
-        tok: int = 0,
-        reason: str = "",
-    ) -> None:
-        reason_str = reason or f"held_by={owner[:36]}(rem={rem_s:.0f}s,tok={int(tok or 0)})"
-        self._step_down_local(reason_str)
-        with self._lock:
-            if owner:
-                self._holder_id = owner
-            if tok:
-                self._fencing_token = max(self._fencing_token, int(tok))
-        self._log_standby_diag_throttled(
-            f"holder:{owner}:{int(tok or 0)}",
-            "InstanceLeaderLease STANDBY: holder=%s rem=%.1fs tok=%d exp=%s upd=%s self=%s",
-            owner or "<none>",
-            rem_s,
-            int(tok or 0),
-            exp,
-            upd,
-            self.instance_id,
-        )
+        from nexichat.storage_engine.instance_lease_helpers import log_standby_diag_throttled
+        log_standby_diag_throttled(self, logger, sig, msg, *args, min_interval_s=min_interval_s)
+    def _record_standby_holder(self, *, owner: str, rem_s: float, exp: Any = None, upd: Any = None, tok: int = 0, reason: str = "") -> None:
+        from nexichat.storage_engine.instance_lease_helpers import record_standby_holder
+        record_standby_holder(self, logger, owner=owner, rem_s=rem_s, exp=exp, upd=upd, tok=tok, reason=reason)
     def _acquire_in_memory(self, mongo_db: Any, now: float) -> bool:
         blocked = self._is_leadership_blocked()
         if blocked or not self._allow_in_memory_self_elect(mongo_db):
             reason = blocked or "in-memory fallback fail-closed (MONGO_URL configured)"
             self._step_down_local(reason)
-            self._log_standby_diag_throttled(
-                f"inmem:{reason}",
-                "InstanceLeaderLease STANDBY (in-memory fail-closed): db=%s reason=%s self=%s",
-                type(mongo_db).__name__ if mongo_db is not None else "None",
-                reason,
-                self.instance_id,
-            )
+            self._log_standby_diag_throttled(f"inmem:{reason}", "InstanceLeaderLease STANDBY (in-memory fail-closed): db=%s reason=%s self=%s", type(mongo_db).__name__ if mongo_db is not None else "None", reason, self.instance_id)
             return False
         with self._lock:
             changed = not self._is_leader
@@ -225,25 +190,11 @@ class InstanceLeaderLease:
     def _max_valid_lease_skew(self) -> float:
         return max(300.0, self.ttl_s * 4.0)
     def _renewal_args(self, now: float) -> tuple[dict, dict]:
-        return {"_id": self.lease_name, "owner": self.instance_id, "expires_at": {"$gt": now}}, {"$set": {"expires_at": now + self.ttl_s, "updated_at": now}}
+        from nexichat.storage_engine.instance_lease_helpers import build_renewal_args
+        return build_renewal_args(self.lease_name, self.instance_id, self.ttl_s, now)
     def _acquire_args(self, now: float) -> tuple[dict, dict]:
-        max_future_exp = now + self._max_valid_lease_skew()
-        stale_upd_cutoff = now - max(self.ttl_s * 2.0, 180.0)
-        return (
-            {
-                "_id": self.lease_name,
-                "$or": [
-                    {"owner": ""},
-                    {"owner": {"$exists": False}},
-                    {"expires_at": {"$exists": False}},
-                    {"expires_at": {"$lte": now}},
-                    {"expires_at": {"$gt": max_future_exp}},
-                    {"updated_at": {"$lt": stale_upd_cutoff}},
-                    {"owner": self.instance_id},
-                ],
-            },
-            {"$set": {"owner": self.instance_id, "expires_at": now + self.ttl_s, "updated_at": now}, "$inc": {"fencing_token": 1}},
-        )
+        from nexichat.storage_engine.instance_lease_helpers import build_acquire_args
+        return build_acquire_args(self.lease_name, self.instance_id, self.ttl_s, self._max_valid_lease_skew(), now)
     def _apply_doc_result(self, doc: Any, now: float) -> bool:
         owner = str((doc or {}).get("owner") or "") if isinstance(doc, dict) else ""
         won, token = owner == self.instance_id, int((doc or {}).get("fencing_token") or 0) if isinstance(doc, dict) else 0
@@ -284,11 +235,16 @@ class InstanceLeaderLease:
         return True if self._is_in_memory_db(mongo_db) else lease_release_mongo_sync(self, mongo_db)
     async def run_renewal_loop(self, mongo_db_getter: Any, stop_event: Optional[asyncio.Event] = None) -> None:
         while True:
-            if stop_event is not None and stop_event.is_set():
-                return
-            await asyncio.sleep(self.renew_interval_s)
-            if stop_event is not None and stop_event.is_set():
-                return
+            if stop_event is not None:
+                if stop_event.is_set():
+                    return
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self.renew_interval_s)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(self.renew_interval_s)
             try:
                 await self.try_acquire_or_renew_async(mongo_db_getter() if callable(mongo_db_getter) else mongo_db_getter)
             except asyncio.CancelledError:

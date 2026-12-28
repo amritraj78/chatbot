@@ -1194,10 +1194,21 @@ async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, m
         return False
     _MONGO_RETRY_IN_FLIGHT = True
 
+    _probe_timed_out = False
+
     def _run_probe_single_flight():
         global _MONGO_RETRY_IN_FLIGHT
         try:
-            return _probe_primary_mongo_sync(uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=18.0)
+            probe_out = _probe_primary_mongo_sync(uris, mongo_cls=mongo_cls, motor_cls=motor_cls, budget_s=18.0)
+            if _probe_timed_out and probe_out is not None:
+                for _late_cli in (probe_out[1], probe_out[2]):
+                    if _late_cli is not None and hasattr(_late_cli, "close"):
+                        try:
+                            _late_cli.close()
+                        except Exception:
+                            pass
+                return None
+            return probe_out
         finally:
             _MONGO_RETRY_IN_FLIGHT = False
 
@@ -1207,6 +1218,7 @@ async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, m
             timeout=20.0,
         )
     except asyncio.TimeoutError:
+        _probe_timed_out = True
         # Leave _MONGO_RETRY_IN_FLIGHT True until the worker thread actually exits (T1-11)
         return False
     if res is None:
@@ -1218,6 +1230,14 @@ async def retry_primary_mongo_boot(candidate_uris: list[str] | None = None, *, m
         _PENDING_IN_MEMORY_REPLAYS.append(old_mem)
     migrated += await _drain_pending_in_memory_replays(_new_db)
     _rebind_live_mongo_handles(_new_db, _new_mdb, _sync_cli, reload_sudo=False)
+    global _mongo_async
+    _old_async_cli = globals().get("_mongo_async")
+    _mongo_async = _async_cli
+    if _old_async_cli is not None and _old_async_cli is not _async_cli and hasattr(_old_async_cli, "close"):
+        try:
+            _old_async_cli.close()
+        except Exception:
+            pass
     # S1-10: Offload sync pymongo sudo() reload off the asyncio event loop during Mongo rebind
     if getattr(_new_mdb, "is_in_memory", None) is not True and callable(globals().get("sudo")):
         try:
@@ -1262,9 +1282,10 @@ if _mongo_candidate_uris and "unittest" not in sys.modules and not config.is_env
             _idx, mongo, _mongo_async, db, mongodb, _used_mb = _probe_res
             _setup_primary_mongo_indexes_and_shards(mongodb, db, _mongo_candidate_uris, _idx - 1, _used_mb)
             _connected_mongo = True
+            _active_db_name = getattr(db, "name", None) or _extract_mongo_db_name(_mongo_candidate_uris[_idx - 1], default="Anonymous")
             LOGGER.info(
                 f"Connected to MongoDB Atlas cluster #{_idx}/{len(_mongo_candidate_uris)} "
-                f"(unified DB: Anonymous, used={_used_mb:.1f}MB, pool<=4 Koyeb-tuned)."
+                f"(unified DB: {_active_db_name}, used={_used_mb:.1f}MB, pool<=4 Koyeb-tuned)."
             )
     except Exception as e:
         LOGGER.warning(f"MongoDB driver initialization failed: {e}")

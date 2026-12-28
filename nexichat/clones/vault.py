@@ -66,7 +66,7 @@ async def check_clone_caps(
         return False, f"⚠️ **Global clone limit reached (`{max_total}`).** Please try again later."
     if not is_privileged:
         owner_field = "cloned_by" if kind == "id" else "user_id"
-        mine = sum(1 for d in all_docs if isinstance(d, dict) and d.get(owner_field) == user_id)
+        mine = sum(1 for d in all_docs if isinstance(d, dict) and normalize_clone_owner_id(d.get(owner_field)) == user_id)
         if mine >= max_per_user:
             return False, f"⚠️ **You have reached the maximum of `{max_per_user}` active clones per user.** Delete an old clone first."
     return True, ""
@@ -112,7 +112,7 @@ async def try_reserve_clone_cap_slot(
         inflight_total = sum(inflight_map.values())
         inflight_user = int(inflight_map.get(uid, 0))
         owner_field = "cloned_by" if norm_kind == "id" else "user_id"
-        mine = sum(1 for d in all_docs if isinstance(d, dict) and d.get(owner_field) == uid)
+        mine = sum(1 for d in all_docs if isinstance(d, dict) and normalize_clone_owner_id(d.get(owner_field)) == uid)
         if (len(all_docs) + inflight_total) >= max_total:
             return False, f"⚠️ **Global clone limit reached (`{max_total}`).** Please try again later.", False
         if (mine + inflight_user) >= max_per_user:

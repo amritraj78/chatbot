@@ -254,7 +254,8 @@ class AnnotationStore:
             self._last_migrated_conn = conn
 
     def close(self) -> None:
-        """No-op hook for store_registry shutdown (underlying SQLite connection is owned by cold_store)."""
+        """Clear cached connection reference on shutdown (underlying SQLite connection is owned by cold_store)."""
+        self._last_migrated_conn = None
         return None
 
     def save_turn_analysis(
@@ -271,6 +272,7 @@ class AnnotationStore:
         cid = int(chat_id or 0)
         bid = int(bot_id or 0)
         with _lock:
+            conn = None
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
@@ -295,19 +297,20 @@ class AnnotationStore:
                     """,
                     (bid, uid, cid, t_mid, now, _bounded_json_dumps(turn_tag), _SCHEMA_VERSION),
                 )
-                # 14-day retention prune (T4-18: anchor cutoff to wall-clock, never future caller ts)
+                # 14-day retention prune (T4-18: anchor cutoff strictly to wall-clock)
                 wall_now = time.time()
-                cutoff = min(now, wall_now) - (14 * 86400)
+                cutoff = wall_now - (14 * 86400)
                 conn.execute("DELETE FROM message_annotations WHERE ts < ?", (cutoff,))
                 conn.execute("DELETE FROM conversation_turn_annotations WHERE ts < ?", (cutoff,))
                 conn.execute("DELETE FROM conversation_events WHERE ts < ?", (cutoff,))
                 conn.commit()
                 return True
             except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 logger.debug("annotation_store save notice: %s", exc)
                 return False
 
@@ -410,6 +413,7 @@ class AnnotationStore:
         uid = int(user_id or 0)
         total = 0
         with _lock:
+            conn = None
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
@@ -421,6 +425,11 @@ class AnnotationStore:
                     total += int(cur.rowcount or 0)
                 conn.commit()
             except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 logger.debug("annotation_store delete notice: %s", exc)
         return total
 
@@ -448,7 +457,7 @@ class AnnotationStore:
                     (bot_id, user_id, chat_id, message_id, ts, tags_json, schema_version)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (bid, int(user_id or 0), int(chat_id or 0), int(message_id or 0), now, json.dumps(updated_tags, ensure_ascii=False, default=str), _SCHEMA_VERSION),
+                    (bid, int(user_id or 0), int(chat_id or 0), int(message_id or 0), now, _bounded_json_dumps(updated_tags), _SCHEMA_VERSION),
                 )
                 conn.commit()
                 return True
@@ -485,7 +494,7 @@ class AnnotationStore:
                         int(chat_id or 0),
                         int(message_id or 0),
                         str(event_type or "event")[:64],
-                        json.dumps(payload or {}, ensure_ascii=False, default=str),
+                        _bounded_json_dumps(payload or {}),
                         now,
                         _SCHEMA_VERSION,
                     ),

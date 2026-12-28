@@ -1116,7 +1116,7 @@ class TestUniqueIndexConflictUpgrade(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dm_col._indexes["user_id_1_bot_id_1"]["unique"])
         self.assertEqual(
             tg_col._indexes["user_id_1_bot_id_1"].get("partialFilterExpression"),
-            {"user_id": {"$exists": True}},
+            {"user_id": {"$type": "number"}},
         )
 
     async def test_lease_reclaims_poisoned_future_stale_updated_or_malformed_expires_and_logs_valid_holder(self):
@@ -1168,11 +1168,11 @@ class TestUniqueIndexConflictUpgrade(unittest.IsolatedAsyncioTestCase):
                         err = RuntimeError("E11000 duplicate key error collection: instance_leases")
                         err.code = 11000
                         raise err
-                    new_doc = {"_id": filt["_id"]}
-                    for k, v in (upd.get("$set") or {}).items():
-                        new_doc[k] = v
-                    for k, delta in (upd.get("$inc") or {}).items():
-                        new_doc[k] = delta
+                    new_doc = {
+                        "_id": filt["_id"],
+                        **(upd.get("$set") or {}),
+                        **(upd.get("$inc") or {}),
+                    }
                     self.docs.append(new_doc)
                     return dict(new_doc)
                 return None

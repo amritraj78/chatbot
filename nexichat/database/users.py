@@ -120,9 +120,10 @@ async def add_served_user(user_id: int, client=None, user=None, *, is_dm: bool =
 
 async def remove_served_user(user_id: int) -> None:
     """Remove a blocked/deactivated user cleanly from served_users."""
-    _SEEN_SERVED_USERS.pop((_users_tok(), user_id), None)
-    _SEEN_DM_USERS.pop((_users_tok(), user_id), None)
     try:
         await asyncio.wait_for(usersdb.delete_many({"user_id": user_id}), timeout=6.0)
     except Exception:
         pass
+    finally:
+        _SEEN_SERVED_USERS.pop((_users_tok(), user_id), None)
+        _SEEN_DM_USERS.pop((_users_tok(), user_id), None)

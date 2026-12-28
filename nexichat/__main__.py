@@ -303,6 +303,7 @@ async def anony_boot():
         _completed_once = False
         _prev_child = None
         _first_run = True
+        _error_streak = 0
         while True:
             if not restart_on_exit and _completed_once:
                 return
@@ -345,6 +346,7 @@ async def anony_boot():
                 if not _bg_lease.is_leader:
                     continue
             lease_lost = False
+            _started_mono = asyncio.get_running_loop().time()
             child = track_task(coro_factory(), name=f"leader:{name}")
             try:
                 while not child.done():
@@ -369,13 +371,27 @@ async def anony_boot():
                     finally:
                         if not _lost_wait.done():
                             _lost_wait.cancel()
+                            try:
+                                await _lost_wait
+                            except asyncio.CancelledError:
+                                _cur = asyncio.current_task()
+                                if _cur is not None and hasattr(_cur, "cancelling") and _cur.cancelling() > 0:
+                                    raise
+                            except Exception:
+                                pass
                 if child.done() and not child.cancelled() and not lease_lost:
                     exc = child.exception()
                     if exc is not None:
-                        LOGGER.warning("Leader job '%s' exited with error: %s", name, exc)
+                        _ran_s = asyncio.get_running_loop().time() - _started_mono
+                        _error_streak = 1 if _ran_s >= 60.0 else (_error_streak + 1)
+                        LOGGER.warning("Leader job '%s' exited with error (streak=%d): %s", name, _error_streak, exc)
                     elif not restart_on_exit:
                         _completed_once = True
                         return
+                    else:
+                        _error_streak = 0
+                elif lease_lost:
+                    _error_streak = 0
             except asyncio.CancelledError:
                 child.cancel()
                 try:
@@ -384,8 +400,10 @@ async def anony_boot():
                     pass
                 raise
             except Exception as _lerr:
-                LOGGER.warning("Leader wrapper '%s' error: %s", name, _lerr)
-            await asyncio.sleep(5.0)
+                _error_streak += 1
+                LOGGER.warning("Leader wrapper '%s' error (streak=%d): %s", name, _error_streak, _lerr)
+            _backoff_s = min(60.0, 5.0 * (2 ** min(_error_streak, 4))) if _error_streak > 0 else 5.0
+            await asyncio.sleep(_backoff_s)
 
     async def _stop_clone_registry_on_lease_loss(kind: str):
         from nexichat.modules.clones.clone import stop_all_clones_on_lease_loss
@@ -426,7 +444,7 @@ async def anony_boot():
                 _cs_stats = get_cold_store_stats()
                 _is_warm = int(_cs_stats.get("replies", 0) or 0) > 0 or int(_cs_stats.get("timeline", 0) or 0) > 0
                 if _is_warm:
-                    await restore_from_telegram_master_index(nexichat)
+                    await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=60.0)
                 else:
                     await asyncio.wait_for(restore_from_telegram_master_index(nexichat), timeout=5.0)
             except Exception as ex:
@@ -787,7 +805,7 @@ async def anony_boot():
             pass
         try:
             import nexichat as _nx
-            for _cli_attr in ("mongo", "mongodb"):
+            for _cli_attr in ("mongo", "_mongo_async", "mongodb"):
                 _cli = getattr(_nx, _cli_attr, None)
                 if _cli is not None and hasattr(_cli, "close"):
                     try:

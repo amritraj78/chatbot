@@ -36,15 +36,19 @@ DEFAULT_EMOJIS = ["👍", "🔥", "😊", "👏", "🎉", "🤩", "👌", "⚡",
 _SETTINGS_CACHE_TTL_S = 60.0
 _SETTINGS_CACHE_MAX = 1000
 _SETTINGS_DOC_CACHE: "OrderedDict[Tuple[int, int, Any, int], Tuple[float, Optional[dict]]]" = OrderedDict()
+_SETTINGS_DOC_GEN: "OrderedDict[Tuple[int, Any, int], int]" = OrderedDict()
 
 
 def _chat_query(chat_id: int, bot_id: Optional[int] = None) -> dict:
-    return {"chat_id": chat_id} if bot_id is None else {"clone_chat_key": f"{bot_id}:{chat_id}", "bot_id": bot_id}
+    if bot_id is None:
+        return {"chat_id": chat_id, "$or": [{"bot_id": None}, {"bot_id": {"$exists": False}}]}
+    return {"clone_chat_key": f"{bot_id}:{chat_id}", "bot_id": bot_id}
 
 
 async def _find_cached_doc(coll: Any, chat_id: int, bot_id: Optional[int] = None) -> Optional[dict]:
     """Fetch a per-chat settings doc with a 60s collection-scoped RAM cache to eliminate per-message DB round-trips."""
     ckey = (id(coll), stable_method_id(coll, "find_one"), bot_id, int(chat_id))
+    gkey = (id(coll), bot_id, int(chat_id))
     now_m = time.monotonic()
     hit = _SETTINGS_DOC_CACHE.get(ckey)
     if hit is not None:
@@ -54,20 +58,27 @@ async def _find_cached_doc(coll: Any, chat_id: int, bot_id: Optional[int] = None
             return dict(doc) if isinstance(doc, dict) else None
         _SETTINGS_DOC_CACHE.pop(ckey, None)
 
+    gen_before = _SETTINGS_DOC_GEN.get(gkey, 0)
     doc = await asyncio.wait_for(coll.find_one(_chat_query(chat_id, bot_id)), timeout=6.0)
     if bot_id is None and isinstance(doc, dict) and doc.get("bot_id") is not None:
         doc = None
     stored = dict(doc) if isinstance(doc, dict) else None
-    _SETTINGS_DOC_CACHE[ckey] = (now_m + _SETTINGS_CACHE_TTL_S, stored)
-    _SETTINGS_DOC_CACHE.move_to_end(ckey)
-    while len(_SETTINGS_DOC_CACHE) > _SETTINGS_CACHE_MAX:
-        _SETTINGS_DOC_CACHE.popitem(last=False)
+    if _SETTINGS_DOC_GEN.get(gkey, 0) == gen_before:
+        _SETTINGS_DOC_CACHE[ckey] = (now_m + _SETTINGS_CACHE_TTL_S, stored)
+        _SETTINGS_DOC_CACHE.move_to_end(ckey)
+        while len(_SETTINGS_DOC_CACHE) > _SETTINGS_CACHE_MAX:
+            _SETTINGS_DOC_CACHE.popitem(last=False)
     return dict(stored) if stored is not None else None
 
 
 def _invalidate_cached_doc(coll: Any, chat_id: int, bot_id: Optional[int] = None) -> None:
     cid = id(coll)
     target_chat = int(chat_id)
+    gkey = (cid, bot_id, target_chat)
+    _SETTINGS_DOC_GEN[gkey] = _SETTINGS_DOC_GEN.get(gkey, 0) + 1
+    _SETTINGS_DOC_GEN.move_to_end(gkey)
+    while len(_SETTINGS_DOC_GEN) > _SETTINGS_CACHE_MAX * 2:
+        _SETTINGS_DOC_GEN.popitem(last=False)
     for k in [k for k in list(_SETTINGS_DOC_CACHE.keys()) if k[0] == cid and k[2] == bot_id and k[3] == target_chat]:
         _SETTINGS_DOC_CACHE.pop(k, None)
 

@@ -363,7 +363,7 @@ async def broadcast_evolve_callback(client: Client, query):
     from nexichat.utils.tg_compat import safe_answer_callback
 
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
 
     act = query.data

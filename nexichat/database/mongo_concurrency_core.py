@@ -55,10 +55,11 @@ def normalize_bot_id(bot_id: Any) -> Any:
     s = str(bot_id).strip()
     if not s or s.lower() in ("0", "main", "none"):
         return CANONICAL_MAIN_BOT_ID
-    if s.lstrip("-").isdigit():
-        iv = int(s)
+    try:
+        iv = int(s, 10)
         return CANONICAL_MAIN_BOT_ID if iv == 0 else iv
-    return s
+    except ValueError:
+        return s
 
 
 def is_main_bot_id(bot_id: Any) -> bool:
@@ -292,6 +293,10 @@ def verify_or_register_cluster_config_sync(
             if not _is_dup_key_exc(ins_exc):
                 raise
         doc2 = coll.find_one({"_id": "cluster_config_identity"})
+        if inspect.isawaitable(doc2):
+            if hasattr(doc2, "close"):
+                doc2.close()
+            return False, ""
         remote_fp = str((doc2 or {}).get("fingerprint") or fingerprint)
         matched = remote_fp == fingerprint
         _CONFIG_GUARD_STATE["checked"] = True
@@ -1472,7 +1477,7 @@ async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[st
     specs = (
         ("dm_history", [("user_id", 1), ("bot_id", 1)], None),
         ("user_vivid_memory", [("user_id", 1), ("bot_id", 1)], None),
-        ("tg_archive", [("user_id", 1), ("bot_id", 1)], {"user_id": {"$exists": True}}),
+        ("tg_archive", [("user_id", 1), ("bot_id", 1)], {"user_id": {"$type": "number"}}),
         ("user_graph", [("user_id", 1), ("bot_id", 1)], None),
     )
     for col_name, key_spec, partial_expr in specs:
@@ -1482,7 +1487,15 @@ async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[st
         try:
             if hasattr(col, "find"):
                 cur = col.find({})
-                docs = await asyncio.wait_for(cur.to_list(length=5000), timeout=10.0) if hasattr(cur, "to_list") else list(cur)[:5000]
+                if hasattr(cur, "to_list"):
+                    docs = await asyncio.wait_for(cur.to_list(length=5000), timeout=10.0)
+                else:
+                    if hasattr(cur, "limit"):
+                        try:
+                            cur = cur.limit(5000)
+                        except Exception:
+                            pass
+                    docs = list(cur)[:5000]
                 seen: Dict[Tuple[int, Any], Dict[str, Any]] = {}
                 for doc in docs:
                     if not isinstance(doc, dict) or "_id" not in doc or doc.get("user_id") is None:
@@ -1508,7 +1521,25 @@ async def ensure_unique_user_indexes_on_db(async_db: Any) -> Tuple[bool, List[st
                             if lk in ("_id", "_v") or lv in (None, "", [], {}):
                                 continue
                             if isinstance(lv, list) and isinstance(winner.get(lk), list):
-                                patch[lk] = ([*winner[lk], *lv][-120:]) if lk in ("messages", "dialogue") else list(dict.fromkeys([*winner[lk], *lv]))
+                                merged_items = [*winner[lk], *lv]
+                                if lk in ("messages", "dialogue"):
+                                    patch[lk] = merged_items[-120:]
+                                else:
+                                    try:
+                                        patch[lk] = list(dict.fromkeys(merged_items))
+                                    except TypeError:
+                                        import json as _json
+                                        _dedup_list: List[Any] = []
+                                        _seen_sig = set()
+                                        for _it in merged_items:
+                                            try:
+                                                _sig = _json.dumps(_it, sort_keys=True, default=str)
+                                            except Exception:
+                                                _sig = repr(_it)
+                                            if _sig not in _seen_sig:
+                                                _seen_sig.add(_sig)
+                                                _dedup_list.append(_it)
+                                        patch[lk] = _dedup_list
                             elif winner.get(lk) in (None, "", [], {}):
                                 patch[lk] = lv
                         if hasattr(col, "update_one"):

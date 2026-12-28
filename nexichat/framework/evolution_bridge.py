@@ -87,7 +87,7 @@ class EvolutionFrameworkBridge:
             service_container.register("semantic_vector_index", semantic_vector_index)
             try:
                 from nexichat.brain import nexi_brain_pipeline
-                service_container.register("brain_pipeline", lambda: nexi_brain_pipeline)
+                service_container.register_factory("brain_pipeline", lambda: nexi_brain_pipeline)
             except Exception:
                 pass
         except Exception as v3_ex:

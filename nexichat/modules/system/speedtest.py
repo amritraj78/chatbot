@@ -69,7 +69,10 @@ def release_speedtest_guard() -> None:
 
 
 def _run_speedtest_tracked():
-    return run_speedtest()
+    try:
+        return run_speedtest()
+    finally:
+        release_speedtest_guard()
 
 
 def run_speedtest():
@@ -96,6 +99,7 @@ async def speedtest_function(client, message: Message):
     if not try_acquire_speedtest_guard():
         return await safe_reply_text(message, "⏳ **A speedtest is already running. Please wait.**")
     m = await safe_reply_text(message, "ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅᴛᴇsᴛ...")
+    timed_out = False
     try:
         result = await asyncio.wait_for(asyncio.to_thread(_run_speedtest_tracked), timeout=45.0)
 
@@ -135,7 +139,11 @@ async def speedtest_function(client, message: Message):
                 await m.delete()
         except Exception:
             pass
+    except asyncio.TimeoutError:
+        timed_out = True
+        await safe_edit_text(m, "⏱️ Speedtest timed out after 45s. Please try again later.", fallback_message=message)
     except Exception as e:
         await safe_edit_text(m, f"❌ Speedtest error: `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
     finally:
-        release_speedtest_guard()
+        if not timed_out:
+            release_speedtest_guard()

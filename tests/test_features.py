@@ -54,7 +54,7 @@ class TestReactionFeatures(unittest.TestCase):
         with patch.object(reactions, 'reactionsdb', mock_collection):
             self.loop.run_until_complete(reactions.set_reactions_enabled(-100123, False))
             mock_collection.update_one.assert_called_once_with(
-                {"chat_id": -100123},
+                {"chat_id": -100123, "$or": [{"bot_id": None}, {"bot_id": {"$exists": False}}]},
                 {"$set": {"enabled": False}},
                 upsert=True
             )
@@ -81,7 +81,7 @@ class TestReactionFeatures(unittest.TestCase):
         with patch.object(reactions, 'reactionsdb', mock_collection):
             self.loop.run_until_complete(reactions.set_chat_emojis(-100123, custom))
             mock_collection.update_one.assert_called_once_with(
-                {"chat_id": -100123},
+                {"chat_id": -100123, "$or": [{"bot_id": None}, {"bot_id": {"$exists": False}}]},
                 {"$set": {"emojis": custom}},
                 upsert=True
             )
@@ -91,7 +91,7 @@ class TestReactionFeatures(unittest.TestCase):
         with patch.object(reactions, 'reactionsdb', mock_collection):
             self.loop.run_until_complete(reactions.reset_chat_emojis(-100123))
             mock_collection.update_one.assert_called_once_with(
-                {"chat_id": -100123},
+                {"chat_id": -100123, "$or": [{"bot_id": None}, {"bot_id": {"$exists": False}}]},
                 {"$set": {"emojis": reactions.DEFAULT_EMOJIS}},
                 upsert=True
             )

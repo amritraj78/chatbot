@@ -606,12 +606,12 @@ def distill_online_reply_for_offline(
     _OUTAGE_STATE["total_distilled"] = int(_OUTAGE_STATE["total_distilled"]) + 1
     if entry["prev_intent"]:
         _OUTAGE_STATE["total_context_chains"] = int(_OUTAGE_STATE["total_context_chains"]) + 1
-    # N3-34: Evict down to cap in one pass rather than only popping a single entry
+    # N3-34: Evict down to cap in one pass rather than only popping a single entry (snapshot items to avoid OrderedDict mutation during iteration)
     while len(_OFFLINE_VAULT) > 700:
         worst_id = min(
-            _OFFLINE_VAULT.keys(),
-            key=lambda k: (float(_OFFLINE_VAULT[k].get("score", 0.0)), float(_OFFLINE_VAULT[k].get("ts", 0.0))),
-        )
+            list(_OFFLINE_VAULT.items()),
+            key=lambda kv: (float(kv[1].get("score", 0.0)), float(kv[1].get("ts", 0.0))),
+        )[0]
         _OFFLINE_VAULT.pop(worst_id, None)
         _delete_vault_entry_db(worst_id)
     _persist_vault_entry(entry)
@@ -987,7 +987,14 @@ def run_offline_brain_self_heal(*, max_age_days: float = 30.0, now_ts: Optional[
             _delete_vault_entry_db(eid)
             purged_bad += 1
             continue
-        rkey = (str(ent.get("intent") or "general"), str(ent.get("prev_intent") or ""), rep.lower())
+        rkey = (
+            int(ent.get("bot_id") or 0),
+            ent.get("user_id"),
+            str(ent.get("scope") or "dm").lower(),
+            str(ent.get("intent") or "general"),
+            str(ent.get("prev_intent") or ""),
+            rep.lower(),
+        )
         if rkey in seen_reply_keys:
             _OFFLINE_VAULT.pop(eid, None)
             _delete_vault_entry_db(eid)

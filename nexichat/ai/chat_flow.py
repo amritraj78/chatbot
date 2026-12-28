@@ -2437,27 +2437,44 @@ class ChatTurnCoordinator:
                   batch = {"items": [], "seq": 0, "started_at": now}
                   self._batches[key] = batch
 
-              # Duplicate Telegram update guard (in-memory burst + SQLite processed log offloaded via to_thread — A13)
-              if mid_in > 0:
-                  if any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
-                      return None
-                  if _persist_pending:
-                      try:
-                          from nexichat.database.pending_message_store import pending_message_store
-                          if await asyncio.wait_for(asyncio.to_thread(pending_message_store.is_processed, conv_key_str, mid_in), timeout=5.0):
-                              return None
-                      except Exception:
-                          pass
+              # Duplicate Telegram update guard (in-memory burst check synchronously first)
+              if mid_in > 0 and any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
+                  return None
 
               # N3-20: Enforce _max_batch_msgs cap before appending
               if len(batch["items"]) >= _max_batch_msgs:
                   del batch["items"][: max(1, len(batch["items"]) - _max_batch_msgs + 1)]
+              # Append synchronously before any await so edits arriving during SQLite dedup aren't lost
               batch["items"].append((mid_in, clean_text, message))
               batch["seq"] += 1
               my_seq = batch["seq"]
               self._versions[key] = int(self._versions.get(key, 0)) + 1
 
+              if mid_in > 0 and _persist_pending:
+                  _already_proc = False
+                  try:
+                      from nexichat.database.pending_message_store import pending_message_store
+                      _already_proc = bool(
+                          await asyncio.wait_for(
+                              asyncio.to_thread(pending_message_store.is_processed, conv_key_str, mid_in),
+                              timeout=5.0,
+                          )
+                      )
+                  except Exception:
+                      pass
+                  if _already_proc:
+                      batch["items"] = [it for it in batch["items"] if it[0] != mid_in]
+                      if not batch["items"] and self._batches.get(key) is batch:
+                          self._batches.pop(key, None)
+                      return None
+
               if _persist_pending:
+                  # Re-read text in case an edit updated this pending item while is_processed ran
+                  _enq_text = clean_text
+                  for _it_mid, _it_txt, _it_msg in batch["items"]:
+                      if _it_mid == mid_in:
+                          _enq_text = _it_txt
+                          break
                   try:
                       from nexichat.database.pending_message_store import pending_message_store
                       await asyncio.wait_for(asyncio.to_thread(
@@ -2467,7 +2484,7 @@ class ChatTurnCoordinator:
                           chat_id=chat_id,
                           sender_id=getattr(getattr(message, "from_user", None), "id", "") or "",
                           message_id=mid_in,
-                          text=clean_text,
+                          text=_enq_text,
                           caption=str(getattr(message, "caption", "") or ""),
                           reply_to_id=int(getattr(message, "reply_to_message_id", 0) or 0),
                           media_type="text",
@@ -4325,7 +4342,8 @@ async def handle_secretary_command(client: Any, message: Any, *, bot_id: Optiona
     if low == "resume":
         import config as _cfg
         from nexichat.database.chatbot import get_business_connection
-        is_privileged = int(uid) == int(getattr(_cfg, "OWNER_ID", 0) or 0) or int(uid) in (getattr(_cfg, "SUDOERS", None) or ())
+        _cfg_oid = int(getattr(_cfg, "OWNER_ID", 0) or 0)
+        is_privileged = bool(uid and int(uid) > 0 and ((_cfg_oid > 0 and int(uid) == _cfg_oid) or int(uid) in (getattr(_cfg, "SUDOERS", None) or ())))
         if is_privileged:
             cnt = clear_business_owner_takeovers()
         else:

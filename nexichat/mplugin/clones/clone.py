@@ -403,7 +403,7 @@ async def delete_cloned_bot(client, message):
             if not message.from_user:
                 return await safe_edit_text(ok, "❌ **Anonymous admins cannot delete clones. Run this from your user account.**", fallback_message=message)
             requester_id = message.from_user.id
-            if requester_id != int(OWNER_ID) and requester_id != cloned_bot.get("user_id"):
+            if (int(OWNER_ID or 0) <= 0 or requester_id != int(OWNER_ID)) and requester_id != normalize_clone_owner_id(cloned_bot.get("user_id")):
                 return await safe_edit_text(ok, "❌ **No matching clone found that you are authorized to delete.**", fallback_message=message)
 
             bid = cloned_bot.get("bot_id")
@@ -721,7 +721,7 @@ async def del_id_clone_txt(client, message):
         if not clone_doc:
             return await safe_reply_text(message, "❌ **No matching clone found that you are authorized to delete.**")
 
-        if user_id != int(OWNER_ID) and user_id != clone_doc.get("cloned_by") and user_id != clone_doc.get("user_id"):
+        if (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID)) and user_id != normalize_clone_owner_id(clone_doc.get("cloned_by")) and user_id != normalize_clone_owner_id(clone_doc.get("user_id")):
             return await safe_reply_text(message, "❌ **No matching clone found that you are authorized to delete.**")
 
         uid = clone_doc["user_id"]

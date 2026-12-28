@@ -49,7 +49,7 @@ class TelegramCloudTierAdapter(BaseTierAdapter):
 
             h = get_telegram_db_health() or {}
             info["floodwait_active"] = bool(h.get("floodwait_active", False))
-            info["retry_queue"] = int(h.get("retry_queue_len", h.get("retry_queue", 0)) or 0)
+            info["retry_queue"] = int(h.get("retry_queue_size", h.get("retry_queue_len", h.get("retry_queue", 0))) or 0)
             info["healthy"] = not info["floodwait_active"]
         except Exception as ex:
             info["healthy"] = False

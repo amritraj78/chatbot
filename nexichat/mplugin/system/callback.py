@@ -291,11 +291,11 @@ async def cb_handler(client: Client, query: CallbackQuery):
             button_cls=InlineKeyboardButton,
             markup_cls=InlineKeyboardMarkup,
         )
-        await safe_edit_text(query.message, text, reply_markup=btn)
+        await safe_edit_text(query.message, text, reply_markup=btn, fallback_message=query.message)
 
     elif data in ["cb_mode_auto", "cb_mode_database", "cb_mode_api"]:
         user_id = query.from_user.id if query.from_user else 0
-        if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
             return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change reply mode!", show_alert=True)
 
         mode_map = {
@@ -309,11 +309,11 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await safe_answer_callback(query, f"✅ Switched to {target_mode.upper()} mode!", show_alert=True)
 
         text, btn = await format_mode_dashboard()
-        await safe_edit_text(query.message, text, reply_markup=btn, disable_web_page_preview=True)
+        await safe_edit_text(query.message, text, reply_markup=btn, disable_web_page_preview=True, fallback_message=query.message)
 
     elif data in ["cb_dbmode_enable", "cb_dbmode_disable"]:
         user_id = query.from_user.id if query.from_user else 0
-        if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
             return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change this!", show_alert=True)
 
         is_en = (data == "cb_dbmode_enable")
@@ -322,11 +322,11 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await safe_answer_callback(query, "✅ Database fallback mode ENABLED!" if is_en else "🛑 Strict API-only mode ENABLED!", show_alert=True)
 
         text, btn = await format_mode_dashboard()
-        await safe_edit_text(query.message, text, reply_markup=btn, disable_web_page_preview=True)
+        await safe_edit_text(query.message, text, reply_markup=btn, disable_web_page_preview=True, fallback_message=query.message)
 
     elif data == "cb_refresh_api_usage":
         user_id = query.from_user.id if query.from_user else 0
-        if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
             return await safe_answer_callback(query, "❌ Only Creator/Sudoers can view this dashboard!", show_alert=True)
         _now = time.monotonic()
         if (_now - _API_REFRESH_COOLDOWN.get(user_id, 0.0)) < _API_REFRESH_TTL_S:

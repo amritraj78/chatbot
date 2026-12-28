@@ -47,15 +47,22 @@ class PendingMessageStore:
     """Crash-safe SQLite store sharing cold_store's single WAL connection for Koyeb 512 MB efficiency."""
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        self._schema_conn_id: int = 0
+        self._schema_conn_ref: Any = None
         if db_path is not None:
             cold_store.set_cold_db_path(db_path)
 
     def _ensure_tables(self, conn: Any) -> None:
-        # Always ensure all tables & indexes exist (A36, N4-30)
+        import weakref
+        cur_ref = self._schema_conn_ref
+        if cur_ref is not None and cur_ref() is conn:
+            return
         for stmt in _SCHEMA_SQL:
             conn.execute(stmt)
         conn.commit()
+        try:
+            self._schema_conn_ref = weakref.ref(conn)
+        except TypeError:
+            self._schema_conn_ref = None
 
     def delete_user_pending_batches(self, user_id: int, *, bot_id: Optional[Any] = None) -> int:
         """Delete queued DM pending_message_batches for a forgotten user (bot-scoped when bot_id given) (9r(5,6))."""
@@ -66,32 +73,42 @@ class PendingMessageStore:
         is_global = bot_id is None or bot_id == "all"
         bid_str = "" if is_global else ("0" if bot_id in ("", 0, "0", "main") else str(bot_id))
         with _lock:
-            conn = cold_store._connect()
-            self._ensure_tables(conn)
-            if is_global:
-                cur = conn.execute(
-                    "DELETE FROM pending_message_batches WHERE conv_key = ? OR conv_key LIKE ? OR conv_key LIKE ?",
-                    (str(uid), f"%:{uid}", f"dm:{uid}:%"),
-                )
-            elif bid_str == "0":
-                cur = conn.execute(
-                    "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?, ?)",
-                    (str(uid), f"dm:{uid}", f"0:{uid}", f"main:{uid}"),
-                )
-            else:
-                cur = conn.execute(
-                    "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?)",
-                    (f"{bid_str}:{uid}", f"dm:{bid_str}:{uid}", f"clone:{bid_str}:{uid}"),
-                )
-            conn.commit()
-            return int(cur.rowcount or 0)
+            conn = None
+            try:
+                conn = cold_store._connect()
+                self._ensure_tables(conn)
+                if is_global:
+                    cur = conn.execute(
+                        "DELETE FROM pending_message_batches WHERE conv_key = ? OR conv_key LIKE ? OR conv_key LIKE ?",
+                        (str(uid), f"%:{uid}", f"dm:{uid}:%"),
+                    )
+                elif bid_str == "0":
+                    cur = conn.execute(
+                        "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?, ?)",
+                        (str(uid), f"dm:{uid}", f"0:{uid}", f"main:{uid}"),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM pending_message_batches WHERE conv_key IN (?, ?, ?)",
+                        (f"{bid_str}:{uid}", f"dm:{bid_str}:{uid}", f"clone:{bid_str}:{uid}"),
+                    )
+                conn.commit()
+                return int(cur.rowcount or 0)
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                logger.debug("pending_message_store delete_user_pending_batches notice: %s", exc)
+                return 0
 
     def close(self) -> None:
-        self._schema_conn_id = 0
+        self._schema_conn_ref = None
         cold_store.close_cold_store()
 
     def set_path(self, db_path: Optional[str]) -> None:
-        self._schema_conn_id = 0
+        self._schema_conn_ref = None
         cold_store.set_cold_db_path(db_path)
 
     def is_processed(self, conv_key: str, message_id: int) -> bool:
@@ -166,10 +183,12 @@ class PendingMessageStore:
                 conn.commit()
                 return cur.rowcount > 0
             except Exception as exc:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                conn_obj = locals().get("conn")
+                if conn_obj is not None:
+                    try:
+                        conn_obj.rollback()
+                    except Exception:
+                        pass
                 logger.debug("pending_message_store enqueue notice: %s", exc)
                 return False
 
@@ -177,6 +196,7 @@ class PendingMessageStore:
         if not message_id:
             return False
         with _lock:
+            conn = None
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
@@ -187,27 +207,43 @@ class PendingMessageStore:
                 conn.commit()
                 return cur.rowcount > 0
             except Exception:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 return False
 
     def remove_messages(self, conv_key: str, message_ids: Optional[Sequence[int]] = None) -> int:
         with _lock:
+            conn = None
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
                 if not message_ids:
                     cur = conn.execute("DELETE FROM pending_message_batches WHERE conv_key = ?", (str(conv_key),))
+                    deleted = int(cur.rowcount or 0)
                 else:
                     mids = [int(m) for m in message_ids if isinstance(m, int)]
                     if not mids:
                         return 0
-                    ph = ",".join("?" for _ in mids)
-                    cur = conn.execute(
-                        f"DELETE FROM pending_message_batches WHERE conv_key = ? AND message_id IN ({ph})",
-                        (str(conv_key), *mids),
-                    )
+                    deleted = 0
+                    for i in range(0, len(mids), 500):
+                        chunk = mids[i : i + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM pending_message_batches WHERE conv_key = ? AND message_id IN ({ph})",
+                            (str(conv_key), *chunk),
+                        )
+                        deleted += int(cur.rowcount or 0)
                 conn.commit()
-                return int(cur.rowcount or 0)
+                return deleted
             except Exception:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 return 0
 
     def mark_processed(self, conv_key: str, message_ids: Sequence[int]) -> int:
@@ -219,6 +255,7 @@ class PendingMessageStore:
         ck = str(conv_key)
         now = time.time()
         with _lock:
+            conn = None
             try:
                 conn = cold_store._connect()
                 self._ensure_tables(conn)
@@ -227,15 +264,22 @@ class PendingMessageStore:
                         "INSERT OR REPLACE INTO processed_message_ids (conv_key, message_id, processed_at) VALUES (?, ?, ?)",
                         [(ck, m, now) for m in pos_mids],
                     )
-                ph = ",".join("?" for _ in all_mids)
-                conn.execute(
-                    f"DELETE FROM pending_message_batches WHERE conv_key = ? AND message_id IN ({ph})",
-                    (ck, *all_mids),
-                )
+                for i in range(0, len(all_mids), 500):
+                    chunk = all_mids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM pending_message_batches WHERE conv_key = ? AND message_id IN ({ph})",
+                        (ck, *chunk),
+                    )
                 conn.execute("DELETE FROM processed_message_ids WHERE processed_at < ?", (now - 7 * 86400,))
                 conn.commit()
                 return len(all_mids)
             except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 logger.debug("pending_message_store mark_processed notice: %s", exc)
                 return 0
 

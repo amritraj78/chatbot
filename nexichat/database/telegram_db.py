@@ -239,7 +239,7 @@ async def send_to_telegram_db(
                 ref = None
 
         # Attempt 2: Fallback to main_app so all clones still archive reliably
-        if ref is None and main_app and getattr(main_app, "is_connected", False):
+        if ref is None and main_app and main_app is not client and getattr(main_app, "is_connected", False):
             try:
                 ref = await _dispatch_to_chat_ref(
                     main_app,
@@ -1360,8 +1360,8 @@ async def _upsert_master_index_unlocked(
                     if not isinstance(_cur, dict) or int(_uv.get("ts") or 0) >= int(_cur.get("ts") or 0):
                         _m_users[_uk] = dict(_uv)
                 _merged_idx["users"] = _m_users
-                # Merge dict maps (bucket_refs, shard_refs, timeline_bucket_refs, manifest_buckets)
-                for _mk in ("bucket_refs", "shard_refs", "timeline_bucket_refs", "manifest_buckets"):
+                # Merge dict maps using canonical #MASTER_INDEX keys (buckets, shards, tl, ng_manifest)
+                for _mk in ("buckets", "shards", "tl", "ng_manifest"):
                     _rm = dict(_merged_idx.get(_mk) or {})
                     _lm = _local_pre.get(_mk) or {}
                     if isinstance(_lm, dict):
@@ -1373,7 +1373,7 @@ async def _upsert_master_index_unlocked(
                                     _rm[_k] = _v
                     if _rm:
                         _merged_idx[_mk] = _rm
-                for _sk in ("group_vault", "sticker_vault", "sl_vault", "snapshot"):
+                for _sk in ("grp", "stk", "sl_vault", "snap"):
                     if _local_pre.get(_sk) and not _merged_idx.get(_sk):
                         _merged_idx[_sk] = _local_pre[_sk]
                 _merged_idx["gen"] = max(int(_remote_fresh.get("gen") or 0), int(_local_pre.get("gen") or 0))
@@ -1991,7 +1991,8 @@ async def save_user_buckets_to_telegram(
                     f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
                     f"📦 Compressed User Index (`users={len(merged_users)}`)"
                 )
-                for cli in (main_app, client):
+                _cli_cands = (main_app,) if (main_app is client) else (main_app, client)
+                for cli in _cli_cands:
                     if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
                         try:
                             bio = io.BytesIO(gz_bytes)
@@ -3113,7 +3114,7 @@ async def ensure_master_index_healthy(client: Optional[Client]) -> bool:
 def get_telegram_db_health() -> Dict[str, Any]:
     """Return 100% live Telegram Cloud Database health telemetry for /storage & Self-Heal Pillar 14."""
     now = time.time()
-    fw_rem = max(0, int(globals().get("_TG_DB_COOLDOWN_UNTIL", 0.0) - now))
+    fw_rem = max(0, int(globals().get("_TG_FLOODWAIT_UNTIL", 0.0) - now))
     idx = _MASTER_INDEX_CACHE or {}
     retry_n = 0
     try:
@@ -3300,7 +3301,8 @@ async def save_timeline_buckets_to_telegram(
         )
         sent_ref = None
         hit_floodwait = False
-        for cli in (main_app, client):
+        _tl_cands = (main_app,) if (main_app is client) else (main_app, client)
+        for cli in _tl_cands:
             if cli and getattr(cli, "is_connected", False) and hasattr(cli, "send_document"):
                 try:
                     bio = io.BytesIO(gz_bytes)
@@ -3338,13 +3340,13 @@ async def save_timeline_buckets_to_telegram(
         try:
             if await upsert_master_index(client, timeline_bucket_refs=changed_refs) is None:
                 if isinstance(_MASTER_INDEX_CACHE, dict):
-                    _MASTER_INDEX_CACHE.setdefault("tl_buckets", {}).update(changed_refs)
+                    _MASTER_INDEX_CACHE.setdefault("tl", {}).update(changed_refs)
                 globals()["_MASTER_INDEX_DIRTY"] = True
                 logger.error("Aborting timeline_bucket_refs sync: upsert_master_index returned None; retained refs & dirty state (7r2).")
                 return {}
         except Exception as exc:
             if isinstance(_MASTER_INDEX_CACHE, dict):
-                _MASTER_INDEX_CACHE.setdefault("tl_buckets", {}).update(changed_refs)
+                _MASTER_INDEX_CACHE.setdefault("tl", {}).update(changed_refs)
             globals()["_MASTER_INDEX_DIRTY"] = True
             logger.error("Aborting timeline_bucket_refs sync: upsert_master_index raised %s; retained refs & dirty state (7r2).", exc)
             return {}
@@ -3811,7 +3813,8 @@ async def log_dm_chat_to_telegram(
                         _USER_DM_EDIT_STATE.pop(next(iter(_USER_DM_EDIT_STATE)), None)
                     except Exception:
                         pass
-                if bot_id is None:
+                from nexichat.database.mongo_concurrency_core import is_main_bot_id as _is_main_bid
+                if _is_main_bid(bot_id):
                     record_user_pointer_in_index(user_id, seg_ref[0], seg_ref[1])
                 try:
                     from nexichat.database.chatbot import register_dm_telegram_ref
@@ -3821,7 +3824,8 @@ async def log_dm_chat_to_telegram(
         return ref
 
     if ref and isinstance(ref[1], int) and ref[1] > 0:
-        if bot_id is None:
+        from nexichat.database.mongo_concurrency_core import is_main_bot_id as _is_main_bid
+        if _is_main_bid(bot_id):
             record_user_pointer_in_index(user_id, ref[0], ref[1])
         try:
             from nexichat.database.chatbot import register_dm_telegram_ref
@@ -4346,7 +4350,7 @@ async def scan_telegram_archive_by_ids(
                     break
                 totals["scanned"] += len(id_batch)
                 for m in msgs:
-                    res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only)
+                    res = await _ingest_telegram_archive_message(m, to_cold_only=to_cold_only, client=client)
                     for k in ("qa", "replies", "stickers", "dm"):
                         totals[k] += res[k]
             batches_left -= 1

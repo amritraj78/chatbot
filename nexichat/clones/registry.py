@@ -118,7 +118,7 @@ class CloneFleetRegistry:
                     if k not in live_keys
                     and (
                         self._profiles[k].status != CloneStatus.ISOLATED
-                        or (now_ts - float(self._isolated_at.get(k, getattr(self._profiles[k], 'registered_at', now_ts)))) > 86400.0
+                        or (now_ts - float(self._isolated_at.get(k, getattr(self._profiles[k], 'registered_at', getattr(self._profiles[k], 'started_ts', now_ts))))) > 86400.0
                     )
                 ]
                 for sk in stale_keys:

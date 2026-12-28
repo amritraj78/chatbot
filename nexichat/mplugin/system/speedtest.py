@@ -32,7 +32,7 @@ async def _speedtest_owner_filter(_, client, message):
     if not message.from_user:
         return False
     uid = message.from_user.id
-    return uid == int(OWNER_ID) or uid in SUDOERS
+    return bool(uid and uid > 0 and ((int(OWNER_ID or 0) > 0 and uid == int(OWNER_ID)) or uid in SUDOERS))
 
 
 server_result_template = (
@@ -55,7 +55,10 @@ from nexichat.modules.system.speedtest import release_speedtest_guard, try_acqui
 
 
 def _run_speedtest_tracked():
-    return run_speedtest()
+    try:
+        return run_speedtest()
+    finally:
+        release_speedtest_guard()
 
 
 def run_speedtest():
@@ -85,6 +88,7 @@ async def speedtest_function(client, message: Message):
     if not try_acquire_speedtest_guard():
         return await safe_reply_text(message, "⏳ **A speedtest is already running. Please wait.**")
     m = await safe_reply_text(message, "ʀᴜɴɴɪɴɢ ꜱᴩᴇᴇᴅᴛᴇsᴛ...")
+    timed_out = False
     try:
         result = await asyncio.wait_for(asyncio.to_thread(_run_speedtest_tracked), timeout=45.0)
 
@@ -120,10 +124,17 @@ async def speedtest_function(client, message: Message):
                 await m.delete()
             except Exception:
                 pass
+    except asyncio.TimeoutError:
+        timed_out = True
+        if m:
+            await safe_edit_text(m, "⏱️ Speedtest timed out after 45s. Please try again later.", fallback_message=message)
+        else:
+            await safe_reply_text(message, "⏱️ Speedtest timed out after 45s. Please try again later.")
     except Exception as e:
         if m:
             await safe_edit_text(m, f"Error: `{escape_code(redact_secrets(str(e)))}`", fallback_message=message)
         else:
             await safe_reply_text(message, f"Error: `{escape_code(redact_secrets(str(e)))}`")
     finally:
-        release_speedtest_guard()
+        if not timed_out:
+            release_speedtest_guard()

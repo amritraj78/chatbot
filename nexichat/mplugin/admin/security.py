@@ -174,9 +174,9 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
     from config import OWNER_ID
     from nexichat import SUDOERS
     is_priv = bool(
-        user_id == int(OWNER_ID)
-        or user_id in SUDOERS
-        or (bot_id is not None and await is_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"))
+        (user_id and int(OWNER_ID or 0) > 0 and user_id == int(OWNER_ID))
+        or (user_id and user_id in SUDOERS)
+        or (user_id and bot_id is not None and await is_owner(bot_id, user_id, kind="id" if is_userbot_me(bot_me) else "bot"))
     )
     if not is_priv:
         from nexichat.utils.tg_compat import is_callback_admin_cached
@@ -441,13 +441,17 @@ async def auto_security_guard(client: Client, message: Message):
     if await is_admin_or_sudo(client, message):
         return
 
-    mention_str = message.from_user.mention if message.from_user else (getattr(getattr(message, "sender_chat", None), "title", None) or "Channel") if message.from_user else "User"
+    mention_str = (
+        message.from_user.mention
+        if message.from_user
+        else escape_md(getattr(getattr(message, "sender_chat", None), "title", None) or "Channel")
+    )
 
     # 1. AI Anti-Scam & Toxic Raid Filter (3-Strike Auto-Warn -> Auto-Mute)
     if has_scam:
         deleted = False
         try:
-            await message.delete()
+            await asyncio.wait_for(message.delete(), timeout=8.0)
             deleted = True
         except Exception as e:
             logger.debug(f"AI Anti-Scam delete notice: {e}")
@@ -456,35 +460,38 @@ async def auto_security_guard(client: Client, message: Message):
             await _stop_prop(message)
             return
         learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
-        adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
-        strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
-        if should_mute and user_id:
-            muted = False
-            try:
-                until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
-                await asyncio.wait_for(
-                    client.restrict_chat_member(
-                        chat_id,
-                        user_id,
-                        ChatPermissions(),
-                        until_date=until_dt,
-                    ),
-                    timeout=8.0,
-                )
-                muted = True
-            except Exception as e:
-                logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
-            warn_text = (
-                f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
-                f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
-                if muted
-                else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
-            )
+        if not user_id:
+            warn_text = f"🛡️ {mention_str}! **{label}** detected & removed."
         else:
-            warn_text = (
-                f"🛡️ {mention_str}! **{label}** detected & removed "
-                f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
-            )
+            adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
+            strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
+            if should_mute:
+                muted = False
+                try:
+                    until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
+                    await asyncio.wait_for(
+                        client.restrict_chat_member(
+                            chat_id,
+                            user_id,
+                            ChatPermissions(),
+                            until_date=until_dt,
+                        ),
+                        timeout=8.0,
+                    )
+                    muted = True
+                except Exception as e:
+                    logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
+                warn_text = (
+                    f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
+                    f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
+                    if muted
+                    else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
+                )
+            else:
+                warn_text = (
+                    f"🛡️ {mention_str}! **{label}** detected & removed "
+                    f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
+                )
         try:
             warn = await safe_send_message(client, chat_id, warn_text, silent_errors=True)
             if warn:

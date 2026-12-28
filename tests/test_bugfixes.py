@@ -406,9 +406,10 @@ class TestBugfixRegressions(unittest.TestCase):
 
         self.loop.run_until_complete(run())
 
+    @patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))])
     @patch("nexichat.utils.media_gen._media_session.get")
     @patch("nexichat.utils.media_gen._media_session.post")
-    def test_media_gen_streamlabs_referer_and_case_insensitive_headers(self, mock_post, mock_get):
+    def test_media_gen_streamlabs_referer_and_case_insensitive_headers(self, mock_post, mock_get, _mock_dns):
         from nexichat.utils.media_gen import generate_ai_image, generate_voice_file
 
         class FakeCaseInsensitiveHeaders:
@@ -6558,7 +6559,7 @@ class TestBugfixRegressions(unittest.TestCase):
                 spy_save.assert_not_awaited()
                 bad_stk_msg.copy.assert_not_awaited()
                 self.assertNotIn("BAD_NSFW_18_STK", cb._stickers_cache)
-                self.assertIn("gande stickers", mock_txt_reply.call_args[0][2].lower())
+                self.assertIn("gandi cheezein", mock_txt_reply.call_args[0][2].lower())
 
                 # Even benign emoji stranger sticker must NOT be scraped/copied into bot cache
                 benign_stranger = MagicMock()

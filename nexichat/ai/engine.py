@@ -89,7 +89,6 @@ from nexichat.ai.self_evolution import (
 from nexichat.ai.human_realism import (
     build_ist_time_reality_hint,
     deduplicate_recent_bot_reply,
-    detect_user_gender,
     fix_time_mismatched_meal_words,
     fix_user_gender_pronouns,
     get_last_owner_manual_message,
@@ -1703,7 +1702,7 @@ async def fetch_wiki_summary(query: str, user_name: str = "Friend") -> Optional[
 
     loop = asyncio.get_running_loop()
     def _call():
-        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(clean)}"
+        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(clean, safe='')}"
         req = urllib.request.Request(url, headers={"User-Agent": "VIPReactionBot/1.0 (contact: @Villanns)"})
         with urllib.request.urlopen(req, timeout=5) as r:
             data = json.loads(r.read(524_288).decode("utf-8", errors="replace"))

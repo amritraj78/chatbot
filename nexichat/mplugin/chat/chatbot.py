@@ -182,7 +182,7 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
         if action in ["auto", "smart", "default"]:
             await set_chatbot_enabled(chat_id, True, bot_id=bot_id)
             uid = message.from_user.id if message.from_user else 0
-            if uid in SUDOERS or uid == int(OWNER_ID):
+            if uid in SUDOERS or (int(OWNER_ID) > 0 and uid > 0 and uid == int(OWNER_ID)):
                 await set_chatbot_mode("auto")
             return await safe_reply_text(
                 message,
@@ -262,7 +262,7 @@ async def api_usage_cmd(client: Client, message: Message):
     Performs real-time live ping & quota diagnostics across all AI providers.
     """
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         if is_userbot_me(await safe_get_me(client)):
             return
         return await safe_reply_text(message, "❌ **This API Quota Dashboard is reserved for the Bot Creator/Sudoers.**")
@@ -286,7 +286,7 @@ async def api_usage_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only the Creator/Sudoers can view this dashboard!", show_alert=True)
 
     await safe_answer_callback(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
@@ -308,7 +308,7 @@ async def db_mode_cmd(client: Client, message: Message):
     if not await should_clone_handle_global_command(client, message, "mode"):
         return
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         if is_userbot_me(await safe_get_me(client)):
             return
         return await safe_reply_text(message, "❌ **This setting is reserved for the Bot Creator/Sudoers.**")
@@ -349,7 +349,7 @@ async def clean_db_cmd(client: Client, message: Message):
     if not await should_clone_handle_global_command(client, message, "cleandb"):
         return
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         me = await safe_get_me(client)
         if is_userbot_me(me):
             return
@@ -385,7 +385,7 @@ async def sync_db_cmd(client: Client, message: Message):
     if not await should_clone_handle_global_command(client, message, "syncdb"):
         return
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         me = await safe_get_me(client)
         if is_userbot_me(me):
             return
@@ -433,7 +433,7 @@ async def mode_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change reply mode!", show_alert=True)
 
     mode_map = {
@@ -457,7 +457,7 @@ async def dbmode_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change this!", show_alert=True)
 
     action = query.data.split("_")[-1]
@@ -2643,7 +2643,7 @@ async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
             sleep_s = 120 + random.uniform(5.0, 20.0)
         try:
             from nexichat.healing.watchdog import record_bg_job_run
-            record_bg_job_run("userbot_unread_catchup", time.monotonic() - t0)
+            record_bg_job_run("userbot_unread_catchup", (time.monotonic() - t0) * 1000.0)
         except Exception:
             pass
         await asyncio.sleep(sleep_s)

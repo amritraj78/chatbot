@@ -30,25 +30,18 @@ from collections import OrderedDict
 from typing import Optional
 import threading
 from nexichat import mongodb
-from nexichat.utils.cache_utils import stable_method_id
+from nexichat.utils.cache_utils import LoopLockRegistry, stable_method_id
 
 sudoersdb = mongodb.sudoers
 _SUDOERS_CACHE: OrderedDict = OrderedDict()
 _SUDOERS_CACHE_TTL_S = 60.0
 _SUDOERS_CACHE_MAX = 500
 _DB_OP_TIMEOUT_S = 6.0
-_SUDO_WRITE_LOCKS: dict = {}
+_SUDO_WRITE_LOCKS = LoopLockRegistry(max_per_loop=512)
 
 
 def _get_sudo_write_lock(bot_id: Optional[int] = None) -> asyncio.Lock:
-    lock = _SUDO_WRITE_LOCKS.get(bot_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        if len(_SUDO_WRITE_LOCKS) > 512:
-            for _lk in [k for k, v in list(_SUDO_WRITE_LOCKS.items()) if not v.locked()]:
-                _SUDO_WRITE_LOCKS.pop(_lk, None)
-        _SUDO_WRITE_LOCKS[bot_id] = lock
-    return lock
+    return _SUDO_WRITE_LOCKS.get_lock(bot_id)
 
 
 def _sudo_cache_key(bot_id: Optional[int] = None) -> tuple:

@@ -79,10 +79,10 @@ class OfflineFrameworkEngine:
             "pipeline": self.pipeline.stats(),
             "evolution": {
                 "generation": int(evo_status.get("generation", 1)),
-                "vault_entries": int(evo_status.get("vault_entries", 0)),
+                "vault_entries": int(evo_status.get("vault_size", evo_status.get("vault_entries", 0))),
                 "accuracy_pct": float(evo_status.get("accuracy_pct", 100.0)),
-                "auto_evolve": bool(evo_status.get("auto_evolve", True)),
-                "api_outages_handled": int(evo_status.get("api_outages_handled", 0)),
+                "auto_evolve": bool(evo_status.get("auto_mode", evo_status.get("auto_evolve", True))),
+                "api_outages_handled": int(evo_status.get("outage_events", evo_status.get("api_outages_handled", 0))),
             },
         }
 

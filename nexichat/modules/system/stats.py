@@ -98,7 +98,7 @@ async def stats(cli: Client, message: Message):
 
     api_info = ""
     user_id = message.from_user.id if message.from_user else 0
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
+    if user_id and (user_id in SUDOERS or (int(OWNER_ID or 0) > 0 and user_id == int(OWNER_ID))):
         try:
             from nexichat.database.chatbot import get_api_usage_stats
             api_info = _format_owner_api_usage(await get_api_usage_stats())
@@ -138,8 +138,9 @@ async def stats_refresh_cb(cli: Client, query: CallbackQuery):
     _uid = getattr(getattr(query, "from_user", None), "id", 0) or 0
     # S1-12: Restrict refresh on owner/sudo panels (containing API block) to owner/sudoers; cooldown per panel
     _existing_txt = str(getattr(getattr(query, "message", None), "text", "") or "")
-    _is_priv_clicker = (_uid in SUDOERS or _uid == int(OWNER_ID))
-    if ("API" in _existing_txt or "Quota" in _existing_txt or "🔑" in _existing_txt) and not _is_priv_clicker:
+    _is_priv_clicker = bool(_uid and (_uid in SUDOERS or (int(OWNER_ID or 0) > 0 and _uid == int(OWNER_ID))))
+    _has_api_block = any(tok in _existing_txt for tok in ("API", "Quota", "🔑", "ᴀᴘɪ", "ǫᴜᴏᴛᴀ", "ᴠɪᴘ ᴀɪ"))
+    if _has_api_block and not _is_priv_clicker:
         return await safe_answer_callback(query, "🔒 Only bot admins can refresh this stats panel.", show_alert=True)
     _now = time.monotonic()
     _ckey = (_chat_key, _msg_id or _uid)
@@ -243,7 +244,7 @@ async def user_profile(client: Client, message: Message):
         return
 
     uptime = get_readable_time(time.time() - _boot_)
-    is_owner = (user.id == int(OWNER_ID))
+    is_owner = bool(user.id and int(OWNER_ID or 0) > 0 and user.id == int(OWNER_ID))
     is_sudo = user.id in SUDOERS
     role = "👑 ᴏᴡɴᴇʀ / ʙᴏss" if is_owner else ("🛡️ sᴜᴅᴏ ᴀᴅᴍɪɴ" if is_sudo else "💎 ᴠɪᴘ ᴍᴇᴍʙᴇʀ")
 
@@ -293,7 +294,7 @@ async def user_profile(client: Client, message: Message):
 async def perf_diagnostics_cmd(client: Client, message: Message):
     """Owner-only live CPU/RAM/uptime/cache/jobs/queue performance snapshot (PERF-10)."""
     uid = getattr(getattr(message, "from_user", None), "id", 0) or 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Owner/Sudoers.**")
     rss_mb = 0.0
     cpu_pct = 0.0

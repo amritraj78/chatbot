@@ -137,7 +137,7 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
         return False
 
     user_id = message.from_user.id
-    if user_id in SUDOERS or user_id == int(OWNER_ID):
+    if user_id in SUDOERS or (int(OWNER_ID) > 0 and user_id > 0 and user_id == int(OWNER_ID)):
         return True
 
     if is_group_chat(message.chat):
@@ -172,7 +172,7 @@ async def chatbot_toggle_cmd(client: Client, message: Message):
         if action in ["auto", "smart", "default"]:
             await set_chatbot_enabled(chat_id, True)
             uid = message.from_user.id if message.from_user else 0
-            if uid in SUDOERS or uid == int(OWNER_ID):
+            if uid in SUDOERS or (int(OWNER_ID) > 0 and uid > 0 and uid == int(OWNER_ID)):
                 await set_chatbot_mode("auto")
                 return await safe_reply_text(message, "⚡ **AI Chatbot Mode: AUTO (Recommended)** 🌸\nChatbot ON hai aur smart AI + DB auto-fallback active hai! 🥰")
             cur_mode = (await get_chatbot_mode() or "auto").upper()
@@ -210,7 +210,7 @@ async def chatbot_callback_handler(client: Client, query: CallbackQuery):
     user_id = query.from_user.id if query.from_user else 0
 
     if is_group_chat(query.message.chat):
-        if user_id not in SUDOERS and user_id != int(OWNER_ID):
+        if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
             try:
                 member = await asyncio.wait_for(client.get_chat_member(chat_id, user_id), timeout=8.0)
                 if member.status not in [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]:
@@ -247,7 +247,7 @@ async def api_usage_cmd(client: Client, message: Message):
     Performs real-time live ping & quota diagnostics across all AI providers.
     """
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This API Quota Dashboard is reserved for the Bot Creator/Sudoers.**")
 
     status_msg = await safe_reply_text(message, "🔍 **ʟɪᴠᴇ ᴀɪ ᴀᴘɪ & sᴇʀᴠᴇʀ ǫᴜᴏᴛᴀ ᴄʜᴇᴄᴋ...**")
@@ -264,7 +264,7 @@ async def api_usage_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only the Creator/Sudoers can view this dashboard!", show_alert=True)
 
     await safe_answer_callback(query, "🔄 Live re-testing all AI APIs...", show_alert=False)
@@ -283,7 +283,7 @@ async def db_mode_cmd(client: Client, message: Message):
     /mode -> Interactive mode selection dashboard
     """
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This setting is reserved for the Bot Creator/Sudoers.**")
 
     if len(message.command) > 1:
@@ -317,7 +317,7 @@ _db_maint_locks = LoopLockRegistry()
 async def clean_db_cmd(client: Client, message: Message):
     """Owner/Sudo command to purge toxic, spam, duplicate, or low-quality learned DB entries."""
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
 
     mlock = _db_maint_locks.get_lock("db_maint")
@@ -347,7 +347,7 @@ async def clean_db_cmd(client: Client, message: Message):
 async def sync_db_cmd(client: Client, message: Message):
     """Owner/Sudo command to re-sync learned replies, Q&A, and DM chats from Telegram DB channel."""
     user_id = message.from_user.id if message.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
 
     from nexichat.database.telegram_db import (
@@ -406,7 +406,7 @@ async def mode_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change reply mode!", show_alert=True)
 
     mode_map = {
@@ -430,7 +430,7 @@ async def dbmode_callback_handler(client: Client, query: CallbackQuery):
     if not query.message:
         return await safe_answer_callback(query, "Message expired or unavailable.", show_alert=True)
     user_id = query.from_user.id if query.from_user else 0
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    if not user_id or (user_id not in SUDOERS and (int(OWNER_ID or 0) <= 0 or user_id != int(OWNER_ID))):
         return await safe_answer_callback(query, "❌ Only Creator/Sudoers can change this!", show_alert=True)
 
     action = query.data.split("_")[-1]
@@ -647,7 +647,7 @@ async def ai_info_command(client: Client, message: Message):
 async def inspect_user_command(client: Client, message: Message):
     """Creator/Sudo command inspecting a user's 14-day timeline digests, trust stage & events."""
     uid = message.from_user.id if message.from_user else 0
-    if uid not in SUDOERS and uid != int(OWNER_ID):
+    if not uid or (uid not in SUDOERS and (int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
     await handle_inspect_command(client, message)
 
@@ -656,7 +656,7 @@ async def inspect_user_command(client: Client, message: Message):
 async def teach_reply_command(client: Client, message: Message):
     """Creator/Sudo command teaching a permanent high-priority trigger -> reply pair."""
     uid = message.from_user.id if message.from_user else 0
-    if uid not in SUDOERS and uid != int(OWNER_ID):
+    if not uid or (uid not in SUDOERS and (int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID))):
         return await safe_reply_text(message, "❌ **This command is reserved for the Bot Creator/Sudoers.**")
     await handle_teach_command(client, message, bot_id=None)
 

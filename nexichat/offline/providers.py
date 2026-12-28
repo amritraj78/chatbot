@@ -99,7 +99,7 @@ class SmartContextualOfflineProvider(OfflineReplyProvider):
 
         vc = ctx.vivid_context
         vivid_dict = vc if isinstance(vc, dict) else None
-        ctx_list = [{"role": "system", "content": str(vc)[:300]}] if (isinstance(vc, str) and vc.strip()) else None
+        ctx_list = [{"role": "system", "text": str(vc)[:300]}] if (isinstance(vc, str) and vc.strip()) else None
         return _generate_smart_offline_reply(
             ctx.user_text,
             user_name=ctx.user_name,

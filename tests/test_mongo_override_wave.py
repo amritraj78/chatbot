@@ -841,8 +841,8 @@ class TestMongoOverrideWave(unittest.TestCase):
         self.assertFalse(re.search(r"user:pass@", banner))
 
         # Standby minimalism check in __main__.py: standby must NOT run ensure_database_indexes or preload
-        with open("nexichat/__main__.py", "r", encoding="utf-8") as f:
-            main_src = f.read()
+        from pathlib import Path
+        main_src = (Path(__file__).resolve().parents[1] / "nexichat" / "__main__.py").read_text(encoding="utf-8")
         self.assertIn("verify_or_register_cluster_config_async", main_src)
         self.assertIn("standby", main_src.lower())
 

@@ -433,7 +433,11 @@ def api_chat():
                     new_loop.close()
 
             future = _WEBAPP_EXECUTOR.submit(_get_reply)
-            reply = future.result(timeout=25)
+            try:
+                reply = future.result(timeout=25)
+            except Exception:
+                future.cancel()
+                raise
 
         if reply == "":
             if anon_budget_consumed:
@@ -1370,12 +1374,22 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
 
     bot_token = getattr(config, "BOT_TOKEN", None) or os.environ.get("BOT_TOKEN")
     if bot_token and public_url:
-        await asyncio.wait_for(asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika"), timeout=15.0)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(configure_telegram_menu_button, bot_token, public_url, "🌸 Anshika"), timeout=15.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as menu_err:
+            logger.debug("Telegram Menu Button startup notice: %s", menu_err)
 
     fail_streak = 0
     while True:
         try:
-            sleep_duration = max(60, int(os.environ.get("KEEPALIVE_INTERVAL_S", "600") or 600)) + random.randint(10, 45)
+            raw_interval = (os.environ.get("KEEPALIVE_INTERVAL_S", "600") or "600").strip()
+            try:
+                parsed_interval = int(raw_interval)
+            except (TypeError, ValueError):
+                parsed_interval = 600
+            sleep_duration = max(60, parsed_interval) + random.randint(10, 45)
             await asyncio.sleep(sleep_duration)
 
             if ping_targets:
@@ -1409,3 +1423,4 @@ async def run_koyeb_keepalive(port: int, public_url: Optional[str] = None):
                 logger.warning("Koyeb Keep-Alive Ping notice (streak=%s): %s", fail_streak, e)
             else:
                 logger.debug("Keep-Alive notice: %s", e)
+            await asyncio.sleep(min(60.0, 5.0 * min(fail_streak, 12)))

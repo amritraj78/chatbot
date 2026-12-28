@@ -170,7 +170,8 @@ async def security_callback_handler(client: Client, query: CallbackQuery):
     chat_id = query.message.chat.id
     user_id = query.from_user.id if query.from_user else 0
 
-    if user_id not in SUDOERS and user_id != int(OWNER_ID):
+    is_host_owner = bool(user_id and int(OWNER_ID or 0) > 0 and user_id == int(OWNER_ID))
+    if not is_host_owner and (not user_id or user_id not in SUDOERS):
         if not await is_callback_admin_cached(
             client, query, sudoers=SUDOERS, owner_id=OWNER_ID, ttl_s=120.0
         ):
@@ -376,6 +377,8 @@ async def auto_security_guard(client: Client, message: Message):
     if not message.from_user and not getattr(message, "sender_chat", None):
         return
 
+    if not getattr(message, "chat", None):
+        return
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else 0
     raw_text = (message.text if isinstance(getattr(message, "text", None), str) else "") or (
@@ -417,13 +420,17 @@ async def auto_security_guard(client: Client, message: Message):
     if await is_admin_or_sudo(client, message):
         return
 
-    mention_str = message.from_user.mention if message.from_user else "User"
+    mention_str = (
+        message.from_user.mention
+        if message.from_user
+        else escape_md(getattr(getattr(message, "sender_chat", None), "title", None) or "User")
+    )
 
     # 1. AI Anti-Scam & Toxic Raid Filter (3-Strike Auto-Warn -> Auto-Mute)
     if has_scam:
         deleted = False
         try:
-            await message.delete()
+            await asyncio.wait_for(message.delete(), timeout=8.0)
             deleted = True
         except Exception as e:
             logger.debug(f"AI Anti-Scam delete notice: {e}")
@@ -432,35 +439,38 @@ async def auto_security_guard(client: Client, message: Message):
             await _stop_prop(message)
             return
         learn_security_threat(str(scam_verdict.get("kind") or "scam"), raw_text)
-        adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
-        strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
-        if should_mute:
-            muted = False
-            try:
-                until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
-                await asyncio.wait_for(
-                    client.restrict_chat_member(
-                        chat_id,
-                        user_id,
-                        ChatPermissions(),
-                        until_date=until_dt,
-                    ),
-                    timeout=8.0,
-                )
-                muted = True
-            except Exception as e:
-                logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
-            warn_text = (
-                f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
-                f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
-                if muted
-                else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
-            )
+        if not user_id:
+            warn_text = f"🛡️ {mention_str}! **{label}** detected & removed."
         else:
-            warn_text = (
-                f"🛡️ {mention_str}! **{label}** detected & removed "
-                f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
-            )
+            adaptive_max = max(1, int(get_security_evolution_stats().get("strike_threshold", 3) or 3))
+            strikes, should_mute = record_scam_strike(chat_id, user_id, max_strikes=adaptive_max)
+            if should_mute:
+                muted = False
+                try:
+                    until_dt = datetime.now(timezone.utc) + timedelta(hours=1)
+                    await asyncio.wait_for(
+                        client.restrict_chat_member(
+                            chat_id,
+                            user_id,
+                            ChatPermissions(),
+                            until_date=until_dt,
+                        ),
+                        timeout=8.0,
+                    )
+                    muted = True
+                except Exception as e:
+                    logger.debug(f"AI Anti-Scam auto-mute notice: {e}")
+                warn_text = (
+                    f"🔇 {mention_str} ko **1 hour ke liye auto-mute** kar diya gaya hai "
+                    f"({strikes}/{adaptive_max} strikes — **{label}** detected) 🛡️"
+                    if muted
+                    else f"🚨 {mention_str}! **{strikes}/{adaptive_max} strikes ({label})** — message deleted! Admins please review 🛡️"
+                )
+            else:
+                warn_text = (
+                    f"🛡️ {mention_str}! **{label}** detected & removed "
+                    f"(⚠️ Warning **{strikes}/{adaptive_max}** — strike {adaptive_max} par auto-mute ho jaoge)."
+                )
         try:
             warn = await safe_send_message(client, chat_id, warn_text, silent_errors=True)
             if warn:
@@ -472,10 +482,8 @@ async def auto_security_guard(client: Client, message: Message):
 
     # 2. Anti-Link Filter
     if has_link:
-        deleted = False
         try:
-            await message.delete()
-            deleted = True
+            await asyncio.wait_for(message.delete(), timeout=8.0)
             warn = await safe_send_message(
                 client,
                 chat_id,
@@ -492,10 +500,8 @@ async def auto_security_guard(client: Client, message: Message):
 
     # 3. Anti-Spam Filter (mass mentions >= 5)
     if has_spam:
-        deleted = False
         try:
-            await message.delete()
-            deleted = True
+            await asyncio.wait_for(message.delete(), timeout=8.0)
             warn = await safe_send_message(
                 client,
                 chat_id,
@@ -553,7 +559,7 @@ async def security_evolve_command(client: Client, message: Message):
     from nexichat.healing.security_evolution import format_security_evolve_report, set_security_auto_evolve_enabled
 
     uid = message.from_user.id if message.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_reply_text(message, "❌ **Only Owner/Sudoers can open /secevolve.**")
     notice = ""
     parts = (getattr(message, "text", None) or "").strip().split()
@@ -578,7 +584,7 @@ async def security_evolve_callback_handler(client: Client, query: CallbackQuery)
     if not query.message:
         return await safe_answer_callback(query, "Message expired.", show_alert=True)
     uid = query.from_user.id if query.from_user else 0
-    if uid != int(OWNER_ID) and uid not in SUDOERS:
+    if not uid or ((int(OWNER_ID or 0) <= 0 or uid != int(OWNER_ID)) and uid not in SUDOERS):
         return await safe_answer_callback(query, "Owner/Sudoers only!", show_alert=True)
     notice, toast = await execute_security_evolve_action(query.data)
     await safe_answer_callback(query, toast, show_alert=False)
