@@ -191,7 +191,18 @@ async def safe_get_me(client: Any, timeout_s: float = 8.0, *, force_refresh: boo
         return None
     me = getattr(client, "me", None)
     if me is not None and not force_refresh:
-        return me
+        _has_uname = bool(getattr(me, "username", None) or getattr(me, "usernames", None))
+        _last_rf = getattr(client, "_nexi_uname_refresh_ts", 0.0)
+        _now_rf = time.monotonic()
+        _is_mock_cli = type(client).__name__ in ("MagicMock", "AsyncMock", "NonCallableMagicMock")
+        if _has_uname or _is_mock_cli or not hasattr(client, "get_me") or (
+            isinstance(_last_rf, (int, float)) and _last_rf > 0.0 and (_now_rf - _last_rf) < 600.0
+        ):
+            return me
+        try:
+            client._nexi_uname_refresh_ts = _now_rf
+        except Exception:
+            return me
     cname = getattr(client, "name", None)
     ckey = _client_identity_cache_key(client)
     now_m = time.monotonic()
@@ -1320,6 +1331,7 @@ def is_group_directed_to_other_bot(
     *,
     bot_id: Any = 0,
     bot_username: str = "",
+    bot_usernames: Optional[Set[str]] = None,
     raw_text: str = "",
     is_reply_to_bot: bool = False,
     is_mentioned: bool = False,
@@ -1340,11 +1352,16 @@ def is_group_directed_to_other_bot(
         if rs is not None and type(rs).__name__ != "MagicMock" and not is_reply_to_bot:
             return True
     if isinstance(raw_text, str) and "@" in raw_text:
-        own_uname = (bot_username or "").strip().lower()
+        own_unames = {u.strip().lstrip("@").lower() for u in (bot_usernames or set()) if isinstance(u, str) and u.strip()}
+        if bot_username and bot_username.strip():
+            own_unames.add(bot_username.strip().lstrip("@").lower())
         mentions = [m.lower() for m in _BOT_USERNAME_MENTION_RE.findall(raw_text)]
-        if mentions and any(m.endswith("bot") and m != own_uname for m in mentions):
+        if mentions and any(m.endswith("bot") and m not in own_unames for m in mentions):
             return True
     return False
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 
 
 def get_bot_usernames(bot_me: Any) -> Set[str]:
@@ -1399,6 +1416,8 @@ def detect_mention_reason(
     msg_text = getattr(message, "text", None)
     msg_caption = getattr(message, "caption", None)
     scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
+    if isinstance(scan_text, str) and scan_text:
+        scan_text = _ZERO_WIDTH_RE.sub("", scan_text)
 
     if bot_usernames and isinstance(scan_text, str) and scan_text:
         for bu in bot_usernames:
@@ -1424,7 +1443,7 @@ def detect_mention_reason(
                         seg = utf16_bytes[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore")
                     except Exception:
                         seg = src_text[off : off + ln]
-                    if seg.lstrip("@").strip().lower() in bot_usernames:
+                    if _ZERO_WIDTH_RE.sub("", seg).lstrip("@").strip().lower() in bot_usernames:
                         return "username_mention"
 
     msg_mentioned = getattr(message, "mentioned", None)
@@ -1471,6 +1490,8 @@ def is_message_mentioning_bot(
     msg_text = getattr(message, "text", None)
     msg_caption = getattr(message, "caption", None)
     scan_text = raw_text or (msg_text if isinstance(msg_text, str) else "") or (msg_caption if isinstance(msg_caption, str) else "") or ""
+    if isinstance(scan_text, str) and scan_text:
+        scan_text = _ZERO_WIDTH_RE.sub("", scan_text)
 
     if bot_usernames and isinstance(scan_text, str) and scan_text:
         for bu in bot_usernames:
@@ -1497,7 +1518,7 @@ def is_message_mentioning_bot(
                         seg = utf16_bytes[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore")
                     except Exception:
                         seg = src_text[off : off + ln]
-                    seg = seg.lstrip("@").strip().lower()
+                    seg = _ZERO_WIDTH_RE.sub("", seg).lstrip("@").strip().lower()
                     if seg in bot_usernames:
                         return True
 

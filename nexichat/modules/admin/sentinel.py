@@ -311,7 +311,8 @@ async def run_preventive_optimization(
         pass
     evicted_users = 0
     backup_ok = True
-    if client is not None:
+    is_cpu_relief = (reason == "high_cpu")
+    if client is not None and not is_cpu_relief:
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
             off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
@@ -323,13 +324,14 @@ async def run_preventive_optimization(
                 save_buckets=True,
                 prune_mongo=True,
                 cache_cap=600,
-            ))
+                skip_gc=True,
+            ), timeout_s=120.0)
             if off_res is not None:
                 evicted_users = int(off_res.get("evicted_users", 0))
                 record_backup_result(True)
         except Exception as exc:
             backup_ok = False
-            await notify_owner_backup_failure(client, f"Preventive optimization backup failed: {exc}")
+            await notify_owner_backup_failure(client, f"Preventive optimization backup failed: {type(exc).__name__}: {exc}")
     if deleted_files == 0:
         await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     return {
@@ -418,6 +420,7 @@ def get_sentinel_keyboard() -> InlineKeyboardMarkup:
 
 
 _SENTINEL_OFFLOAD_LOCK: asyncio.Lock | None = None
+_last_nightly_retry_ts: float = 0.0
 
 
 async def _run_guarded_offload(coro_factory, *, timeout_s: float = 90.0):
@@ -447,28 +450,39 @@ async def check_and_alert_storage(client: Client):
     3. Auto-cleans cache when owner is unavailable at >= 85% and notifies owner with details.
     4. Guarantees learned memory is never lost (safely saved in Telegram & MongoDB).
     """
-    global _reported_ram_milestones, _reported_disk_milestones, _last_clean_time, _last_nightly_clean_date
+    global _reported_ram_milestones, _reported_disk_milestones, _last_clean_time, _last_nightly_clean_date, _last_nightly_retry_ts
 
     now = time.time()
     ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     ist_date_key = ist_now.strftime("%Y-%m-%d")
 
     # Nightly 3 AM IST automatic deep compaction & cleanup (Zero-Bloat Telegram DB sync)
-    if ist_now.hour == 3 and _last_nightly_clean_date != ist_date_key:
+    if (
+        ist_now.hour == 3
+        and _last_nightly_clean_date != ist_date_key
+        and (now - _last_nightly_retry_ts) >= 900.0
+    ):
         _last_nightly_clean_date = ist_date_key
         try:
             from nexichat.database.chatbot import purge_low_quality_db_entries, offload_ram_to_telegram
-            await purge_low_quality_db_entries()
+            from nexichat.database.telegram_db import get_db_chats, is_telegram_channel_cooling_down
+            # Isolate purge so a slow Mongo cleanup never causes the nightly backup to fail
+            try:
+                await asyncio.wait_for(purge_low_quality_db_entries(), timeout=30.0)
+            except Exception as purge_err:
+                logger.warning("Nightly 3 AM IST purge skipped: %s: %s", type(purge_err).__name__, purge_err)
+            _db_targets = get_db_chats()
+            _can_upload_tg = bool(_db_targets) and not is_telegram_channel_cooling_down()
             off_res = await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
                 idle_seconds=120,
                 shrink_caches=True,
-                upload_snapshot=True,
-                save_shards=True,
-                save_buckets=True,
+                upload_snapshot=_can_upload_tg,
+                save_shards=_can_upload_tg,
+                save_buckets=_can_upload_tg,
                 prune_mongo=True,
                 cache_cap=200,
-            ))
+            ), timeout_s=150.0)
             try:
                 from nexichat.ai.question_checklist import cleanup_expired_checklist_entries
                 cleanup_expired_checklist_entries(max_age_hours=72.0)
@@ -476,27 +490,34 @@ async def check_and_alert_storage(client: Client):
                 pass
             if off_res is None:
                 _last_nightly_clean_date = ""
+            elif not _db_targets:
+                record_backup_result(True, detail="local_only (DATABASE_CHANNEL unset)")
+                logger.info("Nightly 3 AM IST local maintenance complete (no DATABASE_CHANNEL/DATABASE_GROUP configured).")
             else:
-                record_backup_result(True)
+                record_backup_result(True, detail="snapshot synced" if off_res.get("snapshot_uploaded") else "local+buckets synced")
                 logger.info("Nightly 3 AM IST maintenance complete: Telegram shards, buckets, and compact snapshot synced.")
         except Exception as e:
-            logger.debug(f"Nightly maintenance notice: {e}")
-            await notify_owner_backup_failure(client, f"Nightly 3 AM IST backup error: {e}")
+            _last_nightly_clean_date = ""
+            _last_nightly_retry_ts = now
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.warning(f"Nightly maintenance notice: {err_msg}")
+            await notify_owner_backup_failure(client, f"Nightly 3 AM IST backup error: {err_msg}")
 
-    if (now - _last_clean_time) > 300:
+    if (now - _last_clean_time) > 1800:
         await asyncio.wait_for(asyncio.to_thread(clean_cache, 600), timeout=20.0)
         _last_clean_time = now
         try:
             from nexichat.database.chatbot import offload_ram_to_telegram
             await _run_guarded_offload(lambda: offload_ram_to_telegram(
                 client,
-                idle_seconds=300,
+                idle_seconds=600,
                 shrink_caches=True,
                 upload_snapshot=False,
                 save_shards=False,
                 save_buckets=True,
-                prune_mongo=True,
+                prune_mongo=False,
                 cache_cap=1200,
+                skip_gc=True,
             ))
         except Exception as e:
             logger.debug(f"Periodic active-only RAM offload notice: {e}")
@@ -506,7 +527,7 @@ async def check_and_alert_storage(client: Client):
     ram = get_ram_stats()
     cache_files, cache_mb = get_cache_size()
 
-    # Preventive CPU/Checklist Optimization before overload (CPU >= 75%)
+    # Preventive CPU/Checklist Optimization before overload (CPU >= 75% — local trim only, NO heavy snapshot uploads!)
     if cpu["used_percent"] >= 75.0:
         try:
             await run_preventive_optimization(client, reason="high_cpu")
@@ -851,6 +872,10 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
+    _b_status = str(backup_st.get('status', 'Successful') or 'Successful')
+    _b_err = str(backup_st.get('last_error', '') or '').strip()[:90]
+    _b_line = f"`{_b_status}` (`{_b_err}`)" if (_b_status == "Failed" and _b_err) else f"`{_b_status}`"
+
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
 ᴠ2.1 • **ᴘʀɪᴏʀɪᴛʏ:** ᴛᴇʟᴇɢʀᴀᴍ 🥇 → ᴍᴏɴɢᴏᴅʙ 🥈 → ᴋᴏʏᴇʙ 🥉
 
@@ -866,7 +891,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 📦 **3. ᴋᴏʏᴇʙ ᴇᴄᴏ-ᴍɪᴄʀᴏ (ʟᴏᴄᴀʟ ᴄᴀᴄʜᴇ)**
 • **ᴄᴘᴜ ᴜsᴀɢᴇ / ᴀᴠᴀɪʟᴀʙʟᴇ:** `{cpu['used_percent']}%` / `{cpu['available_percent']}%`
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ʀᴀᴍ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}% used | {round(max(0.0, 100.0 - ram['percent']), 1)}% avail)
-• **ʙᴀᴄᴋᴜᴘ sᴛᴀᴛᴜs:** `{backup_st.get('status', 'Successful')}`
+• **ʙᴀᴄᴋᴜᴘ sᴛᴀᴛᴜs:** {_b_line}
 • **ᴘʀᴏᴄᴇss ʀᴀᴍ:** `{proc_ram} MB` (ʙᴏᴛ ᴇɴɢɪɴᴇ)
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ᴅɪsᴋ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)
 • **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`

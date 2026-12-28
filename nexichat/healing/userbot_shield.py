@@ -417,7 +417,17 @@ class UserbotSafetyShield:
             if len(uw) > self.max_per_user_busy_hour + 10:
                 del uw[:-(self.max_per_user_busy_hour + 10)]
             self._user_hour_windows[ukey] = uw
-        self._persist_quotas(now=ts)
+        self._dirty_quotas = True
+        try:
+            asyncio.get_running_loop()
+            last_pq = float(getattr(self, "_last_quota_persist_ts", 0.0) or 0.0)
+            if (ts - last_pq) >= 20.0:
+                self._last_quota_persist_ts = ts
+                self._dispatch_persist(quotas=True, now=ts, sync=False)
+        except RuntimeError:
+            # Synchronous caller (e.g. unit tests / offline CLI): persist immediately for durability
+            self._last_quota_persist_ts = ts
+            self._persist_quotas(now=ts)
         return (True, "ok")
 
     def get_minute_retry_wait_s(

@@ -1986,7 +1986,7 @@ async def save_user_buckets_to_telegram(
                 )
                 ref = await _edit_or_send_db_message(client, target_peer, existing_mid, bucket_text)
             else:
-                gz_bytes = gzip.compress(body_json.encode("utf-8"))
+                gz_bytes = await asyncio.wait_for(asyncio.to_thread(gzip.compress, body_json.encode("utf-8"), compresslevel=6), timeout=15.0)
                 caption = (
                     f"✦ **#DATABASE #USER_BUCKET_{b_key}** ✦\n"
                     f"📦 Compressed User Index (`users={len(merged_users)}`)"
@@ -2838,7 +2838,7 @@ async def save_self_learning_vault_to_telegram(
     if not force and (sha12 == _TG_SL_LAST_HASH or (time.time() - _TG_SL_LAST_SYNC_TS) < _TG_SL_MIN_SYNC_INTERVAL):
         return None
 
-    wire_bytes = gzip.compress(raw_json, compresslevel=9)
+    wire_bytes = await asyncio.wait_for(asyncio.to_thread(gzip.compress, raw_json, compresslevel=6), timeout=15.0)
     b64_len = ((len(wire_bytes) + 2) // 3) * 4
     use_doc = b64_len > 3200
 
@@ -3289,12 +3289,16 @@ async def save_timeline_buckets_to_telegram(
         if not target_peer:
             continue
 
-        payload_json = json.dumps(
-            {"v": 1, "b": b_int, "gen_ts": time.time(), "rows": rows},
-            ensure_ascii=False,
-            separators=(",", ":"),
-         default=str)
-        gz_bytes = gzip.compress(payload_json.encode("utf-8"))
+        def _build_tl_gz(_b=b_int, _rows=rows) -> bytes:
+            payload_json = json.dumps(
+                {"v": 1, "b": _b, "gen_ts": time.time(), "rows": _rows},
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+            return gzip.compress(payload_json.encode("utf-8"), compresslevel=6)
+
+        gz_bytes = await asyncio.wait_for(asyncio.to_thread(_build_tl_gz), timeout=15.0)
         caption = (
             f"✦ **#DATABASE #TIMELINE_BUCKET_{b_key}** ✦\n"
             f"🕒 `14d_turns={len(rows)}` • `{datetime.now(_IST_TIMEZONE).strftime('%Y-%m-%d %H:%M')}`"
@@ -3484,11 +3488,15 @@ async def upload_memory_snapshot_to_telegram(
 
     from nexichat import nexichat as main_app
 
-    raw_bytes = gzip.compress(json.dumps(snapshot_payload, ensure_ascii=False, default=str).encode("utf-8"))
+    def _build_snap_bytes() -> bytes:
+        raw_json = json.dumps(snapshot_payload, ensure_ascii=False, default=str).encode("utf-8")
+        return gzip.compress(raw_json, compresslevel=6)
+
+    raw_bytes = await asyncio.wait_for(asyncio.to_thread(_build_snap_bytes), timeout=15.0)
     _snap_hmac_key = (os.getenv("TG_DB_HMAC_KEY") or "").strip()
     if _snap_hmac_key:
         from nexichat.utils.crypto_vault import encrypt_bytes
-        raw_bytes = encrypt_bytes(raw_bytes, secret=_snap_hmac_key)
+        raw_bytes = await asyncio.wait_for(asyncio.to_thread(encrypt_bytes, raw_bytes, secret=_snap_hmac_key), timeout=15.0)
     ts = datetime.now(_IST_TIMEZONE).strftime("%Y%m%d_%H%M%S")
     caption = redact_secrets(
         f"✦ **#DATABASE #MEMORY_SNAPSHOT** ✦\n"

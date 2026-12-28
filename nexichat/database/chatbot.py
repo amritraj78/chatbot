@@ -1604,6 +1604,10 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
         chatai_ids_to_delete: List[Any] = []
         chatai_fallback_filters: List[Dict[str, Any]] = []
         _chatai_scanned = 0
+        try:
+            _purge_cap = max(500, int(os.getenv("DB_PURGE_MAX_SCAN", "5000") or 5000))
+        except (TypeError, ValueError):
+            _purge_cap = 5000
 
         def _safe_score(d: Dict[str, Any]) -> int:
             try:
@@ -1613,8 +1617,12 @@ async def purge_low_quality_db_entries() -> Dict[str, int]:
 
         async for doc in chatai_db.find():
             _chatai_scanned += 1
+            if _chatai_scanned > _purge_cap:
+                break
             if _chatai_scanned > 50000:
                 break
+            if _chatai_scanned % 250 == 0:
+                await asyncio.sleep(0)
             if not isinstance(doc, dict):
                 continue
             try:
@@ -2634,7 +2642,35 @@ async def get_dm_history(
     cached_turns = list(_dm_history_cache.get(ckey) or [])
     if cached_turns and len(cached_turns) >= req_limit:
         return cached_turns[-req_limit:]
-    if cached_turns and _dm_history_hydrated.get(ckey) and req_limit <= 80:
+    if cached_turns and _dm_history_hydrated.get(ckey):
+        # Once hydrated, short-term turns (<=80) serve straight from RAM with zero I/O.
+        # For deeper history requests (e.g. limit=500), pull cold SQLite rows without re-hitting Telegram/Mongo every turn.
+        if req_limit <= 80:
+            return cached_turns[-req_limit:]
+        try:
+            _ft_fast = float(_DM_FORGET_TIMESTAMPS.get(ckey, 0.0) or 0.0)
+            _tl_deep = query_cold_timeline("dm", user_id=user_id, bot_id=bot_id, limit=req_limit)
+            if _ft_fast > 0:
+                _tl_deep = [r for r in _tl_deep if float(r.get("time") or 0.0) > _ft_fast]
+            if _tl_deep:
+                merged_fast: List[Dict[str, Any]] = []
+                seen_fast = set()
+                for m in list(_tl_deep) + cached_turns:
+                    if not isinstance(m, dict):
+                        continue
+                    txt_f = str(m.get("text") or "").strip()
+                    if not txt_f:
+                        continue
+                    ts_f = float(m.get("time") or 0.0)
+                    sig_f = (str(m.get("role") or "user"), txt_f, int(ts_f // 10) if ts_f > 0 else 0)
+                    if sig_f in seen_fast:
+                        continue
+                    seen_fast.add(sig_f)
+                    merged_fast.append(m)
+                merged_fast.sort(key=lambda x: float(x.get("time") or 0.0))
+                return merged_fast[-req_limit:]
+        except Exception:
+            pass
         return cached_turns[-req_limit:]
 
     forget_ts = await get_dm_forget_ts(user_id, bot_id=bot_id)
@@ -2660,14 +2696,12 @@ async def get_dm_history(
         return merged[-max(req_limit, 120):]
 
     # 1st Priority: Telegram Cloud (#TIMELINE_BUCKET / #DM_CHAT)
+    tg_recalled: List[Dict[str, Any]] = []
     if client is not None:
-        recalled = await recall_dm_from_telegram_channel(user_id, limit=max(limit, 80), bot_id=bot_id, client=client)
-        if recalled:
-            _dm_history_cache[ckey] = _merge_turns(recalled, cached_turns)
-            _dm_history_hydrated[ckey] = True
-            return _dm_history_cache[ckey][-limit:]
+        tg_recalled = await recall_dm_from_telegram_channel(user_id, limit=max(limit, 80), bot_id=bot_id, client=client)
 
-    # 2nd Priority: MongoDB Atlas dm_history_db (sharded per user_id % N + primary fallback)
+    # 2nd Priority: MongoDB Atlas dm_history_db (also merged if Telegram recall returned partial/older history)
+    mongo_turns: List[Dict[str, Any]] = []
     try:
         doc = None
         for dm_col in _iter_user_shard_read_cols("dm_history", dm_history_db, user_id):
@@ -2680,23 +2714,28 @@ async def get_dm_history(
                 if isinstance(m, dict) and (forget_ts <= 0 or float(m.get("time") or 0.0) > forget_ts)
             ]
             if msgs_filtered:
-                _dm_history_cache[ckey] = _merge_turns(msgs_filtered, cached_turns)
-                _dm_history_hydrated[ckey] = True
-                uname = str(doc.get("user_name") or "Friend")
-                for m in msgs_filtered:
-                    if m.get("text"):
-                        record_timeline_event(
-                            "dm",
-                            user_id=user_id,
-                            bot_id=bot_id,
-                            role=str(m.get("role") or "user"),
-                            sender_name=uname,
-                            text=str(m.get("text") or ""),
-                            ts=float(m.get("time") or time.time()),
-                        )
-                return _dm_history_cache[ckey][-limit:]
+                mongo_turns = msgs_filtered
+                if not tg_recalled:
+                    uname = str(doc.get("user_name") or "Friend")
+                    for m in msgs_filtered[-80:]:
+                        if m.get("text"):
+                            record_timeline_event(
+                                "dm",
+                                user_id=user_id,
+                                bot_id=bot_id,
+                                role=str(m.get("role") or "user"),
+                                sender_name=uname,
+                                text=str(m.get("text") or ""),
+                                ts=float(m.get("time") or time.time()),
+                            )
     except Exception as e:
         logger.debug(f"Failed to fetch DM history from MongoDB: {e}")
+
+    if tg_recalled or mongo_turns:
+        combined = _merge_turns(tg_recalled + mongo_turns, cached_turns)
+        _dm_history_cache[ckey] = combined[-80:]
+        _dm_history_hydrated[ckey] = True
+        return combined[-req_limit:]
 
     # 3rd Priority: Koyeb Local Ephemeral 14-day SQLite Cold Timeline
     try:
@@ -2704,15 +2743,16 @@ async def get_dm_history(
         if forget_ts > 0:
             tl_rows = [r for r in tl_rows if float(r.get("time") or 0.0) > forget_ts]
         if tl_rows:
-            _dm_history_cache[ckey] = _merge_turns(tl_rows, cached_turns)
+            combined_tl = _merge_turns(tl_rows, cached_turns)
+            _dm_history_cache[ckey] = combined_tl[-80:]
             _dm_history_hydrated[ckey] = True
-            return _dm_history_cache[ckey][-limit:]
+            return combined_tl[-req_limit:]
     except Exception:
         pass
 
     if cached_turns:
         _dm_history_hydrated[ckey] = True
-        return cached_turns[-limit:]
+        return cached_turns[-req_limit:]
 
     mem = await get_vivid_user_memory(user_id, bot_id=bot_id)
     if mem and isinstance(mem.get("dialogue"), list) and mem["dialogue"]:
@@ -3029,6 +3069,7 @@ TOPIC_KEYWORDS = {
     "emotions": ["udaas", "sad", "khush", "happy", "breakup", "love", "friend", "dost", "alone", "miss", "dil", "akela"],
     "food": ["khana", "dinner", "lunch", "food", "maggi", "chai", "coffee", "roti", "pizza", "momos", "ice cream", "pasta", "biryani"],
     "gaming": ["game", "bgmi", "pubg", "freefire", "valorant", "cricket", "gaming", "match", "kohli"],
+    "sports": ["cricket", "football", "badminton", "volleyball", "chess", "tennis", "match", "ipl", "kohli", "rohit", "dhoni", "batting", "bowling", "gym", "workout", "running"],
     "movies": ["movie", "film", "series", "anime", "netflix", "show", "reels", "instagram", "youtube"],
     "work": ["office", "job", "kaam", "work", "busy", "meeting", "project"],
     "family": ["mummy", "papa", "maa", "bhai", "behen", "sister", "brother", "ghar", "family", "dost"],
@@ -3048,6 +3089,9 @@ _FACT_PATTERNS = [
     re.compile(r"\b(?:mujhe|i like|i love|my fav(?:ourite)?|fav(?:ourite)?)\s+([A-Za-z\u0900-\u097F\s]{2,26}?)(?:\s+(?:pasand hai|bohot pasand|achha lagta|acchi lagti|hai|fan))?\b", re.IGNORECASE),
     re.compile(r"\b([A-Za-z]{3,18}(?:\s+[A-Za-z]{3,15})?)\s+(?:ke fan|ka fan|my fav|pasand hai)\b", re.IGNORECASE),
     re.compile(r"\b(?:kal mera|mera)\s+([A-Za-z0-9\s]{3,28}?\b(?:exam|paper|interview|birthday|trip))\b", re.IGNORECASE),
+    re.compile(r"\b(?:mai|main|abhi|me)?\s*(cricket|football|badminton|volleyball|chess|tennis|bgmi|pubg|freefire|valorant|ludo|carrom|kabaddi)\s+(?:khel|dekh)\s*(?:rah[aei]|rha|rhi|ke\s+aaya|ke\s+aya)\b", re.IGNORECASE),
+    re.compile(r"\b(?:playing|watching)\s+(cricket|football|badminton|volleyball|chess|tennis|bgmi|pubg|freefire|valorant|match|movie|anime|series)\b", re.IGNORECASE),
+    re.compile(r"\b(?:gym|workout|running|coaching|tuition|office|duty|shop|dukan)\s+(?:ja|jaa|mein|me|se)\s*(?:rah[aei]|rha|rhi|hu|hoon|aaya|aya)\b", re.IGNORECASE),
 ]
 
 _FACT_NOISE_RE = re.compile(
@@ -3194,7 +3238,7 @@ def _apply_vivid_turn_mutation(
             if any(re.search(rf"\b{re.escape(kw)}\b", text_lower) for kw in keywords):
                 if topic not in current_topics:
                     current_topics.append(topic)
-        mem["topics"] = current_topics[-8:]
+        mem["topics"] = current_topics[-12:]
         try:
             from nexichat.ai.human_realism import detect_user_gender
             _ug = detect_user_gender(text, user_name=user_name or mem.get("name") or "", existing_gender=mem.get("gender"))
@@ -3205,7 +3249,7 @@ def _apply_vivid_turn_mutation(
         new_facts = _extract_user_facts(text)
         if new_facts:
             existing_facts = list(dict.fromkeys([*(mem.get("facts") or []), *new_facts]))
-            mem["facts"] = existing_facts[-8:]
+            mem["facts"] = existing_facts[-16:]
         new_events = _extract_scheduled_events(text, now_ts=now)
         if new_events:
             cur_evts = list(mem.get("scheduled_events") or [])
@@ -4063,6 +4107,7 @@ async def format_vivid_user_context(
     chat_id: Optional[int] = None,
     include_dm_secrets: bool = True,
     current_query: str = "",
+    dm_history: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     Analyze long-term returning-user history (14-Day DM/Group Digest + Semantic Flashbacks + Cross-Chat Notes),
@@ -4091,7 +4136,7 @@ async def format_vivid_user_context(
             topics_str = ", ".join(topics)
         facts = mem.get("facts", [])
         if facts and include_dm_secrets:
-            facts_str = f" Key facts remembered: {'; '.join(facts[:5])}."
+            facts_str = f" Key facts remembered: {'; '.join(facts[-10:])}."
         cur_mood = str(mem.get("mood") or "normal").lower()
         last_seen_m = float(mem.get("last_seen") or 0.0)
         mood_is_fresh = last_seen_m > 0 and (time.time() - last_seen_m) < 14400.0
@@ -4146,7 +4191,7 @@ async def format_vivid_user_context(
     # Summarize turns older than the 20 recent turns sent verbatim to the LLM (DM only)
     if include_dm_secrets:
         try:
-            all_turns = await get_dm_history(user_id, limit=120, bot_id=bot_id)
+            all_turns = list(dm_history) if dm_history is not None else await get_dm_history(user_id, limit=120, bot_id=bot_id)
             if len(all_turns) > 24:
                 older_user_msgs = [
                     str(t.get("text") or "").strip()[:95]
@@ -4326,7 +4371,7 @@ def record_recent_group_message(
     bot_id: Any = 0,
     reply_to_user_name: str = "",
 ) -> None:
-    """Keep rolling window of last 12 messages in a group chat with explicit (to Target) thread awareness."""
+    """Keep rolling window of last 24 messages in a group chat with explicit (to Target) thread awareness."""
     if not chat_id or not text:
         return
     clean_t = re.sub(r"\s+", " ", text).strip()[:140]
@@ -4345,8 +4390,8 @@ def record_recent_group_message(
     line = f"{tag}: {clean_t}"
     if not buf or buf[-1] != line:
         buf.append(line)
-    if len(buf) > 12:
-        del buf[:-12]
+    if len(buf) > 24:
+        del buf[:-24]
 
 
 def get_recent_group_context(chat_id: int, *, bot_id: Any = 0, limit: int = 12) -> str:
@@ -4702,6 +4747,7 @@ async def offload_ram_to_telegram(
     save_shards: bool = False,
     save_buckets: bool = False,
     cache_cap: int = 500,
+    skip_gc: bool = False,
 ) -> Dict[str, Any]:
     """
     Upload buffered/cold chat memory to Telegram DB channel and free Koyeb RAM + MongoDB bloat:
@@ -4816,10 +4862,10 @@ async def offload_ram_to_telegram(
         if not entry or (now - entry[2]) >= 300:
             _last_db_reply_used.pop(fk, None)
 
-    # MongoDB Diet: prune heavy DM history rows once Telegram msg_id archival is verified
+    # MongoDB Diet: prune heavy DM history rows once Telegram msg_id archival is verified (bounded batch for Koyeb eco-micro)
     if prune_mongo:
         try:
-            archive_docs = await asyncio.wait_for(tg_archive_db.find().limit(400).to_list(length=400), timeout=10.0)
+            archive_docs = await asyncio.wait_for(tg_archive_db.find().limit(80).to_list(length=80), timeout=10.0)
             for adoc in archive_docs:
                 if adoc.get("_meta") or not adoc.get("msg_ids"):
                     continue
@@ -4906,7 +4952,8 @@ async def offload_ram_to_telegram(
             _qa_priority.clear()
             _qa_priority.update(new_prios)
 
-    await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
+    if not skip_gc:
+        await asyncio.wait_for(asyncio.to_thread(gc.collect), timeout=15.0)
     return {
         "evicted_users": evicted_users,
         "mongo_pruned": mongo_pruned,

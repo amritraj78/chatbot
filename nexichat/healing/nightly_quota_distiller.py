@@ -259,10 +259,13 @@ class NightlyQuotaDistiller:
                         continue
                     col = target_db[cname]
                     try:
+                        def _query_long_docs(c=col, k_idx=self.keep_recent_raw, lim=max(200, self.max_users_per_run * 4)):
+                            try:
+                                return list(c.find({f"messages.{k_idx}": {"$exists": True}}).limit(lim))
+                            except Exception:
+                                return list(c.find({"messages": {"$exists": True}}).limit(lim))
                         _all_docs = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                lambda c=col: list(c.find({"messages": {"$exists": True}}).limit(max(200, self.max_users_per_run * 4)))
-                            ),
+                            asyncio.to_thread(_query_long_docs),
                             timeout=8.0,
                         )
                         if _all_docs:
@@ -365,7 +368,7 @@ class NightlyQuotaDistiller:
             except Exception:
                 pass
 
-        if users_scanned > 0:
+        if users_scanned > 0 or target_dbs:
             self._completed_keys.add((date_str, window_name))
             if len(self._completed_keys) > 30:
                 self._completed_keys = set(sorted(self._completed_keys)[-15:])

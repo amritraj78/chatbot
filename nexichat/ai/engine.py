@@ -735,7 +735,7 @@ def _attach_delimited_vivid_context(
     prompt: str,
     vivid_context: Optional[str],
     *,
-    max_chars: int = 3200,
+    max_chars: int = 3800,
     first_party_directives: Optional[Any] = None,
     max_directive_chars: int = 800,
 ) -> str:
@@ -2229,7 +2229,7 @@ async def query_groq_api(
                                 single_line=use_single,
                                 apply_emoji_moderation=False,
                                 return_none_on_invalid=True,
-                                allow_casual_tum=("Close Bestie" in (vivid_context or "")),
+                                allow_casual_tum=(rel_stage == "close_bestie" or "Close Bestie" in (vivid_context or "")),
                             )
                             if cleaned:
                                 if rate_limit_tracker is not None:
@@ -3697,12 +3697,31 @@ async def _generate_conversational_response_core(
             from nexichat.ai.realism_guard import apply_realism_post_guards as _rg_post
             from nexichat.ai.safety_guards import is_canonical_crisis_reply as _rg_is_canon
             if not _rg_is_canon(reply_str):
+                _stored_mems: List[str] = []
+                if isinstance(vivid_mem, dict):
+                    for _mf in (vivid_mem.get("facts") or [])[-10:]:
+                        if _mf:
+                            _stored_mems.append(str(_mf))
+                    for _mn in (vivid_mem.get("ai_life_notes") or [])[-4:]:
+                        if _mn:
+                            _stored_mems.append(str(_mn))
+                    if vivid_mem.get("last_summary"):
+                        _stored_mems.append(str(vivid_mem["last_summary"]))
+                    for _mt in (vivid_mem.get("topics") or [])[-6:]:
+                        if _mt and str(_mt).lower() != "general":
+                            _stored_mems.append(str(_mt))
+                for _ut in (user_context or [])[-16:]:
+                    if isinstance(_ut, dict) and _ut.get("role") == "user" and _ut.get("text"):
+                        _stored_mems.append(str(_ut["text"])[:140])
+                if is_group_turn and grp_recent:
+                    _stored_mems.extend(ln[:140] for ln in grp_recent.splitlines()[-10:] if ln.strip())
                 reply_str = _rg_post(
                     bot_id,
                     int(user_id or 0),
                     user_text,
                     reply_str,
                     rel_stage=rel_stage,
+                    stored_memories=_stored_mems or None,
                     confirmed_name=str(user_name or ""),
                     is_group=bool(chat_id is not None),
                     is_crisis=False,
@@ -3763,7 +3782,11 @@ async def _generate_conversational_response_core(
             except Exception:
                 pass
         if not is_question_mode and recent_bot_replies:
-            _deduped = deduplicate_recent_bot_reply(reply_str, recent_bot_replies)
+            _deduped = deduplicate_recent_bot_reply(
+                reply_str,
+                recent_bot_replies,
+                allow_silence_on_dup=(not is_group_turn),
+            )
             if _deduped == "":
                 return ""
             reply_str = _deduped
@@ -4023,13 +4046,14 @@ async def _generate_conversational_response_core(
             user_id, user_name, bot_id=bot_id, client=client, chat_id=chat_id,
             include_dm_secrets=not is_group_turn,
             current_query=cleaned,
+            dm_history=_raw_dm_history,
         )
         if user_id
         else ""
     )
     grp_recent = ""
     if is_group_turn:
-        grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=12)
+        grp_recent = get_recent_group_context(chat_id, bot_id=bot_id or 0, limit=20)
         if grp_recent:
             vivid_context = f"{vivid_context}\n{grp_recent}".strip()
     if lang == "english":
@@ -4377,8 +4401,12 @@ async def _generate_conversational_response_core(
             r"good\s+(?:morning|afternoon|evening|night)|subh\s+ratri|gn|gm|ga|ge|bye+|byee+|tata)$",
             cleaned,
         ))
+        _has_recent_topic = bool(
+            user_context
+            and any((time.time() - float(t.get("time") or 0.0)) < 600.0 for t in user_context[-3:] if isinstance(t, dict))
+        )
         _allow_short_cold_db = (not has_active_chat) and (not is_group_turn) and (len(cleaned.split()) <= 3 and not _is_ctx_sensitive)
-        if mode == "auto" and not quoted_context and not is_group_turn and (_is_routine_ping or _allow_short_cold_db):
+        if mode == "auto" and not quoted_context and not is_group_turn and ((_is_routine_ping and not _has_recent_topic) or _allow_short_cold_db):
             try:
                 fast_db = await get_chat_reply(cleaned, exclude_replies=recent_bot_replies, client=client)
                 min_score = 0 if _is_routine_ping else 2

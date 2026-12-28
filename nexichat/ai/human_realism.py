@@ -300,6 +300,8 @@ def _reply_token_similarity(a: str, b: str) -> float:
 def deduplicate_recent_bot_reply(
     candidate: str,
     recent_bot_replies: Optional[List[str]] = None,
+    *,
+    allow_silence_on_dup: bool = True,
 ) -> str:
     """
     Prevent sending the exact same angry warning, photo refusal, or goodbye line 2-3 times in a row.
@@ -342,10 +344,15 @@ def deduplicate_recent_bot_reply(
         for alt in _GREETING_LOOP_ROTATIONS:
             if all(_reply_token_similarity(alt, prev) < 0.65 for prev in recent_tail):
                 return alt
-        return ""
+        return "" if allow_silence_on_dup else _GREETING_LOOP_ROTATIONS[0]
 
     if len(cand.split()) >= 3 and max_sim >= 0.90:
-        return ""
+        if allow_silence_on_dup:
+            return ""
+        for alt in ("haan bolo kya baat hai", "achha sun rahi hu bolo", "hmm phir kya hua"):
+            if all(_reply_token_similarity(alt, prev) < 0.65 for prev in recent_tail):
+                return alt
+        return cand
 
     return cand
 

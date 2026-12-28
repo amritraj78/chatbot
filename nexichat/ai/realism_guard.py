@@ -990,17 +990,31 @@ def apply_realism_post_guards(
         sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", rt) if s.strip()]
         rt = " ".join(sents[:2])[:185].rstrip(" ,;:")
 
-    # Point 8: group replies short 1 line
+    # Point 8: group replies short 1 line (trim at clean word boundary instead of mid-word cut)
     if is_group and not is_ask and len(rt) > 110:
-        rt = rt.split("\n")[0][:108].rstrip(" ,;:")
+        first_ln = rt.split("\n")[0].strip()
+        if len(first_ln) > 110:
+            win = first_ln[:108]
+            sp = win.rfind(" ")
+            first_ln = win[:sp] if sp >= 60 else win
+        rt = first_ln.rstrip(" ,;:")
 
-    # Point 4: opening-word variation across last 5 replies
+    # Point 4: opening-word variation across last 5 replies (only strip conversational filler lead words, never topic openers)
     words = rt.split()
     if len(words) >= 2:
         opening = " ".join(w.lower().strip(",.!?") for w in words[:2])
         rec_open = _RECENT_OPENINGS.setdefault(key, [])
-        if opening in rec_open[-5:] and len(words) >= 6 and not _APOLOGY_RE.search(ut):
-            rt = " ".join(words[2:]).strip()
+        _FILLER_LEAD_WORDS = frozenset({
+            "haan", "han", "arey", "arre", "are", "oh", "ooh", "achha", "accha",
+            "acha", "hmm", "bas", "waise", "ok", "okk", "oye", "sun", "suno",
+        })
+        if (
+            opening in rec_open[-5:]
+            and words[0].lower().strip(",.!?") in _FILLER_LEAD_WORDS
+            and len(words) >= 6
+            and not _APOLOGY_RE.search(ut)
+        ):
+            rt = " ".join(words[2:]).strip(" ,.-")
             opening = " ".join(w.lower().strip(",.!?") for w in rt.split()[:2])
         rec_open.append(opening)
         if len(rec_open) > 10:

@@ -252,6 +252,10 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 
     action_line = f"✨ __{action_text}__\n\n" if action_text else ""
 
+    _b_status = str(backup_st.get('status', 'Successful') or 'Successful')
+    _b_err = str(backup_st.get('last_error', '') or '').strip()[:90]
+    _b_line = f"`{_b_status}` (`{_b_err}`)" if (_b_status == "Failed" and _b_err) else f"`{_b_status}`"
+
     return f"""💾 **sᴇʀᴠᴇʀ ʜᴇᴀʟᴛʜ & sᴛᴏʀᴀɢᴇ**
 ᴠ2.0
 
@@ -262,7 +266,7 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 📦 **ᴋᴏʏᴇʙ ᴄᴏɴᴛᴀɪɴᴇʀ (ᴇᴄᴏ-ᴍɪᴄʀᴏ)**
 • **ᴄᴘᴜ ᴜsᴀɢᴇ / ᴀᴠᴀɪʟᴀʙʟᴇ:** `{cpu['used_percent']}%` / `{cpu['available_percent']}%`
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ʀᴀᴍ:** `{ram['used_mb']} MB` / `{ram['total_mb']} MB` ({ram['percent']}% used | {round(max(0.0, 100.0 - ram['percent']), 1)}% avail)
-• **ʙᴀᴄᴋᴜᴘ sᴛᴀᴛᴜs:** `{backup_st.get('status', 'Successful')}`
+• **ʙᴀᴄᴋᴜᴘ sᴛᴀᴛᴜs:** {_b_line}
 • **ᴘʀᴏᴄᴇss ʀᴀᴍ:** `{proc_ram} MB` (ʙᴏᴛ ᴇɴɢɪɴᴇ)
 • **ᴄᴏɴᴛᴀɪɴᴇʀ ᴅɪsᴋ:** `{disk['used_gb']} GB` / `{disk['total_gb']} GB` ({disk['percent']}%)
 • **ᴅɪsᴋ ғʀᴇᴇ:** `{disk['free_gb']} GB`

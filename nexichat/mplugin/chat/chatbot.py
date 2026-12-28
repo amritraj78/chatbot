@@ -1254,10 +1254,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
             return
 
     # Point 18: Single directed-other-bot check AFTER mention/reply flags are known (explicit tag never dropped)
+    from nexichat.utils.tg_compat import get_bot_usernames as _get_bus_chk
     if not is_private and is_group_directed_to_other_bot(
         message,
         bot_id=bot_id,
         bot_username=bot_username,
+        bot_usernames=_get_bus_chk(bot_me),
         raw_text=raw_text,
         is_reply_to_bot=is_reply_to_bot,
         is_mentioned=is_mentioned,
@@ -1354,8 +1356,8 @@ async def auto_chatbot_listener(client: Client, message: Message):
                     user_name=getattr(message.from_user, "first_name", None) or "Friend",
                     limit=40,
                 )
-    except Exception:
-        pass
+    except Exception as _ub_gate_err:
+        logger.warning("userbot_shield/history gate notice for %s: %s: %s", bot_id, type(_ub_gate_err).__name__, _ub_gate_err)
 
     # Passive self-learning across ALL group chats + Smart Single-Human Focus Group Gate
     if not is_private:

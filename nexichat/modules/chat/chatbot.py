@@ -920,10 +920,12 @@ async def auto_chatbot_listener(client: Client, message: Message):
     user_name = saved_name or message.from_user.first_name or "Friend"
     # bot_id, is_mentioned, is_reply_to_bot already computed before enabled check
 
+    from nexichat.utils.tg_compat import get_bot_usernames as _get_main_bus
     if not is_private and is_group_directed_to_other_bot(
         message,
         bot_id=bot_id,
         bot_username=bot_username,
+        bot_usernames=_get_main_bus(me),
         raw_text=raw_text,
         is_reply_to_bot=is_reply_to_bot,
         is_mentioned=is_mentioned,
