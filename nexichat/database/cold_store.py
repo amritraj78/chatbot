@@ -199,12 +199,11 @@ def _connect() -> sqlite3.Connection:
         conn = None
         try:
             conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-4000")
-            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            from nexichat.database.sql.pragmas import apply_koyeb_sqlite_pragmas
+            from nexichat.platform.koyeb_profile import is_free_tier_mode
+            apply_koyeb_sqlite_pragmas(conn, foreign_keys=False)
+            if not is_free_tier_mode():
+                conn.execute("PRAGMA cache_size=-4000")
             chk = conn.execute("PRAGMA quick_check").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
                 raise sqlite3.DatabaseError(f"PROVEN_CORRUPTION: quick_check failed: {chk}")
@@ -245,12 +244,8 @@ def _connect() -> sqlite3.Connection:
             except Exception:
                 pass
             conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-4000")
-            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            from nexichat.database.sql.pragmas import apply_koyeb_sqlite_pragmas
+            apply_koyeb_sqlite_pragmas(conn, foreign_keys=False)
             _init_schema(conn)
         try:
             os.chmod(path, 0o600)
@@ -270,10 +265,8 @@ def checkpoint_and_verify_cold_store() -> bool:
         try:
             conn = _disk_conn or _mem_conn
             if conn is not None:
-                conn.execute("PRAGMA optimize")
-                if _disk_conn is not None:
-                    _disk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    _disk_conn.execute("PRAGMA incremental_vacuum(200)")
+                from nexichat.database.sql.pragmas import checkpoint_and_optimize_sqlite
+                checkpoint_and_optimize_sqlite(conn, is_disk=(_disk_conn is not None), vacuum_pages=200)
                 if _fts5_enabled:
                     try:
                         tl_n = conn.execute("SELECT COUNT(*) FROM cold_timeline").fetchone()[0]
@@ -4183,7 +4176,9 @@ def load_relationship_evolution(user_id: int, *, bot_id: Any = 0) -> Dict[str, A
             _maybe_close(conn)
 
 
-_REL_DAILY_PENALTY_USED: Dict[Tuple[str, int, str], int] = {}
+from nexichat.utils.cache_utils import BoundedDict as _CsBoundedDict
+
+_REL_DAILY_PENALTY_USED: Dict[Tuple[str, int, str], int] = _CsBoundedDict(max_size=4096)
 _REL_MAX_DAILY_PENALTY: int = 12
 
 
@@ -4206,8 +4201,10 @@ def upsert_relationship_evolution(
     if raw_delta < 0:
         day_key = time.strftime("%Y-%m-%d", time.gmtime(now_ts))
         pkey = (b_scope, int(user_id), day_key)
-        if len(_REL_DAILY_PENALTY_USED) > 4000:
-            _REL_DAILY_PENALTY_USED.clear()
+        if len(_REL_DAILY_PENALTY_USED) > 3500:
+            stale = [k for k in list(_REL_DAILY_PENALTY_USED.keys()) if k[2] != day_key]
+            for sk in stale:
+                _REL_DAILY_PENALTY_USED.pop(sk, None)
         used = _REL_DAILY_PENALTY_USED.get(pkey, 0)
         rem = max(0, _REL_MAX_DAILY_PENALTY - used)
         applied_delta = -min(abs(raw_delta), rem)

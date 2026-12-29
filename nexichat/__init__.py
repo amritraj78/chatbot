@@ -49,8 +49,10 @@ import os
 import tempfile
 from logging.handlers import RotatingFileHandler
 
-# Aggressive garbage collection tuning for 512MB RAM Koyeb container
-gc.set_threshold(700, 10, 10)
+# Adaptive garbage collection tuning for Koyeb 512MB free-tier container
+from nexichat.platform.koyeb_profile import get_gc_thresholds as _get_gc_thresholds
+
+gc.set_threshold(*_get_gc_thresholds())
 gc.enable()
 
 SUDOERS = filters.user()
@@ -664,13 +666,16 @@ def _collect_mongo_candidate_uris() -> list[str]:
     return uris
 
 
+from nexichat.platform.koyeb_profile import get_active_profile as _get_koyeb_profile
+
+_kp = _get_koyeb_profile()
 _KOYEB_MONGO_OPTS = {
     "serverSelectionTimeoutMS": 11000,
     "connectTimeoutMS": 9500,
     "socketTimeoutMS": 12000,
-    "maxPoolSize": 4,
+    "maxPoolSize": _kp.mongo_max_pool_size,
     "minPoolSize": 0,
-    "maxIdleTimeMS": 45000,
+    "maxIdleTimeMS": _kp.mongo_max_idle_ms,
     "heartbeatFrequencyMS": 30000,
     "retryWrites": True,
 }

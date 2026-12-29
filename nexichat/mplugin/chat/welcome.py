@@ -48,58 +48,16 @@ async def is_admin_or_sudo(client: Client, message: Message) -> bool:
     """Check if sender is admin, clone owner, or global sudo (cached)."""
     return await is_chat_admin_cached(client, message, owner_check=is_owner)
 
-
-def _format_welcome_panel(chat_title: str, mode: str) -> str:
-    if mode == "auto":
-        status_icon = "⚡ AUTO (Smart Anti-Raid)"
-    elif mode == "on":
-        status_icon = "🟢 ENABLED"
-    else:
-        status_icon = "🔴 DISABLED"
-    return (
-        f"🌸 **ᴡᴇʟᴄᴏᴍᴇ sᴇᴛᴛɪɴɢs**\n\n"
-        f"• **ɢʀᴏᴜᴘ:** {chat_title}\n"
-        f"• **ᴍᴏᴅᴇ:** `{status_icon}`\n\n"
-        f"⚙️ **ᴄᴏᴍᴍᴀɴᴅs:**\n"
-        f"• `/welcome auto` - Smart Auto Welcome (Recommended)\n"
-        f"• `/welcome on` - Turn Welcome ON\n"
-        f"• `/welcome off` - Turn Welcome OFF"
-    )
-
-
-def _welcome_panel_markup(mode: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("⚡ Auto ✓" if mode == "auto" else "⚡ Auto", callback_data="wlc_auto"),
-            InlineKeyboardButton("🟢 ON ✓" if mode == "on" else "🟢 ON", callback_data="wlc_on"),
-            InlineKeyboardButton("🔴 OFF ✓" if mode == "off" else "🔴 OFF", callback_data="wlc_off"),
-        ],
-        [
-            InlineKeyboardButton("✖️ Close", callback_data="CLOSE"),
-        ],
-    ])
-
-
-from nexichat.healing.watchdog import register_bounded_cache
-from nexichat.utils.cache_utils import BoundedDict
-
-_WELCOME_CMD_RATE_BUCKETS: BoundedDict = register_bounded_cache(BoundedDict(max_size=1024), "mplugin_welcome_cmd_rate_buckets")
-
-
-def _allow_welcome_cmd(chat_id: int, user_id: int, now: float | None = None) -> bool:
-    """Per-(chat, user) sliding-window rate limit for /welcome command (T1-19)."""
-    import time as _t
-    t = _t.monotonic() if now is None else float(now)
-    key = (int(chat_id), int(user_id))
-    if len(_WELCOME_CMD_RATE_BUCKETS) > 1000 and key not in _WELCOME_CMD_RATE_BUCKETS:
-        _WELCOME_CMD_RATE_BUCKETS.pop(next(iter(_WELCOME_CMD_RATE_BUCKETS)), None)
-    hist = [ts for ts in _WELCOME_CMD_RATE_BUCKETS.get(key, ()) if (t - ts) < 30.0]
-    if len(hist) >= 5:
-        _WELCOME_CMD_RATE_BUCKETS[key] = hist
-        return False
-    hist.append(t)
-    _WELCOME_CMD_RATE_BUCKETS[key] = hist
-    return True
+from nexichat.handlers_shared.welcome_shared import (
+    WELCOME_CMD_RATE_BUCKETS as _WELCOME_CMD_RATE_BUCKETS,  # noqa: F401
+    WELCOME_RATE_BUCKETS as _WELCOME_RATE_BUCKETS,  # noqa: F401
+    WELCOME_RATE_MAX_PER_WINDOW as _WELCOME_RATE_MAX_PER_WINDOW,  # noqa: F401
+    WELCOME_RATE_WINDOW_S as _WELCOME_RATE_WINDOW_S,  # noqa: F401
+    allow_welcome_cmd as _allow_welcome_cmd,
+    allow_welcome_send as _allow_welcome_send,
+    format_welcome_panel as _format_welcome_panel,
+    welcome_panel_markup as _welcome_panel_markup,
+)
 
 
 @Client.on_message(filters.command(["welcome"]))
@@ -159,42 +117,14 @@ async def welcome_panel_callback(client: Client, query: CallbackQuery):
     if not is_priv:
         return await safe_answer_callback(query, "❌ Only chat admins can change welcome settings!", show_alert=True)
 
-    _wlc_parts = (query.data or "").split("_", 1)
-    if len(_wlc_parts) < 2:
+    mode = {"wlc_auto": "auto", "wlc_on": "on", "wlc_off": "off"}.get(query.data or "")
+    if mode is None:
         return await safe_answer_callback(query, "Invalid welcome mode.", show_alert=True)
-    mode = _wlc_parts[1]
     await set_welcome_mode(chat_id, mode, bot_id=bot_id)
     chat_title = escape_md(msg.chat.title or "This Group")
     await safe_edit_text(msg, _format_welcome_panel(chat_title, mode), reply_markup=_welcome_panel_markup(mode))
     toast = {"auto": "⚡ Welcome set to AUTO!", "on": "🟢 Welcome ENABLED!", "off": "🔴 Welcome DISABLED!"}.get(mode, "Updated!")
     await safe_answer_callback(query, toast)
-
-
-_WELCOME_RATE_BUCKETS: BoundedDict = register_bounded_cache(BoundedDict(max_size=1024), "mplugin_welcome_rate_buckets")
-_WELCOME_RATE_MAX_PER_WINDOW = 5
-_WELCOME_RATE_WINDOW_S = 30.0
-
-
-def _allow_welcome_send(chat_id: int, now: float | None = None) -> bool:
-    """Per-chat sliding-window rate limit against join-raid FloodWait storms (N2-32 / T1-19 / T2-11)."""
-    import time as _t
-    t = _t.monotonic() if now is None else float(now)
-    cid = int(chat_id)
-    if len(_WELCOME_RATE_BUCKETS) > 1000 and cid not in _WELCOME_RATE_BUCKETS:
-        # Evict oldest 10% of buckets instead of clearing all active chats
-        _by_age = sorted(
-            _WELCOME_RATE_BUCKETS.items(),
-            key=lambda kv: kv[1][-1] if kv[1] else 0.0,
-        )
-        for _old_cid, _ in _by_age[:max(1, len(_by_age) // 10)]:
-            _WELCOME_RATE_BUCKETS.pop(_old_cid, None)
-    hist = [ts for ts in _WELCOME_RATE_BUCKETS.get(cid, ()) if (t - ts) < _WELCOME_RATE_WINDOW_S]
-    if len(hist) >= _WELCOME_RATE_MAX_PER_WINDOW:
-        _WELCOME_RATE_BUCKETS[cid] = hist
-        return False
-    hist.append(t)
-    _WELCOME_RATE_BUCKETS[cid] = hist
-    return True
 
 
 @Client.on_message(filters.new_chat_members)

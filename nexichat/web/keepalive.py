@@ -507,17 +507,12 @@ def _run_coro_sync(coro_factory: Any, timeout_s: float = 8.0) -> Any:
     except RuntimeError:
         return _run_fresh()
 
-    import concurrent.futures
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    fut = _WEBAPP_EXECUTOR.submit(_run_fresh)
     try:
-        fut = ex.submit(_run_fresh)
-        try:
-            return fut.result(timeout=timeout_s)
-        except Exception:
-            fut.cancel()
-            raise
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        return fut.result(timeout=timeout_s)
+    except Exception:
+        fut.cancel()
+        raise
 
 
 def _build_webapp_profile_payload(init_data: str, bot_token: str) -> dict:
@@ -685,17 +680,12 @@ def _build_webapp_forget_payload(init_data: str, bot_token: str) -> Tuple[dict, 
             except RuntimeError:
                 has_running_loop = False
             if has_running_loop:
-                import concurrent.futures
-                ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                fut = _WEBAPP_EXECUTOR.submit(_run_fresh_loop)
                 try:
-                    fut = ex.submit(_run_fresh_loop)
-                    try:
-                        fut.result(timeout=8)
-                    except Exception:
-                        fut.cancel()
-                        raise
-                finally:
-                    ex.shutdown(wait=False, cancel_futures=True)
+                    fut.result(timeout=8)
+                except Exception:
+                    fut.cancel()
+                    raise
             else:
                 _run_fresh_loop()
     except Exception as e:
@@ -1304,8 +1294,10 @@ def start_flask_server(port: int = 8000):
         try:
             try:
                 from waitress import serve as _waitress_serve
-                logger.info("Serving Web Health Server via Waitress WSGI on port %s.", port)
-                _waitress_serve(app, host="0.0.0.0", port=port, threads=4)
+                from nexichat.platform.koyeb_profile import get_web_threads
+                _w_threads = get_web_threads()
+                logger.info("Serving Web Health Server via Waitress WSGI on port %s (threads=%d).", port, _w_threads)
+                _waitress_serve(app, host="0.0.0.0", port=port, threads=_w_threads)
                 return
             except ImportError:
                 pass

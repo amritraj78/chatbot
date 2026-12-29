@@ -64,7 +64,10 @@ _COMMON_FEMALE_NAMES = {
 }
 
 
-_USER_GENDER_CACHE: Dict[tuple, str] = {}
+from nexichat.healing.watchdog import register_bounded_cache as _reg_hr_cache
+from nexichat.utils.cache_utils import BoundedDict as _HrBoundedDict
+
+_USER_GENDER_CACHE: Dict[tuple, str] = _reg_hr_cache(_HrBoundedDict(max_size=2048), "hr_user_gender")
 
 
 def detect_user_gender(

@@ -3133,59 +3133,9 @@ def _detect_turn_emotion(text: str) -> str:
 
 def detect_language(text: str) -> str:
     """Detect whether user text is pure Hindi (Devanagari), Telugu, English, or Hinglish."""
-    if not text:
-        return "hinglish"
-    if re.search(r"[\u0C00-\u0C7F]", text):
-        return "telugu"
-    dev_cnt = len(re.findall(r"[\u0900-\u097F]", text))
-    lat_cnt = len(re.findall(r"[A-Za-z]", text))
-    # R3-10: Proportion-based Devanagari detection so a single Devanagari word in Hinglish stays Hinglish
-    if dev_cnt > 0 and (lat_cnt == 0 or (dev_cnt / (dev_cnt + lat_cnt)) >= 0.45):
-        return "hindi"
+    from nexichat.ai.runtime.lang_detect import detect_language as _fast_detect_language
 
-    tokens = set(re.findall(r"\b[a-zA-Z]+\b", text.lower()))
-    telugu_markers = {"ela", "unnav", "unnaru", "cheppu", "cheppandi", "enti", "baagunnara", "bagunnara", "bagundi", "emiti", "chesav", "namaskaram", "meeru", "nenu"}
-    if tokens & telugu_markers:
-        return "telugu"
-
-    pure_hinglish_markers = {
-        "hai", "hain", "kya", "kaise", "kaisa", "kaisi", "ho", "nahi", "nh", "nhi", "aap", "tum",
-        "mera", "meri", "mere", "hum", "hume", "yaar", "yrr", "ji", "karo", "kare", "karna",
-        "batao", "bata", "bhai", "kaha", "kahan", "bolo", "achha", "achhi", "shona", "babu",
-        "kitna", "kitne", "kitni", "milta", "milti", "milte", "hn", "haan", "bhi", "toh",
-        "yeh", "woh", "kab", "tab", "sab", "kuch", "kuchh", "dekh", "dekho", "sun", "suno",
-        "padh", "padhai", "raha", "rahe", "rahi", "hu", "hoon", "hun", "tha", "thi", "gaya", "gaye",
-        "gayi", "aaya", "aaye", "aayi", "chal", "chala", "chalo", "chale", "kaun", "kon", "kyu", "kyun",
-        "mein", "apna", "apne", "apni", "baat", "baatein", "sach",
-        "sahi", "galat", "lagta", "lagti", "lagte", "raho", "chup", "mat", "pta", "pata",
-        "apka", "apki", "apke", "tumhara", "tumhari", "sunao"
-    }
-
-    english_words = {
-        "what", "how", "why", "when", "where", "who", "which", "whose", "whom",
-        "is", "are", "am", "was", "were", "be", "been", "being",
-        "have", "has", "had", "do", "does", "did", "can", "could", "would", "should", "will", "shall", "may", "might", "must",
-        "you", "your", "yours", "yourself", "he", "she", "it", "they", "we", "i", "me", "my", "mine", "us", "our", "to",
-        "the", "a", "an", "this", "that", "these", "those",
-        "hello", "hi", "hey", "good", "morning", "night", "afternoon", "evening",
-        "please", "thanks", "thank", "welcome", "sorry", "excuse",
-        "love", "like", "hate", "friend", "girl", "boy", "beautiful", "cute",
-        "doing", "going", "talking", "eating", "sleeping", "reading", "working",
-        "tell", "know", "think", "feel", "look", "see", "hear", "want", "need",
-        "fine", "okay", "yes", "no", "not", "never", "always", "sometimes",
-        "today", "tomorrow", "yesterday", "now", "later", "time", "day", "explain", "make"
-    }
-
-    hinglish_matches = tokens & pure_hinglish_markers
-    eng_matches = tokens & english_words
-    if hinglish_matches and len(hinglish_matches) >= len(eng_matches):
-        return "hinglish"
-    if len(eng_matches) >= 2 or (len(eng_matches) >= 1 and len(tokens) <= 3 and not hinglish_matches):
-        return "english"
-    if hinglish_matches:
-        return "hinglish"
-
-    return "hinglish"
+    return _fast_detect_language(text)
 
 
 DEVNAGARI_FALLBACKS = [
@@ -3894,7 +3844,24 @@ async def _generate_conversational_response_core(
             is_addressed=True,
         )
         if _sf_intent["forget"] or _sf_intent["stop"]:
+            from nexichat.ai.stop_forget_guard import (
+                has_joke_marker as _has_joke_sf,
+                is_uncertain_or_half_stop_forget as _is_uncertain_sf,
+                set_pending_stop_forget_confirm as _set_pending_sf,
+            )
             _sf_chat = chat_id if chat_id is not None else user_id
+            _sf_raw = user_text or cleaned
+            if _has_joke_sf(_sf_raw) or _is_uncertain_sf(_sf_raw):
+                _set_pending_sf(
+                    bot_id or 0,
+                    _sf_chat,
+                    user_id,
+                    want_stop=bool(_sf_intent["stop"]),
+                    want_forget=bool(_sf_intent["forget"]),
+                )
+                if _sf_intent["forget"]:
+                    return "Majak kar rahe ho ya sach me? Sach me bhoolna hai to 'haan sach me bhool jao' bolo."
+                return "Majak kar rahe ho ya sach me? Sach me baat band karni hai to 'haan sach me baat band karo' bolo."
             _forget_receipt = {"ok": True}
             if _sf_intent["forget"]:
                 from nexichat.database.store_registry import forget_user_everywhere_async
@@ -3910,7 +3877,19 @@ async def _generate_conversational_response_core(
                 return ""
             if not _forget_receipt.get("ok") or _forget_receipt.get("failed"):
                 return "⚠️ Kuch memory stores clear nahi ho paaye — please `/forget` try karo."
-            return format_short_forget_confirmation(user_text or cleaned, lang=lang)
+            return format_short_forget_confirmation(_sf_raw, lang=lang)
+
+    # Persist minor signal immediately even on non-abusive turns so restart cannot erase it
+    if user_id:
+        try:
+            from nexichat.ai.realism_guard import (
+                _MINOR_SIGNAL_RE as _RG_MINOR_RE,
+                record_minor_signal as _rg_rec_minor,
+            )
+            if _RG_MINOR_RE.search(user_text or cleaned):
+                _rg_rec_minor(bot_id, int(user_id))
+        except Exception:
+            pass
 
     # 1. Anti-abuse check, Creepy/Anger boundary & persistent anger strike tracking
     if is_abusive(cleaned):

@@ -257,8 +257,27 @@ _MAJAK_CONFIRM_STOP_RE = re.compile(
 )
 
 
+_UNCERTAIN_OR_HALF_RE = re.compile(
+    r"(?:"
+    r"\?|"
+    r"\.{2,}|…|"
+    r"\b(?:shayad|shyd|maybe|perhaps|lagta\s+hai|agar\s+mai?n?|soch\s+raha|soch\s+rahi|kar\s+du\s+kya|kya\s+bolu)\b|"
+    r"(?<![\u0900-\u097F])(?:शायद|अगर\s+मैं|लगता\s+है|सोच\s+(?:रहा|रही))(?![\u0900-\u097F])"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def has_joke_marker(text: str) -> bool:
     return bool(_JOKE_MARKER_RE.search(str(text or "")))
+
+
+def is_uncertain_or_half_stop_forget(text: str) -> bool:
+    """Return True for questions, trailing ellipsis, or hypothetical/uncertain stop/forget phrases."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_UNCERTAIN_OR_HALF_RE.search(raw))
 
 
 def is_majak_cancel_reply(text: str) -> bool:
@@ -788,8 +807,10 @@ async def handle_stop_forget_gate(
             is_group=(not is_private),
             is_addressed=(is_private or is_addressed),
         )
-        # F1: Joke/majak markers on stop/forget -> DO NOT delete or cooldown; ask 1-line confirmation
-        if (intent["stop"] or intent["forget"]) and has_joke_marker(raw_text):
+        # F1: Joke/majak or half/uncertain markers on stop/forget -> DO NOT delete or cooldown; ask 1-line confirmation
+        if (intent["stop"] or intent["forget"]) and (
+            has_joke_marker(raw_text) or is_uncertain_or_half_stop_forget(raw_text)
+        ):
             set_pending_stop_forget_confirm(
                 bot_id,
                 chat_id,

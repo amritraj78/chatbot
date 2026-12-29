@@ -17,12 +17,20 @@ class UserbotMessagePipeline:
 
     def normalize_input(self, text: str, *, addressee_gender: str = "male") -> str:
         """Stage 1: Normalize Hinglish shorthand/typos cleanly."""
+        out = str(text or "").strip()
         try:
             from nexichat.ai.userbot_humanizer import normalize_hinglish_chat_input
 
-            return str(normalize_hinglish_chat_input(str(text or ""), addressee_gender=addressee_gender))
+            out = str(normalize_hinglish_chat_input(out, addressee_gender=addressee_gender))
         except Exception:
-            return str(text or "").strip()
+            pass
+        try:
+            from nexichat.ai.runtime.human_naturalness import normalize_extra_hinglish
+
+            out = normalize_extra_hinglish(out)
+        except Exception:
+            pass
+        return out
 
     def check_peer_gate(self, bot_id: Any, peer_user_id: int) -> Dict[str, Any]:
         """Stage 2: Check peer quarantine & adaptive anti-ban pace multiplier."""
@@ -49,7 +57,7 @@ class UserbotMessagePipeline:
         user_text: str = "",
         recent_texts: Iterable[str] = (),
     ) -> str:
-        """Stage 3: Flatten robotic lists, condense walls, and diversify overused clichés."""
+        """Stage 3: Flatten robotic lists, condense walls, vary openers, and enforce persona guard."""
         text = str(reply_text or "").strip()
         if not text:
             return ""
@@ -63,6 +71,12 @@ class UserbotMessagePipeline:
             text = flatten_ai_lists_in_dm(text, user_text=user_text)
             text = condense_long_dm_wall(text, user_text=user_text, max_chars=self.policy.max_dm_chars)
             text = diversify_overused_cliches(text, recent_texts=recent_texts)
+        except Exception:
+            pass
+        try:
+            from nexichat.ai.runtime.human_naturalness import polish_human_girl_reply
+
+            text = polish_human_girl_reply(text, user_text=user_text, recent_replies=recent_texts)
         except Exception:
             pass
         self._processed_total += 1

@@ -79,7 +79,7 @@ def is_async_mongo_collection(db_obj: Any, coll_name: str = "user_graph") -> boo
     """Return True when db_obj[coll_name] is an async Motor/PyMongo collection."""
     if is_in_memory_db(db_obj):
         return False
-    col = db_obj[coll_name]
+    col = db_obj[coll_name] if hasattr(db_obj, "__getitem__") else getattr(db_obj, coll_name, None)
     if col is None:
         return False
     find_fn = getattr(col, "find_one", None)

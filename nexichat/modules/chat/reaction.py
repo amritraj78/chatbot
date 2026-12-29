@@ -32,7 +32,6 @@ from nexichat.utils.cache_utils import BoundedDict
 import asyncio
 import random
 import logging
-import requests
 import config
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType
@@ -72,17 +71,20 @@ from nexichat.utils.reaction_utils import (
     detect_contextual_reaction,
     deliver_bot_reaction,
 )
-
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from nexichat.handlers_shared.reaction_shared import (
+    format_reaction_panel as _format_reaction_panel,
+    get_shared_reaction_session,
+    reaction_panel_markup as _shared_reaction_panel_markup,
+)
 
 logger = logging.getLogger(__name__)
-_http_session = requests.Session()
-_adapter = HTTPAdapter(pool_connections=25, pool_maxsize=30, max_retries=Retry(total=1, backoff_factor=0.1))
-_http_session.mount("https://", _adapter)
-_http_session.mount("http://", _adapter)
+_http_session = get_shared_reaction_session()
 
 _SEEN_MEDIA_GROUPS: dict = BoundedDict(max_size=500)
+
+
+def _reaction_panel_markup(enabled: bool) -> InlineKeyboardMarkup:
+    return _shared_reaction_panel_markup(enabled, button_cls=InlineKeyboardButton, markup_cls=InlineKeyboardMarkup)
 
 
 async def send_bot_reaction(bot_token: str, chat_id: int, message_id: int, emoji: str) -> bool:
@@ -143,36 +145,6 @@ async def reaction_status_toggle(client: Client, message: Message):
     markup = None if is_ub else _reaction_panel_markup(enabled)
     await safe_reply_text(message, text, reply_markup=markup)
 
-
-def _format_reaction_panel(chat_title: str, enabled: bool, emojis: list) -> str:
-    status_text = "🟢 **ENABLED**" if enabled else "🔴 **DISABLED**"
-    emojis_str = " ".join(emojis)
-    return (
-        f"✨ **Reactions Settings for {chat_title}** ✨\n\n"
-        f"**Status:** {status_text}\n"
-        f"**Active Emojis:** {emojis_str}\n\n"
-        f"**Commands:**\n"
-        f"• `/reactions on` - Turn reactions ON\n"
-        f"• `/reactions off` - Turn reactions OFF\n"
-        f"• `/setreactions 👍 🔥 😊` - Set custom emojis\n"
-        f"• `/resetreactions` - Reset to default emojis"
-    )
-
-
-def _reaction_panel_markup(enabled: bool) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🟢 Enable" if not enabled else "✅ Enabled", callback_data="rxn_on"),
-            InlineKeyboardButton("🔴 Disable" if enabled else "🛑 Disabled", callback_data="rxn_off"),
-        ],
-        [
-            InlineKeyboardButton("⚡ Auto Mode", callback_data="rxn_auto"),
-            InlineKeyboardButton("🔄 Reset Emojis", callback_data="rxn_reset"),
-            InlineKeyboardButton("✖️ Close", callback_data="CLOSE"),
-        ],
-    ])
-
-
 @nexichat.on_callback_query(filters.regex(r"^rxn_(on|off|reset|auto)$"))
 async def reaction_panel_callback(client: Client, query: CallbackQuery):
     msg = query.message
@@ -197,9 +169,11 @@ async def reaction_panel_callback(client: Client, query: CallbackQuery):
     elif action == "rxn_off":
         await set_reactions_enabled(chat_id, False)
         toast = "🛑 Auto-reactions DISABLED!"
-    else:
+    elif action == "rxn_reset":
         await reset_chat_emojis(chat_id)
         toast = "🔄 Reaction emojis reset to default!"
+    else:
+        return await safe_answer_callback(query, "Invalid action.", show_alert=True)
 
     enabled = await is_reactions_enabled(chat_id)
     emojis = await get_chat_emojis(chat_id)

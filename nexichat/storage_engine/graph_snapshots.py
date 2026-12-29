@@ -114,10 +114,13 @@ async def _run_user_graph_flush_loop(store, *, interval_seconds: int = 12) -> No
     import random as _rnd
     import time
     from nexichat.brain.config.env_tuning import _env_int
+    from nexichat.platform.koyeb_profile import get_active_profile, should_yield_background_job
 
-    base_sleep_s = float(_env_int("NEXI_FLUSH_INTERVAL_SECONDS", max(5, int(interval_seconds)), low=5, high=120))
+    _prof = get_active_profile()
+    _default_base = _prof.graph_flush_base_s if interval_seconds == 12 else int(interval_seconds)
+    base_sleep_s = float(_env_int("NEXI_FLUSH_INTERVAL_SECONDS", max(5, _default_base), low=5, high=120))
     cur_sleep_s = base_sleep_s
-    max_idle_sleep_s = max(base_sleep_s, 60.0)
+    max_idle_sleep_s = max(base_sleep_s, float(_prof.graph_flush_idle_max_s))
     while True:
         try:
             jitter_s = _rnd.uniform(0.0, 2.5) if not os.getenv("TESTING") else 0.0
@@ -126,12 +129,9 @@ async def _run_user_graph_flush_loop(store, *, interval_seconds: int = 12) -> No
             if dirty_n == 0:
                 cur_sleep_s = min(max_idle_sleep_s, cur_sleep_s * 1.5)
                 continue
-            try:
-                from nexichat.ai.load_controller import load_controller as _lc
-                if _lc.is_live_traffic_busy() and dirty_n < 50:
-                    await asyncio.sleep(1.5)
-            except Exception:
-                pass
+            if dirty_n < 50 and should_yield_background_job():
+                cur_sleep_s = min(max_idle_sleep_s, cur_sleep_s * 1.25)
+                continue
             cur_sleep_s = base_sleep_s
             _t0 = time.monotonic()
             await store.flush_dirty_async(max_batch=150)

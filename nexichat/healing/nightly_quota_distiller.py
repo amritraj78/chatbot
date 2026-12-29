@@ -259,7 +259,9 @@ class NightlyQuotaDistiller:
                         continue
                     col = target_db[cname]
                     try:
-                        def _query_long_docs(c=col, k_idx=self.keep_recent_raw, lim=max(200, self.max_users_per_run * 4)):
+                        _default_lim = max(200, self.max_users_per_run * 4)
+
+                        def _query_long_docs(c=col, k_idx=self.keep_recent_raw, lim=_default_lim):
                             try:
                                 return list(c.find({f"messages.{k_idx}": {"$exists": True}}).limit(lim))
                             except Exception:
@@ -368,7 +370,7 @@ class NightlyQuotaDistiller:
             except Exception:
                 pass
 
-        if users_scanned > 0 or target_dbs:
+        if users_scanned > 0:
             self._completed_keys.add((date_str, window_name))
             if len(self._completed_keys) > 30:
                 self._completed_keys = set(sorted(self._completed_keys)[-15:])

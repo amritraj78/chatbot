@@ -17,24 +17,14 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("nexichat.database.store_registry")
 
-STANDARD_PRAGMAS: tuple[str, ...] = (
-    "PRAGMA busy_timeout=5000",
-    "PRAGMA journal_mode=WAL",
-    "PRAGMA synchronous=NORMAL",
-    "PRAGMA temp_store=MEMORY",
-    "PRAGMA cache_size=-4000",
-    "PRAGMA auto_vacuum=INCREMENTAL",
-    "PRAGMA foreign_keys=ON",
-)
+from nexichat.database.sql.pragmas import apply_koyeb_sqlite_pragmas, build_standard_pragmas
+
+STANDARD_PRAGMAS: tuple[str, ...] = build_standard_pragmas(foreign_keys=True)
 
 
 def apply_standard_sqlite_pragmas(conn: sqlite3.Connection) -> None:
     """Apply consistent Koyeb-safe WAL & concurrency PRAGMAs to any SQLite connection (D4-R1)."""
-    for stmt in STANDARD_PRAGMAS:
-        try:
-            conn.execute(stmt)
-        except Exception:
-            pass
+    apply_koyeb_sqlite_pragmas(conn, foreign_keys=True)
 
 
 def ensure_schema_version(conn: sqlite3.Connection, store_name: str, version: int) -> int:

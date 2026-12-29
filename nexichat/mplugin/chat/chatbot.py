@@ -2600,37 +2600,44 @@ async def catchup_userbot_unread_dms(
 
 
 async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
-    """Adaptive background sweep clearing remaining unread userbot DMs & expired Owner resumes."""
+    """Adaptive background sweep clearing remaining unread userbot DMs & expired Owner resumes (Koyeb low-CPU tuned)."""
     import random
     if config.is_env_true("TESTING"):
         return
-    await asyncio.sleep(35.0 + random.uniform(2.0, 12.0))
+    await asyncio.sleep(45.0 + random.uniform(2.0, 15.0))
     while True:
         t0 = time.monotonic()
         try:
             from nexichat.modules.clones.clone import USER_CLONES
-            from nexichat.ai.load_controller import load_controller
+            from nexichat.platform.koyeb_profile import get_active_profile
+            from nexichat.userbot.catchup_policy import userbot_catchup_policy
 
-            had_pending = False
+            _prof = get_active_profile()
+            if userbot_catchup_policy.should_yield():
+                await asyncio.sleep(float(_prof.userbot_catchup_pending_s) + random.uniform(5.0, 20.0))
+                continue
+
             clone_items = list(USER_CLONES.items())
             for idx, (_uid, uc) in enumerate(clone_items):
                 if not uc or not getattr(uc, "is_connected", False):
                     continue
                 if config.is_env_true("TESTING"):
                     break
-                if load_controller.is_live_traffic_busy():
+                if userbot_catchup_policy.should_yield():
                     await asyncio.sleep(5.0)
+                if userbot_catchup_policy.is_uid_cooling_down(_uid):
+                    continue
                 if idx > 0:
                     await asyncio.sleep(random.uniform(2.0, 5.0))
                 try:
                     await asyncio.wait_for(
                         catchup_userbot_unread_dms(
                             uc,
-                            max_chats=30,
+                            max_chats=_prof.userbot_catchup_max_chats,
                             max_age_hours=168.0,
-                            delay_between_chats_s=3.5,
+                            delay_between_chats_s=_prof.userbot_catchup_delay_s,
                             initial_delay_s=0.0,
-                            dialog_limit=250,
+                            dialog_limit=_prof.userbot_catchup_dialog_limit,
                             include_owner_resumes=True,
                         ),
                         timeout=300.0,
@@ -2638,17 +2645,19 @@ async def userbot_unread_catchup_loop(interval_seconds: int = 90) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as uc_exc:
+                    if type(uc_exc).__name__ == "FloodWait":
+                        userbot_catchup_policy.record_flood_wait(_uid, float(getattr(uc_exc, "value", 60) or 60))
                     logger.debug("userbot_unread_catchup_loop isolated error for %s: %s", _uid, uc_exc)
             snap = get_userbot_catchup_snapshot()
-            if int(snap.get("pending_remaining") or 0) > 0:
-                had_pending = True
-            base_sleep = max(60, int(interval_seconds)) if had_pending else 600
-            sleep_s = base_sleep + random.uniform(5.0, 25.0)
+            userbot_catchup_policy.record_sweep_result(int(snap.get("pending_remaining") or 0))
+            override_s = None if interval_seconds == 90 else int(interval_seconds)
+            base_sleep = userbot_catchup_policy.compute_sleep_seconds(override_pending_s=override_s)
+            sleep_s = base_sleep + random.uniform(10.0, 35.0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("userbot_unread_catchup_loop notice: %s", exc)
-            sleep_s = 120 + random.uniform(5.0, 20.0)
+            sleep_s = 180 + random.uniform(10.0, 30.0)
         try:
             from nexichat.healing.watchdog import record_bg_job_run
             record_bg_job_run("userbot_unread_catchup", (time.monotonic() - t0) * 1000.0)

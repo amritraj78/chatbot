@@ -35,7 +35,7 @@ _EVOLVED_PROMPTS: Dict[str, List[str]] = {
     "roast": [],
     "quote": [],
 }
-_PLAYER_STATS: Dict[int, Dict[str, Any]] = {}  # user_id -> {name, wins, losses, ties, streak, best_streak, last_ts}
+_PLAYER_STATS: Dict[int, Dict[str, Any]] = register_bounded_cache(BoundedDict(max_size=1000))  # user_id -> {name, wins, losses, ties, streak, best_streak, last_ts}
 _GAME_COOLDOWNS: Dict[Tuple[int, int], float] = register_bounded_cache(BoundedDict(max_size=1000))  # (chat_id, user_id) -> last_play_ts
 _GAME_STATE: Dict[str, int] = {
     "total_prompts_served": 0,

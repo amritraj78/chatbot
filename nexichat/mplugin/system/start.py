@@ -57,18 +57,8 @@ async def start_message(client: Client, message: Message):
 
     first_name = escape_md(message.from_user.first_name if message.from_user else "Friend")
 
-    text = (
-        f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
-        f"ᴠ2.0\n\n"
-        f"ʜᴇʏ {first_name} 👋\n\n"
-        f"ɪ ᴀᴍ ᴀɴsʜɪᴋᴀ, ᴀ ʜɪɢʜ-ᴘᴇʀғᴏʀᴍᴀɴᴄᴇ ᴀɪ ᴄʜᴀᴛʙᴏᴛ ᴅᴇsɪɢɴᴇᴅ ᴛᴏ ᴄʜᴀᴛ, ʀᴇᴀᴄᴛ ᴀɴᴅ ᴇɴᴛᴇʀᴛᴀɪɴ ʏᴏᴜʀ ɢʀᴏᴜᴘs:\n\n"
-        f"• 🌸 **sᴡᴇᴇᴛ ɪɴᴅɪᴀɴ ɢɪʀʟ ᴄʜᴀᴛ** (ᴛᴇxᴛ, sᴛɪᴄᴋᴇʀs, ᴍᴇᴅɪᴀ)\n"
-        f"• ⚡ **ᴀᴜᴛᴏ-ʀᴇᴀᴄᴛɪᴏɴs** (ɢʀᴏᴜᴘs & ᴄʜᴀɴɴᴇʟs)\n"
-        f"• 🧠 **ᴘᴇʀsɪsᴛᴇɴᴛ ᴅᴍ ᴍᴇᴍᴏʀʏ ʀᴇᴄᴀʟʟ**\n"
-        f"• 🎮 **ғᴜɴ ɢᴀᴍᴇs, ʀᴏᴀsᴛs & sʜᴀʏᴀʀɪs**\n"
-        f"• 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns)\n\n"
-        f"ᴊᴜsᴛ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ ᴀɴᴅ ɢʀᴀɴᴛ ᴀᴅᴍɪɴ ᴘᴇʀᴍɪssɪᴏɴs!"
-    )
+    from nexichat.handlers_shared.start_shared import build_start_caption, maybe_register_panel_opener
+    text = build_start_caption(first_name)
     bot_uname = clean_handle(getattr(bot_info, "username", None) or getattr(client, "username", None))
     sent = await safe_reply_text(
         message,
@@ -76,9 +66,8 @@ async def start_message(client: Client, message: Message):
         reply_markup=InlineKeyboardMarkup(get_start_buttons(bot_uname)),
         disable_web_page_preview=True,
     )
-    if sent and getattr(message, "from_user", None):
-        from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
+    from nexichat.mplugin.system.callback import register_panel_opener
+    maybe_register_panel_opener(sent, message, client, register_panel_opener)
 
 
 @Client.on_message(filters.command(["help", "commands", "menu"]))
@@ -87,6 +76,7 @@ async def help_command(client: Client, message: Message):
     bot_info = await safe_get_me(client)
     if not bot_info or is_userbot_me(bot_info):
         return
+    from nexichat.handlers_shared.start_shared import maybe_register_panel_opener
     from nexichat.mplugin.helpers.inline import HELP_BTN
     from nexichat.mplugin.helpers.read import HELP_READ
     sent = await safe_reply_text(
@@ -95,6 +85,5 @@ async def help_command(client: Client, message: Message):
         reply_markup=InlineKeyboardMarkup(HELP_BTN),
         disable_web_page_preview=True,
     )
-    if sent and getattr(message, "from_user", None):
-        from nexichat.mplugin.system.callback import register_panel_opener
-        register_panel_opener(getattr(getattr(sent, "chat", None), "id", 0), getattr(sent, "id", 0), message.from_user.id, bot_id=getattr(getattr(client, "me", None), "id", 0) or 0)
+    from nexichat.mplugin.system.callback import register_panel_opener
+    maybe_register_panel_opener(sent, message, client, register_panel_opener)

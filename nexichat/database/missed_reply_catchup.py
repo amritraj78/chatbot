@@ -21,11 +21,14 @@ _DEFAULT_MAX_AGE_S = 86400.0  # 24h default (configurable via CATCHUP_MAX_AGE_SE
 _DEFAULT_CLAIM_TTL_S = 60.0
 _DEFAULT_MAX_ATTEMPTS = 3
 
+from nexichat.healing.watchdog import register_bounded_cache as _reg_mrc_cache
+from nexichat.utils.cache_utils import BoundedDict as _MrcBoundedDict
+
 # In-process metrics counters & dedupe sets
 _CATCHUP_REPLIED_COUNT = 0
 _CATCHUP_EXPIRED_COUNT = 0
 _CATCHUP_FAILED_ALERTED: set = set()
-_BUSY_ACK_LAST_TS: Dict[Tuple[int, int, int], float] = {}
+_BUSY_ACK_LAST_TS: Dict[Tuple[int, int, int], float] = _reg_mrc_cache(_MrcBoundedDict(max_size=1024), "mrc_busy_ack")
 _CLONE_OWNERSHIP_ALERTED: set = set()
 
 
@@ -223,8 +226,6 @@ async def send_busy_ack_once(
     last_t = _BUSY_ACK_LAST_TS.get(key, 0.0)
     if (now_m - last_t) < cooldown_s:
         return False
-    if len(_BUSY_ACK_LAST_TS) > 1024:
-        _BUSY_ACK_LAST_TS.pop(next(iter(_BUSY_ACK_LAST_TS)), None)
     _BUSY_ACK_LAST_TS[key] = now_m
     try:
         if hasattr(client, "send_chat_action"):
@@ -503,6 +504,8 @@ async def drain_pending_replies_once(
                     stats["failed"] += 1
                     akey = str(cd["_id"])
                     if akey not in _CATCHUP_FAILED_ALERTED:
+                        if len(_CATCHUP_FAILED_ALERTED) >= 512:
+                            _CATCHUP_FAILED_ALERTED.clear()
                         _CATCHUP_FAILED_ALERTED.add(akey)
                         alert_msg = (
                             f"⚠️ Catchup reply exhausted {att} attempts "
@@ -595,6 +598,8 @@ async def report_clone_ownership_and_check_mismatch_async(
             if standby_with_clones:
                 alert_key = f"leader_no_clones:{instance_id}"
                 if alert_key not in _CLONE_OWNERSHIP_ALERTED:
+                    if len(_CLONE_OWNERSHIP_ALERTED) >= 512:
+                        _CLONE_OWNERSHIP_ALERTED.clear()
                     _CLONE_OWNERSHIP_ALERTED.add(alert_key)
                     result["mismatch_alerted"] = True
                     msg = (

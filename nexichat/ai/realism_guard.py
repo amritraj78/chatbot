@@ -41,6 +41,8 @@ _QUOTE_WINDOW: Dict[Tuple[str, int], List[bool]] = _reg_rg_cache(_RgBoundedDict(
 _CATCHUP_ACK_IDX: Dict[Tuple[str, int], int] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_catchup_ack")
 _EXPLICIT_MEDIA_STATE: Dict[Tuple[str, int], Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_explicit_media")
 _GLOBAL_ACTIVITY_OVERRIDE: Dict[str, Dict[str, Any]] = _reg_rg_cache(_RgBoundedDict(max_size=128), "rg_global_activity")
+_LAST_WELLWISH: Dict[Tuple[str, int], float] = _reg_rg_cache(_RgBoundedDict(max_size=1024), "rg_wellwish")
+_ABUSE_TABLE_ENSURED_CONN_ID: int = 0
 
 
 def reset_realism_state() -> None:
@@ -529,6 +531,100 @@ _BLOCK_CHALLENGE_RE = re.compile(r"\b(?:block\s+kar\s*(?:ke|kai)\s*d[ie]kha|bot\
 _APOLOGY_RE = re.compile(r"\b(?:sorry|maaf\s+kar|galti\s+ho\s+gayi|ab\s+nahi\s+bolunga)\b", re.I)
 
 
+def _ensure_abuse_table(conn: Any) -> None:
+    global _ABUSE_TABLE_ENSURED_CONN_ID
+    cid = id(conn)
+    if _ABUSE_TABLE_ENSURED_CONN_ID == cid:
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS abuse_boundary_state (
+            bot_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            abuse_count INTEGER NOT NULL DEFAULT 0,
+            explicit_strikes INTEGER NOT NULL DEFAULT 0,
+            minor_flag INTEGER NOT NULL DEFAULT 0,
+            boundary_until REAL NOT NULL DEFAULT 0.0,
+            mood TEXT NOT NULL DEFAULT 'normal',
+            updated_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (bot_id, user_id)
+        )
+        """
+    )
+    conn.commit()
+    _ABUSE_TABLE_ENSURED_CONN_ID = cid
+
+
+def _load_abuse_state_sqlite(bid: str, uid: int) -> Optional[Dict[str, Any]]:
+    if uid <= 0:
+        return None
+    try:
+        from nexichat.database import cold_store as cs
+
+        with cs._lock:
+            conn = cs._connect()
+            _ensure_abuse_table(conn)
+            row = conn.execute(
+                """
+                SELECT abuse_count, explicit_strikes, minor_flag, boundary_until, mood, updated_at
+                FROM abuse_boundary_state
+                WHERE bot_id = ? AND user_id = ?
+                """,
+                (bid, uid),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "bot_id": bid,
+                "user_id": uid,
+                "abuse_count": int(row[0] or 0),
+                "explicit_strikes": int(row[1] or 0),
+                "minor_flag": bool(row[2]),
+                "boundary_until": float(row[3] or 0.0),
+                "mood": str(row[4] or "normal"),
+                "updated_at": float(row[5] or 0.0),
+            }
+    except Exception:
+        return None
+
+
+def _save_abuse_state_sqlite(doc: Dict[str, Any]) -> None:
+    uid = int(doc.get("user_id") or 0)
+    if uid <= 0:
+        return
+    conn = None
+    try:
+        from nexichat.database import cold_store as cs
+
+        with cs._lock:
+            conn = cs._connect()
+            _ensure_abuse_table(conn)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO abuse_boundary_state
+                    (bot_id, user_id, abuse_count, explicit_strikes, minor_flag, boundary_until, mood, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(doc.get("bot_id") or "0"),
+                    uid,
+                    int(doc.get("abuse_count", 0) or 0),
+                    int(doc.get("explicit_strikes", 0) or 0),
+                    1 if doc.get("minor_flag") else 0,
+                    float(doc.get("boundary_until", 0.0) or 0.0),
+                    str(doc.get("mood") or "normal"),
+                    float(doc.get("updated_at", 0.0) or 0.0),
+                ),
+            )
+            conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
 def get_abuse_state(
     bot_id: Any,
     user_id: int,
@@ -541,6 +637,11 @@ def get_abuse_state(
     key = (bid, uid)
     doc = _ABUSE_STATE.get(key)
     if doc is None:
+        sq_doc = _load_abuse_state_sqlite(bid, uid)
+        if isinstance(sq_doc, dict):
+            doc = sq_doc
+            _ABUSE_STATE[key] = doc
+    if doc is None:
         coll = _get_sync_coll(mongo_db, "abuse_boundary_state")
         if coll is not None:
             try:
@@ -548,9 +649,45 @@ def get_abuse_state(
                 if isinstance(found, dict):
                     doc = found
                     _ABUSE_STATE[key] = doc
+                    _save_abuse_state_sqlite(doc)
             except Exception:
                 doc = None
     return dict(doc) if isinstance(doc, dict) else {}
+
+
+def record_minor_signal(
+    bot_id: Any,
+    user_id: int,
+    *,
+    now_ts: Optional[float] = None,
+    mongo_db: Any = None,
+) -> Dict[str, Any]:
+    """Persist minor_flag=True immediately across restarts without setting an abuse cooldown."""
+    bid = _norm_bot(bot_id)
+    uid = int(user_id or 0)
+    ts = time.time() if now_ts is None else float(now_ts)
+    prev = get_abuse_state(bid, uid, now_ts=ts, mongo_db=mongo_db)
+    if prev.get("minor_flag"):
+        return prev
+    doc = {
+        "bot_id": bid,
+        "user_id": uid,
+        "abuse_count": int(prev.get("abuse_count", 0) or 0),
+        "explicit_strikes": int(prev.get("explicit_strikes", 0) or 0),
+        "minor_flag": True,
+        "boundary_until": float(prev.get("boundary_until", 0.0) or 0.0),
+        "mood": str(prev.get("mood") or "normal"),
+        "updated_at": ts,
+    }
+    _ABUSE_STATE[(bid, uid)] = doc
+    _save_abuse_state_sqlite(doc)
+    coll = _get_sync_coll(mongo_db, "abuse_boundary_state")
+    if coll is not None:
+        try:
+            coll.update_one({"bot_id": bid, "user_id": uid}, {"$set": doc}, upsert=True)
+        except Exception:
+            pass
+    return doc
 
 
 def record_abuse_boundary(
@@ -578,6 +715,7 @@ def record_abuse_boundary(
         "updated_at": ts,
     }
     _ABUSE_STATE[(bid, uid)] = doc
+    _save_abuse_state_sqlite(doc)
     coll = _get_sync_coll(mongo_db, "abuse_boundary_state")
     if coll is not None:
         try:
@@ -604,8 +742,12 @@ def handle_abuse_explicit_and_minor_turn(
     ut = str(user_text or "")
     rt = str(reply_text or "")
     st = get_abuse_state(bot_id, user_id, now_ts=ts, mongo_db=mongo_db)
-    has_minor = bool(st.get("minor_flag") or _MINOR_SIGNAL_RE.search(ut))
+    detected_minor_now = bool(_MINOR_SIGNAL_RE.search(ut))
+    has_minor = bool(st.get("minor_flag") or detected_minor_now)
     has_explicit = bool(_EXPLICIT_SEXUAL_RE.search(ut))
+
+    if detected_minor_now and not st.get("minor_flag") and not has_explicit:
+        st = record_minor_signal(bot_id, user_id, now_ts=ts, mongo_db=mongo_db)
 
     if has_minor and has_explicit:
         new_st = record_abuse_boundary(bot_id, user_id, kind="explicit", minor_flag=True, now_ts=ts, mongo_db=mongo_db)
@@ -629,7 +771,19 @@ def handle_abuse_explicit_and_minor_turn(
             # Gradual de-escalation: reduce boundary slightly, never instant cheerful reset
             st["boundary_until"] = ts + 60.0
             st["mood"] = "cautious"
+            st["updated_at"] = ts
             _ABUSE_STATE[(_norm_bot(bot_id), int(user_id or 0))] = st
+            _save_abuse_state_sqlite(st)
+            coll = _get_sync_coll(mongo_db, "abuse_boundary_state")
+            if coll is not None:
+                try:
+                    coll.update_one(
+                        {"bot_id": _norm_bot(bot_id), "user_id": int(user_id or 0)},
+                        {"$set": st},
+                        upsert=True,
+                    )
+                except Exception:
+                    pass
             if rt and not _PURE_GREETING_RE.match(rt) and not _LEADING_GREETING_RE.match(rt):
                 return rt
             return "theek hai, par aage se aise mat bolna"
@@ -787,7 +941,6 @@ _DANGLING_RAHI_RE = re.compile(
     re.I,
 )
 _BROKEN_FRAGMENT_RE = re.compile(r"\b(?:hum\s+dono\s+aaram|aaram\s+maar|haan,?\s*padhos)\b", re.I)
-_LAST_WELLWISH: Dict[Tuple[str, int], float] = {}
 
 
 _COMMON_SHORT_SLANG = frozenset({
@@ -1028,8 +1181,6 @@ def apply_realism_post_guards(
                 flags=re.I,
             )
         else:
-            if len(_LAST_WELLWISH) > 500:
-                _LAST_WELLWISH.clear()
             _LAST_WELLWISH[key] = ts
 
     # Point 26: confirmed name only, no name spam, consistent bhai/didi label

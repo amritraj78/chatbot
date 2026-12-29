@@ -447,7 +447,7 @@ def humanize_dm_reply(
             r"\b(?:kya|kab|kaha|kahan|kaun|kitna|kyu|kyun|kaise|mtlb|matlab|what|when|where|who|why|how|"
             r"capital|formula|full\s+form|naam|name|age|umar|malum|batao|ladka|larka|ladki|larki|khana|khaya|class|"
             r"bukhar|fever|tabiyat|bimar|dawai|school|college|office|exam|cricket|football|match|game|khel|"
-            r"movie|song|gaana|good\s*morning|good\s*night|gm|gn|sorry|thanks|thank|yaad|bhool|bestie|dost|"
+            r"movie|song|gaana|good\s*morning|good\s*night|gm|gn|thanks|thank|yaad|bhool|bestie|dost|"
             r"sex|s\.x|nude|nudes|boobs|mutthi|fuck|condom)\b",
             _u_low,
             re.I,

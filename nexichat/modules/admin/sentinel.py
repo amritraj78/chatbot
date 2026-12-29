@@ -677,11 +677,11 @@ async def sentinel_monitor_loop(client: Client):
         try:
             jitter_s = _rnd.uniform(0.0, 25.0) if not os.getenv("TESTING") else 0.0
             await asyncio.sleep(600 + jitter_s)  # Check every ~10 minutes with jitter
-            # LOAD-1c: yield briefly if live AI replies are active
+            # LOAD-1c / Koyeb: yield briefly if live AI replies or RAM pressure are high
             try:
-                from nexichat.ai.load_controller import load_controller as _lc
-                if _lc.is_live_traffic_busy():
-                    await asyncio.sleep(2.0)
+                from nexichat.platform.koyeb_profile import should_yield_background_job
+                if should_yield_background_job():
+                    await asyncio.sleep(5.0)
             except Exception:
                 pass
             _t0 = time.monotonic()
@@ -903,7 +903,10 @@ async def format_storage_text(client: Optional[Client] = None, action_text: str 
 👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/Villanns) 💖"""
 
 
-_CARE_PING_IDEMPOTENCY: Dict[Any, float] = {}
+from nexichat.healing.watchdog import register_bounded_cache as _reg_sent_cache
+from nexichat.utils.cache_utils import BoundedDict as _SentBoundedDict
+
+_CARE_PING_IDEMPOTENCY: Dict[Any, float] = _reg_sent_cache(_SentBoundedDict(max_size=1024), "sentinel_care_ping")
 
 
 async def run_caring_followup_pass(client: Client, *, now_ts: Optional[float] = None) -> int:

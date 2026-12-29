@@ -90,7 +90,7 @@ _last_group_react_ts: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max
 _last_dm_react_ts: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
 _group_fight_events: Dict[Tuple[Any, Any], List[float]] = _reg_cache(_BoundedDict(max_size=2000))
 _group_heated_until: Dict[Tuple[Any, Any], float] = _reg_cache(_BoundedDict(max_size=2000))
-_seen_chatbot_albums: Dict[Tuple[Any, Any, str], float] = BoundedDict(max_size=500)
+_seen_chatbot_albums: Dict[Tuple[Any, Any, str], float] = _reg_cache(BoundedDict(max_size=500))
 _RE_FIGHT_CUES = re.compile(
     r"\b(?:shut up|bakwas|nikal|pagal|chup|aukat|ladai|fight|marunga|maarunga|maro|block|report|drama|fake|scam|bhaad|bhad|jhooth|jhoot)\b",
     re.IGNORECASE,
@@ -333,10 +333,6 @@ def record_group_fight_signal(
     if not is_hostile:
         return is_group_heated(bscope, chat_id)
     now = time.monotonic()
-    if len(_group_heated_until) > 500:
-        _group_heated_until.clear()
-    if len(_group_fight_events) > 500:
-        _group_fight_events.clear()
     events = [ts for ts in _group_fight_events.get(gkey, []) if (now - ts) <= 120.0]
     events.append(now)
     _group_fight_events[gkey] = events[-8:]
@@ -347,8 +343,8 @@ def record_group_fight_signal(
 
 
 # W4-4 + F4: Crisis dedup stamped ONLY AFTER delivery; distinct message_ids are NEVER suppressed
-_last_crisis_reply_ts: Dict[Tuple[Any, int, int], float] = {}
-_last_crisis_msg_ids: Dict[Tuple[Any, int, int, int], float] = {}
+_last_crisis_reply_ts: Dict[Tuple[Any, int, int], float] = _reg_cache(_BoundedDict(max_size=1000))
+_last_crisis_msg_ids: Dict[Tuple[Any, int, int, int], float] = _reg_cache(_BoundedDict(max_size=2000))
 
 
 def is_crisis_reply_deduped(
@@ -391,12 +387,8 @@ def record_crisis_reply_delivered(
     cid = int(chat_id or 0)
     uid = int(user_id or 0)
     now = time.monotonic()
-    if len(_last_crisis_reply_ts) >= 1000:
-        _last_crisis_reply_ts.pop(next(iter(_last_crisis_reply_ts)), None)
     _last_crisis_reply_ts[(bscope, cid, uid)] = now
     if message_id is not None and int(message_id or 0) > 0:
-        if len(_last_crisis_msg_ids) >= 2000:
-            _last_crisis_msg_ids.pop(next(iter(_last_crisis_msg_ids)), None)
         _last_crisis_msg_ids[(bscope, cid, uid, int(message_id))] = now
     if cid:
         _last_group_reply_ts[(bscope, cid)] = now
@@ -2433,6 +2425,9 @@ class ChatTurnCoordinator:
               for sk in stale_keys:
                   self._batches.pop(sk, None)
 
+          from nexichat.ai.safety_guards import detect_self_harm_crisis as _is_crisis_input
+          _pre_crisis_in = bool(clean_text and _is_crisis_input(clean_text))
+
           if private_dm:
               mid_in = int(getattr(message, "id", 0) or 0)
               batch = self._batches.get(key)
@@ -2445,9 +2440,13 @@ class ChatTurnCoordinator:
               if mid_in > 0 and any(existing_mid == mid_in for existing_mid, _, _ in batch["items"]):
                   return None
 
-              # N3-20: Enforce _max_batch_msgs cap before appending
+              # N3-20: Enforce _max_batch_msgs cap before appending (never drop a crisis item!)
               if len(batch["items"]) >= _max_batch_msgs:
-                  del batch["items"][: max(1, len(batch["items"]) - _max_batch_msgs + 1)]
+                  _drop_n = max(1, len(batch["items"]) - _max_batch_msgs + 1)
+                  _preserved_crisis = [
+                      it for it in batch["items"][:_drop_n] if it[1] and _is_crisis_input(it[1])
+                  ]
+                  batch["items"] = _preserved_crisis + batch["items"][_drop_n:]
               # Append synchronously before any await so edits arriving during SQLite dedup aren't lost
               batch["items"].append((mid_in, clean_text, message))
               batch["seq"] += 1
@@ -2498,10 +2497,10 @@ class ChatTurnCoordinator:
                       pass
 
               # A14: Honor master_config DEBOUNCE_SECONDS / MAX_BATCH_WAIT_SECONDS / MESSAGE_BATCHING_ENABLED
-              # while still respecting fast test overrides in TIMING_CONFIG
+              # while still respecting fast test overrides in TIMING_CONFIG (and NEVER delay crisis turns!)
               _tc_quiet = float(TIMING_CONFIG["debounce_quiet_s"])
               _tc_max = float(TIMING_CONFIG["debounce_max_wait_s"])
-              if not _batching_enabled:
+              if not _batching_enabled or _pre_crisis_in:
                   quiet_s = 0.0
                   max_wait_s = 0.0
               else:
@@ -2532,7 +2531,7 @@ class ChatTurnCoordinator:
                       break
 
           async with lock:
-            if _is_turn_cancelled(False):
+            if _is_turn_cancelled(_pre_crisis_in):
                 return None
             selective_qid: Optional[int] = None
             allow_single_q = False
@@ -2608,17 +2607,18 @@ class ChatTurnCoordinator:
             ):
                 _last_chat_activity[key] = time.monotonic()
                 return None
-            if private_dm and not is_angry_dm and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
+            if private_dm and not is_angry_dm and not _crisis_turn and await maybe_handle_dead_ack_dm(client, latest_msg, merged_text, bot_id=bot_id):
                 _last_chat_activity[key] = time.monotonic()
                 return None
             reacted_this_turn = (
                 bool(await maybe_react_dm(client, latest_msg, merged_text, bot_id=bot_id))
-                if not is_angry_dm
+                if not is_angry_dm and not _crisis_turn
                 else False
             )
 
-            # Master V2: Two-level Message Understanding, Tag Persistence & Contextual Reaction Engine
-            try:
+            # Master V2: Two-level Message Understanding, Tag Persistence & Contextual Reaction Engine (skipped on crisis)
+            if not _crisis_turn:
+              try:
                 from nexichat.ai.message_understanding import classify_conversation_turn
                 from nexichat.ai.telegram_reaction_engine import contextual_reaction_engine
                 from nexichat.database.annotation_store import annotation_store
@@ -2694,7 +2694,7 @@ class ChatTurnCoordinator:
                             user_id=_uid_turn,
                             bot_id=int(bot_id or 0),
                         )
-            except Exception:
+              except Exception:
                 pass
 
             # 3. Short natural read-to-think pause while sender sees ✓✓ (skipped immediately for crisis turns — W4-9)
@@ -2719,7 +2719,7 @@ class ChatTurnCoordinator:
                     effective_text = merged_text
 
             reply_text = None
-            if private_dm and not is_angry_dm and not is_paused_dm:
+            if private_dm and not is_angry_dm and not is_paused_dm and not _crisis_turn:
                 try:
                     from nexichat.ai.userbot_humanizer import maybe_get_playful_hook_reply
                     reply_text = maybe_get_playful_hook_reply(effective_text)
@@ -2914,7 +2914,7 @@ class ChatTurnCoordinator:
                 if _is_turn_cancelled(_is_crisis_reply):
                     _log_grp_drop("turn_cancelled_pre_lock")
                     return None
-                if private_dm:
+                if private_dm and not _is_crisis_reply:
                     pending_b = self._batches.get(key)
                     if pending_b and pending_b.get("items"):
                         try:

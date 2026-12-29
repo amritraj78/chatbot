@@ -51,22 +51,12 @@ PNG_BTN = [
 
 
 
-IMG = [
-    "https://graph.org/file/210751796ff48991b86a3.jpg",
-    "https://graph.org/file/7b4924be4179f70abcf33.jpg",
-    "https://graph.org/file/f6d8e64246bddc26b4f66.jpg",
-    "https://graph.org/file/63d3ec1ca2c965d6ef210.jpg",
-    "https://graph.org/file/9f12dc2a668d40875deb5.jpg",
-    "https://graph.org/file/0f89cd8d55fd9bb5130e1.jpg",
-    "https://graph.org/file/e5eb7673737ada9679b47.jpg",
-    "https://graph.org/file/2e4dfe1fa5185c7ff1bfd.jpg",
-    "https://graph.org/file/36af423228372b8899f20.jpg",
-    "https://graph.org/file/c698fa9b221772c2a4f3a.jpg",
-    "https://graph.org/file/61b08f41855afd9bed0ab.jpg",
-    "https://graph.org/file/744b1a83aac76cb3779eb.jpg",
-    "https://graph.org/file/814cd9a25dd78480d0ce1.jpg",
-    "https://graph.org/file/e8b472bcfa6680f6c6a5d.jpg",
-]
+from nexichat.handlers_shared.ping_shared import (
+    PING_COOLDOWN_S as _PING_COOLDOWN_S,
+    PING_IMAGES as IMG,
+    format_ping_caption,
+    make_ping_cooldown_cache,
+)
 
 
 async def bot_sys_stats():
@@ -84,11 +74,7 @@ async def bot_sys_stats():
         return UP, "Online", "Normal", "Normal"
 
 
-from nexichat.utils.cache_utils import BoundedDict as _PingBoundedDict
-from nexichat.healing.watchdog import register_bounded_cache as _reg_ping_cache
-
-_PING_COOLDOWN: dict = _reg_ping_cache(_PingBoundedDict(max_size=1000), "ping_cooldown")
-_PING_COOLDOWN_S = 5.0
+_PING_COOLDOWN: dict = make_ping_cooldown_cache("ping_cooldown", max_size=1000)
 
 
 @nexichat.on_message(filters.command("ping"))
@@ -109,8 +95,6 @@ async def ping(client: Client, message: Message):
     if _p_uid and not _is_privileged and (_now_p - _PING_COOLDOWN.get(_ping_key, -999.0)) < _PING_COOLDOWN_S:
         return
     if _p_uid and not _is_privileged:
-        if len(_PING_COOLDOWN) > 500:
-            _PING_COOLDOWN.pop(next(iter(_PING_COOLDOWN)), None)
         _PING_COOLDOWN[_ping_key] = _now_p
     is_ub = is_userbot_me(bot_me)
     UP, CPU, RAM, DISK = await bot_sys_stats()
@@ -130,26 +114,15 @@ async def ping(client: Client, message: Message):
         resp_msg = await safe_reply_text(message, "ᴘɪɴɢɪɴɢ...")
     ms = round((time.perf_counter() - start) * 1000, 2)
     owner_handle = clean_handle(OWNER_USERNAME, "Villanns")
-    if _is_privileged:
-        caption_text = (
-            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
-            f"ᴠ2.0\n\n"
-            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
-            f"• **ᴘɪɴɢ:** `{ms}` ms\n"
-            f"• **ᴄᴘᴜ:** {CPU}\n"
-            f"• **ʀᴀᴍ:** {RAM}\n"
-            f"• **ᴅɪsᴋ:** {DISK}\n"
-            f"• **ᴜᴘᴛɪᴍᴇ:** {UP}\n\n"
-            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
-        )
-    else:
-        caption_text = (
-            f"🌸 **ᴀɴsʜɪᴋᴀ ᴀɪ ᴄʜᴀᴛʙᴏᴛ**\n"
-            f"ᴠ2.0\n\n"
-            f"• **sᴛᴀᴛᴜs:** ᴏɴʟɪɴᴇ & ᴀᴄᴛɪᴠᴇ 🥀\n"
-            f"• **ᴘɪɴɢ:** `{ms}` ms\n\n"
-            f"👑 **ᴄʀᴇᴀᴛᴏʀ:** [ᴀᴍʀɪᴛ ʀᴀᴊ](https://t.me/{owner_handle}) 💖"
-        )
+    caption_text = format_ping_caption(
+        ms,
+        owner_handle,
+        is_privileged=_is_privileged,
+        cpu=CPU,
+        ram=RAM,
+        disk=DISK,
+        uptime=UP,
+    )
     if is_photo and resp_msg is not None:
         try:
             await asyncio.wait_for(
